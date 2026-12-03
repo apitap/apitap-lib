@@ -842,6 +842,19 @@ apitap.transfer(
 - **Files**: parquet (ZSTD), field ids conformed to the table schema's own
   ids, one file per pipe under `{location}/data/`. Table maintenance
   (snapshot expiry, compaction) stays with your catalog/engine.
+- **Encodings**: each column gets a dictionary when it pays (judged on the
+  first row group: at most one distinct value per five), otherwise PLAIN —
+  pages every Parquet reader handles. Decimals follow the Iceberg spec's
+  Parquet mapping (INT32 for precision ≤ 9, INT64 for ≤ 18, else the
+  narrowest FIXED).
+- **`int_encoding=delta`** (opt-in URL param; default `plain`): integer,
+  date, timestamp and decimal columns that take no dictionary are written
+  DELTA_BINARY_PACKED — for sequential ids and timestamps several times
+  smaller and cheaper to write. **Reader requirement:** Spark and Flink read
+  these pages only with Iceberg ≥ 1.10 when vectorized reads are on (their
+  default); older runtimes fail on such files. DuckDB, pyiceberg and pyarrow
+  read them. Only `plain` and `delta` are accepted; anything else is refused
+  before a byte moves. CDC (`log_based`) windows honour it too.
 - **Scope**: format-version 2 tables; single-level namespaces; concurrent
   writers are handled by requirement-checked commits with 3 retries.
 

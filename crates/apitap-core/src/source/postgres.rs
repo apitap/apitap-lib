@@ -127,6 +127,13 @@ where
     }
 }
 
+/// S1 A/B knob, read once: `APITAP_TEST_S1=value` splits a non-integer
+/// cursor's delta by value (see `span_stmts`); unset = ctid page spans.
+fn s1_value_spans() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("APITAP_TEST_S1").as_deref() == Ok("value"))
+}
+
 pub(crate) struct PgSource {
     pool: PgPool,
     /// Clean URL (snapshot param stripped) — the raw COPY plane dials its
@@ -543,6 +550,91 @@ impl Source for PgSource {
                         "COPY (SELECT {select_list} FROM {src_t} WHERE false) \
                          TO STDOUT ({copy_opts})"
                     ));
+                }
+            }
+            // S1 (round I, knob `APITAP_TEST_S1=value`): a delta on a
+            // non-integer cursor that leads a valid btree index is split by
+            // cursor VALUE, so each span is an index range over the delta;
+            // ctid page spans filter the whole heap every run and pile the
+            // delta into the few spans that hold its pages (Phase A A8:
+            // merge 1M = 56 s of pg time, slowest span 16.5 s).
+            if stmts.is_empty() && delta.is_some() && s1_value_spans() {
+                if let Some(pc) = plan.cursor_plan().filter(|pc| {
+                    // Timestamp/date only (ruling 1): a numeric cursor is
+                    // refused for append/merge upstream.
+                    matches!(pc.udt.as_str(), "timestamp" | "timestamptz" | "date")
+                }) {
+                    let col = pc.name.clone();
+                    let qcol = quote_ident(&col);
+                    let (leads,): (bool,) = sqlx::query_as(
+                        "SELECT EXISTS (SELECT 1 FROM pg_index i \
+                           JOIN pg_class c ON c.oid = i.indexrelid \
+                           JOIN pg_am am ON am.oid = c.relam \
+                           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
+                          WHERE i.indrelid = $1::regclass AND a.attname = $2 \
+                            AND am.amname = 'btree' AND i.indisvalid AND i.indpred IS NULL)",
+                    )
+                    .bind(&src_t)
+                    .bind(&col)
+                    .fetch_one_settled(&self.pool)
+                    .await
+                    .map_err(|e| Error::InvalidInput(format!("index probe on {col}: {e}")))?;
+                    if leads {
+                        // Interior cut points, computed by the server in the
+                        // cursor's own type (interval/numeric arithmetic):
+                        // monotone, so the half-open spans below cover every
+                        // non-NULL value exactly once whatever the rounding.
+                        let n = want as i64;
+                        let (cuts,): (Option<Vec<String>>,) = sqlx::query_as(&format!(
+                            "SELECT array_agg(b::text ORDER BY k) FROM \
+                               (SELECT min({qcol}) lo, max({qcol}) hi FROM {src_t} WHERE true{dprobe}) m, \
+                               generate_series(1, {n} - 1) k, \
+                               LATERAL (SELECT lo + (hi - lo) * k / {n} AS b) x \
+                             WHERE lo IS NOT NULL"
+                        ))
+                        .fetch_one_settled(&self.pool)
+                        .await
+                        .map_err(|e| Error::InvalidInput(format!("cut points of {col}: {e}")))?;
+                        let ty = pc.udt.as_str();
+                        let nullable = plan.source_cursor_nullable();
+                        match cuts {
+                            Some(cuts) if !cuts.is_empty() => {
+                                let lit = |v: &str| format!("'{}'::{ty}", v.replace('\'', "''"));
+                                // Open at both ends (ruling 2), like the
+                                // int-cursor spans: the first has only the
+                                // watermark predicate below it, the last no
+                                // upper bound and the NULL cursors, so a row
+                                // committed between this probe and the
+                                // workers' snapshot is read whatever its value.
+                                for k in 0..=cuts.len() {
+                                    let range = match (k == 0, k == cuts.len()) {
+                                        (true, _) => format!("{qcol} < {}", lit(&cuts[0])),
+                                        (false, true) if nullable => format!(
+                                            "({qcol} >= {} OR {qcol} IS NULL)",
+                                            lit(&cuts[k - 1])
+                                        ),
+                                        (false, true) => format!("{qcol} >= {}", lit(&cuts[k - 1])),
+                                        (false, false) => format!(
+                                            "{qcol} >= {} AND {qcol} < {}",
+                                            lit(&cuts[k - 1]),
+                                            lit(&cuts[k])
+                                        ),
+                                    };
+                                    stmts.push(format!(
+                                        "COPY (SELECT {select_list} FROM {src_t} \
+                                         WHERE {range}{dpred}) \
+                                         TO STDOUT ({copy_opts})"
+                                    ));
+                                }
+                            }
+                            // No delta row (min is NULL): one statement that
+                            // reads nothing, like the int-cursor path.
+                            _ => stmts.push(format!(
+                                "COPY (SELECT {select_list} FROM {src_t} WHERE false) \
+                                 TO STDOUT ({copy_opts})"
+                            )),
+                        }
+                    }
                 }
             }
             if stmts.is_empty() {

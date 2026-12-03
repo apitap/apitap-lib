@@ -464,6 +464,13 @@ impl PipeShape {
     }
 }
 
+/// E3 A/B knob, read once: `APITAP_TEST_RG_TIE=large` prefers the larger
+/// row group on a tie in pipes.
+fn rg_tie_large() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("APITAP_TEST_RG_TIE").as_deref() == Ok("large"))
+}
+
 /// Pure. Enumeration order is the tie-break: fat before thin, larger row group
 /// before smaller. A candidate replaces the best only on STRICTLY more pipes.
 /// That is 0.56.0's `thin > fat` and "big boxes keep the deeper buffers", and it
@@ -491,10 +498,15 @@ pub(crate) fn fit(
         };
     };
     let mut best = (0u64, fat, rungs[0]);
+    let tie_large = rg_tie_large();
     for &c in chunks {
         for &rg in rungs {
             let s = cost.allowed(c, rg, mem).min(ask).max(1);
-            if s > best.0 {
+            // E3 (knob, round I): on a tie in pipes, a larger row group
+            // (thin chunk if that is what fits) — fewer, larger groups
+            // compress better and read faster. Off by default until the
+            // cage A/B decides.
+            if s > best.0 || (tie_large && s == best.0 && rg.bytes() > best.2.bytes()) {
                 best = (s, c, rg);
             }
         }

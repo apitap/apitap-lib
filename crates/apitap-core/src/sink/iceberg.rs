@@ -81,6 +81,8 @@ struct FileDone {
     bytes: u64,
     /// Max cursor value seen, rendered source-style.
     wm: Option<String>,
+    /// Merge only: (rows at `wm`, their tuple hash) — see `ParquetEncoder::tie`.
+    tie: (u64, u128),
     /// Merge only: the key companion committed in the same snapshot.
     delete: Option<DeleteDone>,
 }
@@ -102,6 +104,10 @@ pub(crate) struct IcebergConn {
     s3_endpoint: Option<String>,
     region: String,
     creds: crate::aws::AwsCreds,
+    /// `int_encoding=delta`: DELTA_BINARY_PACKED for integer/date/timestamp/
+    /// decimal columns that take no dictionary (default `plain`). An opt-in:
+    /// Spark/Flink read these pages only with Iceberg ≥ 1.10 (round I §10).
+    pub(crate) int_delta: bool,
 }
 
 fn dec(s: &str) -> Result<String> {
@@ -167,6 +173,7 @@ impl IcebergConn {
         let (mut warehouse, mut base, mut token, mut tls) = (None, None, None, None);
         let (mut endpoint, mut region) = (None, None);
         let (mut key_id, mut secret, mut session) = (None, None, None);
+        let mut int_delta = false;
         for pair in u.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let (k, v) = (dec(k)?, dec(v)?);
@@ -180,11 +187,27 @@ impl IcebergConn {
                 "access_key_id" => key_id = Some(v),
                 "secret_access_key" => secret = Some(v),
                 "session_token" => session = Some(v),
+                "int_encoding" => {
+                    int_delta = match v.as_str() {
+                        "plain" => false,
+                        "delta" => true,
+                        bad => {
+                            return Err(Error::InvalidInput(format!(
+                                "iceberg url parameter int_encoding='{bad}' isn't supported — \
+                                 use plain (default) or delta. delta writes DELTA_BINARY_PACKED \
+                                 pages for integer/date/timestamp/decimal columns that take no \
+                                 dictionary (smaller and faster to write; Spark/Flink need \
+                                 Iceberg >= 1.10 to read them with vectorized reads, which is \
+                                 their default — older runtimes fail on these files)"
+                            )))
+                        }
+                    }
+                }
                 other => {
                     return Err(Error::InvalidInput(format!(
                         "unknown iceberg url parameter '{other}' (supported: warehouse, base, \
                          token, tls, endpoint, region, access_key_id, secret_access_key, \
-                         session_token)"
+                         session_token, int_encoding)"
                     )))
                 }
             }
@@ -220,6 +243,7 @@ impl IcebergConn {
             s3_endpoint: endpoint,
             region,
             creds,
+            int_delta,
         };
         conn.fetch_config().await?;
         Ok(conn)
@@ -325,6 +349,28 @@ impl IcebergConn {
         let meta: TableMetadata = serde_json::from_value(v["metadata"].clone())
             .map_err(|e| Error::Transfer(format!("iceberg: table metadata didn't parse: {e}")))?;
         Ok(Some(meta))
+    }
+
+    /// `DELETE …/tables/{t}` (no purge: the caller only drops a table that
+    /// never had a snapshot, so it references no data).
+    async fn drop_table(&self, table: &str) -> Result<()> {
+        let r = self
+            .req(
+                reqwest::Method::DELETE,
+                self.v1(&format!(
+                    "namespaces/{}/tables/{}",
+                    enc_q(&self.namespace),
+                    enc_q(table)
+                )),
+            )
+            .send()
+            .await
+            .map_err(|e| Error::Transfer(format!("iceberg catalog: {}", crate::http::why(e))))?;
+        if r.status().is_success() || r.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Self::body_ok(r, "drop table").await.map(|_| ())
+        }
     }
 
     async fn create_table(&self, table: &str, schema: &Schema) -> Result<TableMetadata> {
@@ -497,8 +543,7 @@ fn ice_type(d: &Delivered) -> IceType {
         Delivered::Float64 => IceType::Primitive(PrimitiveType::Double),
         Delivered::Bool => IceType::Primitive(PrimitiveType::Boolean),
         Delivered::Decimal { p, s } => {
-            let precision = if *p == 0 || *p > 38 { 38 } else { *p as u32 };
-            let scale = (*s as u32).min(precision);
+            let (precision, scale) = crate::wire::bqparquet::decimal_ps(*p, *s);
             IceType::Primitive(PrimitiveType::Decimal { precision, scale })
         }
         Delivered::Date => IceType::Primitive(PrimitiveType::Date),
@@ -784,6 +829,26 @@ pub(crate) struct IcebergSink {
     source_id: Option<String>,
     done: Arc<Mutex<Vec<FileDone>>>,
     next_file: AtomicU64,
+    // -- request diet (round I F3): a stateful idle run paid 3 namespace +
+    // 3 table GETs (dest_state, prepare, dest_state again after the claim).
+    /// The namespace is known to exist (checked once per run).
+    ns_ok: bool,
+    /// The table `dest_state` loaded, handed to `prepare` (the commit's
+    /// requirements catch a table that moved in between).
+    loaded: Option<TableMetadata>,
+    /// The footer bootstrap of the last `dest_state`: (snapshot, cursor,
+    /// result). The post-claim re-read reuses it when the snapshot is the
+    /// same — the footers it read cannot have changed.
+    boot: Option<(Option<i64>, String, Option<String>)>,
+    /// A watermark `dest_state` derived from the DATA (no stored state):
+    /// a run that then moves 0 rows stores it, so the next idle run is
+    /// stateful instead of re-reading every footer (F2, QA D5).
+    seeded: Option<String>,
+    /// Merge: the stored (watermark, tie) this run's delta starts from.
+    stored_tie: Option<(String, String)>,
+    /// The table this run created (its uuid): a run that fails before any
+    /// snapshot takes it back (round I D4 — readers met a schema-only table).
+    created: Option<uuid::Uuid>,
 }
 
 impl IcebergSink {
@@ -814,7 +879,21 @@ impl IcebergSink {
             source_id: None,
             done: Arc::new(Mutex::new(Vec::new())),
             next_file: AtomicU64::new(0),
+            ns_ok: false,
+            loaded: None,
+            boot: None,
+            seeded: None,
+            stored_tie: None,
+            created: None,
         })
+    }
+
+    async fn ensure_namespace_once(&mut self) -> Result<()> {
+        if !self.ns_ok {
+            self.conn.ensure_namespace().await?;
+            self.ns_ok = true;
+        }
+        Ok(())
     }
 
     /// Where claim markers live. Its own prefix, not `metadata/` itself: that
@@ -852,6 +931,10 @@ impl IcebergSink {
         wm_prop_for(self.source_id.as_deref().unwrap_or("default"))
     }
 
+    fn tie_prop(&self) -> String {
+        tie_prop_for(self.source_id.as_deref().unwrap_or("default"))
+    }
+
     fn cur_prop(&self) -> String {
         cur_prop_for(self.source_id.as_deref().unwrap_or("default"))
     }
@@ -880,6 +963,17 @@ fn wm_prop_for(source_id: &str) -> String {
 /// reason: a run that switches cursors must not reuse the old value.
 fn cur_prop_for(source_id: &str) -> String {
     format!("apitap.watermark-cursor.{source_id}")
+}
+
+/// F1: the boundary rows a merge's watermark was written with, as
+/// `<count>:<hash hex>` (rows at the watermark value; wrapping sum of each
+/// raw COPY tuple's MD5).
+fn tie_prop_for(source_id: &str) -> String {
+    format!("apitap.watermark-tie.{source_id}")
+}
+
+fn tie_render(t: (u64, u128)) -> String {
+    format!("{}:{:032x}", t.0, t.1)
 }
 
 /// A parquet footer of `flen` bytes (+ 8 for its length and magic) must fit
@@ -1018,9 +1112,7 @@ impl IcebergSink {
         size: u64,
         cursor: &str,
     ) -> Result<Option<(String, bool)>> {
-        use parquet::basic::{LogicalType, TimeUnit, Type as PhysicalType};
         use parquet::file::metadata::ParquetMetaDataReader;
-        use parquet::file::statistics::Statistics;
 
         let key = self.uri_to_key(path)?;
         let tail_len = size.min(128 * 1024);
@@ -1038,6 +1130,22 @@ impl IcebergSink {
         let meta_slice = &tail[tail.len() - 8 - flen as usize..tail.len() - 8];
         let md = ParquetMetaDataReader::decode_metadata(meta_slice)
             .map_err(|e| Error::Transfer(format!("iceberg: {path} footer: {e}")))?;
+        footer_max(&md, path, cursor)
+    }
+}
+
+/// The cursor column's max from one decoded parquet footer, rendered like
+/// the wire path renders it; `bool` = compare numerically. Judged per FILE:
+/// one table may hold 0.68.0 files (decimals as FIXED(16)) next to newer
+/// ones (INT32 / INT64 / minimum-width FIXED) for the same field id.
+fn footer_max(
+    md: &parquet::file::metadata::ParquetMetaData,
+    path: &str,
+    cursor: &str,
+) -> Result<Option<(String, bool)>> {
+    use parquet::basic::{LogicalType, TimeUnit, Type as PhysicalType};
+    use parquet::file::statistics::Statistics;
+    {
         let descr = md.file_metadata().schema_descr();
         let idx = (0..descr.num_columns())
             .find(|&i| descr.column(i).name() == cursor)
@@ -1206,8 +1314,9 @@ impl crate::sink::Sink for IcebergSink {
                 }
             }
         }
-        self.conn.ensure_namespace().await?;
+        self.ensure_namespace_once().await?;
         let Some(meta) = self.conn.load_table(&self.table).await? else {
+            self.loaded = None;
             return Ok(DestState {
                 exists: false,
                 watermark: None,
@@ -1249,11 +1358,21 @@ impl crate::sink::Sink for IcebergSink {
         // statistics of the committed data files, a few KB of ranged GETs.
         // Works on tables apitap never wrote (Spark/Trino/pyiceberg output).
         let data_max = if own.is_none() && !sibling {
-            self.bind_storage(&meta)?;
-            self.dest_data_max(&meta, cursor).await?
+            let snap = meta.current_snapshot_id();
+            match &self.boot {
+                Some((s, c, max)) if *s == snap && c == cursor => max.clone(),
+                _ => {
+                    self.bind_storage(&meta)?;
+                    let max = self.dest_data_max(&meta, cursor).await?;
+                    self.boot = Some((snap, cursor.to_string(), max.clone()));
+                    max
+                }
+            }
         } else {
             None
         };
+        self.loaded = Some(meta.clone());
+        let stateless = own.is_none() && !sibling;
         // The watermark property lands in the SAME catalog commit as the data
         // — state alone is authoritative, like the Postgres sink.
         let watermark = resolve_watermark(
@@ -1264,6 +1383,15 @@ impl crate::sink::Sink for IcebergSink {
             "iceberg",
             source_id,
         )?;
+        self.stored_tie = match (props.get(&self.wm_prop()), props.get(&self.tie_prop())) {
+            (Some(w), Some(t)) if mode == Mode::Merge => Some((w.clone(), t.clone())),
+            _ => None,
+        };
+        self.seeded = if stateless {
+            watermark.clone()
+        } else {
+            None
+        };
         Ok(DestState {
             exists: true,
             watermark,
@@ -1290,8 +1418,12 @@ impl crate::sink::Sink for IcebergSink {
             names.push(c.name.clone());
             delivered.push(lc.delivered.clone());
         }
-        self.conn.ensure_namespace().await?;
-        let meta = match self.conn.load_table(&self.table).await? {
+        self.ensure_namespace_once().await?;
+        let found = match self.loaded.take() {
+            Some(m) => Some(m),
+            None => self.conn.load_table(&self.table).await?,
+        };
+        let meta = match found {
             Some(m) => {
                 // The bulk commit writes `partition(Struct::empty())`; an
                 // EXISTING partitioned table would instead fail inside
@@ -1309,11 +1441,20 @@ impl crate::sink::Sink for IcebergSink {
             }
             None => {
                 let schema = build_schema(&names, &delivered)?;
-                self.conn.create_table(&self.table, &schema).await?
+                let m = self.conn.create_table(&self.table, &schema).await?;
+                self.created = Some(m.uuid());
+                m
             }
         };
         let (ids, required) = conform_ids(&meta, &names, &delivered)?;
-        self.cursor = plan.cursor.as_ref().and_then(|cur| {
+        // The encoder tracks the cursor max per ROW (render + compare), and
+        // only a run that stores a watermark needs it: a replace names the
+        // single int PK as its cursor just to split its read, and paid that
+        // per-row work for nothing (round I perf: cmp_numeric_text in a
+        // cursor-less replace). A flipped bootstrap does store one.
+        let wm_needed =
+            mode != Mode::Replace || crate::naming::flipped_bootstrap(self.run.kind(), mode);
+        self.cursor = plan.cursor.as_ref().filter(|_| wm_needed).and_then(|cur| {
             names.iter().position(|n| n == cur).map(|i| {
                 // A whole-number decimal (a MySQL BIGINT UNSIGNED arrives as
                 // decimal(20,0)) compares as a number: as a string, "99" beat
@@ -1361,7 +1502,10 @@ impl crate::sink::Sink for IcebergSink {
         let n = self.next_file.fetch_add(1, Ordering::Relaxed);
         let key = format!("{}data/{}-{n:05}.parquet", self.key_prefix, self.run_id);
         let path = format!("{}/data/{}-{n:05}.parquet", self.location, self.run_id);
-        let data = Multipart::open(&s3, key).await?;
+        // Lazy: nothing is requested until a part is full, and a file under
+        // one part lands as a single PUT — a 0-row pipe costs no request
+        // (F3; 0.68.0 created and aborted 2 uploads on every idle run).
+        let data = Multipart::lazy(key);
         // Merge only: a second multipart streams the equality-delete keys in
         // lockstep with the data file (one delete file per data file, I6).
         let del = if self.merge_key.is_some() {
@@ -1373,7 +1517,7 @@ impl crate::sink::Sink for IcebergSink {
                 "{}/data/{}-{n:05}-deletes.parquet",
                 self.location, self.run_id
             );
-            Some((Multipart::open(&s3, dkey).await?, dpath))
+            Some((Multipart::lazy(dkey), dpath))
         } else {
             None
         };
@@ -1384,8 +1528,13 @@ impl crate::sink::Sink for IcebergSink {
             Some(self.field_ids.as_ref().clone()),
             self.merge_key.map(|(i, _)| i),
             self.row_group,
+            crate::wire::bqparquet::ParquetLane::Iceberg,
         )?;
         pq.require(&self.field_required);
+        pq.int_delta(self.conn.int_delta);
+        if self.merge_key.is_some() {
+            pq.track_ties();
+        }
         Ok(IcebergLoader {
             s3,
             path,
@@ -1397,7 +1546,24 @@ impl crate::sink::Sink for IcebergSink {
         })
     }
 
+    /// F1: a merge whose whole delta is the stored boundary — every row at
+    /// the stored watermark, same count, same tuple hash — changed nothing:
+    /// report 0 rows, so `finalize` sweeps its files and commits no
+    /// snapshot. `>=` stays (a tie is never skipped): a late row at the
+    /// watermark, a boundary row changed in place, or anything above it
+    /// fails the match and commits exactly as before.
     async fn rows_staged(&self, loaded: u64) -> Result<u64> {
+        let Some((wm, tie)) = &self.stored_tie else {
+            return Ok(loaded);
+        };
+        let numeric = self.cursor.map(|(_, n)| n).unwrap_or(false);
+        let files = self.done.lock().expect("done list");
+        let (new_wm, new_tie) = merged_tie(&files, numeric);
+        if loaded > 0 && new_wm.as_deref() == Some(wm.as_str()) && tie_render(new_tie) == *tie
+            && new_tie.0 == loaded
+        {
+            return Ok(0);
+        }
         Ok(loaded)
     }
 
@@ -1428,6 +1594,16 @@ impl crate::sink::Sink for IcebergSink {
         }
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
         sweep(&s3, &files).await;
+        if let Some(uuid) = self.created {
+            // Still ours (same uuid) and zero snapshots (ruling 6): this
+            // run's claim is held until the release below, so no peer can
+            // have committed into it. Best-effort, like the sweep.
+            if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
+                if m.uuid() == uuid && m.snapshots().next().is_none() {
+                    let _ = self.conn.drop_table(&self.table).await;
+                }
+            }
+        }
         self.release().await;
         Ok(())
     }
@@ -1437,6 +1613,9 @@ impl crate::sink::Sink for IcebergSink {
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
         if rows == 0 {
             sweep(&s3, &files).await;
+            if matches!(mode, Mode::Append | Mode::Merge) {
+                self.store_seeded_watermark().await;
+            }
             self.release().await;
             return Ok(());
         }
@@ -1462,6 +1641,58 @@ impl crate::sink::Sink for IcebergSink {
         self.release().await;
         out
     }
+}
+
+impl IcebergSink {
+    /// F2: a 0-row incremental run that bootstrapped its watermark from the
+    /// footers stores it as a properties-only commit (no snapshot), guarded
+    /// by the snapshot it read: if anything committed since, the stamp is
+    /// skipped and the next run bootstraps again — never a watermark over
+    /// data it did not see. Best-effort: the run moved nothing, so a failed
+    /// stamp is a note, not an error.
+    async fn store_seeded_watermark(&self) {
+        let (Some(wm), Some(meta), Some((ci, _))) = (&self.seeded, &self.meta, self.cursor) else {
+            return;
+        };
+        let updates = vec![TableUpdate::SetProperties {
+            updates: HashMap::from([
+                (self.wm_prop(), wm.clone()),
+                (self.cur_prop(), self.names[ci].clone()),
+            ]),
+        }];
+        let requirements = vec![
+            TableRequirement::UuidMatch { uuid: meta.uuid() },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: meta.current_snapshot_id(),
+            },
+        ];
+        match self.conn.commit_table(&self.table, &requirements, &updates).await {
+            Ok(CommitTry::Done) | Ok(CommitTry::Conflict) => {}
+            Ok(CommitTry::Unknown(e)) | Err(e) => crate::progress::note(&format!(
+                "iceberg: could not store the bootstrapped watermark of {} ({e}); \
+                 the next run reads it from the data files again",
+                self.table
+            )),
+        }
+    }
+}
+
+/// The run's max watermark and the tie at it, over every pipe's file: the
+/// pipes whose own max equals the run's max contribute (count and hash both
+/// add — the hash is an order-independent sum).
+fn merged_tie(files: &[FileDone], numeric: bool) -> (Option<String>, (u64, u128)) {
+    let wm = files
+        .iter()
+        .fold(None, |acc, f| wm_max(acc, f.wm.clone(), numeric));
+    let mut tie = (0u64, 0u128);
+    for f in files {
+        if f.wm.is_some() && f.wm == wm {
+            tie.0 += f.tie.0;
+            tie.1 = tie.1.wrapping_add(f.tie.1);
+        }
+    }
+    (wm, tie)
 }
 
 /// Delete every object this run completed but never committed — the data file
@@ -1568,6 +1799,10 @@ impl IcebergSink {
                 return Err(e);
             }
             let io = FileIO::new_with_memory();
+            // D7: this attempt's metadata objects, deleted when the attempt is
+            // known not to have landed (refused, or conflicted) — never on an
+            // Unknown answer, which may still land and reference them.
+            let mut written: Vec<String> = Vec::new();
             let snapshot_id = fresh_snapshot_id(&meta);
             tried.push(snapshot_id);
             let seq = meta.next_sequence_number();
@@ -1615,6 +1850,7 @@ impl IcebergSink {
                 self.key_prefix, self.run_id
             );
             s3.put_object(&data_key, data_bytes).await?;
+            written.push(data_key.clone());
             data_mf.manifest_path = format!(
                 "{}/metadata/{}-a{attempt}-m0.avro",
                 self.location, self.run_id
@@ -1637,6 +1873,7 @@ impl IcebergSink {
                     self.key_prefix, self.run_id
                 );
                 s3.put_object(&del_key, del_bytes).await?;
+                written.push(del_key.clone());
                 del_mf.manifest_path = format!(
                     "{}/metadata/{}-a{attempt}-m1.avro",
                     self.location, self.run_id
@@ -1669,6 +1906,7 @@ impl IcebergSink {
             );
             let list_bytes = std::mem::take(&mut *list_buf.lock().expect("list buf"));
             s3.put_object(&list_key, list_bytes).await?;
+            written.push(list_key.clone());
 
             // Snapshot + updates + requirements.
             let operation = match mode {
@@ -1730,6 +1968,7 @@ impl IcebergSink {
                     .filter(|k| {
                         k.starts_with("apitap.watermark.")
                             || k.starts_with("apitap.watermark-cursor.")
+                            || k.starts_with("apitap.watermark-tie.")
                     })
                     // A flipped bootstrap sets its own keys below; removing
                     // and setting one key in a single commit is not ordered.
@@ -1749,12 +1988,14 @@ impl IcebergSink {
                         .cursor
                         .map(|(i, _)| self.names[i].clone())
                         .unwrap_or_default();
-                    updates.push(TableUpdate::SetProperties {
-                        updates: HashMap::from([
-                            (self.wm_prop(), wm.clone()),
-                            (self.cur_prop(), cursor_name),
-                        ]),
-                    });
+                    let mut set = HashMap::from([
+                        (self.wm_prop(), wm.clone()),
+                        (self.cur_prop(), cursor_name),
+                    ]);
+                    if mode == Mode::Merge {
+                        set.insert(self.tie_prop(), tie_render(merged_tie(files, numeric).1));
+                    }
+                    updates.push(TableUpdate::SetProperties { updates: set });
                 }
             }
             let requirements = vec![
@@ -1778,6 +2019,10 @@ impl IcebergSink {
             {
                 Ok(t) => t,
                 Err(e) => {
+                    // A definite refusal: THIS attempt did not land.
+                    for k in &written {
+                        let _ = s3.delete(k).await;
+                    }
                     if *ambiguous {
                         return Ok(CommitEnd::Unknown(e));
                     }
@@ -1789,6 +2034,10 @@ impl IcebergSink {
                 CommitTry::Conflict => {
                     // Someone committed between our load and now: reload,
                     // re-derive parent/sequence, rebuild manifests, try again.
+                    // This attempt's requirements failed, so it did not land.
+                    for k in &written {
+                        let _ = s3.delete(k).await;
+                    }
                 }
                 CommitTry::Unknown(e) => {
                     // The status is unknown, but the snapshot id is OURS:
@@ -1988,7 +2237,7 @@ fn write_delete_parquet(
     // The schema is spelled once for both lanes: the companion's field comes
     // from the same `parquet_field`, so field id, physical type and logical
     // type cannot drift.
-    let field = parquet_field(name, d, field_id)?;
+    let field = parquet_field(name, d, field_id, crate::wire::bqparquet::ParquetLane::Iceberg)?;
     let schema = Arc::new(
         Type::group_type_builder("schema")
             .with_fields(vec![field])
@@ -2021,8 +2270,21 @@ fn write_delete_parquet(
                     .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
             }
             _ => {
-                let vals: Vec<ByteArray> =
-                    texts.iter().map(|s| ByteArray::from(s.as_str())).collect();
+                // One buffer, sliced per key (a refcount bump each), instead
+                // of one allocation per key — the bulk encoder's arena rule.
+                let mut arena = Vec::with_capacity(texts.iter().map(|s| s.len()).sum());
+                for s in texts {
+                    arena.extend_from_slice(s.as_bytes());
+                }
+                let arena = bytes::Bytes::from(arena);
+                let mut o = 0usize;
+                let vals: Vec<ByteArray> = texts
+                    .iter()
+                    .map(|s| {
+                        o += s.len();
+                        ByteArray::from(arena.slice(o - s.len()..o))
+                    })
+                    .collect();
                 defs = vec![1; vals.len()];
                 col.typed::<ByteArrayType>()
                     .write_batch(&vals, Some(&defs), None)
@@ -2474,6 +2736,8 @@ impl CdcBound {
                 return Err(e);
             }
             let io = FileIO::new_with_memory();
+            // D7, as in the bulk commit: this attempt's metadata objects.
+            let mut written: Vec<String> = Vec::new();
             let snapshot_id = fresh_snapshot_id(&meta);
             tried.push(snapshot_id);
             let seq = meta.next_sequence_number();
@@ -2504,6 +2768,7 @@ impl CdcBound {
                 .await?;
                 let key = format!("{}metadata/{run_id}-a{attempt}-{tag}.avro", self.key_prefix);
                 self.s3.put_object(&key, bytes).await?;
+                written.push(key);
                 mf.manifest_path =
                     format!("{}/metadata/{run_id}-a{attempt}-{tag}.avro", self.location);
                 manifests.push(mf);
@@ -2533,6 +2798,7 @@ impl CdcBound {
             );
             let list_bytes = std::mem::take(&mut *list_buf.lock().expect("list buf"));
             self.s3.put_object(&list_key, list_bytes).await?;
+            written.push(list_key.clone());
 
             let mut props = HashMap::from([
                 (
@@ -2597,6 +2863,9 @@ impl CdcBound {
             {
                 Ok(t) => t,
                 Err(e) => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
                     if *ambiguous {
                         return Ok(CommitEnd::Unknown(e));
                     }
@@ -2605,7 +2874,11 @@ impl CdcBound {
             };
             match commit_try {
                 CommitTry::Done => return Ok(CommitEnd::Done),
-                CommitTry::Conflict => {}
+                CommitTry::Conflict => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                }
                 CommitTry::Unknown(e) => {
                     // The snapshot id is OURS: the table's metadata decides
                     // whether the ambiguous answer was a landed commit, and a
@@ -2760,6 +3033,7 @@ impl crate::sink::Loader for IcebergLoader {
             key: data.key,
             rows: self.rows,
             bytes: data.bytes,
+            tie: self.pq.tie(),
             wm: self.pq.wm.take(),
             delete,
         });
@@ -2779,6 +3053,37 @@ impl crate::sink::Loader for IcebergLoader {
 mod tests {
     use super::*;
 
+    /// Round I §10: `int_encoding` is validated in the URL parse, before any
+    /// request (the host here is unreachable), with the reader requirement in
+    /// the message; s3:// does not know the parameter at all.
+    #[tokio::test]
+    async fn int_encoding_is_validated_before_anything_moves() {
+        let e = IcebergConn::parse("iceberg://127.0.0.1:9/ns?int_encoding=fast")
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("int_encoding='fast'") && e.contains("1.10"), "{e}");
+        let e = crate::sink::s3::S3Conn::parse(
+            "s3://b/p?format=parquet&int_encoding=delta&access_key_id=a&secret_access_key=b",
+        )
+        .await
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(e.contains("unknown s3 url parameter 'int_encoding'"), "{e}");
+        // plain and delta pass the parse and fail only later, at the
+        // (unreachable) catalog.
+        for v in ["plain", "delta"] {
+            let e = IcebergConn::parse(&format!("iceberg://127.0.0.1:9/ns?int_encoding={v}"))
+                .await
+                .err()
+                .expect("no catalog on port 9")
+                .to_string();
+            assert!(!e.contains("int_encoding"), "{v}: {e}");
+        }
+    }
+
     /// P2/T3: a footer that claims more than is there is an error.
     #[test]
     fn a_footer_past_the_file_is_an_error() {
@@ -2786,6 +3091,114 @@ mod tests {
         assert!(super::footer_fits("f", 100, 200).is_err());
         assert!(super::footer_fits("f", 50, 60).is_err());
         assert!(super::footer_fits("f", 100, u64::MAX).is_err());
+    }
+
+    /// E1 / D2, the cross-file fact: one table can hold 0.68.0 data files
+    /// (every decimal FIXED(16)) and newer ones (INT32 / INT64 / minimum
+    /// FIXED) for the same field id. The watermark bootstrap reads each
+    /// footer on its own, and the run's max is the max over both kinds —
+    /// whichever file holds it. RED on 0.68.0: the new file is FIXED(16) too.
+    #[test]
+    fn bootstrap_reads_old_fixed16_and_new_narrow_decimal_footers_in_one_run() {
+        use crate::wire::bqparquet::{ParquetEncoder, RowGroup};
+        use crate::wire::pgcopy as pgc;
+        use parquet::basic::{LogicalType, Repetition, Type as P};
+        use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType};
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::types::Type;
+
+        // 0.68.0's layout, written by hand: FIXED(16), decimal(p, 0).
+        let old_file = |p: i32, vals: &[i128]| -> Vec<u8> {
+            let field = Type::primitive_type_builder("k", P::FIXED_LEN_BYTE_ARRAY)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_id(Some(1))
+                .with_length(16)
+                .with_logical_type(Some(LogicalType::Decimal {
+                    scale: 0,
+                    precision: p,
+                }))
+                .with_precision(p)
+                .with_scale(0)
+                .build()
+                .unwrap();
+            let schema = Arc::new(
+                Type::group_type_builder("schema")
+                    .with_fields(vec![Arc::new(field)])
+                    .build()
+                    .unwrap(),
+            );
+            let mut out = Vec::new();
+            let mut w = SerializedFileWriter::new(
+                &mut out,
+                schema,
+                Arc::new(WriterProperties::builder().build()),
+            )
+            .unwrap();
+            let mut rg = w.next_row_group().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            let v: Vec<FixedLenByteArray> = vals
+                .iter()
+                .map(|x| FixedLenByteArray::from(x.to_be_bytes().to_vec()))
+                .collect();
+            col.typed::<FixedLenByteArrayType>()
+                .write_batch(&v, Some(&vec![1; v.len()]), None)
+                .unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+            w.close().unwrap();
+            out
+        };
+        let new_file = |p: u16, vals: &[i128]| -> Vec<u8> {
+            let mut s = Vec::new();
+            pgc::header(&mut s);
+            for x in vals {
+                pgc::tuple_start(1, &mut s);
+                pgc::numeric_field_from_str(&x.to_string(), &mut s).unwrap();
+            }
+            pgc::trailer(&mut s);
+            let mut enc = ParquetEncoder::new_ext(
+                vec!["k".into()],
+                vec![Delivered::Decimal { p, s: 0 }],
+                None,
+                Some(vec![1]),
+                None,
+                RowGroup::Mib24,
+                crate::wire::bqparquet::ParquetLane::Iceberg,
+            )
+            .unwrap();
+            enc.push(&s).unwrap();
+            enc.finish_file().unwrap();
+            enc.out.take_all()
+        };
+        let footer = |b: Vec<u8>| {
+            let r = SerializedFileReader::new(bytes::Bytes::from(b)).unwrap();
+            let phys = r.metadata().file_metadata().schema_descr().column(0).physical_type();
+            let len = r.metadata().file_metadata().schema_descr().column(0).type_length();
+            let got = footer_max(r.metadata(), "f.parquet", "k").unwrap().unwrap();
+            (phys, len, got)
+        };
+        for (p, phys, len) in [(9u16, P::INT32, -1), (18, P::INT64, -1), (20, P::FIXED_LEN_BYTE_ARRAY, 9)]
+        {
+            let top = 10i128.pow(p as u32) - 1;
+            // Max in the OLD file, then max in the NEW file.
+            for (old_vals, new_vals, want) in [
+                (vec![-5, top], vec![-top, 7], top),
+                (vec![-top, 3], vec![top - 1, 0], top - 1),
+            ] {
+                let (op, olen, (ov, onum)) = footer(old_file(p as i32, &old_vals));
+                assert_eq!((op, olen), (P::FIXED_LEN_BYTE_ARRAY, 16));
+                let (np, nlen, (nv, nnum)) = footer(new_file(p, &new_vals));
+                assert_eq!(np, phys, "p={p}: new file's physical type");
+                if len > 0 {
+                    assert_eq!(nlen, len, "p={p}");
+                }
+                assert!(onum && nnum, "p={p}: a whole-number decimal is a numeric cursor");
+                let max = wm_max(Some(ov), Some(nv), true).unwrap();
+                assert_eq!(max, want.to_string(), "p={p}");
+            }
+        }
     }
 
     /// A 5xx/408/429 commit answer is AMBIGUOUS, not a failure: the request
@@ -2934,6 +3347,7 @@ mod tests {
             Some(vec![7]),
             Some(0),
             RowGroup::Mib24,
+            crate::wire::bqparquet::ParquetLane::Iceberg,
         )
         .unwrap();
         let mut stream = b"PGCOPY\n\xff\r\n\0".to_vec();
@@ -2958,6 +3372,7 @@ mod tests {
             rows,
             bytes: rows * 10,
             wm: None,
+            tie: (0, 0),
             delete: delete.then(|| DeleteDone {
                 path: format!("s3://lake/{path}-deletes.parquet"),
                 key: format!("{path}-deletes.parquet"),
