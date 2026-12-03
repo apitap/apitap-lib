@@ -103,7 +103,7 @@ def main():
         try:
             apitap.transfer(SRC, BASE + "&int_encoding=fast", table=f"public.{T}", mode="replace")
             raise AssertionError("int_encoding=fast was accepted")
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             assert "int_encoding='fast'" in str(e), f"refused for another reason: {e}"
         assert not exists(), "a refused int_encoding still created the table"
         print("  int_encoding=fast: refused before anything moved")

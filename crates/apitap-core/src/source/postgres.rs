@@ -127,6 +127,35 @@ where
     }
 }
 
+/// A/B knob, read once: `APITAP_TEST_READ_SPANS=ctid` lets the read lane
+/// (apitap.read / to_parquet, no delta) split by ctid pages too. Kept on int
+/// ranges by default only out of caution until the A/B: the cage showed
+/// to_parquet at planner pipes 131 s vs 52.5 s at one pipe.
+fn read_ctid_spans() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("APITAP_TEST_READ_SPANS").as_deref() == Ok("ctid"))
+}
+
+/// A/B knob, read once: `APITAP_TEST_JIT=off` sets `jit = off` on each
+/// span's session before its COPY.
+fn jit_off_knob() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("APITAP_TEST_JIT").as_deref() == Ok("off"))
+}
+
+/// Whether an int cursor's value ranges split the read (else ctid pages):
+/// only for a delta, or the read lane — see `span_stmts`.
+fn int_range_spans(has_delta: bool, read_lane: bool, ctid_for_full_reads: bool) -> bool {
+    has_delta || read_lane || !ctid_for_full_reads
+}
+
+/// A/B knob, read once: `APITAP_TEST_REPLACE_SPANS=int` keeps 0.68.0's
+/// int-PK range spans for a transfer without a delta; anything else = ctid.
+fn replace_ctid_spans() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("APITAP_TEST_REPLACE_SPANS").as_deref() != Ok("int"))
+}
+
 /// S1 A/B knob, read once: `APITAP_TEST_S1=value` splits a non-integer
 /// cursor's delta by value (see `span_stmts`); unset = ctid page spans.
 fn s1_value_spans() -> bool {
@@ -505,11 +534,28 @@ impl Source for PgSource {
         // scan on a correlated PK beat TID ranges by ~4% at 16 pipes), then CTID page
         // ranges (TID Range Scan, PG 14+ — no index needed, so PK-LESS tables and
         // timestamp-cursor deltas still get full parallelism), then a single stream.
-        let int_cursor = plan.cursor.as_deref().and_then(|c| {
-            plan.cursor_plan()
-                .filter(|pc| matches!(pc.udt.as_str(), "int2" | "int4" | "int8"))
-                .map(|_| c.to_string())
-        });
+        // Round I (B): with no delta, an int-PK range span is planned as a
+        // FULL seq scan with a filter on a large table (ice_src, 6 GB: every
+        // one of 12 spans read the whole heap, 81k rows/s per backend against
+        // a TID Range Scan's 300k), so a transfer without a delta splits by
+        // ctid pages. A/B knob `APITAP_TEST_REPLACE_SPANS=int` restores the
+        // int ranges. Deltas keep them (the min/max probe under the cursor
+        // predicate is what bounds their scan), and so does the read lane.
+        let int_cursor = plan
+            .cursor
+            .as_deref()
+            .filter(|_| {
+                int_range_spans(
+                    delta.is_some(),
+                    lane.raw_frames && !read_ctid_spans(),
+                    replace_ctid_spans(),
+                )
+            })
+            .and_then(|c| {
+                plan.cursor_plan()
+                    .filter(|pc| matches!(pc.udt.as_str(), "int2" | "int4" | "int8"))
+                    .map(|_| c.to_string())
+            });
         let mut stmts: Vec<String> = Vec::new();
         if want > 1 {
             if let Some(col) = &int_cursor {
@@ -1288,6 +1334,18 @@ async fn copy_out_worker<L: Loader>(
             Some(_) => None,
             None => Some(acquire_waiting(&pool, "read").await?),
         };
+        if jit_off_knob() {
+            // A/B (round I): every span COPY was JIT-compiled (planner cost
+            // past jit_above_cost); a session setting, not pushdown.
+            use sqlx::Executor as _;
+            let c = match (&mut pinned_conn, &mut plain_conn) {
+                (Some(conn), _) | (None, Some(conn)) => conn,
+                (None, None) => unreachable!("one connection is held"),
+            };
+            c.execute("SET jit = off")
+                .await
+                .map_err(|e| Error::Transfer(format!("SET jit: {e}")))?;
+        }
         let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
             (Some(conn), _) | (None, Some(conn)) => conn.copy_out_raw(&sql).await,
             (None, None) => unreachable!("one connection is held"),
@@ -1343,6 +1401,18 @@ async fn copy_out_worker<L: Loader>(
 
 #[cfg(test)]
 mod tests {
+    /// Round I (B): a transfer without a delta never splits by int-PK
+    /// ranges (each such span was a full-heap seq scan on a large table);
+    /// a delta and the read lane still do. RED on 0.68.0: the int branch ran
+    /// whenever the cursor was an int.
+    #[test]
+    fn a_full_transfer_splits_by_ctid_not_by_int_ranges() {
+        assert!(!super::int_range_spans(false, false, true), "replace must take ctid spans");
+        assert!(super::int_range_spans(true, false, true), "a delta keeps int ranges");
+        assert!(super::int_range_spans(false, true, true), "the read lane keeps int ranges");
+        assert!(super::int_range_spans(false, false, false), "the A/B knob restores int ranges");
+    }
+
     use super::*;
     /// Build one binary-COPY stream: header (+ext), tuples, trailer.
     fn copy_stream(ext: &[u8], tuples: &[u8]) -> Vec<u8> {

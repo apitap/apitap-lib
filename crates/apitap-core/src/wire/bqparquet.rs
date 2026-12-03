@@ -402,6 +402,10 @@ pub(crate) enum DictMode {
     /// `delta`: int-like columns without a dictionary DELTA_BINARY_PACKED;
     /// `delta_text`: text without one DELTA_LENGTH_BYTE_ARRAY.
     Adaptive { delta: bool, delta_text: bool },
+    /// A/B (round I (A)): dictionary on every column, and the crate's own
+    /// per-chunk fallback to PLAIN once a chunk's dictionary passes `limit`
+    /// bytes — judged per column chunk, not once per file.
+    Fallback { limit: usize },
 }
 
 /// Test knob for the E2 A/B, read once: `APITAP_TEST_DICT=always|adaptive`,
@@ -415,6 +419,12 @@ fn dict_mode_knob() -> DictMode {
         let delta_text = enc == "delta_all";
         match std::env::var("APITAP_TEST_DICT").as_deref() {
             Ok("always") => DictMode::Always,
+            Ok("fallback") => DictMode::Fallback {
+                limit: std::env::var("APITAP_TEST_DICT_LIMIT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(256 << 10),
+            },
             Ok("adaptive") => DictMode::Adaptive { delta, delta_text },
             // Shipped default: adaptive dictionary + PLAIN on every lane.
             // Round I cage A/B (ice_src 10M, n=3 medians): always-dict 86.0 s
@@ -1087,10 +1097,13 @@ impl ParquetEncoder {
     fn open_writer(&mut self) -> Result<()> {
         if self.dict.is_none() {
             let dict: Vec<bool> = match self.dict_mode {
-                DictMode::Always => vec![true; self.cols.len()],
+                DictMode::Always | DictMode::Fallback { .. } => vec![true; self.cols.len()],
                 DictMode::Adaptive { .. } => self.cols.iter().map(ColBuf::wants_dict).collect(),
             };
             let mut b = base_props();
+            if let DictMode::Fallback { limit } = self.dict_mode {
+                b = b.set_dictionary_page_size_limit(limit);
+            }
             if let DictMode::Adaptive { delta, delta_text } = self.dict_mode {
                 for (i, f) in self.schema.get_fields().iter().enumerate() {
                     if dict[i] {

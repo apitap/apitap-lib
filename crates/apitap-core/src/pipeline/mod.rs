@@ -464,6 +464,13 @@ impl PipeShape {
     }
 }
 
+/// A/B knob, read once: `APITAP_TEST_SPLIT1=1` splits a one-pipe read into
+/// spans as well.
+fn split_one_pipe() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("APITAP_TEST_SPLIT1").as_deref() == Ok("1"))
+}
+
 /// E3 A/B knob, read once: `APITAP_TEST_RG_TIE=large` prefers the larger
 /// row group on a tie in pipes.
 fn rg_tie_large() -> bool {
@@ -834,7 +841,10 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     // loading this table — it started 4s ago` about a run that had died. The
     // e2e rig hid it by dropping the destination between cases.
     let staged = async {
-        let want = if parallel > 1 {
+        // A/B (round I): `APITAP_TEST_SPLIT1=1` makes one pipe read the span
+        // split too (ctid TID-range spans streamed 300k rows/s per backend vs
+        // 192k for the unsplit seq scan on ice_src).
+        let want = if parallel > 1 || split_one_pipe() {
             parallel * profile.span_mult
         } else {
             1

@@ -9,7 +9,8 @@ Since round I the commit stores the boundary rows' count and tuple hash
 commits nothing.
 
 Proof (pg -> iceberg), 1000 rows, 4 of them tied at the max cursor:
-1. merge (bootstrap): 1000 rows.
+1. merge (bootstrap): 1000 rows; the first steady merge moves the 4 boundary
+   rows once and stores the tie.
 2. three idle merges: 0 rows each, the snapshot id never changes.
 3. a late row AT the watermark: the merge moves the 5 boundary rows, a new
    snapshot lands; the next idle merge is 0.
@@ -100,6 +101,10 @@ def main():
         assert ties == 4, f"(rig) {ties} rows at the max cursor"
         got = merge()
         assert got == 1000, f"bootstrap merge moved {got}"
+        # The bootstrap lands as an overwrite and stores no tie; the first
+        # steady merge re-reads the 4 boundary rows once (today's behaviour)
+        # and stores it.
+        moved("first steady merge, no tie stored yet", 4)
         props = meta()["metadata"].get("properties", {})
         assert any(k.startswith("apitap.watermark-tie.") for k in props), \
             f"the merge stored no tie property: {sorted(props)}"

@@ -275,6 +275,7 @@ LEGS = [
     leg("e2e_ice_failed_first_run.py", "a first Iceberg run that fails before its commit leaves no table behind", {"iceberg"}),
     leg("e2e_ice_commit_orphans.py", "a refused or conflicted Iceberg commit attempt leaves no metadata objects behind", {"iceberg"}),
     leg("e2e_ice_int_encoding.py", "int_encoding=delta on an iceberg:// URL writes DELTA pages; the default never does", {"iceberg"}),
+    leg("e2e_pg_ctid_replace_concurrent.py", "a ctid-split replace reads one table state while rows are being inserted", {"iceberg"}),
     leg("e2e_s3_publish_faults.py", "an S3 publish fault leaves a readable table and no lock", {"iceberg"}),
     leg("e2e_s3_nested_sweep.py",    "an S3 publish sweeps only its own table directory, never one nested under it", {"iceberg"}),
     leg("e2e_parquet_pg_time.py",     "a Postgres time column never lands in parquet as raw binary", {"iceberg"}),
