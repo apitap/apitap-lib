@@ -415,15 +415,25 @@ impl PipeCost {
             residency: r,
         }
     }
-    pub(crate) const READ: Self = Self {
-        reserve: READ_RESERVE,
-        pipe_chunks: 0,
-        residency: PipeResidency {
-            fixed: READ_PIPE,
-            per_row_group: 0,
-            chunks: 0,
-        },
-    };
+    pub(crate) const READ: Self = Self::read_with(0);
+    /// The read lane's price with the consumer's own residency beside it:
+    /// what the code consuming the batches holds whatever the pipe count
+    /// (to_parquet's writer, measured ~85 MB at the cage, against an Arrow
+    /// drain's ~0). Round I: the swept read price was calibrated on the drain,
+    /// so a to_parquet consumer planned 8 pipes at 256 MB and peaked at
+    /// 212-230 MB; the per-pipe slope (~16.5 MB) is the same for both
+    /// consumers, so only the reserve differs.
+    pub(crate) const fn read_with(consumer: u64) -> Self {
+        Self {
+            reserve: READ_RESERVE.saturating_add(consumer),
+            pipe_chunks: 0,
+            residency: PipeResidency {
+                fixed: READ_PIPE,
+                per_row_group: 0,
+                chunks: 0,
+            },
+        }
+    }
     pub(crate) fn pipe_bytes(&self, chunk: usize, rg: RowGroup) -> u64 {
         let r = &self.residency;
         (self.pipe_chunks + r.chunks) * chunk as u64 + r.fixed + r.per_row_group * rg.bytes() as u64
@@ -1109,6 +1119,31 @@ fn watermark_moved(read: &Option<String>, now: &Option<String>) -> bool {
 mod tests {
     /// M-6: two `?host=` servers are two identities; a URL without overrides
     /// keeps the exact identity it had before (existing state rows).
+    /// Round I: the read lane prices the consumer's residency. At 256 MiB a
+    /// drain (reserve 0) keeps its 8 pipes; a consumer holding ~120 MiB
+    /// (to_parquet's writer with headroom) gets 5, whose measured peak is
+    /// ~183 MB; on 512 MiB / 1 GiB it is back at the cap. RED on cand7: the
+    /// read price had no consumer term, so every consumer got 8 at 256 MiB.
+    #[test]
+    fn read_lane_prices_the_consumers_reserve() {
+        let mib = |n: u64| n << 20;
+        let pipes = |consumer: u64, mem: u64| {
+            fit(READ_PIPE_CAP, Some(4 << 20), Some(mem), &PipeCost::read_with(consumer)).pipes
+        };
+        assert_eq!(pipes(0, mib(256)), 8, "an Arrow drain keeps its pipes");
+        assert_eq!(PipeCost::read_with(0).reserve, PipeCost::READ.reserve);
+        assert_eq!(pipes(mib(118), mib(256)), 5,
+                   "to_parquet at the cage: _to_parquet_reserve(0) = 118 MiB");
+        assert_eq!(pipes(mib(130), mib(256)), 5, "the 5/4 boundary");
+        assert_eq!(pipes(mib(131), mib(256)), 4, "one MiB past it");
+        assert_eq!(pipes(mib(226), mib(512)), 8, "1 core / 512 MiB with 64 MiB row groups");
+        assert_eq!(pipes(mib(334), mib(1024)), 8, "2 cores / 1 GiB with 128 MiB row groups");
+        // A consumer larger than the cage still runs one pipe.
+        assert_eq!(pipes(mib(400), mib(256)), 1);
+        // A bogus reserve does not overflow the claim math.
+        assert_eq!(pipes(u64::MAX, mib(256)), 1);
+    }
+
     #[test]
     fn the_source_origin_is_the_server_sqlx_dials() {
         let _g = crate::dialect::postgres::env_guard();

@@ -341,6 +341,25 @@ pub(crate) fn cmp_numeric_text(a: &str, b: &str) -> Option<std::cmp::Ordering> {
 
 /// The larger of two watermark texts — numeric cursors compare numerically,
 /// text cursors (timestamps in the source's own rendering) lexicographically.
+/// The order `wm_max` keeps, as an `Ordering` (`wm_max(Some(a), Some(b))`
+/// is `b` exactly when `wm_cmp(b, a)` is `Greater`): numeric cursors compare
+/// numerically, a parseable value beats an unparseable one, the rest
+/// compare as text. Lets a caller tell "equal to the max" from "below it".
+pub(crate) fn wm_cmp(x: &str, y: &str, numeric: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if !numeric {
+        return x.cmp(y);
+    }
+    match cmp_numeric_text(x, y) {
+        Some(o) => o,
+        None => match (cmp_numeric_text(x, x), cmp_numeric_text(y, y)) {
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            _ => x.cmp(y),
+        },
+    }
+}
+
 pub(crate) fn wm_max(a: Option<String>, b: Option<String>, numeric: bool) -> Option<String> {
     match (a, b) {
         (Some(x), Some(y)) => {

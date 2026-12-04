@@ -1242,3 +1242,11 @@ variants, largest-transaction sweep), and SF50 on GCP on the owner's word.
 - **Release chain on p22 (pgoP22):** first PGO build failed at training on residue of the
   PGO build killed 2026-11-19 22:04 (staging table on my-dst → LockedError; = QA's C1
   biting our own tooling); dropped by exact name, destinations swept, rebuilt from 09:01.
+- **0.68.0 PUBLISHED 2026-11-20 16:47 UTC.** Chain part 2 on pgoP22 (af511c54): full gate
+  267/0/0; CDC pg→ch 44.6 → 45.0 s, my→ch 32.3 → 33.2 s, 12/12 equal to the source; 8c equal
+  or faster, 2c not distinguishable at n=2; Q16 +3.5% (Acc no longer Copy since text
+  MIN/MAX; fix for 0.68.1); WAN 2-source CTE 6.0 → 6.8 s. Owner approved with these named.
+  Publish needed three tags: v0.68.0 (macOS unit test assumed Linux — test-only fix
+  6a00687), v0.68.0-publish (the upload check derived the version from the tag name —
+  workflow fix 6d0d477), v0.68.0-pypi (published). PyPI: 3 wheels + sdist; a clean
+  `pip install apitap==0.68.0` loads .so af511c54 = the wheel the gate ran on.

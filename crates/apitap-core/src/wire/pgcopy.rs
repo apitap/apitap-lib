@@ -146,6 +146,27 @@ mod tests {
         numeric_to_scaled_i128(&out[4..], scale).unwrap()
     }
 
+    /// QA D1: every legal numeric(38,s) value decodes at full precision,
+    /// for every scale whose fraction pads to a 4-digit group. RED before
+    /// round I: "malformed numeric overflow field" from the padding.
+    #[test]
+    fn full_precision_numeric38_decodes_at_every_scale() {
+        for s in 0..=38u32 {
+            let int = "9".repeat(38 - s as usize);
+            let frac = "9".repeat(s as usize);
+            let lit = if s == 0 { int.clone() } else { format!("{int}.{frac}") };
+            let lit = if lit.starts_with('.') { format!("0{lit}") } else { lit };
+            let max = 10i128.pow(38) - 1;
+            assert_eq!(roundtrip(&lit, s), max, "s={s} {lit}");
+            assert_eq!(roundtrip(&format!("-{lit}"), s), -max, "s={s}");
+            // One digit off the end of every group shape.
+            let small = format!("{}1", "0.".to_string() + &"0".repeat(s.saturating_sub(1) as usize));
+            if s > 0 {
+                assert_eq!(roundtrip(&small, s), 1, "s={s} {small}");
+            }
+        }
+    }
+
     /// P0-6: a wire dscale past the i128 range must not reach `10i128.pow`
     /// unchecked. `Less`: 10^128 wraps to a zero divisor in release (panic on
     /// hostile input), and any real divisor that far out exceeds i128 anyway,
@@ -503,6 +524,20 @@ fn numeric_to_scaled_i128_raw_general(f: &[u8]) -> Result<(i128, i32)> {
     }
     // Accumulate all digit groups, tracking the decimal exponent of the LAST group:
     // value = acc × 10000^(weight − ndigits + 1).
+    let exp4 = weight - ndigits + 1; // exponent in base-10000 groups
+    let mut exp10 = exp4 * 4 + dscale; // shift needed so acc is scaled to dscale places
+                                       // acc currently = value × 10000^(ndigits-1-weight) = value × 10^(-exp4·4)
+                                       // we want value × 10^dscale = acc × 10^(exp4·4 + dscale)
+    // The last group's digits below dscale are cut by the shift anyway: cut
+    // them as that group is added (floor((a·10⁴ + d) / 10^k) = a·10^(4−k) +
+    // floor(d / 10^k) for a ≥ 0). A full-precision numeric(38,s) pads its
+    // fraction to a 4-digit group, and accumulating the padding first took
+    // acc past i128 ("malformed numeric overflow", round I QA D1).
+    let last_cut = if ndigits > 0 && exp10 < 0 {
+        (-exp10).min(4) as u32
+    } else {
+        0
+    };
     let mut acc: i128 = 0;
     for i in 0..ndigits {
         let d = u16::from_be_bytes(
@@ -510,15 +545,17 @@ fn numeric_to_scaled_i128_raw_general(f: &[u8]) -> Result<(i128, i32)> {
                 .try_into()
                 .unwrap(),
         );
+        let (mul, add) = if i == ndigits - 1 && last_cut > 0 {
+            (10i128.pow(4 - last_cut), d as i128 / 10i128.pow(last_cut))
+        } else {
+            (10_000, d as i128)
+        };
         acc = acc
-            .checked_mul(10_000)
-            .and_then(|a| a.checked_add(d as i128))
+            .checked_mul(mul)
+            .and_then(|a| a.checked_add(add))
             .ok_or_else(|| bad("numeric overflow"))?;
     }
-    let exp4 = weight - ndigits + 1; // exponent in base-10000 groups
-    let mut exp10 = exp4 * 4 + dscale; // shift needed so acc is scaled to dscale places
-                                       // acc currently = value × 10000^(ndigits-1-weight) = value × 10^(-exp4·4)
-                                       // we want value × 10^dscale = acc × 10^(exp4·4 + dscale)
+    exp10 += last_cut as i32;
     while exp10 > 0 {
         acc = acc.checked_mul(10).ok_or_else(|| bad("numeric overflow"))?;
         exp10 -= 1;

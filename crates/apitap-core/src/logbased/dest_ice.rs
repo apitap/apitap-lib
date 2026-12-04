@@ -181,8 +181,10 @@ async fn apply_unit(
             Some(bound.field_ids().to_vec()),
             None,
             RowGroup::cdc_window(),
+            crate::wire::bqparquet::ParquetLane::Iceberg,
         )?;
         enc.require(bound.field_required());
+        enc.int_delta(u.int_delta());
         let mut chunk = Vec::with_capacity(256 << 10);
         pgc::header(&mut chunk);
         let mut sent = 0u64;
@@ -395,6 +397,11 @@ mod store {
     }
 
     impl IceUnit<'_> {
+        /// The destination URL's `int_encoding=delta` opt-in.
+        pub(crate) fn int_delta(&self) -> bool {
+            self.s.conn.int_delta
+        }
+
         /// Load the table and conform it to the window's columns (a read).
         pub(crate) async fn bind(
             &self,
@@ -672,6 +679,7 @@ mod tests {
             Some((1..=7).collect()),
             None,
             RowGroup::Mib24,
+            crate::wire::bqparquet::ParquetLane::Iceberg,
         )
         .unwrap();
         let mut buf = Vec::new();

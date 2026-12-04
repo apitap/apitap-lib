@@ -394,10 +394,19 @@ unsafe extern "C" fn stream_capsule_destructor(cap: *mut pyo3::ffi::PyObject) {
 struct PgRead {
     stream: Option<usize>, // *mut ArrowArrayStream, kept as usize for Send
     names: Vec<String>,
+    /// How many pipes the read plan opened (0 for apitap.sql()).
+    pipes: usize,
 }
 
 #[pymethods]
 impl PgRead {
+    /// How many pipes the read plan actually opened (after the memory clamp
+    /// and the shared claim). 0 for `apitap.sql()`.
+    #[getter]
+    fn parallel(&self) -> usize {
+        self.pipes
+    }
+
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__(
         &mut self,
@@ -494,7 +503,7 @@ impl Drop for PgRead {
 /// Start a parallel Arrow read; setup errors surface here as normal Python
 /// exceptions, before any stream exists.
 #[pyfunction]
-#[pyo3(signature = (src, table=None, *, cursor=None, parallel=None, query=None, materialize=false, columns=None, push_where=None, where_sql=None))]
+#[pyo3(signature = (src, table=None, *, cursor=None, parallel=None, query=None, materialize=false, columns=None, push_where=None, where_sql=None, consumer_reserve=0))]
 #[allow(clippy::too_many_arguments)]
 fn read(
     py: Python<'_>,
@@ -507,6 +516,7 @@ fn read(
     columns: Option<Vec<String>>,
     push_where: Option<String>,
     where_sql: Option<String>,
+    consumer_reserve: u64,
 ) -> PyResult<PgRead> {
     apitap_core::check_env().map_err(to_py)?;
     let table = table.unwrap_or_default();
@@ -523,6 +533,9 @@ fn read(
         computed: Vec::new(),
         max_spans: None,
         gates: Vec::new(),
+        // What the Python consumer holds beside the read (to_parquet's
+        // writer); the pipe count leaves it room.
+        consumer_reserve,
     };
     let handle = py
         .detach(|| rt().block_on(apitap_core::read_start(&src, &table, &opts)))
@@ -530,10 +543,12 @@ fn read(
             e => to_py(e),
         })?;
     let names = handle.schema.iter().map(|f| f.name.clone()).collect();
+    let pipes = handle.pipes;
     let stream = capsule::new_stream(handle) as usize;
     Ok(PgRead {
         stream: Some(stream),
         names,
+        pipes,
     })
 }
 
@@ -560,6 +575,7 @@ fn sql(
     Ok(PgRead {
         stream: Some(stream),
         names,
+        pipes: 0,
     })
 }
 

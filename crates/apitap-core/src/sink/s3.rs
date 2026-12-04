@@ -1410,7 +1410,11 @@ fn copy_part_bytes() -> u64 {
 /// why the state machine lives here instead of being duplicated per loader.
 pub(crate) struct Multipart {
     pub(crate) key: String,
-    upload_id: String,
+    /// `None` until the first part ships ([`Self::lazy`]): a writer that
+    /// never fills a part opens nothing, and a file smaller than one part
+    /// lands as one PUT instead of create + part + complete (round I F3:
+    /// 0.68.0 created and aborted 2 uploads on every idle iceberg run).
+    upload_id: Option<String>,
     etags: Vec<(u32, String)>,
     part_no: u32,
     /// Total bytes PUT, tail included once `complete` has run.
@@ -1419,7 +1423,7 @@ pub(crate) struct Multipart {
 
 impl Multipart {
     pub(crate) async fn open(conn: &S3Conn, key: String) -> Result<Self> {
-        let upload_id = conn.create_multipart(&key).await?;
+        let upload_id = Some(conn.create_multipart(&key).await?);
         Ok(Self {
             key,
             upload_id,
@@ -1429,6 +1433,17 @@ impl Multipart {
         })
     }
 
+    /// No request until the first full part (see `upload_id`).
+    pub(crate) fn lazy(key: String) -> Self {
+        Self {
+            key,
+            upload_id: None,
+            etags: Vec::new(),
+            part_no: 0,
+            bytes: 0,
+        }
+    }
+
     /// Upload one part. Parts need no alignment — only the ≥5 MiB floor for
     /// non-final parts, guaranteed by the send threshold; `complete`'s tail
     /// lifts the floor.
@@ -1436,11 +1451,13 @@ impl Multipart {
         if b.is_empty() {
             return Ok(());
         }
+        if self.upload_id.is_none() {
+            self.upload_id = Some(conn.create_multipart(&self.key).await?);
+        }
         self.part_no += 1;
         self.bytes += b.len() as u64;
-        let etag = conn
-            .upload_part(&self.key, &self.upload_id, self.part_no, b)
-            .await?;
+        let id = self.upload_id.as_deref().expect("just opened");
+        let etag = conn.upload_part(&self.key, id, self.part_no, b).await?;
         self.etags.push((self.part_no, etag));
         Ok(())
     }
@@ -1458,24 +1475,32 @@ impl Multipart {
     /// allowed to mask it). Consumes `self`, hands it back so the caller can
     /// read `key`/`bytes`.
     pub(crate) async fn complete(mut self, conn: &S3Conn, tail: Vec<u8>) -> Result<Multipart> {
+        if self.upload_id.is_none() {
+            // Never reached a part: the whole object is `tail`, one PUT.
+            self.bytes = tail.len() as u64;
+            conn.put_object(&self.key, tail).await?;
+            return Ok(self);
+        }
         let done = match self.put(conn, tail).await {
             Ok(()) => {
-                conn.complete_multipart(&self.key, &self.upload_id, &self.etags)
-                    .await
+                let id = self.upload_id.as_deref().expect("opened");
+                conn.complete_multipart(&self.key, id, &self.etags).await
             }
             Err(e) => Err(e),
         };
         match done {
             Ok(()) => Ok(self),
             Err(e) => {
-                conn.abort_multipart_noted(&self.key, &self.upload_id).await;
+                self.abort(conn).await;
                 Err(e)
             }
         }
     }
 
     pub(crate) async fn abort(&self, conn: &S3Conn) {
-        conn.abort_multipart_noted(&self.key, &self.upload_id).await;
+        if let Some(id) = &self.upload_id {
+            conn.abort_multipart_noted(&self.key, id).await;
+        }
     }
 }
 
