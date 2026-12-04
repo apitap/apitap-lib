@@ -310,12 +310,12 @@ pub(crate) async fn start(src_url: &str, table: &str, opts: &ReadOptions) -> Res
                     pipeline::READ_PIPE_CAP,
                     Some(chunk),
                     Some(m),
-                    &pipeline::PipeCost::READ,
+                    &pipeline::PipeCost::read_with(opts.consumer_reserve),
                 )
                 .pipes;
             }
             Some(p) => {
-                let (fits, note) = clamp_explicit_read(p, chunk, m);
+                let (fits, note) = clamp_explicit_read(p, chunk, m, opts.consumer_reserve);
                 if let Some(n) = note {
                     crate::progress::note(&n);
                 }
@@ -345,7 +345,7 @@ pub(crate) async fn start(src_url: &str, table: &str, opts: &ReadOptions) -> Res
     // alone in the cage). The claim and the count are one step.
     let planned = match (pipeline::mem_limit_bytes(), dialect) {
         (Some(m), ReadDialect::Pg | ReadDialect::My) => {
-            let (fits, claim) = claim_read_pipes(parallel, m);
+            let (fits, claim) = claim_read_pipes(parallel, m, opts.consumer_reserve);
             if fits < parallel && std::env::var_os("APITAP_DEBUG").is_some() {
                 eprintln!("[read] {fits} pipe(s) of {parallel}: the reads open beside it planned {} MiB of the {} MiB limit", (READ_PLANNED.load(Ordering::Relaxed) - claim.0) >> 20, m >> 20);
             }
@@ -413,16 +413,32 @@ impl Drop for ReadPlanned {
 }
 
 /// `want` pipes under limit `m`, beside the reads already open: as many as
-/// fit what they leave (one at least), claimed in the same step.
-fn claim_read_pipes(want: usize, m: u64) -> (usize, ReadPlanned) {
+/// fit what they leave (one at least), claimed in the same step. The
+/// consumer's own reserve is claimed with them, so a read opened beside a
+/// to_parquet sees the writer's share as taken. The claim is per open read
+/// (released when the handle drops), not per process: two concurrent
+/// to_parquet readers each reserve the writer's share, so the second gets
+/// one pipe at 256 MB. Conservative on purpose — never under-counts.
+fn claim_read_pipes(want: usize, m: u64, consumer: u64) -> (usize, ReadPlanned) {
     let per = pipeline::READ_PIPE;
     let mut got = want.max(1);
     let _ = READ_PLANNED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |planned| {
-        let room = m.saturating_sub(pipeline::READ_RESERVE + planned);
+        let room = m.saturating_sub(
+            pipeline::READ_RESERVE
+                .saturating_add(consumer)
+                .saturating_add(planned),
+        );
         got = usize::try_from(room / per).unwrap_or(usize::MAX).clamp(1, want.max(1));
-        Some(planned + got as u64 * per)
+        Some(
+            planned
+                .saturating_add(got as u64 * per)
+                .saturating_add(consumer),
+        )
     });
-    (got, ReadPlanned(got as u64 * per))
+    (
+        got,
+        ReadPlanned((got as u64 * per).saturating_add(consumer)),
+    )
 }
 
 /// `read(where=...)`: exactly one SQL expression in the source's dialect,
@@ -471,8 +487,8 @@ pub(crate) fn read_pipes_for(mem: u64) -> usize {
 /// instead: a 64 MiB cage read with `parallel=6` or `8` died on the spot,
 /// while the planner's own pick for that cage (2 pipes) ran. The price is the
 /// same swept read calibration the automatic pick uses.
-fn clamp_explicit_read(asked: usize, chunk: usize, mem: u64) -> (usize, Option<String>) {
-    let fits = pipeline::fit(asked, Some(chunk), Some(mem), &pipeline::PipeCost::READ).pipes;
+fn clamp_explicit_read(asked: usize, chunk: usize, mem: u64, consumer: u64) -> (usize, Option<String>) {
+    let fits = pipeline::fit(asked, Some(chunk), Some(mem), &pipeline::PipeCost::read_with(consumer)).pipes;
     if fits >= asked {
         return (asked, None);
     }
@@ -757,7 +773,9 @@ fn launch_loaders<S: Source + 'static>(src: S, rp: ReadPlan, chunk: usize) -> Re
         drop(tx);
     });
 
-    ReadHandle::new(schema, rx, supervisor, completed).with_gate(gate)
+    ReadHandle::new(schema, rx, supervisor, completed)
+        .with_pipes(used)
+        .with_gate(gate)
 }
 
 /// The MySQL direct-Arrow lane: workers append decoded cells straight into
@@ -792,7 +810,9 @@ fn launch_my_arrow(src: MySqlSource, rp: ReadPlan) -> ReadHandle {
         drop(tx);
     });
 
-    ReadHandle::new(schema, rx, supervisor, completed).with_gate(gate)
+    ReadHandle::new(schema, rx, supervisor, completed)
+        .with_pipes(used)
+        .with_gate(gate)
 }
 
 /// One per worker: parses the worker's COPY stream into columnar builders
@@ -883,14 +903,14 @@ mod tests {
     #[test]
     fn reads_open_at_once_share_the_limit() {
         let m = 256u64 << 20;
-        let (a, ca) = super::claim_read_pipes(7, m);
+        let (a, ca) = super::claim_read_pipes(7, m, 0);
         assert_eq!(a, 7, "alone, seven fit (16 MiB + 7 x 22)");
-        let (b, cb) = super::claim_read_pipes(7, m);
+        let (b, cb) = super::claim_read_pipes(7, m, 0);
         assert_eq!(b, ((m - (16 << 20) - 7 * (22 << 20)) / (22 << 20)) as usize, "beside it, what is left");
-        let (c, cc) = super::claim_read_pipes(7, m);
+        let (c, cc) = super::claim_read_pipes(7, m, 0);
         assert_eq!(c, 1, "one pipe at least");
         drop((ca, cb, cc));
-        let (d, _cd) = super::claim_read_pipes(7, m);
+        let (d, _cd) = super::claim_read_pipes(7, m, 0);
         assert_eq!(d, 7, "the claims went back");
     }
 
@@ -966,14 +986,14 @@ mod tests {
     #[test]
     fn explicit_parallel_is_clamped_to_the_memory_limit() {
         const MB: u64 = 1 << 20;
-        assert_eq!(super::clamp_explicit_read(2, 4 << 20, 256 * MB), (2, None));
-        assert_eq!(super::clamp_explicit_read(8, 4 << 20, 256 * MB), (8, None));
-        let (n, note) = super::clamp_explicit_read(8, 4 << 20, 64 * MB);
+        assert_eq!(super::clamp_explicit_read(2, 4 << 20, 256 * MB, 0), (2, None));
+        assert_eq!(super::clamp_explicit_read(8, 4 << 20, 256 * MB, 0), (8, None));
+        let (n, note) = super::clamp_explicit_read(8, 4 << 20, 64 * MB, 0);
         assert_eq!(n, 2, "the swept 64 MiB fit");
         let note = note.expect("a clamp says so");
         assert!(note.contains("parallel=8") && note.contains("64 MiB") && note.contains("2 pipe"), "{note}");
         // Past the automatic cap (8) is not a clamp in itself: a big limit
         // holds 16 explicit pipes.
-        assert_eq!(super::clamp_explicit_read(16, 4 << 20, 1024 * MB).0, 16);
+        assert_eq!(super::clamp_explicit_read(16, 4 << 20, 1024 * MB, 0).0, 16);
     }
 }

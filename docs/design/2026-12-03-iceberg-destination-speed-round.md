@@ -332,3 +332,58 @@ the Iceberg lane only, documented with the reader requirement (Spark needs Icebe
 vectorization off). Headline numbers quote the default; the opt-in is quoted as the opt-in.
 The remaining gap on the default (311 MB, ~73 s) is attacked through row-group size (§7 E3 /
 decoupling), zstd and page parameters — measured at the cage, not through a riskier encoding.
+
+## 11. Rulings after the candidate-6 A/Bs (2026-12-03)
+
+Engineer's bench, n=2 per cell, 10M rows × 15 columns; QA has not reproduced these.
+
+| question | evidence | ruling |
+|---|---|---|
+| no-delta replace: `id` ranges or ctid pages | 2 pipes 54.0 → 27.8 s, 4 pipes 24.9 → 16.5 s (uncapped-quota tier); written bytes 316–357 → 119 MB; same on the pristine seed table | ctid pages, PG ≥ 14. Guard leg seen RED on two mutants. |
+| read lane spans | cage: ctid 46 s, one stream 50–54 s, `id` ranges 108–117 s | ctid pages become the default, same snapshot guard; own RED by mutation for overlapping bounds; the missing-shared-snapshot mutant stays GREEN on the read lane (known test gap, guarded by the transfer lane on the same code) |
+| dictionary rule | once-per-file is the smallest on three data shapes (119 / 104 / 2.8 MB at one pipe) and no slower; fallback 64 KiB / 256 KiB / 1 MiB is 10–60% larger | keep once-per-file; fallback removed; per-row-group decision not this round |
+| pipes at ≤ 1 cpu | cage: 2 pipes 48.8 s / 125 MB, 1 pipe 50.9 s / 119 MB | planner unchanged |
+| splitting a single pipe | 53.3 vs 53.8 s | rejected |
+| delta spans by cursor value (S1) | cage, n=3, 48 cells exact: 2 pipes append 9.1 → 8.2 s, merge 24.3 [11.3–27.3] → 9.4 [8.3–10.4] s at equal CPU; 1 pipe a tie | adopted as the default for timestamp/date cursors |
+| parquet 58, chunk-level statistics, larger row-group rung | — | not this round |
+
+The earlier 3× swing in written bytes came from the `id`-range spans feeding rows in a different
+order to the first row group, not from the dictionary rule itself.
+
+## 12. Final candidate (2026-12-04): cand8
+
+cand8 = cand7 + the read-lane consumer reserve. `.so` md5 `1ae7302e…`, plain `--release` from the
+tree this document ships with. Cage 0.5 cpu / 256 MB, 10M × 15, n=3, truth exact: replace
+**48.3–49.7 s / 128 MB written** vs 0.68.0 188.7–196.5 s / 446–498 MB; append 1M 8.0–8.3 vs
+19.7–20.7 s; merge 1M 8.8–10.3 vs 22.3–34.8 s; idle 0 rows; s3:// 51.6–53.6 vs 185.7–189.0 s;
+to_parquet 39.9–40.5 s / 176–185 MB vs 70.9–73.5 s / 227–231 MB; MySQL → ice 67–73 vs 198–203 s.
+Memory gate 10 runs: iceberg 137, s3 139, to_parquet 190 MB (gate 205), no OOM.
+
+What is in the release, beyond §10–§11: ctid page spans for no-delta Postgres transfers **and**
+reads (int ranges stay for a delta, PG < 14 and a partitioned parent), the consumer reserve in
+`fit`/the explicit clamp/the shared claim (`_to_parquet_reserve`, pyo3 kwarg, new leg
+`e2e_to_parquet_memory.py`), and `Reader.parallel` (the pipes actually opened).
+
+Documented residuals, accepted for this round:
+
+- **D4's empty-table drop is check-then-DELETE.** The claim excludes other apitap runs, not a
+  Spark/Trino writer that commits between the uuid/snapshot check and the `DELETE`; that writer can
+  lose a zero-snapshot table it did not own. Narrow (the table was created by this run and has no
+  snapshot), not fixable with the REST API's unconditional delete; keep in view if a foreign writer
+  shares catalogs with apitap.
+- **F3's cached destination metadata** widens the window in which a drop-and-recreate is caught only
+  by the uuid/schema-id requirements, not by the read; the conflict retry re-commits the already
+  written files.
+- **S1 cut points round-trip through the cursor type's text form**, so the probe and the span
+  sessions must share `DateStyle`/`TimeZone` (same role and URL today; a role-level setting is the
+  edge).
+- **A 0-row replace into a new table** sweeps and returns without a commit (pre-existing; the hunk
+  now also seeds the watermark there).
+- **The consumer reserve is claimed per open read**, not per process: two concurrent `to_parquet`
+  readers each reserve the writer's share at 256 MB, so the second gets one pipe (conservative; a
+  writer exists for each read handle's lifetime, not for the claim's).
+- **A dictionary decision is taken once per encoder from its first row group**; a first file that
+  closes with 0 rows would lock later files to PLAIN (no reachable path today: every loader stops
+  after a 0-row file).
+- `Reader.columns` no longer starts the engine (it probes the schema) so `to_parquet()` can declare
+  its reserve; `read(query=…)` and an explicit `columns=` still start it and keep the old order.

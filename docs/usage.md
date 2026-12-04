@@ -207,16 +207,20 @@ a note says which.
 
 ### Cursor and PK-less tables
 
-Range splitting needs a numeric column. By default apitap uses the table's
-single-column integer primary key. Without one:
+A **full** Postgres transfer or read splits by physical TID ranges (PostgreSQL
+14+) — full parallelism with no index at all, whatever integer column the table
+has. The integer-cursor split is used where TID ranges do not exist or do not
+carry the delimiter: a `delta` predicate (append/merge), a server older than
+PG 14, and a partitioned parent.
 
-- **Postgres sources** fall back to physical TID ranges (PostgreSQL 14+) — full
-  parallelism with no index at all.
-- **MySQL sources** fall back to a single stream.
+Range splitting needs a numeric column; by default apitap uses the table's
+single-column integer primary key. **MySQL sources** fall back to a single
+stream.
 
-Pass `cursor="some_int_column"` to split on any other numeric column (works for
-non-PK columns; rows where the cursor is NULL are not covered by range predicates —
-prefer NOT NULL columns).
+Pass `cursor="some_int_column"` to choose that column for the delta split and
+for the full-run fallback above (works for non-PK columns; rows where the cursor
+is NULL are not covered by range predicates — prefer NOT NULL columns). On
+PG 14+ a full run ignores `cursor=` and uses TID ranges.
 
 ## The route matrix
 

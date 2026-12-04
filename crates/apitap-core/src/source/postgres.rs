@@ -127,40 +127,58 @@ where
     }
 }
 
-/// A/B knob, read once: `APITAP_TEST_READ_SPANS=ctid` lets the read lane
-/// (apitap.read / to_parquet, no delta) split by ctid pages too. Kept on int
-/// ranges by default only out of caution until the A/B: the cage showed
-/// to_parquet at planner pipes 131 s vs 52.5 s at one pipe.
-fn read_ctid_spans() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("APITAP_TEST_READ_SPANS").as_deref() == Ok("ctid"))
-}
-
-/// A/B knob, read once: `APITAP_TEST_JIT=off` sets `jit = off` on each
-/// span's session before its COPY.
-fn jit_off_knob() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("APITAP_TEST_JIT").as_deref() == Ok("off"))
-}
-
 /// Whether an int cursor's value ranges split the read (else ctid pages):
-/// only for a delta, or the read lane — see `span_stmts`.
-fn int_range_spans(has_delta: bool, read_lane: bool, ctid_for_full_reads: bool) -> bool {
-    has_delta || read_lane || !ctid_for_full_reads
+/// only for a delta, where the min/max probe under the cursor predicate
+/// bounds the scan. Round I (B): without a delta an int-PK range span was
+/// planned as a FULL seq scan with a filter on a large table (ice_src, 6 GB:
+/// 12 spans = 12 heap scans, 81k rows/s per backend against a TID Range
+/// Scan's 300k), so replace, bootstrap and read() split by ctid pages.
+fn int_range_spans(has_delta: bool) -> bool {
+    has_delta
 }
 
-/// A/B knob, read once: `APITAP_TEST_REPLACE_SPANS=int` keeps 0.68.0's
-/// int-PK range spans for a transfer without a delta; anything else = ctid.
-fn replace_ctid_spans() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("APITAP_TEST_REPLACE_SPANS").as_deref() != Ok("int"))
+/// One span of a delta split by cursor VALUE (S1): `[lo, hi)`, the first
+/// span without a lower bound, the last without an upper bound and carrying
+/// the NULL cursors when the column is nullable.
+#[derive(Debug, Clone, PartialEq)]
+struct ValueSpan<'a> {
+    lo: Option<&'a str>,
+    hi: Option<&'a str>,
+    nulls: bool,
 }
 
-/// S1 A/B knob, read once: `APITAP_TEST_S1=value` splits a non-integer
-/// cursor's delta by value (see `span_stmts`); unset = ctid page spans.
-fn s1_value_spans() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("APITAP_TEST_S1").as_deref() == Ok("value"))
+/// The spans for the server-computed interior cut points `cuts` (monotone,
+/// possibly equal when the delta holds one distinct value): `cuts.len() + 1`
+/// half-open spans that cover every non-NULL value exactly once, whatever
+/// the rounding, a value equal to a cut belongs to the span starting there.
+/// Open at both ends, so a row committed between the probe and the workers'
+/// snapshot is read whatever its value.
+fn value_spans(cuts: &[String], nullable: bool) -> Vec<ValueSpan<'_>> {
+    (0..=cuts.len())
+        .map(|k| ValueSpan {
+            lo: k.checked_sub(1).map(|i| cuts[i].as_str()),
+            hi: cuts.get(k).map(|c| c.as_str()),
+            nulls: nullable && k == cuts.len(),
+        })
+        .collect()
+}
+
+/// The WHERE condition of one value span over `qcol`, values cast to `ty`.
+fn value_span_sql(qcol: &str, ty: &str, s: &ValueSpan) -> String {
+    let lit = |v: &str| format!("'{}'::{ty}", v.replace('\'', "''"));
+    let mut parts = Vec::new();
+    if let Some(lo) = s.lo {
+        parts.push(format!("{qcol} >= {}", lit(lo)));
+    }
+    if let Some(hi) = s.hi {
+        parts.push(format!("{qcol} < {}", lit(hi)));
+    }
+    let range = if parts.is_empty() { "true".to_string() } else { parts.join(" AND ") };
+    if s.nulls {
+        format!("(({range}) OR {qcol} IS NULL)")
+    } else {
+        range
+    }
 }
 
 pub(crate) struct PgSource {
@@ -534,23 +552,28 @@ impl Source for PgSource {
         // scan on a correlated PK beat TID ranges by ~4% at 16 pipes), then CTID page
         // ranges (TID Range Scan, PG 14+ — no index needed, so PK-LESS tables and
         // timestamp-cursor deltas still get full parallelism), then a single stream.
-        // Round I (B): with no delta, an int-PK range span is planned as a
-        // FULL seq scan with a filter on a large table (ice_src, 6 GB: every
-        // one of 12 spans read the whole heap, 81k rows/s per backend against
-        // a TID Range Scan's 300k), so a transfer without a delta splits by
-        // ctid pages. A/B knob `APITAP_TEST_REPLACE_SPANS=int` restores the
-        // int ranges. Deltas keep them (the min/max probe under the cursor
-        // predicate is what bounds their scan), and so does the read lane.
+        // Round I (B): see `int_range_spans`.
+        // A no-delta run splits by ctid pages only where they exist: PG 14+ and a
+        // relation with pages. On an older server or a partitioned parent
+        // (pg_relation_size = 0) the integer ranges stay — 0.68.0's split — instead of
+        // serialising to one stream.
+        let ctid_pages: Option<i64> = if delta.is_none() {
+            let (ver, npages): (i32, i64) = sqlx::query_as(
+                "SELECT current_setting('server_version_num')::int4, \
+                        (pg_relation_size($1::regclass) / current_setting('block_size')::int8)::int8",
+            )
+            .bind(&src_t)
+            .fetch_one_settled(&self.pool)
+            .await
+            .map_err(|e| Error::InvalidInput(format!("sizing {table}: {e}")))?;
+            (ver >= 140_000 && npages > 0).then_some(npages)
+        } else {
+            None
+        };
         let int_cursor = plan
             .cursor
             .as_deref()
-            .filter(|_| {
-                int_range_spans(
-                    delta.is_some(),
-                    lane.raw_frames && !read_ctid_spans(),
-                    replace_ctid_spans(),
-                )
-            })
+            .filter(|_| int_range_spans(delta.is_some() || ctid_pages.is_none()))
             .and_then(|c| {
                 plan.cursor_plan()
                     .filter(|pc| matches!(pc.udt.as_str(), "int2" | "int4" | "int8"))
@@ -598,13 +621,14 @@ impl Source for PgSource {
                     ));
                 }
             }
-            // S1 (round I, knob `APITAP_TEST_S1=value`): a delta on a
+            // S1 (round I, adopted: at 2 pipes merge 24.3 -> 9.4 s, append
+            // 9.1 -> 8.2 s at the same CPU, exact on every cell): a delta on a
             // non-integer cursor that leads a valid btree index is split by
             // cursor VALUE, so each span is an index range over the delta;
             // ctid page spans filter the whole heap every run and pile the
             // delta into the few spans that hold its pages (Phase A A8:
             // merge 1M = 56 s of pg time, slowest span 16.5 s).
-            if stmts.is_empty() && delta.is_some() && s1_value_spans() {
+            if stmts.is_empty() && delta.is_some() {
                 if let Some(pc) = plan.cursor_plan().filter(|pc| {
                     // Timestamp/date only (ruling 1): a numeric cursor is
                     // refused for append/merge upstream.
@@ -645,27 +669,8 @@ impl Source for PgSource {
                         let nullable = plan.source_cursor_nullable();
                         match cuts {
                             Some(cuts) if !cuts.is_empty() => {
-                                let lit = |v: &str| format!("'{}'::{ty}", v.replace('\'', "''"));
-                                // Open at both ends (ruling 2), like the
-                                // int-cursor spans: the first has only the
-                                // watermark predicate below it, the last no
-                                // upper bound and the NULL cursors, so a row
-                                // committed between this probe and the
-                                // workers' snapshot is read whatever its value.
-                                for k in 0..=cuts.len() {
-                                    let range = match (k == 0, k == cuts.len()) {
-                                        (true, _) => format!("{qcol} < {}", lit(&cuts[0])),
-                                        (false, true) if nullable => format!(
-                                            "({qcol} >= {} OR {qcol} IS NULL)",
-                                            lit(&cuts[k - 1])
-                                        ),
-                                        (false, true) => format!("{qcol} >= {}", lit(&cuts[k - 1])),
-                                        (false, false) => format!(
-                                            "{qcol} >= {} AND {qcol} < {}",
-                                            lit(&cuts[k - 1]),
-                                            lit(&cuts[k])
-                                        ),
-                                    };
+                                for vs in value_spans(&cuts, nullable) {
+                                    let range = value_span_sql(&qcol, ty, &vs);
                                     stmts.push(format!(
                                         "COPY (SELECT {select_list} FROM {src_t} \
                                          WHERE {range}{dpred}) \
@@ -684,15 +689,21 @@ impl Source for PgSource {
                 }
             }
             if stmts.is_empty() {
-                let (ver, npages): (i32, i64) = sqlx::query_as(
-                    "SELECT current_setting('server_version_num')::int4, \
-                            (pg_relation_size($1::regclass) / current_setting('block_size')::int8)::int8",
-                )
-                .bind(&src_t)
-                .fetch_one_settled(&self.pool)
-                .await
-                .map_err(|e| Error::InvalidInput(format!("sizing {table}: {e}")))?;
-                if ver >= 140_000 && npages > 0 {
+                let npages = match ctid_pages {
+                    Some(n) => Some(n),
+                    None => {
+                        let (ver, npages): (i32, i64) = sqlx::query_as(
+                            "SELECT current_setting('server_version_num')::int4, \
+                                    (pg_relation_size($1::regclass) / current_setting('block_size')::int8)::int8",
+                        )
+                        .bind(&src_t)
+                        .fetch_one_settled(&self.pool)
+                        .await
+                        .map_err(|e| Error::InvalidInput(format!("sizing {table}: {e}")))?;
+                        (ver >= 140_000 && npages > 0).then_some(npages)
+                    }
+                };
+                if let Some(npages) = npages {
                     // The last span is open: pages added between this sizing
                     // and the workers' snapshot hold visible rows (P2).
                     let ranges = spans(0, npages - 1, want);
@@ -1334,18 +1345,6 @@ async fn copy_out_worker<L: Loader>(
             Some(_) => None,
             None => Some(acquire_waiting(&pool, "read").await?),
         };
-        if jit_off_knob() {
-            // A/B (round I): every span COPY was JIT-compiled (planner cost
-            // past jit_above_cost); a session setting, not pushdown.
-            use sqlx::Executor as _;
-            let c = match (&mut pinned_conn, &mut plain_conn) {
-                (Some(conn), _) | (None, Some(conn)) => conn,
-                (None, None) => unreachable!("one connection is held"),
-            };
-            c.execute("SET jit = off")
-                .await
-                .map_err(|e| Error::Transfer(format!("SET jit: {e}")))?;
-        }
         let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
             (Some(conn), _) | (None, Some(conn)) => conn.copy_out_raw(&sql).await,
             (None, None) => unreachable!("one connection is held"),
@@ -1401,16 +1400,58 @@ async fn copy_out_worker<L: Loader>(
 
 #[cfg(test)]
 mod tests {
-    /// Round I (B): a transfer without a delta never splits by int-PK
-    /// ranges (each such span was a full-heap seq scan on a large table);
-    /// a delta and the read lane still do. RED on 0.68.0: the int branch ran
-    /// whenever the cursor was an int.
+    /// Round I (B): a read without a delta (replace, bootstrap, read())
+    /// never splits by int-PK ranges (each such span was a full-heap seq
+    /// scan on a large table); a delta still does. RED on 0.68.0: the int
+    /// branch ran whenever the cursor was an int.
+    /// The span (index) holding cursor value `v` (`None` = NULL), by the
+    /// spans' own bounds; ISO dates/timestamps of one format compare as text.
+    fn holders(spans: &[super::ValueSpan], v: Option<&str>) -> Vec<usize> {
+        spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| match v {
+                None => s.nulls,
+                Some(v) => s.lo.is_none_or(|lo| v >= lo) && s.hi.is_none_or(|hi| v < hi),
+            })
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// S1: every value, a value equal to a cut point included, lands in
+    /// exactly one span; a NULL cursor only in the last (nullable column);
+    /// one distinct value (min == max, all cuts equal) is read once.
+    #[test]
+    fn value_spans_cover_each_value_once_ties_nulls_and_one_value() {
+        let c = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cuts = c(&["2020-01-02", "2020-01-03", "2020-01-04"]);
+        let sp = super::value_spans(&cuts, true);
+        assert_eq!(sp.len(), 4);
+        for v in ["2019-12-31", "2020-01-02", "2020-01-02 00:00:01", "2020-01-03", "2020-01-04", "2030-01-01"] {
+            assert_eq!(holders(&sp, Some(v)).len(), 1, "value {v} must be in exactly one span");
+        }
+        assert_eq!(holders(&sp, Some("2020-01-03")), vec![2], "a tie on a cut starts the next span");
+        assert_eq!(holders(&sp, None), vec![3], "NULL rides the last span");
+        assert!(holders(&super::value_spans(&cuts, false), None).is_empty());
+        // min == max: every cut is that value; it is read once, by the last span.
+        let one = c(&["2020-01-05", "2020-01-05", "2020-01-05"]);
+        let sp = super::value_spans(&one, false);
+        assert_eq!(holders(&sp, Some("2020-01-05")), vec![3]);
+        assert_eq!(holders(&sp, Some("2020-01-04")), vec![0]);
+        // The rendered SQL keeps the same half-open bounds.
+        let sql = |s: &super::ValueSpan| super::value_span_sql("\"ts\"", "date", s);
+        let sp = super::value_spans(&cuts, true);
+        assert_eq!(sql(&sp[0]), "\"ts\" < '2020-01-02'::date");
+        assert_eq!(sql(&sp[1]), "\"ts\" >= '2020-01-02'::date AND \"ts\" < '2020-01-03'::date");
+        assert_eq!(sql(&sp[3]), "((\"ts\" >= '2020-01-04'::date) OR \"ts\" IS NULL)");
+        assert_eq!(super::value_span_sql("x", "date", &super::ValueSpan { lo: Some("it's"), hi: None, nulls: false }),
+            "x >= 'it''s'::date");
+    }
+
     #[test]
     fn a_full_transfer_splits_by_ctid_not_by_int_ranges() {
-        assert!(!super::int_range_spans(false, false, true), "replace must take ctid spans");
-        assert!(super::int_range_spans(true, false, true), "a delta keeps int ranges");
-        assert!(super::int_range_spans(false, true, true), "the read lane keeps int ranges");
-        assert!(super::int_range_spans(false, false, false), "the A/B knob restores int ranges");
+        assert!(!super::int_range_spans(false), "replace, bootstrap and read() take ctid spans");
+        assert!(super::int_range_spans(true), "a delta keeps int ranges");
     }
 
     use super::*;

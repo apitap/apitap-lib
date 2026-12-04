@@ -56,6 +56,12 @@ pub struct ReadOptions {
     /// row, so a gate is work saved, never the answer; lanes that do not
     /// decode COPY binary ignore it.
     pub gates: Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>,
+    /// Bytes the CONSUMER holds beside the read whatever its pipe count
+    /// (e.g. to_parquet's writer and its row-group buffer). The automatic
+    /// pipe count and an explicit `parallel`'s memory clamp both leave this
+    /// much of the limit to it. 0 = a consumer that holds one batch at a
+    /// time (an Arrow/Polars stream).
+    pub consumer_reserve: u64,
 }
 
 /// One column of the result schema.
@@ -203,6 +209,10 @@ pub fn text_class(mysql: bool, udt: &str, typtype: &str, category: &str) -> TCla
 /// calling (Python) thread until a batch, an error, or end-of-stream.
 pub struct ReadHandle {
     pub schema: Vec<ArrowField>,
+    /// The pipes the plan actually opened (span statements / workers): the
+    /// count after the memory clamp and the shared claim, not the ask. A
+    /// consumer can read it to know whether a fan-out happened at all.
+    pub pipes: usize,
     rx: tokio::sync::mpsc::Receiver<Result<ArrowBatch>>,
     supervisor: tokio::task::JoinHandle<()>,
     completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -263,6 +273,7 @@ impl ReadHandle {
     ) -> Self {
         Self {
             schema,
+            pipes: 0,
             rx,
             supervisor,
             completed,
@@ -270,6 +281,12 @@ impl ReadHandle {
             held: 0,
             _planned: None,
         }
+    }
+
+    /// The handle of a read that opened `n` pipes.
+    pub(crate) fn with_pipes(mut self, n: usize) -> Self {
+        self.pipes = n;
+        self
     }
 
     /// The handle of a read whose pipes are claimed in the read plan.
@@ -386,6 +403,7 @@ impl ReadHandle {
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         Self {
             schema,
+            pipes: 0,
             rx,
             supervisor: tokio::spawn(async {}),
             completed,

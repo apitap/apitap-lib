@@ -254,10 +254,11 @@ probe ─► cursor & spans ─► negotiate wire format ─► stage ─► N p
 
 1. **Probe** the source catalog: columns, types, nullability, primary key,
    row estimate. Everything that can fail on types fails here.
-2. **Plan spans.** An integer cursor splits into contiguous key ranges
-   (`parallel × 6`, so stragglers balance); a PK-less Postgres table splits
-   by `ctid` page ranges (PG 14+ TID range scans); anything else streams as one
-   span. A `delta` predicate (append/merge) and the lazy plugin's pushed-down
+2. **Plan spans.** A full Postgres transfer or read splits by `ctid` page
+   ranges (PG 14+ TID range scans, no index needed); a `delta` predicate
+   (append/merge), a server older than PG 14 and a partitioned parent keep the
+   integer-cursor split into contiguous key ranges (`parallel × 6`, so
+   stragglers balance); anything else streams as one span. The lazy plugin's pushed-down
    filter ride inside every span statement.
 3. **Negotiate the wire format** — the first format the destination accepts
    that the source can produce for every column:

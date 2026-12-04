@@ -32,7 +32,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
 use std::io::Write;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// Encoded bytes a parquet loader holds before shipping a part / resumable
 /// chunk. S3 keeps its `>= MIN_PART` assert; GCS and BigQuery assert the
@@ -402,44 +402,21 @@ pub(crate) enum DictMode {
     /// `delta`: int-like columns without a dictionary DELTA_BINARY_PACKED;
     /// `delta_text`: text without one DELTA_LENGTH_BYTE_ARRAY.
     Adaptive { delta: bool, delta_text: bool },
-    /// A/B (round I (A)): dictionary on every column, and the crate's own
-    /// per-chunk fallback to PLAIN once a chunk's dictionary passes `limit`
-    /// bytes — judged per column chunk, not once per file.
-    Fallback { limit: usize },
 }
 
-/// Test knob for the E2 A/B, read once: `APITAP_TEST_DICT=always|adaptive`,
-/// `APITAP_TEST_NODICT_ENC=plain|delta`. Unset = the shipped default.
-fn dict_mode_knob() -> DictMode {
-    static M: OnceLock<DictMode> = OnceLock::new();
-    *M.get_or_init(|| {
-        let enc = std::env::var("APITAP_TEST_NODICT_ENC").unwrap_or_default();
-        // Unset = PLAIN (the shipped default below); `delta` is the A/B side.
-        let delta = enc == "delta" || enc == "delta_all";
-        let delta_text = enc == "delta_all";
-        match std::env::var("APITAP_TEST_DICT").as_deref() {
-            Ok("always") => DictMode::Always,
-            Ok("fallback") => DictMode::Fallback {
-                limit: std::env::var("APITAP_TEST_DICT_LIMIT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(256 << 10),
-            },
-            Ok("adaptive") => DictMode::Adaptive { delta, delta_text },
-            // Shipped default: adaptive dictionary + PLAIN on every lane.
-            // Round I cage A/B (ice_src 10M, n=3 medians): always-dict 86.0 s
-            // / 42.6 CPU-s / 497 MB; adaptive+PLAIN 73.8 / 35.3 / 311;
-            // adaptive+DELTA_BINARY_PACKED 72.9 / 34.2 / 131. DELTA is NOT
-            // the default: Spark with Iceberg 1.4.3–1.9.2 (vectorized reads,
-            // the default) refuses DELTA_BINARY_PACKED pages; only 1.10+
-            // reads them (QA reader matrix, work order §10). It stays an
-            // opt-in for the Iceberg lane.
-            // (`APITAP_TEST_NODICT_ENC` still applies here: the A/B side of
-            // the default arm. cand3 ignored it whenever APITAP_TEST_DICT was
-            // unset, which silently measured DELTA as "plain".)
-            _ => DictMode::Adaptive { delta, delta_text },
-        }
-    })
+/// The shipped default: adaptive dictionary + PLAIN on every lane (round I
+/// cage A/B, ice_src 10M, n=3 medians: always-dict 86.0 s / 42.6 CPU-s /
+/// 497 MB; adaptive+PLAIN 73.8 / 35.3 / 311; adaptive+DELTA 72.9 / 34.2 /
+/// 131). DELTA is not the default: Spark with Iceberg 1.4.3–1.9.2
+/// (vectorized reads, the default) refuses DELTA_BINARY_PACKED pages; the
+/// Iceberg destination's `int_encoding=delta` opts in. A dictionary on every
+/// column with the crate's fallback at 64 KiB / 256 KiB / 1 MiB wrote more
+/// bytes on all three data shapes and was no faster (rejected).
+fn dict_mode_default() -> DictMode {
+    DictMode::Adaptive {
+        delta: false,
+        delta_text: false,
+    }
 }
 
 enum ColBuf {
@@ -793,54 +770,14 @@ impl Write for SharedBuf {
 /// Every parquet lane's writer settings before the per-column dictionary
 /// choice.
 fn base_props() -> parquet::file::properties::WriterPropertiesBuilder {
-    let (level, page) = page_knobs();
-    let mut b = WriterProperties::builder();
-    if stats_chunk_knob() {
-        // A/B (round I R2): chunk-level min/max only — no page statistics
-        // and no column index. Chunk min/max stay (the watermark bootstrap
-        // and reader pruning read them).
-        b = b.set_statistics_enabled(parquet::file::properties::EnabledStatistics::Chunk);
-    }
-    let b = b
+    WriterProperties::builder()
         // ZSTD-1: gzip-class ratio at snappy-class speed — upload bytes
-        // halve vs SNAPPY (measured: capped boxes are upload-bound).
+        // halve vs SNAPPY (measured: capped boxes are upload-bound). Round
+        // I: zstd 3 was slower at the cage; 256 KiB / 4 MiB pages and
+        // chunk-only statistics changed nothing measurable.
         .set_compression(Compression::ZSTD(
-            parquet::basic::ZstdLevel::try_new(level).expect("zstd level checked by the knob"),
-        ));
-    match page {
-        Some(p) => b.set_data_page_size_limit(p),
-        None => b,
-    }
-}
-
-/// A/B knob, read once: `APITAP_TEST_STATS=chunk` drops page-level
-/// statistics (and so the column index); unset = the crate's Page level.
-fn stats_chunk_knob() -> bool {
-    static K: OnceLock<bool> = OnceLock::new();
-    *K.get_or_init(|| std::env::var("APITAP_TEST_STATS").as_deref() == Ok("chunk"))
-}
-
-/// Test-only knob, read once: `APITAP_TEST_RG_BYTES` = the row-group flush
-/// bound in bytes, bypassing the planner's priced rung.
-fn rg_bytes_knob() -> Option<usize> {
-    static K: OnceLock<Option<usize>> = OnceLock::new();
-    *K.get_or_init(|| std::env::var("APITAP_TEST_RG_BYTES").ok().and_then(|v| v.parse().ok()))
-}
-
-/// A/B knobs for the cage profile, read once: `APITAP_TEST_ZSTD` (level,
-/// default 1) and `APITAP_TEST_PAGE` (data page size limit in bytes, default
-/// the crate's 1 MiB). Unset = today's writer.
-fn page_knobs() -> (i32, Option<usize>) {
-    static K: OnceLock<(i32, Option<usize>)> = OnceLock::new();
-    *K.get_or_init(|| {
-        let level = std::env::var("APITAP_TEST_ZSTD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|l| parquet::basic::ZstdLevel::try_new(*l).is_ok())
-            .unwrap_or(1);
-        let page = std::env::var("APITAP_TEST_PAGE").ok().and_then(|v| v.parse().ok());
-        (level, page)
-    })
+            parquet::basic::ZstdLevel::try_new(1).expect("zstd level 1 is always valid"),
+        ))
 }
 
 pub(crate) struct ParquetEncoder {
@@ -873,10 +810,7 @@ pub(crate) struct ParquetEncoder {
     cursor: Option<(usize, bool)>,
     pub(crate) wm: Option<String>,
     // -- row-group bound, enforced per row (see `try_tuple`/`push`)
-    row_group: RowGroup,
-    /// The flush bound in resident bytes: the planner's rung, unless the
-    /// test knob `APITAP_TEST_RG_BYTES` overrides it (sizing the prize of
-    /// larger row groups at a roomy memory; never a shipped setting).
+    /// The flush bound in resident bytes: the planner's rung.
     rg_bytes: usize,
     group_bytes: usize,
     // -- merge-key companion: a one-column parquet file written in lockstep
@@ -1054,7 +988,7 @@ impl ParquetEncoder {
             schema,
             props,
             lane: layout,
-            dict_mode: match dict_mode_knob() {
+            dict_mode: match dict_mode_default() {
                 DictMode::Adaptive { delta, delta_text } => DictMode::Adaptive {
                     delta: delta && layout.delta_ok(),
                     delta_text: delta_text && layout.delta_ok(),
@@ -1074,8 +1008,7 @@ impl ParquetEncoder {
             finished: false,
             cursor,
             wm: None,
-            row_group,
-            rg_bytes: rg_bytes_knob().unwrap_or(row_group.bytes()),
+            rg_bytes: row_group.bytes(),
             group_bytes: 0,
             key_file,
             required: Vec::new(),
@@ -1093,17 +1026,17 @@ impl ParquetEncoder {
 
     /// Writers open lazily, at a file's first row group, so the adaptive
     /// dictionary choice (made once per encoder, on its first row group)
-    /// is in the properties before a column chunk exists.
+    /// is in the properties before a column chunk exists. A first file that
+    /// closed with 0 rows would decide PLAIN for every later file (empty
+    /// buffers want no dictionary); no loader reaches that today — each one
+    /// stops after a 0-row file — so do not open a writer on empty buffers.
     fn open_writer(&mut self) -> Result<()> {
         if self.dict.is_none() {
             let dict: Vec<bool> = match self.dict_mode {
-                DictMode::Always | DictMode::Fallback { .. } => vec![true; self.cols.len()],
+                DictMode::Always => vec![true; self.cols.len()],
                 DictMode::Adaptive { .. } => self.cols.iter().map(ColBuf::wants_dict).collect(),
             };
             let mut b = base_props();
-            if let DictMode::Fallback { limit } = self.dict_mode {
-                b = b.set_dictionary_page_size_limit(limit);
-            }
             if let DictMode::Adaptive { delta, delta_text } = self.dict_mode {
                 for (i, f) in self.schema.get_fields().iter().enumerate() {
                     if dict[i] {

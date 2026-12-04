@@ -134,6 +134,9 @@ class Reader:
         self._args = (src, table, cursor, parallel, query, columns)
         self._where = where
         self._native = None
+        # Bytes this consumer holds beside the read (to_parquet sets it);
+        # the engine's pipe count leaves them room.
+        self._consumer_reserve = 0
 
     def _start(self, materialize: bool):
         # The engine starts on FIRST consumption and picks its strategy
@@ -144,7 +147,8 @@ class Reader:
             src, table, cursor, parallel, query, columns = self._args
             self._native = _read(src, table, cursor=cursor, parallel=parallel,
                                  query=query, materialize=materialize,
-                                 columns=columns, where_sql=self._where)
+                                 columns=columns, where_sql=self._where,
+                                 consumer_reserve=self._consumer_reserve)
         return self._native
 
     def __arrow_c_stream__(self, requested_schema=None):
@@ -157,7 +161,21 @@ class Reader:
 
     @property
     def columns(self):
+        # Schema only: the engine starts on the first consumer, so asking for
+        # the columns must not lock in a pipe plan before to_parquet() can
+        # declare what its writer holds (the consumer reserve).
+        if self._native is not None:
+            return self._native.columns()
+        src, table, _cursor, _parallel, query, columns = self._args
+        if query is None and columns is None:
+            return [name for name, _tag, _nullable in _read_schema(src, table)]
         return self._start(False).columns()
+
+    @property
+    def parallel(self):
+        """The pipes the read plan actually opened (after the memory clamp
+        and the shared claim), not the number asked for."""
+        return self._start(False).parallel
 
     def to_polars(self):
         """The primary path: ``apitap.read(...).to_polars()``."""
@@ -370,6 +388,7 @@ class Reader:
             else:
                 cand = min(128 << 20, limit // 8)
                 row_group_bytes = cand if cand >= 64 << 20 else 0
+        self._consumer_reserve = _to_parquet_reserve(row_group_bytes)
         reader = pa.RecordBatchReader.from_stream(self)
         rows = 0
         buf, buf_bytes = [], 0
@@ -388,6 +407,27 @@ class Reader:
             if buf:
                 flush()
         return rows
+
+
+# What Reader.to_parquet() holds beside the read, whatever the pipe count:
+# pyarrow, its ParquetWriter, and the row group it accumulates. Measured
+# 2026-12-03 (round I) with pyarrow 26.0.1 on the 10M x 15-col ice_src read,
+# cage 0.5 cpu / 256 MB, peak from cgroup memory.peak: to_parquet at
+# parallel=1 peaked 113-120 MB against a plain Arrow drain's 31 MB, so the
+# writer's base is ~85 MB with per-batch row groups (row_group_bytes=0); with
+# 64 MiB groups (1 cpu / 512 MB) parallel=1 peaked 190 MB, i.e. ~1.2 x the
+# group on top. The per-pipe slope was the same ~16.5 MB for both consumers.
+# HEADROOM keeps the cage's planned peak near 185 MB (5 pipes) against the
+# 205 MB gate, which the 10-run spread (+-10-15 MB) needs. A pyarrow upgrade
+# that moves the base shows up in the gate leg e2e_to_parquet_memory.py
+# (prints the peak, fails above 205 MB at the cage): re-measure these then.
+_TO_PARQUET_BASE = 85 << 20
+_TO_PARQUET_RG_FACTOR = 1.2
+_TO_PARQUET_HEADROOM = 1.4
+
+
+def _to_parquet_reserve(row_group_bytes):
+    return int(_TO_PARQUET_HEADROOM * (_TO_PARQUET_BASE + _TO_PARQUET_RG_FACTOR * row_group_bytes))
 
 
 def _predicate_sql(predicate, allowed, str_cols, float_cols, float32_cols, bool_cols, is_my,
@@ -696,9 +736,10 @@ def read(
     Args:
         src: ``postgres://`` or ``mysql://`` source URL.
         table: Source table, optionally schema-qualified.
-        cursor: Integer column to range-split on (default: the integer PK;
-            PK-less Postgres tables fall back to TID ranges, PK-less MySQL
-            tables read as one stream).
+        cursor: Integer column for the delta split and for a full run on
+            PG < 14 or a partitioned parent (default: the integer PK). A full
+            PG 14+ Postgres run splits by TID ranges and ignores it; PK-less
+            MySQL tables read as one stream.
         parallel: Concurrent range pipes; default auto. ``1`` = source order.
         query: Raw SQL instead of a table (coming next — refused loudly today).
         columns: Read only these columns, in this order (default: all).
