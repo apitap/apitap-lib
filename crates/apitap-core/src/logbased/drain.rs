@@ -564,9 +564,22 @@ fn key_heap(t: &Tuple, key: &[usize]) -> usize {
 /// body), and the replica lane's map entry, its key's bytes and its upsert
 /// slot.
 pub(crate) fn row_charge(entry: usize, old: Option<&Tuple>, row: Option<&Tuple>, update: bool, lane: Lane<'_>) -> usize {
+    row_charge_seen(entry, old, row, update, lane, None)
+}
+
+/// Like [`row_charge`], with an optional already-accounted tuple whose shared
+/// frame backing this event has already been charged once.
+pub(crate) fn row_charge_seen(
+    entry: usize,
+    old: Option<&Tuple>,
+    row: Option<&Tuple>,
+    update: bool,
+    lane: Lane<'_>,
+    frame_seen: Option<&Tuple>,
+) -> usize {
     let slot = entry * 3 / 2;
-    let o = old.map_or(0, |o| tuple_resident(o, None));
-    let n = row.map_or(0, |r| tuple_resident(r, old));
+    let o = old.map_or(0, |o| tuple_resident(o, frame_seen));
+    let n = row.map_or(0, |r| tuple_resident(r, old.or(frame_seen)));
     // An update with an old image may move its key: a D and a U.
     let moves = update && old.is_some();
     let body = if lane.changelog {

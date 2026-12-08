@@ -402,18 +402,20 @@ pub(crate) fn event_real_type(c: &ColDef) -> u8 {
     }
 }
 
-/// One row image: `present` says which columns the image carries; absent
-/// columns become `UnchangedToast` (the arm every apply path already
-/// treats as "do not touch"), matching MINIMAL/NOBLOB row images.
-fn read_row(r: &mut R<'_>, cols: &[ColDef], present: &[u8], ncols: usize) -> Result<Tuple> {
-    let n_present = (0..ncols).filter(|&i| bit(present, i)).count();
-    let nullbm = r.take((n_present + 7) / 8)?.to_vec();
-    // ONE buffer per row: every decoded value renders into `frame`, and cells
-    // are ranges into it. The previous shape allocated per cell (a Vec from
-    // decode_cell, then a boxed-slice Bytes) — ~15 allocation pairs per row on
-    // the lane with no shared wire frame to slice from. This IS that lane's
-    // arena.
-    let mut frame = Vec::with_capacity(ncols * 16);
+/// One row image decoded directly into a shared `arena`: `present` says which
+/// columns the image carries; absent columns (or non-PK columns skipped when
+/// `keep_cols` is `Some`) become `UnchangedToast`. Zero per-row or per-cell
+/// heap allocations for cell bytes.
+fn read_row_into(
+    r: &mut R<'_>,
+    cols: &[ColDef],
+    present: &[u8],
+    n_present: usize,
+    ncols: usize,
+    keep_cols: Option<&[bool]>,
+    arena: &mut Vec<u8>,
+) -> Result<Vec<CellR>> {
+    let nullbm = r.take((n_present + 7) / 8)?;
     let mut cells = Vec::with_capacity(ncols);
     let mut k = 0usize; // index within the present/null bitmaps
     for (i, c) in cols.iter().enumerate().take(ncols) {
@@ -421,47 +423,169 @@ fn read_row(r: &mut R<'_>, cols: &[ColDef], present: &[u8], ncols: usize) -> Res
             cells.push(CellR::UnchangedToast);
             continue;
         }
-        if bit(&nullbm, k) {
+        if bit(nullbm, k) {
             cells.push(CellR::Null);
+        } else if keep_cols.is_some_and(|m| !m.get(i).copied().unwrap_or(true)) {
+            skip_cell(r, c)?;
+            cells.push(CellR::UnchangedToast);
         } else {
-            let start = frame.len() as u32;
-            let v = decode_cell(r, c)?;
-            frame.extend_from_slice(&v);
-            cells.push(CellR::Text(start, v.len() as u32));
+            let start = arena.len() as u32;
+            decode_cell_into(r, c, arena)?;
+            cells.push(CellR::Text(start, arena.len() as u32 - start));
         }
         k += 1;
     }
-    // Exact capacity before the buffer becomes the row's frame: collapse
-    // retains frames whole, and the presized rowbuf's slack was +14MB peak
-    // on the narrow rig. One small realloc per row buys it back.
-    frame.shrink_to_fit();
-    Ok(Tuple::from_rendered(frame, cells))
+    Ok(cells)
 }
 
-/// Decode one non-NULL packed binlog value into destination-ready TEXT.
+#[inline]
+fn frac_len(fsp: u8) -> usize {
+    match fsp {
+        0 => 0,
+        1 | 2 => 1,
+        3 | 4 => 2,
+        _ => 3,
+    }
+}
+
+/// Advance `r` past one non-NULL packed binlog column value without decoding
+/// or allocating (used to skip non-PK columns of UPDATE/DELETE old images when
+/// the consumer only needs the primary key).
+fn skip_cell(r: &mut R<'_>, c: &ColDef) -> Result<()> {
+    match c.kind {
+        MT_TINY | MT_YEAR => {
+            r.take(1)?;
+        }
+        MT_SHORT => {
+            r.take(2)?;
+        }
+        MT_INT24 | MT_DATE => {
+            r.take(3)?;
+        }
+        MT_LONG | MT_FLOAT => {
+            r.take(4)?;
+        }
+        MT_LONGLONG | MT_DOUBLE => {
+            r.take(8)?;
+        }
+        MT_TIMESTAMP => {
+            return Err(bad(
+                "the legacy TIMESTAMP (0x07) binlog encoding — rebuild the \
+                 table (ALTER TABLE ... FORCE) so the server writes \
+                 TIMESTAMP2, or drop this column from the publication",
+            ));
+        }
+        MT_TIMESTAMP2 => {
+            r.take(4 + frac_len(c.meta as u8))?;
+        }
+        MT_DATETIME2 => {
+            r.take(5 + frac_len(c.meta as u8))?;
+        }
+        MT_TIME2 => {
+            r.take(3 + frac_len(c.meta as u8))?;
+        }
+        MT_NEWDECIMAL => {
+            const DIG_PER: u32 = 9;
+            const BYTES_FOR: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+            let precision = (c.meta >> 8) as u32;
+            let scale = (c.meta & 0xFF) as u32;
+            if precision == 0 || precision > 65 || scale > 30 || scale > precision {
+                return Err(bad(&format!("NEWDECIMAL({precision},{scale}) metadata")));
+            }
+            let int_digits = precision - scale;
+            let total = ((int_digits / DIG_PER) + (scale / DIG_PER)) as usize * 4
+                + BYTES_FOR[(int_digits % DIG_PER) as usize]
+                + BYTES_FOR[(scale % DIG_PER) as usize];
+            r.take(total)?;
+        }
+        MT_VARCHAR | MT_VAR_STRING => {
+            let n = if c.meta < 256 {
+                r.u8()? as usize
+            } else {
+                r.u16le()? as usize
+            };
+            r.take(n)?;
+        }
+        MT_BIT => {
+            let leftover = (c.meta >> 8) as usize;
+            let n = (c.meta & 0xFF) as usize + usize::from(leftover > 0);
+            r.take(n.max(1))?;
+        }
+        MT_STRING => {
+            let (rt, len) = string_meta(c.meta);
+            match rt {
+                MT_ENUM => {
+                    r.take(if len == 1 { 1 } else { 2 })?;
+                }
+                MT_SET => {
+                    r.take((len as usize).max(1))?;
+                }
+                _ => {
+                    let n = if len < 256 {
+                        r.u8()? as usize
+                    } else {
+                        r.u16le()? as usize
+                    };
+                    r.take(n)?;
+                }
+            }
+        }
+        MT_ENUM => {
+            r.take(if c.meta & 0xFF == 1 { 1 } else { 2 })?;
+        }
+        MT_SET => {
+            r.take((c.meta & 0xFF).max(1) as usize)?;
+        }
+        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY | MT_JSON => {
+            let n = match c.meta {
+                1 => r.u8()? as usize,
+                2 => r.u16le()? as usize,
+                3 => {
+                    let b = r.take(3)?;
+                    u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+                }
+                _ => r.u32le()? as usize,
+            };
+            r.take(n)?;
+        }
+        MT_NULL => {}
+        other => return Err(bad(&format!("unsupported column type {other:#04x}"))),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_cell_into(r, c, &mut out)?;
+    Ok(out)
+}
+
+/// Decode one non-NULL packed binlog value straight into `out` (zero temporary
+/// heap allocation).
+fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> {
     match c.kind {
         MT_TINY => {
             let v = r.u8()?;
             if c.unsigned {
-                Ok(int_bytes(v))
+                push_int(out, v);
             } else {
-                Ok(int_bytes(v as i8))
+                push_int(out, v as i8);
             }
         }
         MT_SHORT => {
             let v = r.u16le()?;
             if c.unsigned {
-                Ok(int_bytes(v))
+                push_int(out, v);
             } else {
-                Ok(int_bytes(v as i16))
+                push_int(out, v as i16);
             }
         }
         MT_INT24 => {
             let b = r.take(3)?;
             let raw = u32::from_le_bytes([b[0], b[1], b[2], 0]);
             if c.unsigned {
-                Ok(int_bytes(raw))
+                push_int(out, raw);
             } else {
                 // Sign-extend 24 bits.
                 let v = if raw & 0x80_0000 != 0 {
@@ -469,54 +593,52 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
                 } else {
                     raw as i32
                 };
-                Ok(int_bytes(v))
+                push_int(out, v);
             }
         }
         MT_LONG => {
             let v = r.u32le()?;
             if c.unsigned {
-                Ok(int_bytes(v))
+                push_int(out, v);
             } else {
-                Ok(int_bytes(v as i32))
+                push_int(out, v as i32);
             }
         }
         MT_LONGLONG => {
             let v = r.u64le()?;
             if c.unsigned {
-                Ok(int_bytes(v))
+                push_int(out, v);
             } else {
-                Ok(int_bytes(v as i64))
+                push_int(out, v as i64);
             }
         }
         MT_FLOAT => {
             let v = f32::from_le_bytes(r.take(4)?.try_into().unwrap());
             let mut buf = ryu::Buffer::new();
-            Ok(buf.format(v).as_bytes().to_vec())
+            out.extend_from_slice(buf.format(v).as_bytes());
         }
         MT_DOUBLE => {
             let v = f64::from_le_bytes(r.take(8)?.try_into().unwrap());
             let mut buf = ryu::Buffer::new();
-            Ok(buf.format(v).as_bytes().to_vec())
+            out.extend_from_slice(buf.format(v).as_bytes());
         }
         MT_YEAR => {
             let v = r.u8()? as u32;
             if v == 0 {
-                Ok(b"0000".to_vec())
+                out.extend_from_slice(b"0000");
             } else {
-                Ok(int_bytes(1900 + v))
+                push_int(out, 1900 + v);
             }
         }
         MT_DATE => {
             let b = r.take(3)?;
             let v = u32::from_le_bytes([b[0], b[1], b[2], 0]);
             let (y, m, d) = (v >> 9, (v >> 5) & 0xF, v & 0x1F);
-            let mut out = Vec::with_capacity(10);
-            push_year(&mut out, y);
+            push_year(out, y);
             out.push(b'-');
-            push2(&mut out, m);
+            push2(out, m);
             out.push(b'-');
-            push2(&mut out, d);
-            Ok(out)
+            push2(out, d);
         }
         MT_TIMESTAMP => {
             // The 4-byte pre-5.6 TIMESTAMP. Every supported server writes
@@ -524,11 +646,11 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
             // only appears for a .frm that predates binary temporal v2, and
             // reading it as the old format silently corrupts hire-precision
             // values (MASTER M-36). Refuse with the rebuild hint.
-            Err(bad(
+            return Err(bad(
                 "the legacy TIMESTAMP (0x07) binlog encoding — rebuild the \
                  table (ALTER TABLE ... FORCE) so the server writes \
                  TIMESTAMP2, or drop this column from the publication",
-            ))
+            ));
         }
         MT_TIMESTAMP2 => {
             // Unsigned: MariaDB stores TIMESTAMP up to 2106, and read as i32
@@ -542,9 +664,10 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
                 // 00:00:00', which rendered as 1970-01-01 — a real instant
                 // the source never held. Relay the zero literal, as DATE and
                 // DATETIME do, and let the destination accept or refuse it.
-                return Ok(b"0000-00-00 00:00:00+00".to_vec());
+                out.extend_from_slice(b"0000-00-00 00:00:00+00");
+                return Ok(());
             }
-            Ok(fmt_epoch(secs, frac))
+            fmt_epoch_into(secs, frac, out);
         }
         MT_DATETIME2 => {
             // 5 bytes big-endian, 40 bits: sign(1) yearmonth(17) day(5)
@@ -563,32 +686,20 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
             let mi = (v >> 6) & 0x3F;
             let sec = v & 0x3F;
             let frac = read_frac(r, c.meta as u8)?;
-            let mut out = Vec::with_capacity(26);
-            push_year(&mut out, y as u32);
+            push_year(out, y as u32);
             out.push(b'-');
-            push2(&mut out, mo as u32);
+            push2(out, mo as u32);
             out.push(b'-');
-            push2(&mut out, d as u32);
+            push2(out, d as u32);
             out.push(b' ');
-            push2(&mut out, h as u32);
+            push2(out, h as u32);
             out.push(b':');
-            push2(&mut out, mi as u32);
+            push2(out, mi as u32);
             out.push(b':');
-            push2(&mut out, sec as u32);
-            push_frac(&mut out, frac, c.meta as u8);
-            Ok(out)
+            push2(out, sec as u32);
+            push_frac(out, frac, c.meta as u8);
         }
         MT_TIME2 => {
-            // The integer part and the fraction are ONE biased number, not
-            // two fields: MySQL's my_time_packed_from_binary. The integer
-            // part (hhhhhhhhhh mmmmmm ssssss) is biased by 0x800000; a
-            // negative value with a fraction borrows one second, its
-            // fraction being the complement (fsp 1-4); at fsp 5-6 all six
-            // bytes are one 48-bit number biased by 0x800000000000. Decoding
-            // the two halves separately turned -00:00:01.5 into
-            // "-00:00:02.D" and -00:00:00.000001 into bytes that are not
-            // even UTF-8 (P2-10, reproduced on MySQL 8). Before that, masking
-            // the sign bit away had turned -01:00:00 into 1023:00:00.
             let b = r.take(3)?;
             let int = (((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32) as i64;
             let fsp = c.meta as u8;
@@ -629,76 +740,47 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
             let h = (v >> 12) & 0x3FF;
             let mi = (v >> 6) & 0x3F;
             let sec = v & 0x3F;
-            let mut out = Vec::with_capacity(18);
-            // A TIME is a signed interval, not a clock time: MySQL's range is
-            // -838:59:59 to 838:59:59, and the sign is part of the value.
             if negative && a != 0 {
                 out.push(b'-');
             }
             if h < 100 {
-                push2(&mut out, h);
+                push2(out, h);
             } else {
-                // TIME can reach 838 hours; {h:02} printed full digits too.
-                out.extend_from_slice(itoa::Buffer::new().format(h).as_bytes());
+                push_int(out, h);
             }
             out.push(b':');
-            push2(&mut out, mi);
+            push2(out, mi);
             out.push(b':');
-            push2(&mut out, sec);
-            push_frac(&mut out, frac, c.meta as u8);
-            Ok(out)
+            push2(out, sec);
+            push_frac(out, frac, c.meta as u8);
         }
         MT_NEWDECIMAL => {
             let precision = (c.meta >> 8) as u32;
             let scale = (c.meta & 0xFF) as u32;
-            decode_decimal(r, precision, scale)
+            decode_decimal_into(r, precision, scale, out)?;
         }
         MT_VARCHAR | MT_VAR_STRING => {
-            // The prefix width follows the declared max length in BYTES.
             let n = if c.meta < 256 {
                 r.u8()? as usize
             } else {
                 r.u16le()? as usize
             };
-            Ok(r.take(n)?.to_vec())
+            out.extend_from_slice(r.take(n)?);
         }
         MT_BIT => {
-            // The table map writes BIT metadata as (bits % 8, whole bytes) —
-            // high byte first. A BIT(8) is (0, 1) and a BIT(12) is (4, 1), so
-            // the width is the whole bytes plus one more when any bits are
-            // left over. Reading the two halves the other way round asked for
-            // five bytes for a BIT(12) and died on "truncated u8".
             let leftover = (c.meta >> 8) as usize;
             let n = (c.meta & 0xFF) as usize + usize::from(leftover > 0);
-            // BIT is a binary string, so it travels as its BYTES — the same as
-            // BLOB and VARBINARY two arms down, and the same as what the bulk
-            // load writes (measured: a BIT(8) of b'00000101' lands as the
-            // single byte 0x05, length 1).
-            //
-            // Two spellings were tried and both were wrong. The decimal value
-            // put the ASCII "5" (0x35) where the byte 0x05 belonged. Then
-            // `\x`-hex — the Postgres bytea convention — looked right in
-            // isolation but is TEXT: the destination writer escapes the
-            // backslash, so the column ended up holding the four characters
-            // \x05 (hex 5C783035, length 4) on rows CDC touched and the byte
-            // 0x05 on rows it did not.
-            Ok(r.take(n.max(1))?.to_vec())
+            out.extend_from_slice(r.take(n.max(1))?);
         }
         MT_STRING => {
-            // meta packs (real_type << 8 | length) with the high bits of the
-            // length folded into the type byte for lengths > 255.
             let (rt, len) = string_meta(c.meta);
             match rt {
-                // MySQL folds ENUM and SET into type 254 with the real type
-                // in the metadata, so this — not the MT_ENUM/MT_SET arms
-                // below — is the path a live server takes. It rendered the
-                // raw index/bitmask, which is the corruption we measured.
                 MT_ENUM => {
                     let v = match len {
                         1 => r.u8()? as u64,
                         _ => r.u16le()? as u64,
                     };
-                    render_enum(&c.labels, v)
+                    render_enum_into(&c.labels, v, out)?;
                 }
                 MT_SET => {
                     let b = r.take((len as usize).max(1))?;
@@ -706,7 +788,7 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
                     for (i, byte) in b.iter().take(8).enumerate() {
                         v |= (*byte as u64) << (8 * i);
                     }
-                    render_set(&c.labels, v)
+                    render_set_into(&c.labels, v, out)?;
                 }
                 _ => {
                     let n = if len < 256 {
@@ -714,15 +796,11 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
                     } else {
                         r.u16le()? as usize
                     };
-                    let mut v = r.take(n)?.to_vec();
-                    // The server strips TRAILING 0x00 from BINARY(n) on the
-                    // wire; re-pad to the declared byte length for binary
-                    // columns, or an UPDATE/DELETE keyed on the value targets
-                    // a different row (MASTER M-3).
-                    if c.binary && v.len() < len as usize {
-                        v.resize(len as usize, 0);
+                    let slice = r.take(n)?;
+                    out.extend_from_slice(slice);
+                    if c.binary && slice.len() < len as usize {
+                        out.resize(out.len() + (len as usize - slice.len()), 0);
                     }
-                    Ok(v)
                 }
             }
         }
@@ -732,7 +810,7 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
             } else {
                 r.u16le()? as u64
             };
-            render_enum(&c.labels, v)
+            render_enum_into(&c.labels, v, out)?;
         }
         MT_SET => {
             let b = r.take((c.meta & 0xFF).max(1) as usize)?;
@@ -740,9 +818,9 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
             for (i, byte) in b.iter().take(8).enumerate() {
                 v |= (*byte as u64) << (8 * i);
             }
-            render_set(&c.labels, v)
+            render_set_into(&c.labels, v, out)?;
         }
-        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY => {
+        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY | MT_JSON => {
             let n = match c.meta {
                 1 => r.u8()? as usize,
                 2 => r.u16le()? as usize,
@@ -752,38 +830,43 @@ fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
                 }
                 _ => r.u32le()? as usize,
             };
-            Ok(r.take(n)?.to_vec())
+            out.extend_from_slice(r.take(n)?);
         }
-        MT_JSON => {
-            let n = match c.meta {
-                1 => r.u8()? as usize,
-                2 => r.u16le()? as usize,
-                3 => {
-                    let b = r.take(3)?;
-                    u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
-                }
-                _ => r.u32le()? as usize,
-            };
-            // Binary JSON — the caller re-renders; carrying the raw bytes
-            // keeps this decoder pure (see gotchas: PARTIAL_JSON refused).
-            Ok(r.take(n)?.to_vec())
-        }
-        MT_NULL => Ok(Vec::new()),
-        other => Err(bad(&format!("unsupported column type {other:#04x}"))),
+        MT_NULL => {}
+        other => return Err(bad(&format!("unsupported column type {other:#04x}"))),
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn render_enum(labels: &Option<std::sync::Arc<Vec<String>>>, v: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    render_enum_into(labels, v, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn render_set(labels: &Option<std::sync::Arc<Vec<String>>>, v: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    render_set_into(labels, v, &mut out)?;
+    Ok(out)
 }
 
 /// An ENUM cell is a 1-based INDEX into the members declared in the catalog.
 /// Writing that number is what turned 'shipped' into "3" on a CDC update while
 /// the bulk load had written the label — same column, two different values.
-fn render_enum(labels: &Option<std::sync::Arc<Vec<String>>>, v: u64) -> Result<Vec<u8>> {
+fn render_enum_into(
+    labels: &Option<std::sync::Arc<Vec<String>>>,
+    v: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     match (labels, v) {
         // 0 is MySQL's "invalid value" slot; a SELECT shows it as ''.
-        (_, 0) => Ok(Vec::new()),
-        (Some(l), v) if (v as usize) <= l.len() => Ok(l[v as usize - 1].clone().into_bytes()),
-        // No labels, or an index past them because the column was ALTERed
-        // under the stream: refuse rather than write a number that reads
-        // like data.
+        (_, 0) => Ok(()),
+        (Some(l), v) if (v as usize) <= l.len() => {
+            out.extend_from_slice(l[v as usize - 1].as_bytes());
+            Ok(())
+        }
         _ => Err(bad(&format!(
             "ENUM index {v} has no matching label in the source catalog — the \
              column definition changed while the stream was running, or the \
@@ -794,15 +877,17 @@ fn render_enum(labels: &Option<std::sync::Arc<Vec<String>>>, v: u64) -> Result<V
 
 /// A SET cell is a BITMASK over the declared members. "3" is not a compact way
 /// of writing 'read,write'; it is a different value.
-fn render_set(labels: &Option<std::sync::Arc<Vec<String>>>, v: u64) -> Result<Vec<u8>> {
+fn render_set_into(
+    labels: &Option<std::sync::Arc<Vec<String>>>,
+    v: u64,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let l = labels.as_ref().ok_or_else(|| {
         bad(
             "SET column has no members in the source catalog — refusing to write \
              the raw bitmask, which is not what the bulk load writes",
         )
     })?;
-    // Bits outside the declared members mean the definition moved under us.
-    // Dropping them quietly would lose data the source still has.
     let declared = if l.len() >= 64 {
         u64::MAX
     } else {
@@ -815,16 +900,16 @@ fn render_set(labels: &Option<std::sync::Arc<Vec<String>>>, v: u64) -> Result<Ve
             l.len()
         )));
     }
-    let mut out = String::new();
+    let start = out.len();
     for (i, label) in l.iter().enumerate() {
         if v & (1 << i) != 0 {
-            if !out.is_empty() {
-                out.push(',');
+            if out.len() != start {
+                out.push(b',');
             }
-            out.push_str(label);
+            out.extend_from_slice(label.as_bytes());
         }
     }
-    Ok(out.into_bytes())
+    Ok(())
 }
 
 /// STRING metadata: MySQL folds the high length bits into the type byte.
@@ -896,8 +981,8 @@ fn push_year(out: &mut Vec<u8>, y: u32) {
 }
 
 #[inline(always)]
-fn int_bytes<T: itoa::Integer>(v: T) -> Vec<u8> {
-    itoa::Buffer::new().format(v).as_bytes().to_vec()
+fn push_int<T: itoa::Integer>(out: &mut Vec<u8>, v: T) {
+    out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
 }
 
 /// Zero-padded fixed-width decimal digits (base-1e9 group middles and the
@@ -925,33 +1010,38 @@ fn push_frac(out: &mut Vec<u8>, frac: u32, fsp: u8) {
     }
 }
 
-/// Unix seconds (+ micros) → `YYYY-MM-DD HH:MM:SS[.ffffff]+00` — the
-/// timestamptz text every destination's renderer expects.
+#[cfg(test)]
 fn fmt_epoch(secs: i64, micros: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(29);
+    fmt_epoch_into(secs, micros, &mut out);
+    out
+}
+
+/// Unix seconds (+ micros) → `YYYY-MM-DD HH:MM:SS[.ffffff]+00` written directly
+/// into `out` (zero temporary allocation).
+fn fmt_epoch_into(secs: i64, micros: u32, out: &mut Vec<u8>) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let mut out = Vec::with_capacity(29);
-    push_year(&mut out, y as u32);
+    push_year(out, y as u32);
     out.push(b'-');
-    push2(&mut out, m);
+    push2(out, m);
     out.push(b'-');
-    push2(&mut out, d);
+    push2(out, d);
     out.push(b' ');
-    push2(&mut out, h as u32);
+    push2(out, h as u32);
     out.push(b':');
-    push2(&mut out, mi as u32);
+    push2(out, mi as u32);
     out.push(b':');
-    push2(&mut out, s as u32);
+    push2(out, s as u32);
     if micros > 0 {
         out.push(b'.');
-        push2(&mut out, micros / 10_000);
-        push2(&mut out, (micros / 100) % 100);
-        push2(&mut out, micros % 100);
+        push2(out, micros / 10_000);
+        push2(out, (micros / 100) % 100);
+        push2(out, micros % 100);
     }
     out.extend_from_slice(b"+00");
-    out
 }
 
 /// Howard Hinnant's civil_from_days (the inverse of the days_from_civil we
@@ -969,14 +1059,24 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// NEWDECIMAL: base-1e9 groups, big-endian, sign in the top bit of the
-/// first byte (negative values arrive one's-complemented).
+#[cfg(test)]
 fn decode_decimal(r: &mut R<'_>, precision: u32, scale: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(precision as usize + 3);
+    decode_decimal_into(r, precision, scale, &mut out)?;
+    Ok(out)
+}
+
+/// NEWDECIMAL: base-1e9 groups, big-endian, sign in the top bit of the
+/// first byte (negative values arrive one's-complemented). Uses a 32-byte
+/// stack buffer (max precision 65 => max 30 bytes) and appends straight to `out`.
+fn decode_decimal_into(
+    r: &mut R<'_>,
+    precision: u32,
+    scale: u32,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     const DIG_PER: u32 = 9;
     const BYTES_FOR: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-    // Metadata a server writes has 1 <= precision <= 65, scale <= 30 and
-    // scale <= precision; anything else (corrupt or misaligned metadata)
-    // underflowed here or indexed an empty value below (P2-10).
     if precision == 0 || precision > 65 || scale > 30 || scale > precision {
         return Err(bad(&format!("NEWDECIMAL({precision},{scale}) metadata")));
     }
@@ -986,28 +1086,24 @@ fn decode_decimal(r: &mut R<'_>, precision: u32, scale: u32) -> Result<Vec<u8>> 
     let total = (int_full + frac_full) as usize * 4
         + BYTES_FOR[int_rest as usize]
         + BYTES_FOR[frac_rest as usize];
-    let raw = r.take(total)?.to_vec();
-    let negative = raw[0] & 0x80 == 0;
-    let mut b = raw;
+    if total == 0 || total > 32 {
+        return Err(bad(&format!("NEWDECIMAL({precision},{scale}) width {total}")));
+    }
+    let raw = r.take(total)?;
+    let mut b = [0u8; 32];
+    b[..total].copy_from_slice(raw);
+    let negative = b[0] & 0x80 == 0;
     b[0] ^= 0x80; // clear/insert the sign bit
     if negative {
-        for x in b.iter_mut() {
+        for x in &mut b[..total] {
             *x = !*x;
         }
     }
-    let mut rd = R::new(&b);
-    let mut out = Vec::with_capacity(precision as usize + 3);
+    let mut rd = R::new(&b[..total]);
     if negative {
         out.push(b'-');
     }
     let int_start = out.len();
-    // The first NON-ZERO group renders unpadded (its leading zeros are not
-    // data) and every later group is a fixed 9-digit block. Zero groups
-    // before it render nothing: a DECIMAL(65,30) holding 123.45 has a zero
-    // partial group and three zero full groups ahead of the 123, and
-    // rendering the zero group as "0" padded the rest into
-    // "0000000000000000000000000123.45" — while the bulk load wrote 123.45,
-    // two spellings of one value in a String destination (MASTER M-40).
     if int_rest > 0 {
         let n = BYTES_FOR[int_rest as usize];
         let mut v = 0u32;
@@ -1015,15 +1111,15 @@ fn decode_decimal(r: &mut R<'_>, precision: u32, scale: u32) -> Result<Vec<u8>> 
             v = (v << 8) | *byte as u32;
         }
         if v != 0 {
-            out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
+            push_int(out, v);
         }
     }
     for _ in 0..int_full {
         let v = u32::from_be_bytes(rd.take(4)?.try_into().unwrap());
         if out.len() != int_start {
-            push_padded(&mut out, v, 9);
+            push_padded(out, v, 9);
         } else if v != 0 {
-            out.extend_from_slice(itoa::Buffer::new().format(v).as_bytes());
+            push_int(out, v);
         }
     }
     if out.len() == int_start {
@@ -1033,7 +1129,7 @@ fn decode_decimal(r: &mut R<'_>, precision: u32, scale: u32) -> Result<Vec<u8>> 
         out.push(b'.');
         for _ in 0..frac_full {
             let v = u32::from_be_bytes(rd.take(4)?.try_into().unwrap());
-            push_padded(&mut out, v, 9);
+            push_padded(out, v, 9);
         }
         if frac_rest > 0 {
             let n = BYTES_FOR[frac_rest as usize];
@@ -1041,16 +1137,21 @@ fn decode_decimal(r: &mut R<'_>, precision: u32, scale: u32) -> Result<Vec<u8>> 
             for byte in rd.take(n)? {
                 v = (v << 8) | *byte as u32;
             }
-            push_padded(&mut out, v, frac_rest as usize);
+            push_padded(out, v, frac_rest as usize);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A decoded ROWS event, ready to become `PgoMessage`s.
 pub(crate) struct RowsEvent {
+    #[allow(dead_code)]
     pub table_id: u64,
     pub rows: Vec<(Option<Tuple>, Option<Tuple>)>,
+    /// Exact byte length of the ONE shared `Bytes` arena backing all rows of
+    /// this event (charged once to `buf_bytes` / `tx_bytes`, never multiplied
+    /// by the row count).
+    pub arena_bytes: usize,
 }
 
 /// What a rows event does, with its dialect folded away: MySQL's v2 codes
@@ -1062,7 +1163,7 @@ pub(crate) enum RowOp {
     Delete,
 }
 
-fn row_op(kind: u8) -> Result<RowOp> {
+pub(crate) fn row_op(kind: u8) -> Result<RowOp> {
     match kind {
         EV_WRITE_ROWS | EV_WRITE_ROWS_V1 => Ok(RowOp::Insert),
         EV_UPDATE_ROWS | EV_UPDATE_ROWS_V1 => Ok(RowOp::Update),
@@ -1074,6 +1175,19 @@ fn row_op(kind: u8) -> Result<RowOp> {
 /// WRITE/UPDATE/DELETE_ROWS — v2 (30/31/32, MySQL) and v1 (23/24/25, MariaDB).
 /// The two bodies are identical apart from v2's extra-data header.
 pub(crate) fn parse_rows(body: &[u8], kind: u8, map: &TableMap) -> Result<RowsEvent> {
+    parse_rows_filtered(body, kind, map, None)
+}
+
+/// Like [`parse_rows`], with ONE shared byte arena frozen once per event and
+/// optional column filtering (`old_keep_cols`) for old images on UPDATE/DELETE
+/// (replica mode only reads PK columns of old images, skipping the other
+/// columns' decoding and buffering).
+pub(crate) fn parse_rows_filtered(
+    body: &[u8],
+    kind: u8,
+    map: &TableMap,
+    old_keep_cols: Option<&[bool]>,
+) -> Result<RowsEvent> {
     let op = row_op(kind)?;
     let mut r = R::new(body);
     let table_id = r.u48le()?;
@@ -1085,10 +1199,6 @@ pub(crate) fn parse_rows(body: &[u8], kind: u8, map: &TableMap) -> Result<RowsEv
         }
     }
     let ncols = r.lenenc()? as usize;
-    // A rows event describes at least one column, and never more than the
-    // TABLE_MAP that frames it declared. Both bounds matter for the same
-    // reason: `ncols` is a length-encoded integer off the wire, and
-    // everything below sizes itself from it.
     if ncols == 0 || ncols > map.cols.len() {
         return Err(bad(&format!(
             "rows event declares {ncols} columns but its table map declares {} \
@@ -1097,34 +1207,56 @@ pub(crate) fn parse_rows(body: &[u8], kind: u8, map: &TableMap) -> Result<RowsEv
         )));
     }
     let bmlen = (ncols + 7) / 8;
-    let present1 = r.take(bmlen)?.to_vec();
-    let present2 = if op == RowOp::Update {
-        r.take(bmlen)?.to_vec()
+    let present1 = r.take(bmlen)?;
+    let n_present1 = (0..ncols).filter(|&i| bit(present1, i)).count();
+    let (present2, n_present2) = if op == RowOp::Update {
+        let p2 = r.take(bmlen)?;
+        let n2 = (0..ncols).filter(|&i| bit(p2, i)).count();
+        (p2, n2)
     } else {
-        Vec::new()
+        (&[][..], 0)
     };
 
-    let mut rows = Vec::new();
+    // One shared arena for the whole ROWS event; frozen into a single `Bytes`
+    // once all rows are decoded so every Tuple slices into it with zero
+    // per-row frame allocations and zero `shrink_to_fit` reallocs.
+    let mut arena = Vec::with_capacity(if old_keep_cols.is_some() && op != RowOp::Insert {
+        body.len() / 2 + 64
+    } else {
+        body.len() + 64
+    });
+    let mut raw_rows: Vec<(Option<Vec<CellR>>, Option<Vec<CellR>>)> = Vec::new();
     while r.left() > 0 {
-        // Forward progress is a precondition, not an assumption. A row that
-        // consumes NOTHING leaves `r.left()` unchanged and this loop pushes
-        // for ever — the process grows until the OOM killer takes it, with no
-        // error, from one damaged byte on the wire. Found by the decoder
-        // torture harness, which was killed by exactly that.
         let before = r.left();
         match op {
             RowOp::Insert => {
-                let t = read_row(&mut r, &map.cols, &present1, ncols)?;
-                rows.push((None, Some(t)));
+                let t = read_row_into(&mut r, &map.cols, present1, n_present1, ncols, None, &mut arena)?;
+                raw_rows.push((None, Some(t)));
             }
             RowOp::Delete => {
-                let t = read_row(&mut r, &map.cols, &present1, ncols)?;
-                rows.push((Some(t), None));
+                let t = read_row_into(
+                    &mut r,
+                    &map.cols,
+                    present1,
+                    n_present1,
+                    ncols,
+                    old_keep_cols,
+                    &mut arena,
+                )?;
+                raw_rows.push((Some(t), None));
             }
             RowOp::Update => {
-                let before_img = read_row(&mut r, &map.cols, &present1, ncols)?;
-                let after = read_row(&mut r, &map.cols, &present2, ncols)?;
-                rows.push((Some(before_img), Some(after)));
+                let before_img = read_row_into(
+                    &mut r,
+                    &map.cols,
+                    present1,
+                    n_present1,
+                    ncols,
+                    old_keep_cols,
+                    &mut arena,
+                )?;
+                let after = read_row_into(&mut r, &map.cols, present2, n_present2, ncols, None, &mut arena)?;
+                raw_rows.push((Some(before_img), Some(after)));
             }
         }
         if r.left() == before {
@@ -1135,7 +1267,37 @@ pub(crate) fn parse_rows(body: &[u8], kind: u8, map: &TableMap) -> Result<RowsEv
             ));
         }
     }
-    Ok(RowsEvent { table_id, rows })
+    let arena_bytes = arena.len();
+    let shared = bytes::Bytes::from(arena);
+    let rows = raw_rows
+        .into_iter()
+        .map(|(b, a)| {
+            (
+                b.map(|c| Tuple::from_shared(shared.clone(), c)),
+                a.map(|c| Tuple::from_shared(shared.clone(), c)),
+            )
+        })
+        .collect();
+    Ok(RowsEvent {
+        table_id,
+        rows,
+        arena_bytes,
+    })
+}
+
+/// Zero-allocation fast check for `BEGIN` QUERY events (1 per transaction).
+pub(crate) fn is_begin_query(body: &[u8]) -> bool {
+    if body.len() < 13 {
+        return false;
+    }
+    let dblen = body[8] as usize;
+    let statuslen = u16::from_le_bytes([body[11], body[12]]) as usize;
+    let sql_start = 13usize.saturating_add(statuslen).saturating_add(dblen).saturating_add(1);
+    let Some(sql) = body.get(sql_start..) else {
+        return false;
+    };
+    let s = sql.trim_ascii_start();
+    s.len() == 5 && s.eq_ignore_ascii_case(b"begin")
 }
 
 /// QUERY(2): the statement text — BEGIN frames a transaction, everything
@@ -2022,6 +2184,7 @@ mod tests {
                     b"1",
                 ))])),
             )],
+            arena_bytes: 1,
         };
         let msgs = to_messages(&mut st, EV_WRITE_ROWS, ev).unwrap();
         match &msgs[0] {

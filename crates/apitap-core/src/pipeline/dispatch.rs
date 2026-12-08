@@ -36,6 +36,13 @@ fn pg_pg_parallel(cores: usize) -> usize {
 fn to_ch_parallel(cores: usize) -> usize {
     (cores * 8).clamp(2, 32)
 }
+// MySQL→ClickHouse: MySQL feeders decode binary rows per column and scan InnoDB
+// range spans; measured on 11.8M × 15 wide cols: 8 pipes at 0.5c/256m (750K/s,
+// 69 MB peak vs 4 pipes 590K/s) and 16 pipes on 8–16 cores beat 32 pipes on
+// wall time while cutting memory by ~65% and halving span PREPARE churn.
+fn my_ch_parallel(cores: usize) -> usize {
+    (cores * 8).clamp(8, 16)
+}
 // Measured (2026-08-02, 11.8M rows, 16-core host): the pg dest saturates at
 // ~8 concurrent COPYs — 8 pipes 26.0s, 12 25.9s, 16 28.4s (contention). The
 // small tiers keep cores*4 (source decode is real CPU there); the cap stops
@@ -74,6 +81,11 @@ const PG_PG: Profile = Profile {
 const TO_CH: Profile = Profile {
     auto_parallel: to_ch_parallel,
     span_mult: 6,
+    table_pipe_cap: usize::MAX,
+};
+const MY_CH: Profile = Profile {
+    auto_parallel: my_ch_parallel,
+    span_mult: 4,
     table_pipe_cap: usize::MAX,
 };
 const MY_PG: Profile = Profile {
@@ -571,7 +583,7 @@ routes! {
     "postgres" -> "clickhouse" : PgFrom => ChTo, TO_CH,   pg_overlap = false;
     "postgres" -> "mysql"      : PgFrom => MyTo, MY_MY,   pg_overlap = false;
     "postgres" -> "bigquery"   : PgFrom => BqTo, TO_BQ,   pg_overlap = false;
-    "mysql"    -> "clickhouse" : MyFrom => ChTo, TO_CH,   pg_overlap = false;
+    "mysql"    -> "clickhouse" : MyFrom => ChTo, MY_CH,   pg_overlap = false;
     "mysql"    -> "postgres"   : MyFrom => PgTo, MY_PG,   pg_overlap = true;
     "mysql"    -> "mysql"      : MyFrom => MyTo, MY_MY,   pg_overlap = false;
     "gsheets"  -> "postgres"   : GsFrom => PgTo, GSHEETS, pg_overlap = false;

@@ -139,6 +139,24 @@ impl<L: Loader> Pipe<L> {
         self.inner.as_mut().expect("pipe consumed").send(buf).await
     }
 
+    pub(crate) fn send_slice_capable(&self) -> bool {
+        self.inner.as_ref().is_some_and(|l| l.send_slice_capable())
+    }
+
+    pub(crate) async fn send_slice(&mut self, buf: &[u8]) -> Result<()> {
+        if self.latch.is_set() {
+            return Err(cancelled());
+        }
+        if self.counted {
+            crate::progress::add_bytes(buf.len() as u64);
+        }
+        self.inner
+            .as_mut()
+            .expect("pipe consumed")
+            .send_slice(buf)
+            .await
+    }
+
     pub(crate) async fn send_framed(
         &mut self,
         win: &[u8],
@@ -1400,7 +1418,14 @@ mod tests {
         let src = &SRC[..SRC.rfind("#[cfg(test)]").unwrap()];
         assert_eq!(
             fn_names_in(src, "impl<L: Loader> Pipe<L> {"),
-            ["send", "send_framed", "reclaim", "framed_capable"],
+            [
+                "send",
+                "send_slice_capable",
+                "send_slice",
+                "send_framed",
+                "reclaim",
+                "framed_capable"
+            ],
             "Pipe's pub(crate) surface changed: a source could finish or abort a loader"
         );
         assert_eq!(

@@ -49,6 +49,7 @@ for _ in 1 2; do
     train "$PS" "$PD" public.bench_data_1m
     train "$PS" "$CH" public.bench_data_1m
     train "$MY" "$CH" bench_my_1m
+    train "$MY?ssl-mode=disabled" "$CH" bench_my_1m
     train "$MY" "$PD" bench_my_1m
     train "$MY" "$MYD" bench_my_1m
     train "$PS" "$MYD" public.bench_data_1m   # pg->mysql (0.13.0): pgmytsv transcoder
@@ -197,6 +198,23 @@ docker run --rm --network=host \
 import apitap
 apitap.transfer('$MY', 'postgresql://postgres:bench@127.0.0.1:5545/apitap_bench_dst', table='pgo_cdc', mode='log_based')"
 docker exec apitap-bench-pg-dst psql -U postgres -d apitap_bench_dst -Atc "DROP TABLE IF EXISTS pgo_cdc; DELETE FROM _apitap_state WHERE dest_table='pgo_cdc';" >/dev/null
+# MySQL -> ClickHouse log_based CDC (mybinlog arena decode + direct RowBinary
+# renderer + ChConn::insert_bytes_*).
+docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_cdc_ch; CREATE TABLE bench.pgo_cdc_ch (id INT PRIMARY KEY, v VARCHAR(40), d DECIMAL(10,2)); INSERT INTO bench.pgo_cdc_ch SELECT id, small_str, decimal_val FROM bench.bench_my_1m LIMIT 50000;"
+docker exec apitap-bench-ch clickhouse-client -q "DROP TABLE IF EXISTS default.pgo_cdc_ch SYNC; ALTER TABLE default._apitap_state DELETE WHERE dest_table = 'pgo_cdc_ch' SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
+docker run --rm --network=host \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$MY?ssl-mode=disabled', '$CH', table='pgo_cdc_ch', mode='log_based')"
+docker exec apitap-bench-my mysql -uroot -pbench -N -e "UPDATE bench.pgo_cdc_ch SET d = d + 1 WHERE id <= 20000; DELETE FROM bench.pgo_cdc_ch WHERE id > 45000;"
+docker run --rm --network=host \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$MY?ssl-mode=disabled', '$CH', table='pgo_cdc_ch', mode='log_based')"
+docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_cdc_ch;" >/dev/null 2>&1 || true
+docker exec apitap-bench-ch clickhouse-client -q "DROP TABLE IF EXISTS default.pgo_cdc_ch SYNC; ALTER TABLE default._apitap_state DELETE WHERE dest_table = 'pgo_cdc_ch' SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
 
 # 0.67: apitap.sql() — star joins, semi-joins, staged plans (mem:// stages,
 # decorrelated subqueries, LEFT JOIN, COUNT DISTINCT) and the incremental

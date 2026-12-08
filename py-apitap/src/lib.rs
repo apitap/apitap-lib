@@ -68,7 +68,19 @@ fn rt() -> std::sync::Arc<Runtime> {
     // gave the child a locked mutex whose owner does not exist there, and
     // its first apitap call blocked forever (P2). The lock now covers only
     // the check and the swap; a builder that lost a race leaks its runtime.
-    let built = std::sync::Arc::new(Runtime::new().expect("tokio runtime"));
+    // Size the shared runtime to the cgroup CPU quota when capped (instead of
+    // spawning 16 worker threads inside a 0.5-core or 4-core container).
+    let built = std::sync::Arc::new(match cpu_quota_cores() {
+        Some(c) => {
+            let w = (c.ceil() as usize).max(1);
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(w)
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+        }
+        None => Runtime::new().expect("tokio runtime"),
+    });
     let mut g = RT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((p, rt)) = &*g {
         if *p == pid {
@@ -81,6 +93,25 @@ fn rt() -> std::sync::Arc<Runtime> {
     std::mem::forget(g.take());
     *g = Some((pid, built.clone()));
     built
+}
+
+/// Bulk transfers on a ≤1-core cgroup run on a single-threaded `current_thread`
+/// runtime (zero cross-thread futex wakeups, zero work-stealing atomics, zero
+/// multi-thread CFS quota throttling). Above 1 core (or uncapped), share `rt()`.
+fn run_bulk<F, T>(fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Some(c) = cpu_quota_cores() {
+        if c <= 1.0 && apitap_core::runtime_workers_override().is_none() {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio current_thread runtime")
+                .block_on(fut);
+        }
+    }
+    rt().block_on(fut)
 }
 
 /// log_based's runtime is chosen by the quota, per the scale law
@@ -229,7 +260,7 @@ fn transfer(
         if cdc {
             run_cdc(apitap_core::transfer(&src, &dst, &table, &opts))
         } else {
-            rt().block_on(apitap_core::transfer(&src, &dst, &table, &opts))
+            run_bulk(apitap_core::transfer(&src, &dst, &table, &opts))
         }
     });
     match out {
@@ -318,7 +349,7 @@ fn transfer_many(
         if cdc {
             run_cdc(fut)
         } else {
-            rt().block_on(fut)
+            run_bulk(fut)
         }
     });
     match out {

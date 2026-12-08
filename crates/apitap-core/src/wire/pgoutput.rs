@@ -219,6 +219,12 @@ impl Tuple {
         }
     }
 
+    /// Build a Tuple referencing a shared event-level arena buffer (zero
+    /// per-row frame allocation and zero `shrink_to_fit` realloc).
+    pub(crate) fn from_shared(frame: bytes::Bytes, cells: Vec<CellR>) -> Self {
+        Self { frame, cells }
+    }
+
     /// Build from owned cells by concatenation — test rigs and slow paths.
     pub(crate) fn from_cells(cells: &[Cell]) -> Self {
         let mut frame = Vec::new();

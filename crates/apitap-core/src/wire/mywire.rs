@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls;
 
@@ -79,9 +79,47 @@ impl SslPref {
     }
 }
 
+/// View passed to [`MyWire::raw_frames_until`]: either the contiguous buffered
+/// frame window (`Batch`) or an assembled `>= 16 MiB` continuation row (`Giant`).
+pub(crate) enum FrameView<'a> {
+    Batch {
+        buf: &'a [u8],
+        deprecate_eof: bool,
+        seq: u8,
+    },
+    Giant(&'a [u8]),
+}
+
+///Result of one [`MyWire::raw_frames_until`] callback invocation.
+pub(crate) struct FrameStep {
+    pub consumed: usize,
+    pub seq: u8,
+    pub end: bool,
+    pub paused: bool,
+}
+
+/// Result of one buffered binlog read on [`MyWire::next_binlog_event_in`].
+pub(crate) enum BinlogRead {
+    Event(bytes::Bytes),
+    Eof,
+    TimedOut,
+}
+
 pub(crate) struct MyWire {
-    rd: BufReader<tokio::io::ReadHalf<IoBox>>,
-    wr: BufWriter<tokio::io::WriteHalf<IoBox>>,
+    /// Underlying TCP or TLS stream — `MyWire` is strictly half-duplex
+    /// (`&mut self`), so owning `IoBox` directly avoids `tokio::io::split`
+    /// (`BiLock` mutex on every read/write).
+    io: IoBox,
+    /// Unzeroed 1 MiB compacting read window (`AsyncReadExt::read_buf` fills
+    /// spare capacity directly without zero-initializing, and `BytesMut::reserve`
+    /// compacts short straddling packet tails in-place without falling back to
+    /// `next_row().await`).
+    rd_buf: bytes::BytesMut,
+    /// True when the last bulk socket `read_buf` returned `< 32 KiB` (e.g. a
+    /// single MySQL `net_buffer_length = 16 KiB` flush), triggering a single
+    /// `yield_now()` before the next refill so sibling pipes run while kernel
+    /// `SO_RCVBUF` coalesces incoming frames.
+    bulk_short_read: bool,
     seq: u8,
     /// Reused payload buffer — one packet at a time, continuations appended.
     buf: Vec<u8>,
@@ -90,6 +128,15 @@ pub(crate) struct MyWire {
     /// The socket's descriptor (-1 off Unix, or no socket): a read-lane
     /// worker sizes its receive buffer by [`crate::rcvbuf::apply`].
     fd: i32,
+    /// Zero-copy framing window for the binlog stream (empty/unallocated on
+    /// bulk query connections; initialized at `binlog_dump`).
+    binlog_buf: bytes::BytesMut,
+    /// Cached per-event byte cap for the binlog stream (avoids locking
+    /// `std::env::var("APITAP_TX_BUF_BYTES")` on every binlog event).
+    binlog_cap: usize,
+    /// True when the last binlog socket refill returned a short read (< 64 KiB),
+    /// signalling steady-state pacing rather than a full-speed catch-up backlog.
+    binlog_short_read: bool,
 }
 
 pub(crate) struct MyConnInfo {
@@ -555,6 +602,16 @@ impl MyWire {
             .await
             .map_err(io_err)?;
         tcp.set_nodelay(true).map_err(io_err)?;
+        // Only set explicit SO_RCVBUF when `net.core.rmem_max` honors >= 2 MiB;
+        // on kernels where `rmem_max` is 208 KiB, leaving TCP autotuning active
+        // allows `tcp_rmem[2]` (4–6 MiB) instead of clamping to 208 KiB.
+        if std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|m| m >= (2 << 20))
+        {
+            let _ = socket2::SockRef::from(&tcp).set_recv_buffer_size(2 << 20);
+        }
         set_keepalive(&tcp);
         #[cfg(unix)]
         let fd = {
@@ -628,14 +685,17 @@ impl MyWire {
             Box::new(tcp)
         };
 
-        let (r, w) = tokio::io::split(io);
         let mut me = Self {
-            rd: BufReader::with_capacity(1 << 20, r),
-            wr: BufWriter::new(w),
+            io,
+            rd_buf: bytes::BytesMut::with_capacity(1 << 20),
+            bulk_short_read: false,
             seq,
             buf: Vec::with_capacity(64 << 10),
             deprecate_eof: use_caps & CLIENT_DEPRECATE_EOF != 0,
             fd,
+            binlog_buf: bytes::BytesMut::new(),
+            binlog_cap: 0,
+            binlog_short_read: false,
         };
         me.authenticate(info, &hs, use_caps, use_tls).await?;
         // TIMESTAMP columns then arrive as UTC wall time — the same session
@@ -735,12 +795,53 @@ impl MyWire {
 
     // ---- packet layer -----------------------------------------------------
 
+    /// Exact read served out of `rd_buf` first, refilling in large unzeroed
+    /// chunks so multi-packet metadata handshakes (`prepare`/`execute` column
+    /// definitions) never issue two small syscalls per packet.
+    async fn read_exact_into(
+        io: &mut IoBox,
+        rd_buf: &mut bytes::BytesMut,
+        mut dst: &mut [u8],
+    ) -> Result<()> {
+        use bytes::Buf as _;
+        if !rd_buf.is_empty() {
+            let take = dst.len().min(rd_buf.len());
+            dst[..take].copy_from_slice(&rd_buf[..take]);
+            rd_buf.advance(take);
+            dst = &mut dst[take..];
+        }
+        while !dst.is_empty() {
+            if dst.len() >= (64 << 10) {
+                io.read_exact(dst).await.map_err(io_err)?;
+                break;
+            }
+            if rd_buf.capacity() - rd_buf.len() < (64 << 10) {
+                rd_buf.reserve(256 << 10);
+            }
+            let n = io.read_buf(rd_buf).await.map_err(io_err)?;
+            if n == 0 {
+                return Err(io_err(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            let take = dst.len().min(rd_buf.len());
+            dst[..take].copy_from_slice(&rd_buf[..take]);
+            rd_buf.advance(take);
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    async fn read_exact_buffered(&mut self, dst: &mut [u8]) -> Result<()> {
+        Self::read_exact_into(&mut self.io, &mut self.rd_buf, dst).await
+    }
+
     /// Read one packet payload into `self.buf` (16MB continuations appended).
     async fn read_packet(&mut self) -> Result<&[u8]> {
         self.buf.clear();
         loop {
             let mut head = [0u8; 4];
-            self.rd.read_exact(&mut head).await.map_err(io_err)?;
+            Self::read_exact_into(&mut self.io, &mut self.rd_buf, &mut head).await?;
             let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
             if head[3] != self.seq {
                 return Err(desync("packet sequence"));
@@ -751,10 +852,7 @@ impl MyWire {
                 return Err(desync("payload past max_allowed_packet"));
             }
             self.buf.resize(start + len, 0);
-            self.rd
-                .read_exact(&mut self.buf[start..])
-                .await
-                .map_err(io_err)?;
+            Self::read_exact_into(&mut self.io, &mut self.rd_buf, &mut self.buf[start..]).await?;
             if len < 0xFF_FFFF {
                 return Ok(&self.buf);
             }
@@ -762,6 +860,19 @@ impl MyWire {
     }
 
     async fn write_packet(&mut self, payload: &[u8]) -> Result<()> {
+        let wr = &mut self.io;
+        // Fast path: small commands (every SQL/auth/stmt packet) go out in one
+        // write_all so TCP_NODELAY never splits the 4-byte header from the body.
+        if payload.len() <= 4096 {
+            let mut pkt = Vec::with_capacity(4 + payload.len());
+            let n = payload.len();
+            pkt.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+            pkt.push(self.seq);
+            self.seq = self.seq.wrapping_add(1);
+            pkt.extend_from_slice(payload);
+            wr.write_all(&pkt).await.map_err(io_err)?;
+            return wr.flush().await.map_err(io_err);
+        }
         let mut rest = payload;
         loop {
             let n = rest.len().min(0xFF_FFFF);
@@ -769,8 +880,8 @@ impl MyWire {
             head[..3].copy_from_slice(&(n as u32).to_le_bytes()[..3]);
             head[3] = self.seq;
             self.seq = self.seq.wrapping_add(1);
-            self.wr.write_all(&head).await.map_err(io_err)?;
-            self.wr.write_all(&rest[..n]).await.map_err(io_err)?;
+            wr.write_all(&head).await.map_err(io_err)?;
+            wr.write_all(&rest[..n]).await.map_err(io_err)?;
             rest = &rest[n..];
             // A payload of exactly 16MB-1 needs an empty continuation.
             if rest.is_empty() && n < 0xFF_FFFF {
@@ -780,11 +891,11 @@ impl MyWire {
                 let mut h = [0u8; 4];
                 h[3] = self.seq;
                 self.seq = self.seq.wrapping_add(1);
-                self.wr.write_all(&h).await.map_err(io_err)?;
+                wr.write_all(&h).await.map_err(io_err)?;
                 break;
             }
         }
-        self.wr.flush().await.map_err(io_err)
+        wr.flush().await.map_err(io_err)
     }
 
     // ---- commands ---------------------------------------------------------
@@ -873,54 +984,149 @@ impl MyWire {
     /// cut by the buffer's end, or a 16 MiB continuation, goes the
     /// [`next_row`] way. `Ok(false)` at the end of the resultset.
     pub(crate) async fn rows_buffered(&mut self, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
-        use tokio::io::AsyncBufReadExt as _;
-        let deprecate_eof = self.deprecate_eof;
-        let mut seq = self.seq;
-        let mut at = 0usize;
-        let mut end = false;
-        {
-            let buf = self.rd.fill_buf().await.map_err(io_err)?;
-            if buf.is_empty() {
-                return Err(io_err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+        self.rows_buffered_until(|p| {
+            each(p)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Like [`rows_buffered`], except `each` returns `Ok(false)` to pause
+    /// mid-buffer (e.g. once an output chunk crosses its target size) without
+    /// overshooting or discarding unread buffered packets.
+    pub(crate) async fn rows_buffered_until(
+        &mut self,
+        mut each: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        self.raw_frames_until(|view| match view {
+            FrameView::Batch {
+                buf,
+                deprecate_eof,
+                mut seq,
+            } => {
+                let mut at = 0usize;
+                let mut end = false;
+                let mut paused = false;
+                while buf.len() - at >= 4 {
+                    let len =
+                        u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], 0]) as usize;
+                    if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
+                        break;
+                    }
+                    if buf[at + 3] != seq {
+                        return Err(desync("packet sequence"));
+                    }
+                    let p = &buf[at + 4..at + 4 + len];
+                    let mut keep_going = true;
+                    match p.first() {
+                        Some(0x00) => keep_going = each(p)?,
+                        Some(0xFF) => return Err(parse_err(&p[1..])),
+                        Some(0xFE) if deprecate_eof || p.len() <= 5 => end = true,
+                        _ => return Err(desync("row packet header")),
+                    }
+                    seq = seq.wrapping_add(1);
+                    at += 4 + len;
+                    if end {
+                        break;
+                    }
+                    if !keep_going {
+                        paused = true;
+                        break;
+                    }
+                }
+                Ok(FrameStep {
+                    consumed: at,
+                    seq,
+                    end,
+                    paused,
+                })
             }
-            while buf.len() - at >= 4 {
-                let len = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], 0]) as usize;
-                if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
-                    break;
+            FrameView::Giant(p) => {
+                let keep_going = each(p)?;
+                Ok(FrameStep {
+                    consumed: 0,
+                    seq: 0,
+                    end: false,
+                    paused: !keep_going,
+                })
+            }
+        })
+        .await
+    }
+
+    /// Zero-copy packet-window driver: hands the contiguous `&self.rd_buf[..]`
+    /// slice directly to `handler(FrameView::Batch { .. })`, compacting straddling
+    /// packet tails in-place via `BytesMut::reserve` so normal packets (< 16 MiB)
+    /// never fall back to `next_row().await`.
+    pub(crate) async fn raw_frames_until(
+        &mut self,
+        mut handler: impl FnMut(FrameView<'_>) -> Result<FrameStep>,
+    ) -> Result<bool> {
+        use bytes::Buf as _;
+        const WINDOW: usize = 1 << 20;
+        loop {
+            if !self.rd_buf.is_empty() {
+                let step = handler(FrameView::Batch {
+                    buf: &self.rd_buf[..],
+                    deprecate_eof: self.deprecate_eof,
+                    seq: self.seq,
+                })?;
+                self.seq = step.seq;
+                if step.consumed > 0 {
+                    self.rd_buf.advance(step.consumed);
                 }
-                if buf[at + 3] != seq {
-                    return Err(desync("packet sequence"));
+                if step.end {
+                    return Ok(false);
                 }
-                let p = &buf[at + 4..at + 4 + len];
-                match p.first() {
-                    Some(0x00) => each(p)?,
-                    Some(0xFF) => return Err(parse_err(&p[1..])),
-                    Some(0xFE) if deprecate_eof || p.len() <= 5 => end = true,
-                    _ => return Err(desync("row packet header")),
+                if step.paused {
+                    return Ok(true);
                 }
-                seq = seq.wrapping_add(1);
-                at += 4 + len;
-                if end {
-                    break;
+                // Only a >= 16 MiB multi-packet continuation takes the slow path.
+                if self.rd_buf.len() >= 4 {
+                    let len = u32::from_le_bytes([
+                        self.rd_buf[0],
+                        self.rd_buf[1],
+                        self.rd_buf[2],
+                        0,
+                    ]) as usize;
+                    if len >= 0xFF_FFFF {
+                        return match self.next_row().await? {
+                            Some(p) => {
+                                let _ = handler(FrameView::Giant(p))?;
+                                Ok(true)
+                            }
+                            None => Ok(false),
+                        };
+                    }
                 }
             }
-        }
-        self.seq = seq;
-        self.rd.consume(at);
-        if end {
-            return Ok(false);
-        }
-        if at == 0 {
-            // Not one whole packet buffered: read the next the long way.
-            return match self.next_row().await? {
-                Some(p) => {
-                    each(p)?;
-                    Ok(true)
-                }
-                None => Ok(false),
+            if self.bulk_short_read {
+                self.bulk_short_read = false;
+                tokio::task::yield_now().await;
+            }
+            let min_spare = if self.rd_buf.len() >= 4 {
+                let len = u32::from_le_bytes([
+                    self.rd_buf[0],
+                    self.rd_buf[1],
+                    self.rd_buf[2],
+                    0,
+                ]) as usize;
+                (4 + len).saturating_sub(self.rd_buf.len()).max(256 << 10)
+            } else {
+                256 << 10
             };
+            if self.rd_buf.capacity() - self.rd_buf.len() < min_spare {
+                let want = min_spare.max(WINDOW.saturating_sub(self.rd_buf.len()));
+                self.rd_buf.reserve(want);
+            }
+            let n = self.io.read_buf(&mut self.rd_buf).await.map_err(io_err)?;
+            if n == 0 {
+                return Err(io_err(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            self.bulk_short_read = n < (64 << 10);
         }
-        Ok(true)
     }
 
     /// Next binary row payload, `None` at end of the resultset.
@@ -964,6 +1170,9 @@ impl MyWire {
         // writes stayed blocked that long, and the next run re-read the same
         // transaction into the same stall.
         self.exec("SET SESSION net_write_timeout = 3600").await?;
+        self.binlog_cap = MAX_PAYLOAD.min(crate::logbased::drain::tx_buf_limit());
+        self.binlog_buf = bytes::BytesMut::with_capacity(1 << 20);
+        self.binlog_short_read = false;
         self.seq = 0;
         let mut cmd = Vec::with_capacity(11 + file.len());
         cmd.push(0x12); // COM_BINLOG_DUMP
@@ -993,11 +1202,11 @@ impl MyWire {
     }
 
     async fn read_packet_capped(&mut self, cap: usize) -> Result<bytes::Bytes> {
-        use bytes::BufMut;
+        use bytes::{Buf as _, BufMut};
         let mut out = bytes::BytesMut::new();
         loop {
             let mut head = [0u8; 4];
-            self.rd.read_exact(&mut head).await.map_err(io_err)?;
+            self.read_exact_buffered(&mut head).await?;
             let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
             if head[3] != self.seq {
                 return Err(desync("packet sequence"));
@@ -1014,10 +1223,15 @@ impl MyWire {
                 )));
             }
             out.reserve(len);
+            if !self.rd_buf.is_empty() {
+                let take = (need - out.len()).min(self.rd_buf.len());
+                out.extend_from_slice(&self.rd_buf[..take]);
+                self.rd_buf.advance(take);
+            }
             while out.len() < need {
                 let want = need - out.len();
                 let n = self
-                    .rd
+                    .io
                     .read_buf(&mut (&mut out).limit(want))
                     .await
                     .map_err(io_err)?;
@@ -1029,6 +1243,201 @@ impl MyWire {
                 return Ok(out.freeze());
             }
         }
+    }
+
+    /// Synchronously pop the next complete `< 16 MiB` binlog event already
+    /// sitting in `self.binlog_buf` without performing any socket I/O.
+    /// Returns `Ok(None)` when fewer bytes than a complete single-packet event
+    /// are currently buffered.
+    pub(crate) fn pop_buffered_binlog_event(&mut self) -> Result<Option<BinlogRead>> {
+        use bytes::Buf;
+        if self.binlog_buf.len() < 4 {
+            return Ok(None);
+        }
+        let cap = if self.binlog_cap > 0 {
+            self.binlog_cap
+        } else {
+            MAX_PAYLOAD.min(crate::logbased::drain::tx_buf_limit())
+        };
+        let len = u32::from_le_bytes([
+            self.binlog_buf[0],
+            self.binlog_buf[1],
+            self.binlog_buf[2],
+            0,
+        ]) as usize;
+        if len > cap || len >= 0xFF_FFFF || self.binlog_buf.len() < 4 + len {
+            return Ok(None);
+        }
+        if self.binlog_buf[3] != self.seq {
+            return Err(desync("packet sequence"));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let mut p = self.binlog_buf.split_to(4 + len).freeze();
+        p.advance(4);
+        match p.first() {
+            Some(0x00) => {
+                p.advance(1);
+                Ok(Some(BinlogRead::Event(p)))
+            }
+            Some(0xFF) => Err(parse_err(&p[1..])),
+            Some(0xFE) if p.len() <= 9 => Ok(Some(BinlogRead::Eof)),
+            _ => Err(desync("binlog stream packet")),
+        }
+    }
+
+    /// Next raw binlog event using the zero-copy 1 MiB framing window
+    /// (`self.binlog_buf`) with a single `tokio::time::timeout(silence, ...)`
+    /// per socket refill instead of per event, and a cached `APITAP_TX_BUF_BYTES`
+    /// cap instead of locking `std::env::var` per event.
+    pub(crate) async fn next_binlog_event_in(
+        &mut self,
+        silence: std::time::Duration,
+    ) -> Result<BinlogRead> {
+        use bytes::Buf;
+        const WINDOW: usize = 1 << 20;
+        let cap = if self.binlog_cap > 0 {
+            self.binlog_cap
+        } else {
+            MAX_PAYLOAD.min(crate::logbased::drain::tx_buf_limit())
+        };
+        let cap_err = || {
+            Error::Transfer(format!(
+                "mysql binlog: one event is past {} MiB (APITAP_TX_BUF_BYTES, at most \
+                 max_allowed_packet's 1 GiB) and this process would run out of memory \
+                 holding it. Shrink the row on the source, or raise APITAP_TX_BUF_BYTES \
+                 if the process has that much memory. The watermark is untouched.",
+                cap >> 20
+            ))
+        };
+
+        loop {
+            if self.binlog_buf.len() >= 4 {
+                let len = u32::from_le_bytes([
+                    self.binlog_buf[0],
+                    self.binlog_buf[1],
+                    self.binlog_buf[2],
+                    0,
+                ]) as usize;
+                if len > cap {
+                    return Err(cap_err());
+                }
+                if len < 0xFF_FFFF {
+                    if self.binlog_buf.len() >= 4 + len {
+                        if self.binlog_buf[3] != self.seq {
+                            return Err(desync("packet sequence"));
+                        }
+                        self.seq = self.seq.wrapping_add(1);
+                        let mut p = self.binlog_buf.split_to(4 + len).freeze();
+                        p.advance(4);
+                        return match p.first() {
+                            Some(0x00) => {
+                                p.advance(1);
+                                Ok(BinlogRead::Event(p))
+                            }
+                            Some(0xFF) => Err(parse_err(&p[1..])),
+                            Some(0xFE) if p.len() <= 9 => Ok(BinlogRead::Eof),
+                            _ => Err(desync("binlog stream packet")),
+                        };
+                    }
+                } else {
+                    // Rare 16 MiB continuation packet: assemble all parts cleanly.
+                    let mut out = bytes::BytesMut::new();
+                    loop {
+                        while self.binlog_buf.len() < 4 {
+                            if !self.refill_binlog_window(silence, 4 - self.binlog_buf.len(), WINDOW).await? {
+                                return Ok(BinlogRead::TimedOut);
+                            }
+                        }
+                        let plen = u32::from_le_bytes([
+                            self.binlog_buf[0],
+                            self.binlog_buf[1],
+                            self.binlog_buf[2],
+                            0,
+                        ]) as usize;
+                        if self.binlog_buf[3] != self.seq {
+                            return Err(desync("packet sequence"));
+                        }
+                        self.seq = self.seq.wrapping_add(1);
+                        if out.len() + plen > cap {
+                            return Err(cap_err());
+                        }
+                        self.binlog_buf.advance(4);
+                        let mut rem = plen;
+                        out.reserve(plen);
+                        while rem > 0 {
+                            if self.binlog_buf.is_empty() {
+                                if !self.refill_binlog_window(silence, rem.min(WINDOW), WINDOW).await? {
+                                    return Ok(BinlogRead::TimedOut);
+                                }
+                            }
+                            let take = rem.min(self.binlog_buf.len());
+                            out.extend_from_slice(&self.binlog_buf[..take]);
+                            self.binlog_buf.advance(take);
+                            rem -= take;
+                        }
+                        if plen < 0xFF_FFFF {
+                            let mut p = out.freeze();
+                            return match p.first() {
+                                Some(0x00) => {
+                                    p.advance(1);
+                                    Ok(BinlogRead::Event(p))
+                                }
+                                Some(0xFF) => Err(parse_err(&p[1..])),
+                                Some(0xFE) if p.len() <= 9 => Ok(BinlogRead::Eof),
+                                _ => Err(desync("binlog stream packet")),
+                            };
+                        }
+                    }
+                }
+            }
+            let min_need = if self.binlog_buf.len() >= 4 {
+                let len = u32::from_le_bytes([
+                    self.binlog_buf[0],
+                    self.binlog_buf[1],
+                    self.binlog_buf[2],
+                    0,
+                ]) as usize;
+                (4 + len).saturating_sub(self.binlog_buf.len())
+            } else {
+                4 - self.binlog_buf.len()
+            };
+            if !self.refill_binlog_window(silence, min_need, WINDOW).await? {
+                return Ok(BinlogRead::TimedOut);
+            }
+        }
+    }
+
+    async fn refill_binlog_window(
+        &mut self,
+        silence: std::time::Duration,
+        min_need: usize,
+        window: usize,
+    ) -> Result<bool> {
+        // Drain any residual bytes sitting in rd_buf from pre-dump commands.
+        if !self.rd_buf.is_empty() {
+            self.binlog_buf.extend_from_slice(&self.rd_buf);
+            self.rd_buf.clear();
+            return Ok(true);
+        }
+        // Coalesce tiny steady-state packets (5 ms) ONLY when the window drained
+        // AND the previous read was short (< 64 KiB), so full-speed catch-up
+        // backlogs never sleep.
+        if self.binlog_buf.is_empty() && self.binlog_short_read {
+            tokio::time::sleep(std::time::Duration::from_micros(5_000)).await;
+        }
+        let target_spare = min_need.max(window);
+        if self.binlog_buf.capacity() - self.binlog_buf.len() < min_need.max(64 << 10) {
+            self.binlog_buf.reserve(target_spare);
+        }
+        let n = match tokio::time::timeout(silence, self.io.read_buf(&mut self.binlog_buf)).await {
+            Ok(r) => r.map_err(io_err)?,
+            Err(_) => return Ok(false),
+        };
+        if n == 0 {
+            return Err(desync("binlog stream closed mid-packet"));
+        }
+        self.binlog_short_read = n < (64 << 10);
+        Ok(true)
     }
 
     /// Next raw binlog event: the full event bytes (19-byte header + body,
@@ -1098,14 +1507,17 @@ mod tests {
     use super::*;
 
     fn over(io: tokio::io::DuplexStream) -> MyWire {
-        let (r, w) = tokio::io::split(Box::new(io) as IoBox);
         MyWire {
-            rd: BufReader::new(r),
-            wr: BufWriter::new(w),
+            io: Box::new(io) as IoBox,
+            rd_buf: bytes::BytesMut::new(),
+            bulk_short_read: false,
             seq: 0,
             buf: Vec::new(),
             deprecate_eof: true,
             fd: -1,
+            binlog_buf: bytes::BytesMut::new(),
+            binlog_cap: 0,
+            binlog_short_read: false,
         }
     }
 
