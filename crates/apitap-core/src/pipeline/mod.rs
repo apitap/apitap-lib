@@ -1037,6 +1037,7 @@ where
         jobs.iter().map(|j| j.est_rows).sum()
     });
 
+    let n_jobs = jobs.len();
     let sem = tokio::sync::Semaphore::new(budget);
     let mut futs = FuturesUnordered::new();
     for job in jobs {
@@ -1044,9 +1045,16 @@ where
         let make_sink = &make_sink;
         futs.push(async move {
             // Atomic ask (FIFO fair — a queued table wakes with ALL of it), refit
-            // to the real span count inside run(). Permits release when the grant
-            // drops — success, error, either way.
-            let desired = desired_pipes(job.est_rows, budget, profile.table_pipe_cap);
+            // to the real span count inside run(). When >=4 medium tables (<= 2M
+            // rows each, e.g. 100 tables × 1M rows) share a multi-pipe budget,
+            // capping each medium table's ask to budget/4 overlaps probe/DDL/swap
+            // across 4 concurrent tables instead of serializing 1-by-1.
+            let per_table_cap = if n_jobs >= 4 && budget >= 4 && job.est_rows >= 0 && job.est_rows <= 2_000_000 {
+                profile.table_pipe_cap.min((budget / 4).max(2))
+            } else {
+                profile.table_pipe_cap
+            };
+            let desired = desired_pipes(job.est_rows, budget, per_table_cap);
             let mut grant = Grant::acquire(sem, desired).await;
             let granted = grant.count;
 
@@ -1067,7 +1075,7 @@ where
                     profile,
                     chunk,
                     granted,
-                    |spans| grant.resize(spans.min(budget)),
+                    |spans| grant.resize(spans.min(budget.min(per_table_cap))),
                     started,
                     &source_id,
                 )

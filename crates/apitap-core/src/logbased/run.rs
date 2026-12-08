@@ -519,6 +519,21 @@ impl Dest {
     fn cdc_window_bytes(&self) -> usize {
         match self {
             Dest::Bq(_) => cdc_full_window_budget(),
+            Dest::Ch(_) => cdc_ch_window_budget(),
+            _ => cdc_window_budget(),
+        }
+    }
+
+    fn my_cdc_window_bytes(&self) -> usize {
+        match self {
+            Dest::Bq(_) => cdc_full_window_budget(),
+            // MySQL CDC uses one shared event arena per ROWS event (~1.4x raw
+            // bytes vs PG's ~3x per-tuple allocation, measured 55 MB peak at
+            // 14.5 MiB inside a 256 MB cage). Larger ClickHouse windows halve
+            // MergeTree part churn and collapse repeated hot-key UPDATEs in RAM.
+            Dest::Ch(_) => {
+                env_window_override().unwrap_or_else(|| window_budget().clamp(1 << 20, 160 << 20))
+            }
             _ => cdc_window_budget(),
         }
     }
@@ -687,6 +702,13 @@ fn env_window_override() -> Option<usize> {
 /// per-window round-trip). 24 MiB ceiling.
 fn cdc_window_budget() -> usize {
     env_window_override().unwrap_or_else(|| (window_budget() / 2).clamp(1 << 20, 24 << 20))
+}
+
+/// ClickHouse CDC window budget for Postgres sources: keeps the M-61 safe `/ 2`
+/// split at 256 MB (14.5 MiB) while lifting the 24 MiB ceiling to 128 MiB on
+/// multi-GB containers so catch-up runs don't fragment into dozens of tiny parts.
+fn cdc_ch_window_budget() -> usize {
+    env_window_override().unwrap_or_else(|| (window_budget() / 2).clamp(1 << 20, 128 << 20))
 }
 
 /// The FULL per-window budget (no /2, no 24 MiB clamp). For the latency-bound
@@ -1549,7 +1571,7 @@ async fn run_group_mysql(
         // queued and one applying are resident together, each ~3x its byte
         // count: about 260 MB at the 256 MB cap's 29 MB full budget (MASTER
         // M-61). The halved budget is what the overlapped Postgres lanes use.
-        let budget = cdc_window_budget();
+        let budget = dest.my_cdc_window_bytes();
 
         // Armed for the incremental drain only — the bootstrap branch above returns
         // before reaching here. See `crate::shutdown` and the note in `drain_group`.

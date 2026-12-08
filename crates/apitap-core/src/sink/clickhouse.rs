@@ -823,6 +823,132 @@ impl ChConn {
         self.insert_stream_summary(query, body, settings).await
     }
 
+    /// Fast path for an already-assembled in-memory payload (CDC windows): on
+    /// plain HTTP without proxies, writes `[headers, body]` directly via
+    /// `writev` instead of chopping through hyper's 8 KiB WriteBuf.
+    pub(crate) async fn insert_bytes_with(
+        &self,
+        query: &str,
+        body: Vec<u8>,
+        settings: &[(&str, &str)],
+    ) -> Result<()> {
+        self.insert_bytes_written(query, body, settings)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn insert_bytes_written(
+        &self,
+        query: &str,
+        body: Vec<u8>,
+        settings: &[(&str, &str)],
+    ) -> Result<Option<u64>> {
+        if let Some(target) = self.raw_http_target() {
+            let head =
+                self.build_raw_insert_head(&target.host_header, query, settings, Some(body.len()))?;
+            let mut stream = ChRawConn::connect(&target).await?;
+            if let Err(e) = write_vectored_all(&mut stream.tcp, [&head, &body, &[], &[]]).await {
+                return Err(stream.finish_after_write_err(e).await);
+            }
+            return stream.read_insert_response().await;
+        }
+        self.insert_stream_summary(query, reqwest::Body::from(body), settings)
+            .await
+    }
+
+    /// Plain-HTTP direct-socket target (`connect_host`, `port`, `Host` header),
+    /// active when `base` is `http://`, no HTTP proxy or read-timeout knob is
+    /// set, and `APITAP_CH_RAW_HTTP` is not `"0"`.
+    fn raw_http_target(&self) -> Option<RawHttpTarget> {
+        if !self.base.starts_with("http://") {
+            return None;
+        }
+        if std::env::var("APITAP_CH_RAW_HTTP")
+            .ok()
+            .is_some_and(|v| v.trim() == "0")
+        {
+            return None;
+        }
+        if std::env::var("APITAP_HTTP_READ_TIMEOUT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|v| v > 0)
+        {
+            return None;
+        }
+        for k in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            if std::env::var_os(k).is_some_and(|v| !v.is_empty()) {
+                return None;
+            }
+        }
+        let u = reqwest::Url::parse(&self.base).ok()?;
+        let host_raw = u.host_str()?;
+        let port = u.port().unwrap_or(8123);
+        let connect_host = host_raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_raw)
+            .to_string();
+        let host_header = format!("{host_raw}:{port}");
+        Some(RawHttpTarget {
+            connect_host,
+            port,
+            host_header,
+        })
+    }
+
+    fn build_raw_insert_head(
+        &self,
+        host_header: &str,
+        query: &str,
+        settings: &[(&str, &str)],
+        content_length: Option<usize>,
+    ) -> Result<Vec<u8>> {
+        use base64::Engine as _;
+        let mut u = reqwest::Url::parse(&self.base)
+            .map_err(|e| crate::urlerr::bad_url("clickhouse url", &self.base, e))?;
+        {
+            let mut qp = u.query_pairs_mut();
+            for (k, v) in self.params(query) {
+                qp.append_pair(k, v);
+            }
+            for (k, v) in Self::PINNED {
+                qp.append_pair(k, v);
+            }
+            for (k, v) in Self::INSERT_PINNED {
+                qp.append_pair(k, v);
+            }
+            for &(k, v) in settings {
+                qp.append_pair(k, v);
+            }
+            qp.append_pair("min_insert_block_size_rows", "1048576");
+            qp.append_pair("min_insert_block_size_bytes", "536870912");
+            qp.append_pair("input_format_null_as_default", "0");
+        }
+        let path = u.path();
+        let pq = match u.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        };
+        let auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", self.user, self.password));
+        let framing = match content_length {
+            Some(n) => format!("Content-Length: {n}\r\n"),
+            None => "Transfer-Encoding: chunked\r\n".to_string(),
+        };
+        let mut head = Vec::with_capacity(pq.len() + auth.len() + 192);
+        head.extend_from_slice(b"POST ");
+        head.extend_from_slice(pq.as_bytes());
+        head.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        head.extend_from_slice(host_header.as_bytes());
+        head.extend_from_slice(b"\r\nAuthorization: Basic ");
+        head.extend_from_slice(auth.as_bytes());
+        head.extend_from_slice(b"\r\n");
+        head.extend_from_slice(framing.as_bytes());
+        head.extend_from_slice(b"Connection: close\r\n\r\n");
+        Ok(head)
+    }
+
     async fn insert_stream_summary(
         &self,
         query: &str,
@@ -877,6 +1003,9 @@ impl ChConn {
                 body.trim()
             )));
         }
+        // Drain any trailing bytes (e.g. chunked 0-byte terminator) so hyper
+        // always returns the HTTP/1.1 connection to the keep-alive pool.
+        let _ = resp.bytes().await;
         Ok(written)
     }
 }
@@ -2160,7 +2289,7 @@ impl crate::sink::Sink for ChSink {
     }
 
     async fn loader(&self) -> Result<ChLoader> {
-        Ok(ChLoader::open(self.ch.clone(), self.insert_sql.clone()))
+        ChLoader::open(self.ch.clone(), self.insert_sql.clone()).await
     }
 
     async fn rows_staged(&self, _loaded: u64) -> Result<u64> {
@@ -2847,11 +2976,409 @@ impl ChSink {
     }
 }
 
-/// One streaming HTTP insert. The worker's buffers go through a 2-slot channel into
-/// the request body, so encoding overlaps the HTTP flush; the request itself runs in a
-/// spawned task whose result carries the REAL failure (reqwest reduces a mid-body
-/// error to an opaque "error sending request" on the body side).
-pub(crate) struct ChLoader {
+#[derive(Clone)]
+struct RawHttpTarget {
+    connect_host: String,
+    port: u16,
+    host_header: String,
+}
+
+struct ChRawConn {
+    tcp: tokio::net::TcpStream,
+}
+
+impl ChRawConn {
+    async fn connect(target: &RawHttpTarget) -> Result<Self> {
+        let dur = std::time::Duration::from_secs(
+            std::env::var("APITAP_HTTP_CONNECT_TIMEOUT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(15),
+        );
+        let tcp = tokio::time::timeout(
+            dur,
+            tokio::net::TcpStream::connect((target.connect_host.as_str(), target.port)),
+        )
+        .await
+        .map_err(|_| {
+            Error::Transfer(format!(
+                "clickhouse insert: connect timed out (no connection within APITAP_HTTP_CONNECT_TIMEOUT={}s)",
+                dur.as_secs()
+            ))
+        })?
+        .map_err(|e| Error::Transfer(format!("clickhouse insert: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        let sock = socket2::SockRef::from(&tcp);
+        // Do NOT call `set_send_buffer_size` when Linux's `net.core.wmem_max`
+        // (default 208 KiB) is smaller than `tcp_wmem[2]` (4 MiB): `setsockopt`
+        // clamps to `wmem_max` and locks `SOCK_SNDBUF_LOCK`, disabling TCP
+        // send-buffer autotuning!
+        let ka = socket2::TcpKeepalive::new().with_time(std::time::Duration::from_secs(60));
+        let _ = sock.set_tcp_keepalive(&ka);
+        Ok(Self { tcp })
+    }
+
+    async fn finish_after_write_err(&mut self, write_err: std::io::Error) -> Error {
+        if let Ok(Ok(raw)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_http_response(&mut self.tcp),
+        )
+        .await
+        {
+            if raw.starts_with(b"HTTP/") {
+                if let Err(e) = parse_raw_ch_response(&raw) {
+                    return e;
+                }
+            }
+        }
+        Error::Transfer(format!("clickhouse insert: {write_err}"))
+    }
+
+    async fn read_insert_response(&mut self) -> Result<Option<u64>> {
+        let raw = read_http_response(&mut self.tcp)
+            .await
+            .map_err(|e| Error::Transfer(format!("clickhouse insert: {e}")))?;
+        parse_raw_ch_response(&raw)
+    }
+}
+
+fn chunked_response_complete(src: &[u8]) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let rest = &src[pos..];
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(line) = std::str::from_utf8(&rest[..crlf]) else {
+            return true;
+        };
+        let hex_part = line.trim().split(';').next().unwrap_or("").trim();
+        let Ok(sz) = usize::from_str_radix(hex_part, 16) else {
+            return true;
+        };
+        pos += crlf + 2;
+        if sz == 0 {
+            let tail = &src[pos..];
+            return tail.starts_with(b"\r\n") || tail.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if src.len() < pos + sz + 2 {
+            return false;
+        }
+        pos += sz + 2;
+    }
+}
+
+/// Read one complete HTTP/1.1 response without waiting for TCP FIN when the
+/// server frames the body via `Content-Length` or `Transfer-Encoding: chunked`
+/// (servers and proxies that keep the connection open would hang `read_to_end`).
+async fn read_http_response(tcp: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut raw = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 4096];
+    let hend = loop {
+        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        let n = tcp.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(raw);
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    };
+    let head_str = std::str::from_utf8(&raw[..hend]).unwrap_or("");
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in head_str.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+    let body_start = hend + 4;
+    if chunked {
+        while !chunked_response_complete(&raw[body_start..]) {
+            let n = tcp.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+    } else if let Some(cl) = content_length {
+        let want = body_start + cl;
+        while raw.len() < want {
+            let n = tcp.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        if raw.len() > want {
+            raw.truncate(want);
+        }
+    } else {
+        tcp.read_to_end(&mut raw).await?;
+    }
+    Ok(raw)
+}
+
+async fn write_vectored_all(
+    tcp: &mut tokio::net::TcpStream,
+    mut slices: [&[u8]; 4],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut idx = 0usize;
+    while idx < slices.len() {
+        if slices[idx].is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut ios = [std::io::IoSlice::new(&[]); 4];
+        let mut n_ios = 0usize;
+        for s in &slices[idx..] {
+            if !s.is_empty() {
+                ios[n_ios] = std::io::IoSlice::new(s);
+                n_ios += 1;
+            }
+        }
+        let n = tcp.write_vectored(&ios[..n_ios]).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "clickhouse socket closed during write",
+            ));
+        }
+        let mut rem = n;
+        while idx < slices.len() && rem > 0 {
+            let slen = slices[idx].len();
+            if rem >= slen {
+                rem -= slen;
+                slices[idx] = &[];
+                idx += 1;
+            } else {
+                slices[idx] = &slices[idx][rem..];
+                rem = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_http_chunked_body(mut src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    loop {
+        let Some(crlf) = src.windows(2).position(|w| w == b"\r\n") else {
+            out.extend_from_slice(src);
+            break;
+        };
+        let line = std::str::from_utf8(&src[..crlf]).unwrap_or("").trim();
+        let hex_part = line.split(';').next().unwrap_or("").trim();
+        let Ok(sz) = usize::from_str_radix(hex_part, 16) else {
+            out.extend_from_slice(src);
+            break;
+        };
+        src = &src[crlf + 2..];
+        if sz == 0 {
+            break;
+        }
+        if src.len() < sz {
+            out.extend_from_slice(src);
+            break;
+        }
+        out.extend_from_slice(&src[..sz]);
+        src = &src[sz..];
+        if src.starts_with(b"\r\n") {
+            src = &src[2..];
+        }
+    }
+    out
+}
+
+fn parse_raw_ch_response(raw: &[u8]) -> Result<Option<u64>> {
+    let Some(hend) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(Error::Transfer(
+            "clickhouse insert: incomplete HTTP response from server".into(),
+        ));
+    };
+    let head_str = std::str::from_utf8(&raw[..hend])
+        .map_err(|_| Error::Transfer("clickhouse insert: invalid HTTP response header".into()))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            Error::Transfer(format!(
+                "clickhouse insert: malformed HTTP status '{status_line}'"
+            ))
+        })?;
+    let status = reqwest::StatusCode::from_u16(code).unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+    let mut written = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("x-clickhouse-summary") {
+                written = summary_written_rows(v);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+    if !status.is_success() {
+        let body_bytes = if chunked {
+            decode_http_chunked_body(&raw[hend + 4..])
+        } else {
+            raw[hend + 4..].to_vec()
+        };
+        let body = String::from_utf8_lossy(&body_bytes);
+        if code == 413 {
+            return Err(Error::Transfer(format!(
+                "clickhouse {status}: a proxy in front of ClickHouse refused the \
+                 request body. apitap streams each worker's data as ONE chunked \
+                 request, so a body limit (nginx client_max_body_size, ingress/ALB \
+                 caps) rejects it regardless of chunk size. Either raise that limit, \
+                 or set APITAP_CH_MAX_BODY=<size below the limit, e.g. 512K> plus a \
+                 matching chunk_bytes= to split the load across requests. Proxy said: {}",
+                body.trim()
+            )));
+        }
+        return Err(Error::Transfer(format!(
+            "clickhouse {status}: {}",
+            body.trim()
+        )));
+    }
+    Ok(written)
+}
+
+fn format_chunk_hex(mut len: usize, buf: &mut [u8; 20]) -> &[u8] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf[18] = b'\r';
+    buf[19] = b'\n';
+    let mut i = 18usize;
+    if len == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while len > 0 {
+            i -= 1;
+            buf[i] = HEX[len & 0xf];
+            len >>= 4;
+        }
+    }
+    &buf[i..20]
+}
+
+/// Owned chunk buffer handed zero-copy to hyper via [`bytes::Bytes::from_owner`].
+/// When hyper finishes writing the chunk and drops the `Bytes`, the cleared
+/// `Vec<u8>` (retaining its allocation) returns to [`ChHttpLoader::reclaim`],
+/// eliminating repeated 2–4 MiB `mmap`/`munmap` + kernel page faults (`clear_page_erms`).
+struct ReclaimBuf {
+    buf: Vec<u8>,
+    back: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl AsRef<[u8]> for ReclaimBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for ReclaimBuf {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.buf);
+        v.clear();
+        let _ = self.back.try_send(v);
+    }
+}
+
+/// Direct-socket HTTP/1.1 chunked bulk writer: writes `[hex_len\r\n, &buf, \r\n]`
+/// straight to the socket via `writev`, bypassing hyper's 8 KiB WriteBuf copy
+/// (~620K syscalls on 4.86 GB -> ~1,200 syscalls), eliminating the extra
+/// spawned request task per pipe, and recycling the single buffer inline.
+pub(crate) struct ChRawLoader {
+    conn: ChRawConn,
+    pending_head: Vec<u8>,
+    reclaimed: Option<Vec<u8>>,
+}
+
+impl ChRawLoader {
+    async fn open(ch: &ChConn, target: &RawHttpTarget, insert_sql: &str) -> Result<Self> {
+        let pending_head = ch.build_raw_insert_head(&target.host_header, insert_sql, &[], None)?;
+        let conn = ChRawConn::connect(target).await?;
+        Ok(Self {
+            conn,
+            pending_head,
+            reclaimed: None,
+        })
+    }
+
+    async fn send_slice(&mut self, buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut hex_buf = [0u8; 20];
+        let hex = format_chunk_hex(buf.len(), &mut hex_buf);
+        let head = std::mem::take(&mut self.pending_head);
+        if let Err(e) =
+            write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]).await
+        {
+            return Err(self.conn.finish_after_write_err(e).await);
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, mut buf: Vec<u8>) -> Result<()> {
+        if buf.is_empty() {
+            self.reclaimed = Some(buf);
+            return Ok(());
+        }
+        self.send_slice(&buf).await?;
+        buf.clear();
+        self.reclaimed = Some(buf);
+        Ok(())
+    }
+
+    fn reclaim(&mut self) -> Option<Vec<u8>> {
+        self.reclaimed.take()
+    }
+
+    async fn finish(mut self) -> Result<u64> {
+        use tokio::io::AsyncWriteExt as _;
+        let head = std::mem::take(&mut self.pending_head);
+        if let Err(e) =
+            write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]).await
+        {
+            return Err(self.conn.finish_after_write_err(e).await);
+        }
+        if let Err(e) = self.conn.tcp.flush().await {
+            return Err(self.conn.finish_after_write_err(e).await);
+        }
+        self.conn.read_insert_response().await.map(|_| 0)
+    }
+
+    async fn abort(self, cause: Error) -> Error {
+        // Dropping `conn` without writing `0\r\n\r\n` terminates the chunked
+        // HTTP stream mid-body so ClickHouse discards uncommitted data.
+        drop(self.conn);
+        cause
+    }
+}
+
+/// Reqwest-backed streaming HTTP insert (used for HTTPS, proxies, read_timeout,
+/// or `APITAP_CH_MAX_BODY` body splitting).
+pub(crate) struct ChHttpLoader {
     tx: futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
     /// Joined ONCE, by whichever reaches it first: `send`'s error path takes it
     /// to report the real failure, and the abort that follows must not poll it
@@ -2862,18 +3389,45 @@ pub(crate) struct ChLoader {
     insert_sql: String,
     cap: u64,
     sent: u64,
+    /// Bounded recycling ring for shipped chunk buffers (4 slots cover channel + hyper).
+    back_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    back_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+pub(crate) enum ChLoader {
+    Raw(ChRawLoader),
+    Http(ChHttpLoader),
 }
 
 impl ChLoader {
-    fn open(ch: ChConn, insert_sql: String) -> Self {
+    async fn open(ch: ChConn, insert_sql: String) -> Result<Self> {
+        let cap = max_body_bytes();
+        if cap == 0 {
+            if let Some(target) = ch.raw_http_target() {
+                return Ok(ChLoader::Raw(
+                    ChRawLoader::open(&ch, &target, &insert_sql).await?,
+                ));
+            }
+        }
+        Ok(ChLoader::Http(ChHttpLoader::open_with_cap(
+            ch, insert_sql, cap,
+        )))
+    }
+}
+
+impl ChHttpLoader {
+    fn open_with_cap(ch: ChConn, insert_sql: String, cap: u64) -> Self {
         let (tx, join) = Self::spawn_request(ch.clone(), insert_sql.clone());
+        let (back_tx, back_rx) = std::sync::mpsc::sync_channel(4);
         Self {
             tx,
             join: pipe::JoinOnce::new(join),
             ch,
             insert_sql,
-            cap: max_body_bytes(),
+            cap,
             sent: 0,
+            back_tx,
+            back_rx,
         }
     }
 
@@ -2894,12 +3448,6 @@ impl ChLoader {
         (tx, join)
     }
 
-    /// Close the in-flight request cleanly (ClickHouse commits what it received)
-    /// and open a fresh one for the rest of the stream. Only reached when
-    /// `APITAP_CH_MAX_BODY` is set — see [`max_body_bytes`]. The split is
-    /// invisible downstream: bulk loads stream into a staging table that is
-    /// swapped in atomically, and a CDC window re-deletes its keys before
-    /// re-inserting, so a failure between requests replays cleanly.
     async fn roll(&mut self) -> Result<()> {
         use futures::SinkExt;
         let (tx, join) = Self::spawn_request(self.ch.clone(), self.insert_sql.clone());
@@ -2914,17 +3462,12 @@ impl ChLoader {
             }
             Some(Ok(Err(e))) => Err(e),
             Some(Err(e)) => Err(Error::Transfer(format!("join: {e}"))),
-            // `send` already joined this request and reported its failure, so
-            // there is nothing left to wait for and nothing to commit.
             None => Err(Error::Transfer(
                 "clickhouse insert closed early: its request had already ended".into(),
             )),
         }
     }
 
-    /// The REAL failure of a refused request. Taking the handle is what makes
-    /// this the ONE time it is awaited: the engine's `abort` runs next, and it
-    /// must not poll a handle this already consumed.
     async fn real_error(join: &mut pipe::JoinOnce<Result<()>>) -> Error {
         match join.join().await {
             Some(Ok(Ok(()))) => Error::Transfer("clickhouse insert closed early".into()),
@@ -2933,20 +3476,11 @@ impl ChLoader {
             None => Error::Transfer("clickhouse insert closed early: no live request".into()),
         }
     }
-}
 
-impl Loader for ChLoader {
-    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
         use futures::SinkExt;
-        // Roll BEFORE the buffer that would cross the cap, never inside one: the
-        // Loader contract guarantees these buffers end on a row boundary, and a
-        // request that ended mid-row would be silent corruption.
         if self.cap > 0 {
             if buf.len() as u64 > self.cap {
-                // One buffer alone exceeds the cap. Sending it would blow the
-                // proxy limit the cap exists to respect, and splitting it would
-                // cut a row in half — so refuse, and name the other knob.
                 return Err(Error::InvalidInput(format!(
                     "APITAP_CH_MAX_BODY is {} bytes but one pipeline buffer is {} \
                      bytes, and a request can only end between whole rows. Pass \
@@ -2962,16 +3496,18 @@ impl Loader for ChLoader {
             }
         }
         self.sent += buf.len() as u64;
-        if self
-            .tx
-            .send(Msg::Buf(bytes::Bytes::from(buf)))
-            .await
-            .is_err()
-        {
-            // The insert died — its task holds the real error.
+        let chunk = bytes::Bytes::from_owner(ReclaimBuf {
+            buf,
+            back: self.back_tx.clone(),
+        });
+        if self.tx.send(Msg::Buf(chunk)).await.is_err() {
             return Err(Self::real_error(&mut self.join).await);
         }
         Ok(())
+    }
+
+    fn reclaim(&mut self) -> Option<Vec<u8>> {
+        self.back_rx.try_recv().ok()
     }
 
     async fn finish(self) -> Result<u64> {
@@ -2979,29 +3515,62 @@ impl Loader for ChLoader {
         let Self {
             mut tx, mut join, ..
         } = self;
-        let _ = tx.send(Msg::Finish).await; // clean end-of-body: ClickHouse commits
+        let _ = tx.send(Msg::Finish).await;
         drop(tx);
         match join.join().await {
-            Some(Ok(r)) => r.map(|_| 0), // rows counted server-side by the sink
+            Some(Ok(r)) => r.map(|_| 0),
             Some(Err(e)) => Err(Error::Transfer(format!("join: {e}"))),
-            // Nothing can prove the insert committed, so this is not an `Ok`.
             None => Err(Error::Transfer("clickhouse insert closed early".into())),
         }
     }
 
     async fn abort(self, cause: Error) -> Error {
         let Self { tx, mut join, .. } = self;
-        // No `Finish`: dropping the sender makes the adapter hand the request
-        // body the DROPPED error, so ClickHouse DISCARDS the partial stream
-        // instead of committing it. With a body cap set, earlier requests have
-        // already committed — the staging table they filled is dropped by the
-        // caller's cleanup, and a CDC window replays its delete.
         drop(tx);
-        // `None` here is the refused-request case (`e2e_ch_body_cap.py`): `send`
-        // joined this request to report the proxy's 413, so the task is already
-        // ended and re-awaiting the handle is the panic the 0.57.0 gate caught.
         let _ = join.join().await;
         cause
+    }
+}
+
+impl Loader for ChLoader {
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
+        match self {
+            ChLoader::Raw(r) => r.send(buf).await,
+            ChLoader::Http(h) => h.send(buf).await,
+        }
+    }
+
+    fn send_slice_capable(&self) -> bool {
+        matches!(self, ChLoader::Raw(_))
+    }
+
+    async fn send_slice(&mut self, buf: &[u8]) -> Result<()> {
+        match self {
+            ChLoader::Raw(r) => r.send_slice(buf).await,
+            ChLoader::Http(h) => h.send(buf.to_vec()).await,
+        }
+    }
+
+    fn reclaim(&mut self) -> Option<Vec<u8>> {
+        match self {
+            ChLoader::Raw(r) => r.reclaim(),
+            ChLoader::Http(h) => h.reclaim(),
+        }
+    }
+
+    async fn finish(self) -> Result<u64> {
+        match self {
+            ChLoader::Raw(r) => r.finish().await,
+            ChLoader::Http(h) => h.finish().await,
+        }
+    }
+
+    async fn abort(self, cause: Error) -> Error {
+        match self {
+            ChLoader::Raw(r) => r.abort(cause).await,
+            ChLoader::Http(h) => h.abort(cause).await,
+        }
     }
 }
 

@@ -61,6 +61,17 @@ pub(crate) trait Loader: Send + 'static {
     fn reclaim(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// Borrowed-slice fast lane: this loader writes `&[u8]` straight to the wire
+    /// synchronously/inline without needing ownership of a `Vec<u8>`, letting the
+    /// worker reuse a single pre-sized buffer without truncating or double-copying.
+    fn send_slice_capable(&self) -> bool {
+        false
+    }
+    /// Ship one borrowed coalesced slice ([`Loader::send_slice_capable`] loaders only).
+    fn send_slice(&mut self, buf: &[u8]) -> impl Future<Output = Result<()>> + Send {
+        let v = buf.to_vec();
+        async move { self.send(v).await }
+    }
     /// Frame-aware fast lane: this loader can consume a RAW wire window
     /// (CopyData headers embedded) in place. Only the Arrow read loader
     /// says yes; everyone else keeps the copying planes.

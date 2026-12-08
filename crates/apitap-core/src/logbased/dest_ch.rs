@@ -758,7 +758,7 @@ async fn changelog_body(
         buf.push(b'\t');
         buf.extend_from_slice(stamp.as_bytes());
         buf.push(b'\t');
-        buf.extend_from_slice(plan.seq_of(i).to_string().as_bytes());
+        buf.extend_from_slice(itoa::Buffer::new().format(plan.seq_of(i)).as_bytes());
         buf.push(b'\t');
         buf.extend_from_slice(at.as_bytes());
         buf.push(b'\n');
@@ -807,14 +807,29 @@ async fn apply_unit(
     // column of the PHYSICAL destination table maps to a RowBinary type, the
     // bodies go out as RowBinary — no text render, no escaping, and the
     // wire carries typed values instead of their text spellings. Any unmapped
-    // column (or a text stream) keeps the whole table on the TSV path.
+    // column keeps the whole table on the TSV path.
+    let col_types = u.column_types(dest_table).await?;
     let rb_types: Option<Vec<(crate::wire::rowbinary::RbType, bool)>> = if binary {
-        rb_types_for(wal_cols, &u.column_types(dest_table).await?, oids)
+        rb_types_for(wal_cols, &col_types, oids)
     } else {
         None
     };
     let pk_rb_types: Option<Vec<(crate::wire::rowbinary::RbType, bool)>> = if rb_types.is_some() {
-        rb_types_for(pk_cols, &u.column_types(dest_table).await?, &pk_oids)
+        rb_types_for(pk_cols, &col_types, &pk_oids)
+    } else {
+        None
+    };
+    // MySQL binlog lane (!binary, all oids == 0): encode canonical text cells
+    // directly into RowBinary (skips TSV escaping on client and TSV parsing on
+    // ClickHouse; any exotic value falls back cleanly to TSV for that batch).
+    let is_mysql_text = !binary && !oids.is_empty() && oids.iter().all(|&o| o == 0);
+    let text_rb_types: Option<Vec<(TextRb, bool)>> = if is_mysql_text {
+        text_rb_types_for(wal_cols, &col_types)
+    } else {
+        None
+    };
+    let pk_text_rb_types: Option<Vec<(TextRb, bool)>> = if text_rb_types.is_some() {
+        text_rb_types_for(pk_cols, &col_types)
     } else {
         None
     };
@@ -893,7 +908,6 @@ async fn apply_unit(
     if insert_only {
         let ver = id.ver();
         if !c.upserts.is_empty() {
-            let mut buf = Vec::with_capacity(4 << 20);
             let upserts: Vec<&crate::wire::pgoutput::Tuple> = c
                 .upserts
                 .iter()
@@ -910,47 +924,47 @@ async fn apply_unit(
                     }
                 })
                 .collect();
-            match &rb_types {
-                Some(rt) if !upserts.is_empty() => {
+            if !upserts.is_empty() {
+                let cap = (upserts.len().saturating_mul(256)).clamp(4096, 4 << 20);
+                let mut buf = Vec::with_capacity(cap);
+                if let Some(rt) = &rb_types {
                     for row in &upserts {
                         render_ch_row_rb(row, rt, &mut buf)?;
                         insert_only_suffix_rb(&mut buf, ver, false);
                     }
                     u.insert_owned_rb(dest_table, &insert_only_cols(wal_cols), buf)
                         .await?;
-                }
-                Some(_) => {}
-                None if upserts.is_empty() => {}
-                None => {
-                    for row in &upserts {
-                        if binary {
-                            render_ch_row_binary_as_text(row, oids, &mut buf)?;
-                        } else {
-                            render_ch_row(row, oids, &mut buf)?;
+                } else {
+                    let text_rb_body = match &text_rb_types {
+                        Some(trt) => render_rows_text_rb_batch(&upserts, trt, Some((ver, false)), cap)?,
+                        None => None,
+                    };
+                    if let Some(rb_buf) = text_rb_body {
+                        u.insert_owned_rb(dest_table, &insert_only_cols(wal_cols), rb_buf)
+                            .await?;
+                    } else {
+                        buf.clear();
+                        for row in &upserts {
+                            if binary {
+                                render_ch_row_binary_as_text(row, oids, &mut buf)?;
+                            } else {
+                                render_ch_row(row, oids, &mut buf)?;
+                            }
+                            insert_only_suffix(&mut buf, ver, false);
                         }
-                        insert_only_suffix(&mut buf, ver, false);
+                        u.insert_owned(dest_table, &insert_only_cols(wal_cols), buf)
+                            .await?;
                     }
-                    u.insert_owned(dest_table, &insert_only_cols(wal_cols), buf)
-                        .await?;
                 }
             }
         }
         if !c.deletes.is_empty() {
-            // Keys with a LIVE upsert in this window keep only the upsert: a
-            // same-transaction DELETE + INSERT of K collapses to
-            // Upsert{del:true} and K also lands in `deletes`; writing the
-            // tombstone at the same `_apitap_ver` as the fresh row left the
-            // FINAL winner to chance and the row could vanish (review P0-2,
-            // reproduced by the pre-fix bench e2e).
-            let live: std::collections::HashSet<Vec<&[u8]>> = c
-                .upserts
-                .iter()
-                .map(|row| row_key_refs(row, pk_idx))
-                .collect();
+            // Keys with a LIVE upsert in this window are already excluded by
+            // `DeleteSet::without_live_upserts()` (partitioned in Collapser::finish),
+            // preserving the P0-2 invariant without rebuilding a HashSet over upserts.
             let deletes: Vec<&Vec<Vec<u8>>> = c
                 .deletes
-                .iter()
-                .filter(|k| !live.contains(&k.iter().map(|c| c.as_slice()).collect::<Vec<_>>()))
+                .without_live_upserts()
                 .filter(|k| {
                     if batched && rkeys.contains(*k) {
                         tail_start.entry((*k).clone()).or_insert(None);
@@ -961,18 +975,34 @@ async fn apply_unit(
                 })
                 .collect();
             if !deletes.is_empty() {
-                let mut buf = Vec::with_capacity(1 << 20);
-                match &pk_rb_types {
-                    Some(prt) => {
+                let cap = (deletes.len().saturating_mul(32)).clamp(1024, 1 << 20);
+                let mut buf = Vec::with_capacity(cap);
+                if let Some(prt) = &pk_rb_types {
+                    for key in deletes.iter() {
+                        let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
+                        render_ch_key_rb(&refs, prt, &mut buf)?;
+                        insert_only_suffix_rb(&mut buf, ver, true);
+                    }
+                    u.insert_owned_rb(dest_table, &insert_only_cols(pk_cols), buf)
+                        .await?;
+                } else {
+                    let mut rb_ok = false;
+                    if let Some(ptrt) = &pk_text_rb_types {
+                        let mut dc = TextDateCache::default();
+                        rb_ok = true;
                         for key in deletes.iter() {
-                            let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
-                            render_ch_key_rb(&refs, prt, &mut buf)?;
+                            if !render_ch_key_text_rb(key, ptrt, &mut buf, &mut dc)? {
+                                rb_ok = false;
+                                break;
+                            }
                             insert_only_suffix_rb(&mut buf, ver, true);
                         }
+                    }
+                    if rb_ok {
                         u.insert_owned_rb(dest_table, &insert_only_cols(pk_cols), buf)
                             .await?;
-                    }
-                    None => {
+                    } else {
+                        buf.clear();
                         for key in deletes.iter() {
                             let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
                             if binary {
@@ -989,15 +1019,22 @@ async fn apply_unit(
             }
         }
     } else if !c.upserts.is_empty() {
-        let mut buf = Vec::with_capacity(4 << 20);
-        match &rb_types {
-            Some(rt) => {
-                for row in &c.upserts {
-                    render_ch_row_rb(row, rt, &mut buf)?;
-                }
-                u.insert_owned_rb(dest_table, wal_cols, buf).await?;
+        let cap = (c.upserts.len().saturating_mul(256)).clamp(4096, 4 << 20);
+        let mut buf = Vec::with_capacity(cap);
+        if let Some(rt) = &rb_types {
+            for row in &c.upserts {
+                render_ch_row_rb(row, rt, &mut buf)?;
             }
-            None => {
+            u.insert_owned_rb(dest_table, wal_cols, buf).await?;
+        } else {
+            let text_rb_body = match &text_rb_types {
+                Some(trt) => render_rows_text_rb_batch(&c.upserts, trt, None, cap)?,
+                None => None,
+            };
+            if let Some(rb_buf) = text_rb_body {
+                u.insert_owned_rb(dest_table, wal_cols, rb_buf).await?;
+            } else {
+                buf.clear();
                 for row in &c.upserts {
                     if binary {
                         render_ch_row_binary_as_text(row, oids, &mut buf)?;
@@ -1747,7 +1784,11 @@ fn insert_only_suffix(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
     if buf.last() == Some(&b'\n') {
         buf.pop();
     }
-    buf.extend_from_slice(format!("\t{ver}\t{}\n", u8::from(deleted)).as_bytes());
+    buf.push(b'\t');
+    buf.extend_from_slice(itoa::Buffer::new().format(ver).as_bytes());
+    buf.push(b'\t');
+    buf.push(if deleted { b'1' } else { b'0' });
+    buf.push(b'\n');
 }
 
 /// The tombstone suffix in RowBinary: `_apitap_ver` UInt64 little-endian,
@@ -1755,6 +1796,595 @@ fn insert_only_suffix(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
 fn insert_only_suffix_rb(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
     buf.extend_from_slice(&ver.to_le_bytes());
     buf.push(u8::from(deleted));
+}
+
+/// Physical ClickHouse RowBinary column encoder for MySQL text-rendered CDC
+/// cells (`mybinlog.rs` canonical ASCII → RowBinary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextRb {
+    Bool,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+    Dec32(u32),
+    Dec64(u32),
+    Dec128(u32),
+    Date32,
+    DateTime64Us,
+    String,
+}
+
+#[derive(Default, Clone, Copy)]
+struct TextDateCache {
+    y: i32,
+    m: u32,
+    d: u32,
+    days: i64,
+}
+
+fn text_rb_from_ch(ch: &str) -> Option<(TextRb, bool)> {
+    let (inner, nullable) = match ch
+        .strip_prefix("Nullable(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        Some(i) => (i, true),
+        None => (ch, false),
+    };
+    let ty = match inner {
+        "Bool" => TextRb::Bool,
+        "Int8" => TextRb::I8,
+        "Int16" => TextRb::I16,
+        "Int32" => TextRb::I32,
+        "Int64" => TextRb::I64,
+        "UInt8" => TextRb::U8,
+        "UInt16" => TextRb::U16,
+        "UInt32" => TextRb::U32,
+        "UInt64" => TextRb::U64,
+        "Float32" => TextRb::F32,
+        "Float64" => TextRb::F64,
+        "Date32" => TextRb::Date32,
+        "DateTime64(6)" | "DateTime64(6, 'UTC')" | "DateTime64(6,'UTC')" => TextRb::DateTime64Us,
+        "String" => TextRb::String,
+        s if s.starts_with("Decimal(") && s.ends_with(')') => {
+            let body = &s[8..s.len() - 1];
+            let (p_str, sc_str) = body.split_once(',')?;
+            let p: u32 = p_str.trim().parse().ok()?;
+            let sc: u32 = sc_str.trim().parse().ok()?;
+            if p == 0 || p > 38 || sc > p {
+                return None;
+            }
+            if p <= 9 {
+                TextRb::Dec32(sc)
+            } else if p <= 18 {
+                TextRb::Dec64(sc)
+            } else {
+                TextRb::Dec128(sc)
+            }
+        }
+        s if s.starts_with("Decimal32(") && s.ends_with(')') => {
+            TextRb::Dec32(s[10..s.len() - 1].trim().parse().ok()?)
+        }
+        s if s.starts_with("Decimal64(") && s.ends_with(')') => {
+            TextRb::Dec64(s[10..s.len() - 1].trim().parse().ok()?)
+        }
+        s if s.starts_with("Decimal128(") && s.ends_with(')') => {
+            TextRb::Dec128(s[11..s.len() - 1].trim().parse().ok()?)
+        }
+        _ => return None,
+    };
+    Some((ty, nullable))
+}
+
+fn text_rb_types_for(
+    cols: &[String],
+    types: &std::collections::HashMap<String, String>,
+) -> Option<Vec<(TextRb, bool)>> {
+    cols.iter()
+        .map(|c| text_rb_from_ch(types.get(c)?.as_str()))
+        .collect()
+}
+
+#[inline]
+fn text_days_from_civil(y: i32, m: u32, d: u32, dc: &mut TextDateCache) -> i64 {
+    if y == dc.y && m == dc.m && d == dc.d {
+        return dc.days;
+    }
+    const MONTH_DOY: [i64; 12] = [306, 337, 0, 31, 61, 92, 122, 153, 184, 214, 245, 275];
+    let yy = if m <= 2 { y - 1 } else { y } as i64;
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let doy = MONTH_DOY[(m - 1) as usize] + (d as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    *dc = TextDateCache { y, m, d, days };
+    days
+}
+
+#[inline]
+fn parse_u32_fixed(b: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v * 10 + d as u32;
+    }
+    Some(v)
+}
+
+#[inline]
+fn parse_text_date(b: &[u8], dc: &mut TextDateCache) -> Option<i32> {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y = parse_u32_fixed(&b[0..4])? as i32;
+    let m = parse_u32_fixed(&b[5..7])?;
+    let d = parse_u32_fixed(&b[8..10])?;
+    // ClickHouse Date32 range is 1900-01-01..2299-12-31; fall back to TSV outside.
+    if !(1900..=2299).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(text_days_from_civil(y, m, d, dc) as i32)
+}
+
+#[inline]
+fn parse_text_datetime64_us(b: &[u8], dc: &mut TextDateCache) -> Option<i64> {
+    // Expected: `YYYY-MM-DD HH:MM:SS[.ffffff][+00]` (len >= 19).
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b' ' && b[10] != b'T') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y = parse_u32_fixed(&b[0..4])? as i32;
+    let m = parse_u32_fixed(&b[5..7])?;
+    let d = parse_u32_fixed(&b[8..10])?;
+    if !(1900..=2299).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let hh = parse_u32_fixed(&b[11..13])?;
+    let mm = parse_u32_fixed(&b[14..16])?;
+    let ss = parse_u32_fixed(&b[17..19])?;
+    if hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
+    let mut rest = &b[19..];
+    let mut micros = 0i64;
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let mut nd = 0usize;
+        let mut mul = 100_000i64;
+        while nd < after_dot.len() {
+            let dig = after_dot[nd].wrapping_sub(b'0');
+            if dig > 9 {
+                break;
+            }
+            if mul == 0 {
+                return None; // >6 fractional digits: fall back to TSV
+            }
+            micros += dig as i64 * mul;
+            mul /= 10;
+            nd += 1;
+        }
+        if nd == 0 {
+            return None;
+        }
+        rest = &after_dot[nd..];
+    }
+    if !(rest.is_empty() || rest == b"+00" || rest == b"+00:00" || rest == b"Z") {
+        return None;
+    }
+    let days = text_days_from_civil(y, m, d, dc);
+    let secs = hh as i64 * 3600 + mm as i64 * 60 + ss as i64;
+    Some((days * 86_400 + secs) * 1_000_000 + micros)
+}
+
+#[inline]
+fn parse_text_decimal_i128(s: &[u8], scale: u32) -> Option<i128> {
+    let (neg, digits) = match s.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, s),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let c = digits[i];
+        if c == b'.' {
+            i += 1;
+            break;
+        }
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(d as i128)?;
+        i += 1;
+    }
+    let frac = &digits[i..];
+    let sc = scale as usize;
+    let take = frac.len().min(sc);
+    for &c in &frac[..take] {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(d as i128)?;
+    }
+    for _ in take..sc {
+        acc = acc.checked_mul(10)?;
+    }
+    if frac.len() > sc && frac[sc..].iter().any(|&b| b != b'0') {
+        return None;
+    }
+    Some(if neg { acc.checked_neg()? } else { acc })
+}
+
+#[inline]
+fn parse_text_decimal_i64(s: &[u8], scale: u32) -> Option<i64> {
+    if s.len() > 20 || scale > 18 {
+        return i64::try_from(parse_text_decimal_i128(s, scale)?).ok();
+    }
+    let (neg, digits) = match s.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, s),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut nd: u32 = 0;
+    let mut i = 0;
+    while i < digits.len() {
+        let c = digits[i];
+        if c == b'.' {
+            i += 1;
+            break;
+        }
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = if nd < 18 {
+            acc * 10 + d as u64
+        } else {
+            acc.checked_mul(10)?.checked_add(d as u64)?
+        };
+        nd += 1;
+        i += 1;
+    }
+    let frac = &digits[i..];
+    let sc = scale as usize;
+    let take = frac.len().min(sc);
+    for &c in &frac[..take] {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = if nd < 18 {
+            acc * 10 + d as u64
+        } else {
+            acc.checked_mul(10)?.checked_add(d as u64)?
+        };
+        nd += 1;
+    }
+    for _ in take..sc {
+        acc = if nd < 18 { acc * 10 } else { acc.checked_mul(10)? };
+        nd += 1;
+    }
+    if frac.len() > sc && frac[sc..].iter().any(|&b| b != b'0') {
+        return None;
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if acc <= i64::MAX as u64 {
+            Some(-(acc as i64))
+        } else {
+            None
+        }
+    } else if acc <= i64::MAX as u64 {
+        Some(acc as i64)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_fast_u64(b: &[u8]) -> Option<u64> {
+    if b.is_empty() || b.len() > 20 {
+        return None;
+    }
+    let mut acc = 0u64;
+    if b.len() <= 19 {
+        for &c in b {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            acc = acc * 10 + d as u64;
+        }
+    } else {
+        for &c in b {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(d as u64)?;
+        }
+    }
+    Some(acc)
+}
+
+#[inline]
+fn parse_fast_i64(b: &[u8]) -> Option<i64> {
+    if let Some(rest) = b.strip_prefix(b"-") {
+        let u = parse_fast_u64(rest)?;
+        if u == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if u <= i64::MAX as u64 {
+            Some(-(u as i64))
+        } else {
+            None
+        }
+    } else {
+        let u = parse_fast_u64(b)?;
+        if u <= i64::MAX as u64 {
+            Some(u as i64)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn encode_text_rb_cell(
+    t: &[u8],
+    ty: TextRb,
+    out: &mut Vec<u8>,
+    dc: &mut TextDateCache,
+) -> bool {
+    match ty {
+        TextRb::String => {
+            let l = t.len();
+            if l < 0x80 {
+                out.push(l as u8);
+            } else {
+                let mut v = l as u64;
+                loop {
+                    let b = (v & 0x7F) as u8;
+                    v >>= 7;
+                    if v == 0 {
+                        out.push(b);
+                        break;
+                    }
+                    out.push(b | 0x80);
+                }
+            }
+            out.extend_from_slice(t);
+            true
+        }
+        TextRb::Bool => match t {
+            b"0" | b"false" => {
+                out.push(0);
+                true
+            }
+            b"1" | b"true" => {
+                out.push(1);
+                true
+            }
+            _ => false,
+        },
+        TextRb::I8 => parse_fast_i64(t)
+            .and_then(|v| i8::try_from(v).ok())
+            .map(|v| out.push(v as u8))
+            .is_some(),
+        TextRb::I16 => parse_fast_i64(t)
+            .and_then(|v| i16::try_from(v).ok())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::I32 => parse_fast_i64(t)
+            .and_then(|v| i32::try_from(v).ok())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::I64 => parse_fast_i64(t)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::U8 => parse_fast_u64(t)
+            .and_then(|v| u8::try_from(v).ok())
+            .map(|v| out.push(v))
+            .is_some(),
+        TextRb::U16 => parse_fast_u64(t)
+            .and_then(|v| u16::try_from(v).ok())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::U32 => parse_fast_u64(t)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::U64 => parse_fast_u64(t)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::F32 => std::str::from_utf8(t)
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::F64 => std::str::from_utf8(t)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::Dec32(sc) => parse_text_decimal_i64(t, sc)
+            .and_then(|v| i32::try_from(v).ok())
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::Dec64(sc) => parse_text_decimal_i64(t, sc)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::Dec128(sc) => parse_text_decimal_i128(t, sc)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::Date32 => parse_text_date(t, dc)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+        TextRb::DateTime64Us => parse_text_datetime64_us(t, dc)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_some(),
+    }
+}
+
+/// Encode one text-rendered Tuple into ClickHouse RowBinary. Returns `Ok(false)`
+/// if any cell has an exotic spelling that should fall back to TabSeparated.
+/// Render a batch of MySQL text-mode CDC tuples into ClickHouse `RowBinary`,
+/// scaling across up to 4 threads via `std::thread::scope` when running in a
+/// multi-core container (`>= 2` cores) on a large window (`>= 16_384` rows).
+fn render_rows_text_rb_batch<T>(
+    rows: &[T],
+    trt: &[(TextRb, bool)],
+    ver_suffix: Option<(u64, bool)>,
+    cap_hint: usize,
+) -> Result<Option<Vec<u8>>>
+where
+    T: std::borrow::Borrow<crate::wire::pgoutput::Tuple> + Sync,
+{
+    let n_workers = if rows.len() >= 16_384 {
+        let cores = crate::pipeline::cpu_limit_cores()
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64));
+        if cores < 1.5 {
+            1
+        } else {
+            (cores.floor() as usize).clamp(2, 4).min(rows.len())
+        }
+    } else {
+        1
+    };
+    if n_workers <= 1 {
+        let mut out = Vec::with_capacity(cap_hint);
+        let mut dc = TextDateCache::default();
+        for row in rows {
+            if !render_ch_row_text_rb(row.borrow(), trt, &mut out, &mut dc)? {
+                return Ok(None);
+            }
+            if let Some((ver, del)) = ver_suffix {
+                insert_only_suffix_rb(&mut out, ver, del);
+            }
+        }
+        return Ok(Some(out));
+    }
+    let chunk_sz = rows.len().div_ceil(n_workers);
+    let parts: Vec<Result<Option<Vec<u8>>>> = std::thread::scope(|s| {
+        let handles: Vec<std::thread::ScopedJoinHandle<'_, Result<Option<Vec<u8>>>>> = rows
+            .chunks(chunk_sz)
+            .map(|slice| {
+                let per_cap = (cap_hint / n_workers).max(4096);
+                s.spawn(move || -> Result<Option<Vec<u8>>> {
+                    let mut sub = Vec::with_capacity(per_cap);
+                    let mut dc = TextDateCache::default();
+                    for row in slice {
+                        if !render_ch_row_text_rb(row.borrow(), trt, &mut sub, &mut dc)? {
+                            return Ok(None);
+                        }
+                        if let Some((ver, del)) = ver_suffix {
+                            insert_only_suffix_rb(&mut sub, ver, del);
+                        }
+                    }
+                    Ok(Some(sub))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("rowbinary render worker"))
+            .collect()
+    });
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(parts.len());
+    let mut total = 0usize;
+    for p in parts {
+        match p? {
+            Some(v) => {
+                total += v.len();
+                chunks.push(v);
+            }
+            None => return Ok(None),
+        }
+    }
+    let mut combined = Vec::with_capacity(total);
+    for v in chunks {
+        combined.extend_from_slice(&v);
+    }
+    Ok(Some(combined))
+}
+
+fn render_ch_row_text_rb(
+    row: &crate::wire::pgoutput::Tuple,
+    types: &[(TextRb, bool)],
+    out: &mut Vec<u8>,
+    dc: &mut TextDateCache,
+) -> Result<bool> {
+    if row.len() != types.len() {
+        return Err(Error::Transfer(format!(
+            "log_based: row has {} columns but the destination table declared {}",
+            row.len(),
+            types.len()
+        )));
+    }
+    for (i, cell) in row.views().enumerate() {
+        let (ty, nullable) = types[i];
+        match cell {
+            crate::wire::pgoutput::Cellv::Null => {
+                if !nullable {
+                    return Ok(false); // let TSV path produce exact CH error
+                }
+                out.push(1);
+            }
+            crate::wire::pgoutput::Cellv::Text(t) => {
+                if nullable {
+                    out.push(0);
+                }
+                if !encode_text_rb_cell(t, ty, out, dc) {
+                    return Ok(false);
+                }
+            }
+            crate::wire::pgoutput::Cellv::UnchangedToast => {
+                return Err(Error::Transfer(
+                    "log_based: unchanged-TOAST cell reached the bulk path — collapse bug".into(),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn render_ch_key_text_rb(
+    key: &[Vec<u8>],
+    types: &[(TextRb, bool)],
+    out: &mut Vec<u8>,
+    dc: &mut TextDateCache,
+) -> Result<bool> {
+    if key.len() != types.len() {
+        return Ok(false);
+    }
+    for (i, cell) in key.iter().enumerate() {
+        let (ty, nullable) = types[i];
+        if nullable {
+            out.push(0);
+        }
+        if !encode_text_rb_cell(cell, ty, out, dc) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// (RbType, nullable) per column from the destination table's DESCRIBE map;
@@ -1806,7 +2436,7 @@ mod store {
         patch: Mutex<Option<bool>>,
         /// Column types per table, for `input()` structures. Invalidated by
         /// every op that changes a table's shape.
-        structures: Mutex<HashMap<String, HashMap<String, String>>>,
+        structures: Mutex<HashMap<String, std::sync::Arc<HashMap<String, String>>>>,
         /// The last successful pin per key set, by the CLIENT clock. A unit
         /// opened inside the previous pin's early window reuses it instead of
         /// reading the lease again (see `cached_pin`).
@@ -2384,11 +3014,12 @@ mod store {
             Ok(cols)
         }
 
-        async fn types(&self, table: &str) -> Result<HashMap<String, String>> {
+        async fn types(&self, table: &str) -> Result<std::sync::Arc<HashMap<String, String>>> {
             if let Some(t) = self.structures.lock().unwrap().get(table) {
                 return Ok(t.clone());
             }
-            let t: HashMap<String, String> = self.columns(table).await?.into_iter().collect();
+            let map: HashMap<String, String> = self.columns(table).await?.into_iter().collect();
+            let t = std::sync::Arc::new(map);
             self.structures
                 .lock()
                 .unwrap()
@@ -2723,7 +3354,7 @@ mod store {
             let st: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
             self.s
                 .ch
-                .insert_stream_written(sql, reqwest::Body::from(body), &st)
+                .insert_bytes_written(sql, body, &st)
                 .await
         }
 
@@ -2769,14 +3400,14 @@ mod store {
         ) -> Result<()> {
             self.s.note("insert");
             self.keep(false).await?;
-            let s = structure(cols, &self.s.types(table).await?)?;
+            let s = structure(cols, &*self.s.types(table).await?)?;
             let sql = insert_owned_sql(table, cols, &s, &self.pred());
             let st = owned_settings();
             let st: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
             self.owed = true;
             self.s
                 .ch
-                .insert_stream_with(&sql, reqwest::Body::from(body), &st)
+                .insert_bytes_with(&sql, body, &st)
                 .await
         }
 
@@ -2790,14 +3421,14 @@ mod store {
         ) -> Result<()> {
             self.s.note("insert");
             self.keep(false).await?;
-            let s = structure(cols, &self.s.types(table).await?)?;
+            let s = structure(cols, &*self.s.types(table).await?)?;
             let sql = insert_owned_rb_sql(table, cols, &s, &self.pred());
             let st = owned_settings();
             let st: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
             self.owed = true;
             self.s
                 .ch
-                .insert_stream_with(&sql, reqwest::Body::from(body), &st)
+                .insert_bytes_with(&sql, body, &st)
                 .await
         }
 
@@ -2806,7 +3437,7 @@ mod store {
         pub(crate) async fn column_types(
             &self,
             table: &str,
-        ) -> Result<std::collections::HashMap<String, String>> {
+        ) -> Result<std::sync::Arc<std::collections::HashMap<String, String>>> {
             self.s.types(table).await
         }
 

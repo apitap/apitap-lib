@@ -356,15 +356,262 @@ fn dec_bytes_to_scaled_i128(s: &[u8], scale: u32) -> Result<i128> {
     Ok(if neg { -acc } else { acc })
 }
 
-/// Days from the Unix epoch for a civil date (Howard Hinnant's algorithm) — the hot
-/// path avoids chrono entirely.
-fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+/// Fast single-pass 64-bit ASCII decimal parser for `DECIMAL(p, s)` with
+/// `p <= 18` (`width <= 8`). Avoids `i128` multiply/overflow math on every
+/// digit; falls back to [`dec_bytes_to_scaled_i128`] for >18 digits so
+/// exactness and overflow checks remain identical.
+#[inline]
+fn dec_bytes_to_scaled_i64(s: &[u8], scale: u32) -> Result<i64> {
+    if s.len() > 20 || scale > 18 {
+        let v = dec_bytes_to_scaled_i128(s, scale)?;
+        return i64::try_from(v).map_err(|_| {
+            Error::Transfer(format!("decimal '{}' overflows i64", String::from_utf8_lossy(s)))
+        });
+    }
+    let bad = || {
+        Error::Transfer(format!(
+            "malformed decimal '{}'",
+            String::from_utf8_lossy(s)
+        ))
+    };
+    let (neg, digits) = match s.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, s),
+    };
+    let mut acc: u64 = 0;
+    let mut ndigits: u32 = 0;
+    let mut i = 0;
+    let len = digits.len();
+    while i < len {
+        let c = digits[i];
+        if c == b'.' {
+            i += 1;
+            break;
+        }
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(bad());
+        }
+        if ndigits < 18 {
+            acc = acc * 10 + d as u64;
+        } else {
+            acc = acc
+                .checked_mul(10)
+                .and_then(|a| a.checked_add(d as u64))
+                .ok_or_else(bad)?;
+        }
+        ndigits += 1;
+        i += 1;
+    }
+    let frac = &digits[i..];
+    let flen = frac.len();
+    let sc = scale as usize;
+    let take = flen.min(sc);
+    for &c in &frac[..take] {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(bad());
+        }
+        if ndigits < 18 {
+            acc = acc * 10 + d as u64;
+        } else {
+            acc = acc
+                .checked_mul(10)
+                .and_then(|a| a.checked_add(d as u64))
+                .ok_or_else(bad)?;
+        }
+        ndigits += 1;
+    }
+    for _ in take..sc {
+        if ndigits < 18 {
+            acc *= 10;
+        } else {
+            acc = acc.checked_mul(10).ok_or_else(bad)?;
+        }
+        ndigits += 1;
+    }
+    if flen > sc && frac[sc..].iter().any(|&b| b != b'0') {
+        return Err(bad());
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            Ok(i64::MIN)
+        } else if acc <= i64::MAX as u64 {
+            Ok(-(acc as i64))
+        } else {
+            Err(bad())
+        }
+    } else if acc <= i64::MAX as u64 {
+        Ok(acc as i64)
+    } else {
+        Err(bad())
+    }
+}
+
+/// Branchless fast-path decimal parser for MySQL binary-protocol NEWDECIMAL
+/// values with fixed `.dddd` fractional digits (`p <= 18`), falling back to
+/// [`dec_bytes_to_scaled_i64`] on non-canonical spellings or `i64::MIN`.
+#[inline(always)]
+fn dec_i64_fast(b: &[u8], scale: u32) -> Result<i64> {
+    let sc = scale as usize;
+    if sc > 0 && b.len() > sc + 1 && b.len() <= 20 {
+        let dot_pos = b.len() - 1 - sc;
+        if b[dot_pos] == b'.' {
+            let (neg, start) = match b[0] {
+                b'-' => (true, 1usize),
+                b'+' => (false, 1usize),
+                _ => (false, 0usize),
+            };
+            if dot_pos > start && (b.len() - start - 1) <= 18 {
+                let mut acc: u64 = 0;
+                let mut bad_digit = 0u8;
+                for &c in &b[start..dot_pos] {
+                    let d = c.wrapping_sub(b'0');
+                    bad_digit |= d.saturating_sub(9);
+                    acc = acc * 10 + (d as u64);
+                }
+                for &c in &b[dot_pos + 1..] {
+                    let d = c.wrapping_sub(b'0');
+                    bad_digit |= d.saturating_sub(9);
+                    acc = acc * 10 + (d as u64);
+                }
+                if bad_digit == 0 {
+                    return Ok(if neg { -(acc as i64) } else { acc as i64 });
+                }
+            }
+        }
+    }
+    dec_bytes_to_scaled_i64(b, scale)
+}
+
+const fn days_from_civil_const(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
     let mp = ((m as i64) + 9) % 12;
     let doy = (153 * mp + 2) / 5 + (d as i64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Precomputed days since 1970-01-01 for Jan 1 of years 1900..=2155 (`1 KiB`
+/// L1-resident table: eliminates `DateCache` thrashing when rows carry multiple
+/// distinct date/datetime columns).
+const YEAR_DAYS_1900_2155: [i32; 256] = {
+    let mut t = [0i32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = days_from_civil_const(1900 + i as i32, 1, 1) as i32;
+        i += 1;
+    }
+    t
+};
+
+const MONTH_OFFSET_COMMON: [i32; 13] = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+const MONTH_OFFSET_LEAP: [i32; 13] = [0, 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
+
+#[inline(always)]
+fn days_from_civil_fast(y: i32, m: u32, d: u32) -> i64 {
+    if (1900..=2155).contains(&y) && (1..=12).contains(&m) {
+        let leap = (y & 3 == 0) && (y != 1900) && (y != 2100);
+        let moff = if leap {
+            MONTH_OFFSET_LEAP[m as usize]
+        } else {
+            MONTH_OFFSET_COMMON[m as usize]
+        };
+        return (YEAR_DAYS_1900_2155[(y - 1900) as usize] + moff + (d as i32 - 1)) as i64;
+    }
+    days_from_civil(y, m, d)
+}
+
+#[cold]
+fn partial_date_err(b: &[u8]) -> Error {
+    Error::Transfer(format!(
+        "partial binary DATE {:04}-{:02}-{:02} (month or day 0) has no calendar day — \
+         fix the source rows, or read the column as text (CAST(col AS CHAR))",
+        u16::from_le_bytes([b[1], b[2]]),
+        b[3],
+        b[4]
+    ))
+}
+
+#[inline(always)]
+fn bin_date_days_fast(b: &[u8]) -> Result<i32> {
+    if b.len() < 5 || b[0] < 4 {
+        return Err(Error::Transfer("malformed/zero binary DATE".into()));
+    }
+    let m = b[3];
+    let d = b[4];
+    if m == 0 || d == 0 {
+        return Err(partial_date_err(b));
+    }
+    let y = u16::from_le_bytes([b[1], b[2]]) as i32;
+    Ok(days_from_civil_fast(y, m as u32, d as u32) as i32)
+}
+
+#[inline(always)]
+fn bin_datetime_micros_fast(b: &[u8]) -> Result<i64> {
+    let l = *b
+        .first()
+        .ok_or_else(|| Error::Transfer("malformed/zero binary DATETIME".into()))?;
+    if l == 11 && b.len() >= 12 {
+        let m = b[3];
+        let d = b[4];
+        if m == 0 || d == 0 {
+            return Err(partial_date_err(b));
+        }
+        let y = u16::from_le_bytes([b[1], b[2]]) as i32;
+        let days = days_from_civil_fast(y, m as u32, d as u32);
+        let secs = b[5] as i64 * 3600 + b[6] as i64 * 60 + b[7] as i64;
+        let micros = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as i64;
+        return Ok((days * 86_400 + secs) * 1_000_000 + micros);
+    }
+    if l == 7 && b.len() >= 8 {
+        let m = b[3];
+        let d = b[4];
+        if m == 0 || d == 0 {
+            return Err(partial_date_err(b));
+        }
+        let y = u16::from_le_bytes([b[1], b[2]]) as i32;
+        let days = days_from_civil_fast(y, m as u32, d as u32);
+        let secs = b[5] as i64 * 3600 + b[6] as i64 * 60 + b[7] as i64;
+        return Ok((days * 86_400 + secs) * 1_000_000);
+    }
+    bin_datetime_micros(b)
+}
+
+/// Days from the Unix epoch for a civil date (Howard Hinnant's algorithm) — the hot
+/// path avoids chrono and uses a 12-entry month-offset table + division-free fast
+/// path for years 1600..2399.
+#[inline]
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    const MONTH_DOY: [i64; 12] = [306, 337, 0, 31, 61, 92, 122, 153, 184, 214, 245, 275];
+    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let doy = if (1..=12).contains(&m) {
+        MONTH_DOY[(m - 1) as usize] + (d as i64) - 1
+    } else {
+        let mp = ((m as i64) + 9) % 12;
+        (153 * mp + 2) / 5 + (d as i64) - 1
+    };
+    let (era, yoe) = if (1600..2000).contains(&y) {
+        (4, y - 1600)
+    } else if (2000..2400).contains(&y) {
+        (5, y - 2000)
+    } else {
+        let e = if y >= 0 { y } else { y - 399 } / 400;
+        (e, y - e * 400)
+    };
+    let yoe_div_100 = if yoe < 100 {
+        0
+    } else if yoe < 200 {
+        1
+    } else if yoe < 300 {
+        2
+    } else {
+        3
+    };
+    let doe = yoe * 365 + (yoe >> 2) - yoe_div_100 + doy;
     era * 146_097 + doe - 719_468
 }
 
@@ -490,6 +737,478 @@ fn encode_value(
         }
     }
     Ok(())
+}
+
+/// Pre-compiled instruction tape for MySQL binary-row → ClickHouse RowBinary
+/// transcoding on non-null rows, writing into an L1 stack scratch slice so
+/// zero per-cell `Vec` capacity branches execute.
+#[derive(Clone, Copy, Debug)]
+enum RbOp {
+    /// Contiguous run of non-nullable fixed-width columns totaling `usize` bytes.
+    NonNullFixed(usize),
+    NullFixed1,
+    NullFixed2,
+    NullFixed4,
+    NullFixed8,
+    /// Fused 4-column nullable fixed numeric sequence `(2B, 4B, 8B, 8B)` =
+    /// 22 wire bytes -> 26 RowBinary bytes in a single bounds check.
+    NullFixed2488,
+    NonNullStr,
+    NullStr,
+    Dec32 {
+        scale: u32,
+        nullable: bool,
+    },
+    Dec64 {
+        scale: u32,
+        nullable: bool,
+    },
+    Dec128 {
+        scale: u32,
+        nullable: bool,
+    },
+    Date {
+        nullable: bool,
+    },
+    DateTime64 {
+        nullable: bool,
+    },
+}
+
+#[derive(Clone)]
+struct RbPlan {
+    cols: Vec<(MyRb, bool)>,
+    ops: Vec<RbOp>,
+    bm_len: usize,
+    max_row_expansion: usize,
+}
+
+impl RbPlan {
+    fn compile(cols: Vec<(MyRb, bool)>) -> Self {
+        let fixed_width = |ty: MyRb| -> Option<usize> {
+            match ty {
+                MyRb::I8 | MyRb::U8 => Some(1),
+                MyRb::I16 | MyRb::U16 => Some(2),
+                MyRb::I32 | MyRb::U32 | MyRb::F32 => Some(4),
+                MyRb::I64 | MyRb::U64 | MyRb::F64 => Some(8),
+                _ => None,
+            }
+        };
+        let mut ops = Vec::with_capacity(cols.len());
+        let mut i = 0usize;
+        while i < cols.len() {
+            let (ty, nullable) = cols[i];
+            if !nullable {
+                if let Some(mut run) = fixed_width(ty) {
+                    let mut j = i + 1;
+                    while j < cols.len() && !cols[j].1 {
+                        if let Some(w) = fixed_width(cols[j].0) {
+                            run += w;
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    ops.push(RbOp::NonNullFixed(run));
+                    i = j;
+                    continue;
+                }
+            } else if i + 4 <= cols.len()
+                && cols[i].1
+                && cols[i + 1].1
+                && cols[i + 2].1
+                && cols[i + 3].1
+                && fixed_width(cols[i].0) == Some(2)
+                && fixed_width(cols[i + 1].0) == Some(4)
+                && fixed_width(cols[i + 2].0) == Some(8)
+                && fixed_width(cols[i + 3].0) == Some(8)
+            {
+                ops.push(RbOp::NullFixed2488);
+                i += 4;
+                continue;
+            }
+
+            let op = match (ty, nullable) {
+                (MyRb::I8 | MyRb::U8, true) => RbOp::NullFixed1,
+                (MyRb::I16 | MyRb::U16, true) => RbOp::NullFixed2,
+                (MyRb::I32 | MyRb::U32 | MyRb::F32, true) => RbOp::NullFixed4,
+                (MyRb::I64 | MyRb::U64 | MyRb::F64, true) => RbOp::NullFixed8,
+                (MyRb::I8 | MyRb::U8 | MyRb::I16 | MyRb::U16 | MyRb::I32 | MyRb::U32 | MyRb::F32 | MyRb::I64 | MyRb::U64 | MyRb::F64, false) => {
+                    unreachable!("handled by NonNullFixed run above")
+                }
+                (MyRb::Str | MyRb::Bytes, false) => RbOp::NonNullStr,
+                (MyRb::Str | MyRb::Bytes, true) => RbOp::NullStr,
+                (MyRb::Dec { width: 4, scale }, nullable) => RbOp::Dec32 { scale, nullable },
+                (MyRb::Dec { width: 8, scale }, nullable) => RbOp::Dec64 { scale, nullable },
+                (MyRb::Dec { scale, .. }, nullable) => RbOp::Dec128 { scale, nullable },
+                (MyRb::Date, nullable) => RbOp::Date { nullable },
+                (MyRb::DateTime | MyRb::TsUtc, nullable) => RbOp::DateTime64 { nullable },
+            };
+            ops.push(op);
+            i += 1;
+        }
+        let n = cols.len();
+        let bm_len = (n + 7 + 2) / 8;
+        let max_row_expansion = n * 16 + 16;
+        Self {
+            cols,
+            ops,
+            bm_len,
+            max_row_expansion,
+        }
+    }
+}
+
+#[cold]
+fn trunc_row() -> Error {
+    Error::Transfer("mysql wire: truncated row".into())
+}
+
+#[inline(always)]
+fn encode_str_into(p: &[u8], pos: &mut usize, dst: &mut [u8], w: &mut usize, nullable: bool) -> Result<()> {
+    let b0 = *p.get(*pos).ok_or_else(trunc_row)?;
+    if b0 < 0x80 {
+        // MySQL `[1B len (<128)][bytes]` is bit-for-bit identical to ClickHouse
+        // RowBinary `[1B varint (<128)][bytes]` — copy length + body together!
+        let n1 = 1 + (b0 as usize);
+        let slice = p.get(*pos..*pos + n1).ok_or_else(trunc_row)?;
+        if nullable {
+            dst[*w] = 0;
+            *w += 1;
+        }
+        dst[*w..*w + n1].copy_from_slice(slice);
+        *w += n1;
+        *pos += n1;
+        return Ok(());
+    }
+    if b0 < 0xFB {
+        let l = b0 as usize;
+        let slice = p.get(*pos + 1..*pos + 1 + l).ok_or_else(trunc_row)?;
+        if nullable {
+            dst[*w] = 0;
+            *w += 1;
+        }
+        // 128..=250 always encodes as 2-byte LEB128 `[(l & 0x7F) | 0x80, 1]`.
+        dst[*w] = (b0 & 0x7F) | 0x80;
+        dst[*w + 1] = 1;
+        *w += 2;
+        dst[*w..*w + l].copy_from_slice(slice);
+        *w += l;
+        *pos += 1 + l;
+        return Ok(());
+    }
+    if b0 == 0xFC {
+        let hdr = p.get(*pos + 1..*pos + 3).ok_or_else(trunc_row)?;
+        let l = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+        let slice = p.get(*pos + 3..*pos + 3 + l).ok_or_else(trunc_row)?;
+        if nullable {
+            dst[*w] = 0;
+            *w += 1;
+        }
+        if l < 0x4000 {
+            // 251..=16383 -> 2-byte LEB128
+            dst[*w] = ((l as u8) & 0x7F) | 0x80;
+            dst[*w + 1] = (l >> 7) as u8;
+            *w += 2;
+        } else {
+            // 16384..=65535 -> 3-byte LEB128
+            dst[*w] = ((l as u8) & 0x7F) | 0x80;
+            dst[*w + 1] = (((l >> 7) as u8) & 0x7F) | 0x80;
+            dst[*w + 2] = (l >> 14) as u8;
+            *w += 3;
+        }
+        dst[*w..*w + l].copy_from_slice(slice);
+        *w += l;
+        *pos += 3 + l;
+        return Ok(());
+    }
+    let tail = p.get(*pos..).ok_or_else(trunc_row)?;
+    let (lv, hv) = mywire::lenenc(tail)?;
+    let l = lv as usize;
+    let slice = p
+        .get(*pos + hv..)
+        .and_then(|s| s.get(..l))
+        .ok_or_else(trunc_row)?;
+    if nullable {
+        dst[*w] = 0;
+        *w += 1;
+    }
+    let mut v = lv;
+    while v >= 0x80 {
+        dst[*w] = (v as u8) | 0x80;
+        *w += 1;
+        v >>= 7;
+    }
+    dst[*w] = v as u8;
+    *w += 1;
+    dst[*w..*w + l].copy_from_slice(slice);
+    *w += l;
+    *pos += hv + l;
+    Ok(())
+}
+
+#[inline(always)]
+fn take_dec_slice<'a>(p: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let b0 = *p.get(*pos).ok_or_else(trunc_row)?;
+    if b0 < 0xFB {
+        let l = b0 as usize;
+        let b = p.get(*pos + 1..*pos + 1 + l).ok_or_else(trunc_row)?;
+        *pos += 1 + l;
+        Ok(b)
+    } else {
+        let (lv, hv) = mywire::lenenc(&p[*pos..])?;
+        let l = lv as usize;
+        let b = p
+            .get(*pos + hv..)
+            .and_then(|s| s.get(..l))
+            .ok_or_else(trunc_row)?;
+        *pos += hv + l;
+        Ok(b)
+    }
+}
+
+/// Fast non-null row encoder running the compiled [`RbOp`] tape directly into
+/// a stack L1 buffer `dst` (guaranteed `dst.len() >= p.len() + max_row_expansion`),
+/// eliminating all per-column `Vec` capacity checks.
+#[inline(always)]
+fn encode_row_fast_no_nulls(p: &[u8], plan: &RbPlan, dst: &mut [u8]) -> Result<usize> {
+    let mut pos = 1 + plan.bm_len;
+    let mut w = 0usize;
+    for &op in &plan.ops {
+        match op {
+            RbOp::NonNullFixed(k) => {
+                let b = p.get(pos..pos + k).ok_or_else(trunc_row)?;
+                dst[w..w + k].copy_from_slice(b);
+                pos += k;
+                w += k;
+            }
+            RbOp::NullFixed1 => {
+                let b = *p.get(pos).ok_or_else(trunc_row)?;
+                dst[w] = 0;
+                dst[w + 1] = b;
+                pos += 1;
+                w += 2;
+            }
+            RbOp::NullFixed2 => {
+                let b = p.get(pos..pos + 2).ok_or_else(trunc_row)?;
+                dst[w] = 0;
+                dst[w + 1..w + 3].copy_from_slice(b);
+                pos += 2;
+                w += 3;
+            }
+            RbOp::NullFixed4 => {
+                let b = p.get(pos..pos + 4).ok_or_else(trunc_row)?;
+                dst[w] = 0;
+                dst[w + 1..w + 5].copy_from_slice(b);
+                pos += 4;
+                w += 5;
+            }
+            RbOp::NullFixed8 => {
+                let b = p.get(pos..pos + 8).ok_or_else(trunc_row)?;
+                dst[w] = 0;
+                dst[w + 1..w + 9].copy_from_slice(b);
+                pos += 8;
+                w += 9;
+            }
+            RbOp::NullFixed2488 => {
+                let b = p.get(pos..pos + 22).ok_or_else(trunc_row)?;
+                dst[w] = 0;
+                dst[w + 1..w + 3].copy_from_slice(&b[0..2]);
+                dst[w + 3] = 0;
+                dst[w + 4..w + 8].copy_from_slice(&b[2..6]);
+                dst[w + 8] = 0;
+                dst[w + 9..w + 17].copy_from_slice(&b[6..14]);
+                dst[w + 17] = 0;
+                dst[w + 18..w + 26].copy_from_slice(&b[14..22]);
+                pos += 22;
+                w += 26;
+            }
+            RbOp::NonNullStr => encode_str_into(p, &mut pos, dst, &mut w, false)?,
+            RbOp::NullStr => encode_str_into(p, &mut pos, dst, &mut w, true)?,
+            RbOp::Dec64 { scale, nullable } => {
+                let b = take_dec_slice(p, &mut pos)?;
+                let v = dec_i64_fast(b, scale)?;
+                if nullable {
+                    dst[w] = 0;
+                    w += 1;
+                }
+                dst[w..w + 8].copy_from_slice(&v.to_le_bytes());
+                w += 8;
+            }
+            RbOp::Dec32 { scale, nullable } => {
+                let b = take_dec_slice(p, &mut pos)?;
+                let v = dec_i64_fast(b, scale)? as i32;
+                if nullable {
+                    dst[w] = 0;
+                    w += 1;
+                }
+                dst[w..w + 4].copy_from_slice(&v.to_le_bytes());
+                w += 4;
+            }
+            RbOp::Dec128 { scale, nullable } => {
+                let b = take_dec_slice(p, &mut pos)?;
+                let v = dec_bytes_to_scaled_i128(b, scale)?;
+                if nullable {
+                    dst[w] = 0;
+                    w += 1;
+                }
+                dst[w..w + 16].copy_from_slice(&v.to_le_bytes());
+                w += 16;
+            }
+            RbOp::Date { nullable } => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let b = p.get(pos..pos + 1 + l).ok_or_else(trunc_row)?;
+                pos += 1 + l;
+                let days = bin_date_days_fast(b)?;
+                if nullable {
+                    dst[w] = 0;
+                    w += 1;
+                }
+                dst[w..w + 4].copy_from_slice(&days.to_le_bytes());
+                w += 4;
+            }
+            RbOp::DateTime64 { nullable } => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let b = p.get(pos..pos + 1 + l).ok_or_else(trunc_row)?;
+                pos += 1 + l;
+                let micros = bin_datetime_micros_fast(b)?;
+                if nullable {
+                    dst[w] = 0;
+                    w += 1;
+                }
+                dst[w..w + 8].copy_from_slice(&micros.to_le_bytes());
+                w += 8;
+            }
+        }
+    }
+    Ok(w)
+}
+
+/// General fallback for rows with any NULL bitmap bit set or rows larger than
+/// the stack fast-path buffer (`> 1024 B`).
+fn encode_raw_rowbinary_general(p: &[u8], plan: &[(MyRb, bool)], out: &mut Vec<u8>) -> Result<()> {
+    #[inline]
+    fn take<'a>(p: &'a [u8], pos: usize, n: usize) -> Result<&'a [u8]> {
+        pos.checked_add(n)
+            .and_then(|end| p.get(pos..end))
+            .ok_or_else(trunc_row)
+    }
+    let n = plan.len();
+    let bm_len = (n + 7 + 2) / 8;
+    let bm = take(p, 1, bm_len)?;
+    let mut pos = 1 + bm_len;
+    let need = p.len() + n * 16 + 16;
+    if out.capacity() - out.len() < need {
+        out.reserve(need);
+    }
+    let no_nulls = bm.iter().all(|&b| b == 0);
+    for (i, &(ty, nullable)) in plan.iter().enumerate() {
+        if !no_nulls {
+            let bit = i + 2;
+            if bm[bit >> 3] & (1u8 << (bit & 7)) != 0 {
+                if !nullable {
+                    return Err(Error::Transfer(format!("NULL in non-nullable column {i}")));
+                }
+                out.push(1);
+                continue;
+            }
+        }
+        if nullable {
+            out.push(0);
+        }
+        match ty {
+            MyRb::I8 | MyRb::U8 => {
+                let b = take(p, pos, 1)?;
+                out.push(b[0]);
+                pos += 1;
+            }
+            MyRb::I16 | MyRb::U16 => {
+                let b = take(p, pos, 2)?;
+                out.extend_from_slice(b);
+                pos += 2;
+            }
+            MyRb::I32 | MyRb::U32 | MyRb::F32 => {
+                let b = take(p, pos, 4)?;
+                out.extend_from_slice(b);
+                pos += 4;
+            }
+            MyRb::I64 | MyRb::U64 | MyRb::F64 => {
+                let b = take(p, pos, 8)?;
+                out.extend_from_slice(b);
+                pos += 8;
+            }
+            MyRb::Dec { width, scale } => {
+                let (l, h) = match p.get(pos) {
+                    Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+                    _ => {
+                        let (lv, hv) = mywire::lenenc(&p[pos..])?;
+                        (lv as usize, hv)
+                    }
+                };
+                let b = take(p, pos + h, l)?;
+                pos += h + l;
+                match width {
+                    4 => out.extend_from_slice(&(dec_i64_fast(b, scale)? as i32).to_le_bytes()),
+                    8 => out.extend_from_slice(&dec_i64_fast(b, scale)?.to_le_bytes()),
+                    _ => out.extend_from_slice(&dec_bytes_to_scaled_i128(b, scale)?.to_le_bytes()),
+                }
+            }
+            MyRb::Date => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let b = take(p, pos, 1 + l)?;
+                pos += 1 + l;
+                out.extend_from_slice(&bin_date_days_fast(b)?.to_le_bytes());
+            }
+            MyRb::DateTime | MyRb::TsUtc => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let b = take(p, pos, 1 + l)?;
+                pos += 1 + l;
+                out.extend_from_slice(&bin_datetime_micros_fast(b)?.to_le_bytes());
+            }
+            MyRb::Str | MyRb::Bytes => {
+                let (l, h) = match p.get(pos) {
+                    Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+                    _ => {
+                        let (lv, hv) = mywire::lenenc(&p[pos..])?;
+                        (lv as usize, hv)
+                    }
+                };
+                let b = take(p, pos + h, l)?;
+                pos += h + l;
+                if l < 0x80 {
+                    out.push(l as u8);
+                } else {
+                    varint(l as u64, out);
+                }
+                out.extend_from_slice(b);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn encode_raw_rowbinary_row(
+    p: &[u8],
+    plan: &RbPlan,
+    row_tmp: &mut [u8; 1024],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let bm_end = 1 + plan.bm_len;
+    if p.len() >= bm_end && p.len() + plan.max_row_expansion <= row_tmp.len() {
+        let no_nulls = match plan.bm_len {
+            1 => p[1] == 0,
+            2 => (p[1] | p[2]) == 0,
+            3 => (p[1] | p[2] | p[3]) == 0,
+            _ => p[1..bm_end].iter().all(|&b| b == 0),
+        };
+        if no_nulls {
+            let w = encode_row_fast_no_nulls(p, plan, row_tmp)?;
+            out.extend_from_slice(&row_tmp[..w]);
+            return Ok(());
+        }
+    }
+    encode_raw_rowbinary_general(p, &plan.cols, out)
 }
 
 /// Encode one column as a Postgres binary-COPY field straight from the wire bytes
@@ -782,6 +1501,9 @@ pub(crate) struct MySqlSource {
     /// A snapshot group the read's workers take their connections from
     /// (`__apitap_my_snapshot=` on the URL), instead of connecting.
     snap: Option<String>,
+    /// Idle authenticated `MyWire` connections reused across canary probes and
+    /// across tables in multi-table runs.
+    idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
 }
 
 /// Per-row fetch/decode/send timers in the read workers. Their own switch,
@@ -923,6 +1645,7 @@ impl MySqlSource {
             pool,
             url: url.into(),
             snap,
+            idle_wires: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 }
@@ -1241,13 +1964,21 @@ impl Source for MySqlSource {
                 // (review round 2 P1-5, reproduced). Text covers every
                 // unsigned width; a bound beyond i64 leaves the statements
                 // empty so the single full read below still runs.
-                let (lo, hi): (Option<String>, Option<String>) = sqlx::query_as(&format!(
-                    "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
-                     FROM {src_t} WHERE true{dprobe}"
-                ))
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| Error::InvalidInput(format!("min/max of cursor {col}: {e}")))?;
+                let minmax_sql = if dprobe.is_empty() {
+                    format!(
+                        "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
+                         FROM {src_t}"
+                    )
+                } else {
+                    format!(
+                        "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
+                         FROM {src_t} WHERE true{dprobe}"
+                    )
+                };
+                let (lo, hi): (Option<String>, Option<String>) = sqlx::query_as(&minmax_sql)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| Error::InvalidInput(format!("min/max of cursor {col}: {e}")))?;
                 match (lo.as_deref(), hi.as_deref()) {
                     (Some(l), Some(h)) => {
                         if let Some((lo, hi)) = cursor_bounds(Some(l), Some(h)) {
@@ -1276,9 +2007,13 @@ impl Source for MySqlSource {
             }
         }
         if stmts.is_empty() {
-            stmts.push(format!(
-                "SELECT {select_list} FROM {src_t} WHERE true{dpred}"
-            ));
+            if dpred.is_empty() {
+                stmts.push(format!("SELECT {select_list} FROM {src_t}"));
+            } else {
+                stmts.push(format!(
+                    "SELECT {select_list} FROM {src_t} WHERE true{dpred}"
+                ));
+            }
         }
         Ok(stmts)
     }
@@ -1298,19 +2033,21 @@ impl Source for MySqlSource {
                     .map(|c| my_pg(c).expect("validated at probe").0)
                     .collect(),
             ),
-            WireFormat::RowBinary => MyEnc::RowBinary(
+            WireFormat::RowBinary => MyEnc::RowBinary(std::sync::Arc::new(RbPlan::compile(
                 plan.cols
                     .iter()
                     .map(|c| (my_rb(c).expect("validated at probe").0, c.nullable))
                     .collect(),
-            ),
+            ))),
             WireFormat::MyTsv => MyEnc::Tsv(plan.cols.iter().map(my_tsv).collect()),
             WireFormat::TabSeparated => {
                 unreachable!("can_produce refuses the PG text dialect for the MySQL source")
             }
         };
         // Raw-plane canary, same dance as the Arrow lane: one probe connect
-        // decides, refused dialects (TLS-verify, exotic auth) ride sqlx, and
+        // decides (and is retained in `idle_wires` so Worker #0 and subsequent
+        // tables in multi-table runs reuse the authenticated connection!).
+        // Refused dialects (TLS-verify, exotic auth) ride sqlx, and
         // APITAP_MY_RAW=0 forces the sqlx lane for A/B.
         let wire: Option<std::sync::Arc<Vec<MyAr>>> =
             if std::env::var("APITAP_MY_RAW").is_ok_and(|v| v == "0") {
@@ -1323,15 +2060,33 @@ impl Source for MySqlSource {
                     .collect::<Result<Vec<_>>>()
                 {
                     Err(_) => None,
-                    Ok(w) => match MyWire::connect(&self.url).await {
-                        Ok(_) => Some(std::sync::Arc::new(w)),
-                        Err(e) => {
-                            if std::env::var_os("APITAP_DEBUG").is_some() {
-                                eprintln!("[apitap] mysql raw transfer plane declined: {e}");
+                    Ok(w) => {
+                        let already_pooled = self
+                            .idle_wires
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| !g.is_empty());
+                        if already_pooled {
+                            Some(std::sync::Arc::new(w))
+                        } else {
+                            match MyWire::connect(&self.url).await {
+                                Ok(conn) => {
+                                    if let Ok(mut g) = self.idle_wires.lock() {
+                                        g.push(conn);
+                                    }
+                                    Some(std::sync::Arc::new(w))
+                                }
+                                Err(e) => {
+                                    if std::env::var_os("APITAP_DEBUG").is_some() {
+                                        eprintln!(
+                                            "[apitap] mysql raw transfer plane declined: {e}"
+                                        );
+                                    }
+                                    None
+                                }
                             }
-                            None
                         }
-                    },
+                    }
                 }
             };
         pipes
@@ -1341,6 +2096,7 @@ impl Source for MySqlSource {
                     enc: enc.clone(),
                     wire: w.clone(),
                     chunk,
+                    idle_wires: self.idle_wires.clone(),
                 },
                 None => MyBody::Row {
                     pool: self.pool.clone(),
@@ -1365,6 +2121,7 @@ enum MyBody {
         enc: MyEnc,
         wire: std::sync::Arc<Vec<MyAr>>,
         chunk: usize,
+        idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
     },
 }
 
@@ -1377,14 +2134,15 @@ impl<L: Loader> PipeBody<L> for MyBody {
                 enc,
                 wire,
                 chunk,
-            } => raw_transfer_worker(url, spans, enc, wire, pipe, chunk).await,
+                idle_wires,
+            } => raw_transfer_worker(url, spans, enc, wire, pipe, chunk, idle_wires).await,
         }
     }
 }
 
 #[derive(Clone)]
 enum MyEnc {
-    RowBinary(Vec<(MyRb, bool)>),
+    RowBinary(std::sync::Arc<RbPlan>),
     PgCopy(Vec<PgEnc>),
     /// MySQL text lane (for the MySQL sink's LOAD DATA): decode the binary wire
     /// value per column and render the exact LOAD DATA text client-side.
@@ -1428,7 +2186,7 @@ async fn row_worker<L: Loader>(
             let step = match &enc {
                 MyEnc::RowBinary(plan) => {
                     let mut r = Ok(());
-                    for (i, (ty, nullable)) in plan.iter().enumerate() {
+                    for (i, (ty, nullable)) in plan.cols.iter().enumerate() {
                         r = raw_cell(&row, i)
                             .and_then(|c| encode_value(c, i, *ty, *nullable, &mut out));
                         if r.is_err() {
@@ -1533,21 +2291,35 @@ async fn raw_transfer_worker<L: Loader>(
     wire: std::sync::Arc<Vec<MyAr>>,
     pipe: &mut Pipe<L>,
     chunk: usize,
+    idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
 ) -> Result<Rows> {
     let dbg = row_timers();
-    let (mut t_fetch, mut t_enc, mut t_send) = (
+    let (mut t_fetch, t_enc, mut t_send) = (
         std::time::Duration::ZERO,
         std::time::Duration::ZERO,
         std::time::Duration::ZERO,
     );
-    let mut out: Vec<u8> = Vec::with_capacity(chunk + 64 * 1024);
+    let use_slice = matches!(&enc, MyEnc::RowBinary(_)) && pipe.send_slice_capable();
+    let mut slice_out: Vec<u8> = if use_slice {
+        vec![0u8; chunk + 128 * 1024]
+    } else {
+        Vec::new()
+    };
+    let mut out_len = 0usize;
+    let mut force_flush = false;
+    let mut out: Vec<u8> = if use_slice {
+        Vec::new()
+    } else {
+        Vec::with_capacity(chunk + 64 * 1024)
+    };
+    let mut row_tmp = [0u8; 1024];
     let mut pending_rows = 0u64;
     if let MyEnc::PgCopy(_) = &enc {
         pgc::header(&mut out);
     }
-    let mut w = match MyWire::connect(&url).await {
-        Ok(w) => w,
-        Err(e) => return Err(e),
+    let mut w = match idle_wires.lock().ok().and_then(|mut g| g.pop()) {
+        Some(conn) => conn,
+        None => MyWire::connect(&url).await?,
     };
     while let Some(sql) = spans.next()? {
         let (sid, ncols) = match w.prepare(&sql).await {
@@ -1563,72 +2335,322 @@ async fn raw_transfer_worker<L: Loader>(
         w.execute(sid).await?;
         loop {
             let tf = dbg.then(std::time::Instant::now);
-            let row = match w.next_row().await {
-                Ok(r) => r,
-                Err(e) => return Err(e),
+            let more = match &enc {
+                MyEnc::RowBinary(rb_plan) if use_slice => {
+                    let bm_end = 1 + rb_plan.bm_len;
+                    w.raw_frames_until(|view| match view {
+                        mywire::FrameView::Batch {
+                            buf,
+                            deprecate_eof,
+                            mut seq,
+                        } => {
+                            let mut at = 0usize;
+                            let mut end = false;
+                            let mut paused = false;
+                            while buf.len() - at >= 4 {
+                                let len = u32::from_le_bytes([
+                                    buf[at],
+                                    buf[at + 1],
+                                    buf[at + 2],
+                                    0,
+                                ]) as usize;
+                                if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
+                                    break;
+                                }
+                                if buf[at + 3] != seq {
+                                    return Err(Error::Transfer(
+                                        "mysql wire: protocol out of sync (packet sequence)".into(),
+                                    ));
+                                }
+                                let p = &buf[at + 4..at + 4 + len];
+                                match p.first() {
+                                    Some(0x00) => {
+                                        let need = p.len() + rb_plan.max_row_expansion;
+                                        if p.len() >= bm_end && slice_out.len() - out_len >= need {
+                                            let no_nulls = match rb_plan.bm_len {
+                                                1 => p[1] == 0,
+                                                2 => (p[1] | p[2]) == 0,
+                                                3 => (p[1] | p[2] | p[3]) == 0,
+                                                _ => p[1..bm_end].iter().all(|&b| b == 0),
+                                            };
+                                            if no_nulls {
+                                                let nw = encode_row_fast_no_nulls(
+                                                    p,
+                                                    rb_plan,
+                                                    &mut slice_out[out_len..],
+                                                )?;
+                                                out_len += nw;
+                                                pending_rows += 1;
+                                                if out_len >= chunk {
+                                                    paused = true;
+                                                }
+                                            } else {
+                                                out.clear();
+                                                encode_raw_rowbinary_general(
+                                                    p,
+                                                    &rb_plan.cols,
+                                                    &mut out,
+                                                )?;
+                                                if out.len() <= slice_out.len() - out_len {
+                                                    slice_out[out_len..out_len + out.len()]
+                                                        .copy_from_slice(&out);
+                                                    out_len += out.len();
+                                                    out.clear();
+                                                    pending_rows += 1;
+                                                    if out_len >= chunk {
+                                                        paused = true;
+                                                    }
+                                                } else {
+                                                    pending_rows += 1;
+                                                    paused = true;
+                                                }
+                                            }
+                                        } else if out_len > 0 {
+                                            // Flush accumulated chunk first without consuming this row.
+                                            force_flush = true;
+                                            paused = true;
+                                            break;
+                                        } else {
+                                            // Single row larger than slice_out: encode into fallback Vec.
+                                            out.clear();
+                                            encode_raw_rowbinary_general(
+                                                p,
+                                                &rb_plan.cols,
+                                                &mut out,
+                                            )?;
+                                            pending_rows += 1;
+                                            paused = true;
+                                        }
+                                    }
+                                    Some(0xFF) => {
+                                        let msg = if p.len() >= 10 && p[3] == b'#' {
+                                            String::from_utf8_lossy(&p[9..]).into_owned()
+                                        } else if p.len() >= 3 {
+                                            String::from_utf8_lossy(&p[3..]).into_owned()
+                                        } else {
+                                            "mysql error".into()
+                                        };
+                                        return Err(Error::Transfer(format!("mysql error: {msg}")));
+                                    }
+                                    Some(0xFE) if deprecate_eof || p.len() <= 5 => {
+                                        end = true;
+                                    }
+                                    _ => {
+                                        return Err(Error::Transfer(
+                                            "mysql wire: protocol out of sync (row packet header)"
+                                                .into(),
+                                        ));
+                                    }
+                                }
+                                seq = seq.wrapping_add(1);
+                                at += 4 + len;
+                                if end || paused {
+                                    break;
+                                }
+                            }
+                            Ok(mywire::FrameStep {
+                                consumed: at,
+                                seq,
+                                end,
+                                paused,
+                            })
+                        }
+                        mywire::FrameView::Giant(giant) => {
+                            out.clear();
+                            encode_raw_rowbinary_general(giant, &rb_plan.cols, &mut out)?;
+                            pending_rows += 1;
+                            Ok(mywire::FrameStep {
+                                consumed: 0,
+                                seq: 0,
+                                end: false,
+                                paused: true,
+                            })
+                        }
+                    })
+                    .await?
+                }
+                MyEnc::RowBinary(rb_plan) => {
+                    w.raw_frames_until(|view| match view {
+                        mywire::FrameView::Batch {
+                            buf,
+                            deprecate_eof,
+                            mut seq,
+                        } => {
+                            let mut at = 0usize;
+                            let mut end = false;
+                            let mut paused = false;
+                            while buf.len() - at >= 4 {
+                                let len = u32::from_le_bytes([
+                                    buf[at],
+                                    buf[at + 1],
+                                    buf[at + 2],
+                                    0,
+                                ]) as usize;
+                                if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
+                                    break;
+                                }
+                                if buf[at + 3] != seq {
+                                    return Err(Error::Transfer(
+                                        "mysql wire: protocol out of sync (packet sequence)".into(),
+                                    ));
+                                }
+                                let p = &buf[at + 4..at + 4 + len];
+                                match p.first() {
+                                    Some(0x00) => {
+                                        encode_raw_rowbinary_row(
+                                            p,
+                                            rb_plan,
+                                            &mut row_tmp,
+                                            &mut out,
+                                        )?;
+                                        pending_rows += 1;
+                                        if out.len() >= chunk {
+                                            paused = true;
+                                        }
+                                    }
+                                    Some(0xFF) => {
+                                        let msg = if p.len() >= 10 && p[3] == b'#' {
+                                            String::from_utf8_lossy(&p[9..]).into_owned()
+                                        } else if p.len() >= 3 {
+                                            String::from_utf8_lossy(&p[3..]).into_owned()
+                                        } else {
+                                            "mysql error".into()
+                                        };
+                                        return Err(Error::Transfer(format!("mysql error: {msg}")));
+                                    }
+                                    Some(0xFE) if deprecate_eof || p.len() <= 5 => {
+                                        end = true;
+                                    }
+                                    _ => {
+                                        return Err(Error::Transfer(
+                                            "mysql wire: protocol out of sync (row packet header)"
+                                                .into(),
+                                        ));
+                                    }
+                                }
+                                seq = seq.wrapping_add(1);
+                                at += 4 + len;
+                                if end || paused {
+                                    break;
+                                }
+                            }
+                            Ok(mywire::FrameStep {
+                                consumed: at,
+                                seq,
+                                end,
+                                paused,
+                            })
+                        }
+                        mywire::FrameView::Giant(giant) => {
+                            encode_raw_rowbinary_general(giant, &rb_plan.cols, &mut out)?;
+                            pending_rows += 1;
+                            Ok(mywire::FrameStep {
+                                consumed: 0,
+                                seq: 0,
+                                end: false,
+                                paused: out.len() >= chunk,
+                            })
+                        }
+                    })
+                    .await?
+                }
+                _ => {
+                    w.rows_buffered_until(|p| {
+                        match &enc {
+                            MyEnc::RowBinary(_) => unreachable!(),
+                            MyEnc::Tsv(encs) => {
+                                walk_raw_cells(p, &wire, |i, c| {
+                                    if i > 0 {
+                                        out.push(b'\t');
+                                    }
+                                    match c {
+                                        None => {
+                                            out.extend_from_slice(b"\\N");
+                                            Ok(())
+                                        }
+                                        Some(b) => tsv_write(encs[i], b, &mut out),
+                                    }
+                                })?;
+                                out.push(b'\n');
+                            }
+                            MyEnc::PgCopy(plan) => {
+                                pgc::tuple_start(plan.len(), &mut out);
+                                walk_raw_cells(p, &wire, |i, c| {
+                                    encode_pg(c, i, plan[i], &mut out)
+                                })?;
+                            }
+                        }
+                        pending_rows += 1;
+                        Ok(out.len() < chunk)
+                    })
+                    .await?
+                }
             };
             if let Some(tf) = tf {
                 t_fetch += tf.elapsed();
             }
-            let Some(p) = row else { break };
-            let te = dbg.then(std::time::Instant::now);
-            let step = match &enc {
-                MyEnc::RowBinary(plan) => walk_raw_cells(p, &wire, |i, c| {
-                    encode_value(c, i, plan[i].0, plan[i].1, &mut out)
-                }),
-                MyEnc::Tsv(encs) => {
-                    let r = walk_raw_cells(p, &wire, |i, c| {
-                        if i > 0 {
-                            out.push(b'\t');
-                        }
-                        match c {
-                            None => {
-                                out.extend_from_slice(b"\\N");
-                                Ok(())
-                            }
-                            Some(b) => tsv_write(encs[i], b, &mut out),
-                        }
-                    });
-                    if r.is_ok() {
-                        out.push(b'\n');
+            if use_slice {
+                if out_len >= chunk || ((force_flush || !out.is_empty()) && out_len > 0) {
+                    let ts = dbg.then(std::time::Instant::now);
+                    crate::progress::add_rows(std::mem::take(&mut pending_rows));
+                    pipe.send_slice(&slice_out[..out_len]).await?;
+                    out_len = 0;
+                    force_flush = false;
+                    if let Some(ts) = ts {
+                        t_send += ts.elapsed();
                     }
-                    r
                 }
-                MyEnc::PgCopy(plan) => {
-                    pgc::tuple_start(plan.len(), &mut out);
-                    walk_raw_cells(p, &wire, |i, c| encode_pg(c, i, plan[i], &mut out))
+                if !out.is_empty() {
+                    let ts = dbg.then(std::time::Instant::now);
+                    crate::progress::add_rows(std::mem::take(&mut pending_rows));
+                    pipe.send_slice(&out).await?;
+                    out.clear();
+                    if let Some(ts) = ts {
+                        t_send += ts.elapsed();
+                    }
                 }
-            };
-            if let Some(te) = te {
-                t_enc += te.elapsed();
-            }
-            step?;
-            pending_rows += 1;
-            if out.len() >= chunk {
-                let full = std::mem::replace(
-                    &mut out,
-                    pipe.reclaim()
-                        .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024)),
-                );
-                let ts = std::time::Instant::now();
-                // Publish the tally per CHUNK, not per row: this lane decodes
-                // every row anyway, so the count is exact, and one relaxed add
-                // per few MB costs nothing.
+            } else if out.len() >= chunk {
+                let full = std::mem::take(&mut out);
+                let ts = dbg.then(std::time::Instant::now);
                 crate::progress::add_rows(std::mem::take(&mut pending_rows));
                 pipe.send(full).await?;
-                if dbg {
+                if let Some(ts) = ts {
                     t_send += ts.elapsed();
                 }
+                out = pipe
+                    .reclaim()
+                    .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024));
+            }
+            if !more {
+                break;
             }
         }
         w.stmt_close(sid).await?;
     }
-    if let MyEnc::PgCopy(_) = &enc {
-        pgc::trailer(&mut out);
+    // Cleanly finished every span: park the authenticated connection for reuse
+    // by the next table in a multi-table run.
+    if let Ok(mut g) = idle_wires.lock() {
+        if g.len() < 32 {
+            g.push(w);
+        }
     }
-    if !out.is_empty() {
-        crate::progress::add_rows(std::mem::take(&mut pending_rows));
-        pipe.send(out).await?;
+    if use_slice {
+        if out_len > 0 {
+            crate::progress::add_rows(std::mem::take(&mut pending_rows));
+            pipe.send_slice(&slice_out[..out_len]).await?;
+        }
+        if !out.is_empty() {
+            crate::progress::add_rows(std::mem::take(&mut pending_rows));
+            pipe.send_slice(&out).await?;
+        }
+    } else {
+        if let MyEnc::PgCopy(_) = &enc {
+            pgc::trailer(&mut out);
+        }
+        if !out.is_empty() {
+            crate::progress::add_rows(std::mem::take(&mut pending_rows));
+            pipe.send(out).await?;
+        }
     }
     if dbg {
         eprintln!(
@@ -2354,13 +3376,162 @@ mod tests {
     #[test]
     fn decimal_text_parses_exactly() {
         let p = |s: &str, sc| dec_bytes_to_scaled_i128(s.as_bytes(), sc);
-        assert_eq!(p("1234.5678", 4).unwrap(), 12_345_678);
-        assert_eq!(p("-1234.5678", 4).unwrap(), -12_345_678);
-        assert_eq!(p("50.0000", 4).unwrap(), 500_000);
-        assert_eq!(p("50", 4).unwrap(), 500_000);
-        assert_eq!(p("0.5", 4).unwrap(), 5_000);
-        assert_eq!(p("50.00", 4).unwrap(), 500_000); // short frac pads
-        assert!(p("1.23456", 4).is_err()); // silent truncation refused
+        let p64 = |s: &str, sc| dec_bytes_to_scaled_i64(s.as_bytes(), sc);
+        for &(s, sc, want) in &[
+            ("1234.5678", 4, 12_345_678i64),
+            ("-1234.5678", 4, -12_345_678),
+            ("50.0000", 4, 500_000),
+            ("50", 4, 500_000),
+            ("0.5", 4, 5_000),
+            ("50.00", 4, 500_000),
+            ("+99999999999999.9999", 4, 999_999_999_999_999_999),
+            ("-9223372036854775808", 0, i64::MIN),
+            ("9223372036854775807", 0, i64::MAX),
+            ("0.000000", 4, 0),
+        ] {
+            assert_eq!(p(s, sc).unwrap(), want as i128, "i128 {s}");
+            assert_eq!(p64(s, sc).unwrap(), want, "i64 {s}");
+        }
+        assert!(p("1.23456", 4).is_err());
+        assert!(p64("1.23456", 4).is_err());
         assert!(p("abc", 4).is_err());
+        assert!(p64("abc", 4).is_err());
+        assert!(p64("9223372036854775808", 0).is_err());
+    }
+
+    #[test]
+    fn days_from_civil_table_matches_hinnant_1600_to_2400() {
+        let orig = |y: i32, m: u32, d: u32| -> i64 {
+            let y = if m <= 2 { y - 1 } else { y } as i64;
+            let era = if y >= 0 { y } else { y - 399 } / 400;
+            let yoe = y - era * 400;
+            let mp = ((m as i64) + 9) % 12;
+            let doy = (153 * mp + 2) / 5 + (d as i64) - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            era * 146_097 + doe - 719_468
+        };
+        for y in (-100..=2500).step_by(37) {
+            for m in 1..=12 {
+                for d in [1, 15, 28] {
+                    assert_eq!(days_from_civil(y, m, d), orig(y, m, d), "{y}-{m}-{d}");
+                }
+            }
+        }
+        for y in 1968..=2030 {
+            for m in 1..=12 {
+                for d in [1, 28, 29] {
+                    assert_eq!(days_from_civil(y, m, d), orig(y, m, d), "{y}-{m}-{d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_rowbinary_matches_walk_raw_cells_bit_for_bit() {
+        for y in 1899..=2157 {
+            for m in 1..=12 {
+                for d in [1, 15, 28, 29, 31] {
+                    assert_eq!(
+                        days_from_civil_fast(y, m, d),
+                        days_from_civil(y, m, d),
+                        "{y}-{m}-{d}"
+                    );
+                }
+            }
+        }
+
+        // Cover NullFixed2488, <128B Str, 128..250B Str, 300B Str, Dec64, Date, DateTime, Dec128
+        let wire = vec![
+            MyAr::I32,
+            MyAr::Str,
+            MyAr::Str,
+            MyAr::I16,
+            MyAr::I32,
+            MyAr::I64,
+            MyAr::F64,
+            MyAr::Dec { scale: 4 },
+            MyAr::Date,
+            MyAr::DateTime,
+            MyAr::Str,
+            MyAr::Dec { scale: 2 },
+        ];
+        let plan = vec![
+            (MyRb::I32, false),
+            (MyRb::Str, true),
+            (MyRb::Str, true),
+            (MyRb::I16, true),
+            (MyRb::I32, true),
+            (MyRb::I64, true),
+            (MyRb::F64, true),
+            (MyRb::Dec { width: 8, scale: 4 }, true),
+            (MyRb::Date, true),
+            (MyRb::DateTime, true),
+            (MyRb::Str, true),
+            (MyRb::Dec { width: 16, scale: 2 }, true),
+        ];
+        let compiled = RbPlan::compile(plan.clone());
+        let mut row_tmp = [0u8; 1024];
+
+        // Case A: no NULLs (hits encode_row_fast_no_nulls + NullFixed2488 + <128B & 150B & 300B Str!)
+        let mut pkt_nn = vec![0x00, 0x00, 0x00];
+        pkt_nn.extend_from_slice(&42i32.to_le_bytes());
+        pkt_nn.push(5);
+        pkt_nn.extend_from_slice(b"hello");
+        pkt_nn.push(150);
+        pkt_nn.extend_from_slice(&vec![b'm'; 150]);
+        pkt_nn.extend_from_slice(&(-17i16).to_le_bytes());
+        pkt_nn.extend_from_slice(&123_456i32.to_le_bytes());
+        pkt_nn.extend_from_slice(&(-9_876_543_210i64).to_le_bytes());
+        pkt_nn.extend_from_slice(&3.14159f64.to_le_bytes());
+        pkt_nn.push(9);
+        pkt_nn.extend_from_slice(b"1234.5678");
+        pkt_nn.extend_from_slice(&[4, 0xE4, 0x07, 2, 29]); // 2020-02-29 leap year
+        pkt_nn.extend_from_slice(&[11, 0xEA, 0x07, 12, 8, 12, 34, 56]);
+        pkt_nn.extend_from_slice(&789u32.to_le_bytes());
+        pkt_nn.push(0xFC);
+        pkt_nn.extend_from_slice(&300u16.to_le_bytes());
+        pkt_nn.extend_from_slice(&vec![b'x'; 300]);
+        pkt_nn.push(15);
+        pkt_nn.extend_from_slice(b"-12345678901.25");
+
+        let mut ref_nn = Vec::new();
+        walk_raw_cells(&pkt_nn, &wire, |i, c| {
+            encode_value(c, i, plan[i].0, plan[i].1, &mut ref_nn)
+        })
+        .unwrap();
+        let mut fused_nn = Vec::new();
+        encode_raw_rowbinary_row(&pkt_nn, &compiled, &mut row_tmp, &mut fused_nn).unwrap();
+        assert_eq!(fused_nn, ref_nn);
+
+        // Case B: with NULLs (col 5 = I64 NULL -> bit 7 = 0x80)
+        let mut pkt_null = vec![0x00, 0x80, 0x00];
+        pkt_null.extend_from_slice(&42i32.to_le_bytes());
+        pkt_null.push(5);
+        pkt_null.extend_from_slice(b"hello");
+        pkt_null.push(150);
+        pkt_null.extend_from_slice(&vec![b'm'; 150]);
+        pkt_null.extend_from_slice(&(-17i16).to_le_bytes());
+        pkt_null.extend_from_slice(&123_456i32.to_le_bytes());
+        // col 5 is NULL
+        pkt_null.extend_from_slice(&3.14159f64.to_le_bytes());
+        pkt_null.push(9);
+        pkt_null.extend_from_slice(b"1234.5678");
+        pkt_null.extend_from_slice(&[4, 0xE4, 0x07, 1, 1]);
+        pkt_null.extend_from_slice(&[11, 0xE4, 0x07, 1, 1, 12, 34, 56]);
+        pkt_null.extend_from_slice(&789u32.to_le_bytes());
+        pkt_null.push(0xFC);
+        pkt_null.extend_from_slice(&300u16.to_le_bytes());
+        pkt_null.extend_from_slice(&vec![b'x'; 300]);
+        pkt_null.push(15);
+        pkt_null.extend_from_slice(b"-12345678901.25");
+
+        let mut ref_out = Vec::new();
+        walk_raw_cells(&pkt_null, &wire, |i, c| {
+            encode_value(c, i, plan[i].0, plan[i].1, &mut ref_out)
+        })
+        .unwrap();
+        let mut fused_out = Vec::new();
+        encode_raw_rowbinary_row(&pkt_null, &compiled, &mut row_tmp, &mut fused_out).unwrap();
+        assert_eq!(fused_out, ref_out);
     }
 }

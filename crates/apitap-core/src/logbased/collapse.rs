@@ -44,7 +44,7 @@ impl K {
     /// or a masked tail op.
     fn materialize(self) -> Key {
         match self {
-            K::I64(v) => vec![v.to_string().into_bytes()],
+            K::I64(v) => vec![itoa::Buffer::new().format(v).as_bytes().to_vec()],
             K::V(k) => k,
         }
     }
@@ -57,7 +57,8 @@ impl K {
 pub(crate) fn parse_i64_key(t: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(t).ok()?;
     let v: i64 = s.parse().ok()?;
-    (v.to_string().as_bytes() == t).then_some(v)
+    let mut buf = itoa::Buffer::new();
+    (buf.format(v).as_bytes() == t).then_some(v)
 }
 
 /// The keys whose destination rows must go, each once, in no particular
@@ -66,28 +67,44 @@ pub(crate) fn parse_i64_key(t: &[u8]) -> Option<i64> {
 /// `delete 1; insert 1; delete 1` pushed key 1 twice — harmless to the SQL
 /// engines, whose delete joins a key table, and fatal to BigQuery, whose MERGE
 /// refuses a target row matched by two staging rows.
+///
+/// Keys with NO live upsert in this window (`Slot::Delete` / `Slot::Residue`)
+/// are placed in the prefix `0..no_upsert_len` so insert-only ClickHouse apply
+/// skips rebuilding a `HashSet` over all upserts just to exclude `Upsert{del:true}`.
 #[derive(Debug, Default)]
-pub(crate) struct DeleteSet(Vec<Key>);
+pub(crate) struct DeleteSet {
+    keys: Vec<Key>,
+    no_upsert_len: usize,
+}
 
 impl DeleteSet {
     pub(crate) fn iter(&self) -> std::slice::Iter<'_, Key> {
-        self.0.iter()
+        self.keys.iter()
+    }
+
+    /// Deletes whose key has NO live upsert in `Collapsed::upserts`.
+    pub(crate) fn without_live_upserts(&self) -> std::slice::Iter<'_, Key> {
+        self.keys[..self.no_upsert_len].iter()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.keys.is_empty()
     }
 
     #[cfg(test)]
     pub(crate) fn from_keys(mut keys: Vec<Key>) -> Self {
         keys.sort();
         keys.dedup();
-        Self(keys)
+        let n = keys.len();
+        Self {
+            keys,
+            no_upsert_len: n,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn sorted(&self) -> Vec<Key> {
-        let mut keys = self.0.clone();
+        let mut keys = self.keys.clone();
         keys.sort();
         keys
     }
@@ -523,13 +540,23 @@ impl Collapser {
     fn finish(self) -> Collapsed {
         // One pass over the key map at the window's end: no per-event cost,
         // and each deleted key moves out instead of being cloned at its delete.
-        let deletes = DeleteSet(
-            self.map
-                .into_iter()
-                .filter(|(_, s)| s.del())
-                .map(|(k, _)| k.materialize())
-                .collect(),
-        );
+        // Partition deletes without a live upsert into the prefix so insert-only
+        // ClickHouse applies them directly without building a HashSet over upserts.
+        let mut no_upsert = Vec::new();
+        let mut with_upsert = Vec::new();
+        for (k, s) in self.map {
+            match s {
+                Slot::Delete | Slot::Residue { del: true } => no_upsert.push(k.materialize()),
+                Slot::Upsert { del: true, .. } => with_upsert.push(k.materialize()),
+                _ => {}
+            }
+        }
+        let no_upsert_len = no_upsert.len();
+        no_upsert.extend(with_upsert);
+        let deletes = DeleteSet {
+            keys: no_upsert,
+            no_upsert_len,
+        };
         Collapsed {
             deletes,
             upserts: self.upserts.into_iter().flatten().collect(),

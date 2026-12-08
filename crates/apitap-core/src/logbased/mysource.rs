@@ -20,8 +20,8 @@ use crate::logbased::collapse::Collapser;
 use crate::logbased::replay::WindowId;
 use crate::logbased::window::{Bodies, DrainOutcome, Layout};
 use crate::wire::mybinlog::{self as bl, BinlogState, TableSchema};
-use crate::wire::mywire::MyWire;
-use crate::wire::pgoutput::{PgoMessage, Tuple};
+use crate::wire::mywire::{BinlogRead, MyWire};
+use crate::wire::pgoutput::Tuple;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -498,6 +498,19 @@ fn enum_set_labels(column_type: &str) -> Option<std::sync::Arc<Vec<String>>> {
 /// Per-session decode state that outlives one window (TABLE_MAP ids and
 /// resolved schemas are announced per event group, but caching them across
 /// windows keeps the second window from re-fetching information_schema).
+#[derive(Clone)]
+pub(crate) struct CachedTableMap {
+    raw: Vec<u8>,
+    tracked: Option<TrackedTableMap>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackedTableMap {
+    qname: Arc<str>,
+    layout: Arc<Layout>,
+    pk_mask: Arc<Vec<bool>>,
+}
+
 #[derive(Default)]
 pub(crate) struct MySession {
     pub st: BinlogState,
@@ -510,6 +523,10 @@ pub(crate) struct MySession {
     /// run's keys; every body a window builds carries the one it was built
     /// with. Cleared in the same statement as the schemas, at every DDL.
     pub layouts: HashMap<String, Arc<Layout>>,
+    /// Raw TABLE_MAP cache keyed by `table_id`: MySQL repeats the identical
+    /// TABLE_MAP before every ROWS event; matching raw bytes skip re-parsing,
+    /// re-validating, and re-allocating. Cleared at every DDL alongside schemas.
+    pub map_cache: HashMap<u64, CachedTableMap>,
     /// The current binlog file carries no event checksums
     /// (binlog_checksum=NONE when it was written), as its FORMAT_DESCRIPTION
     /// said. Per file, not per server: the setting can change between files.
@@ -751,26 +768,11 @@ pub(crate) async fn drain_binlog(
                 break;
             }
         }
-        // A bound on the READ itself, not just between reads. The loop's
-        // wall-clock deadline and the SIGTERM flag above are both checked
-        // between events, so neither can end a run that is parked inside the
-        // await — and a half-open socket (NAT reaped the flow, the host lost
-        // power) produces exactly that park: no bytes, no EOF, no error, ever.
-        //
-        // The number is not arbitrary. `binlog_dump` asks the server for a
-        // heartbeat every HEARTBEAT_SECS, so on a healthy connection something
-        // arrives at that cadence even when nothing is happening on the source.
-        // Silence for many multiples of it is not a quiet database, it is a
-        // dead peer — and saying so is the whole value of the heartbeat we
-        // already pay for.
-        //
-        // TCP keepalive (see `wire::mywire::set_keepalive`) usually notices
-        // first; this is the backstop for the cases it cannot cover, and it
-        // does not depend on the kernel honouring a socket option.
-        let raw = tokio::time::timeout(EVENT_SILENCE_LIMIT, w.next_binlog_event())
-            .await
-            .map_err(|_| {
-                Error::Transfer(format!(
+        let raw = match w.next_binlog_event_in(EVENT_SILENCE_LIMIT).await? {
+            BinlogRead::Event(ev) => ev,
+            BinlogRead::Eof => break,
+            BinlogRead::TimedOut => {
+                return Err(Error::Transfer(format!(
                     "mysql binlog: no event and no heartbeat for {}s — the \
                      stream asks the server for a heartbeat every {}s, so this \
                      is a peer that is gone rather than a source that is quiet \
@@ -779,10 +781,8 @@ pub(crate) async fn drain_binlog(
                      from its stored position.",
                     EVENT_SILENCE_LIMIT.as_secs(),
                     HEARTBEAT_SECS,
-                ))
-            })??;
-        let Some(raw) = raw else {
-            break;
+                )));
+            }
         };
         // `raw` is an owned Bytes now — the old borrowed-slice shape forced a
         // full copy of every event here.
@@ -817,6 +817,14 @@ pub(crate) async fn drain_binlog(
                 ))
             }
             bl::TYPE_TABLE_MAP => {
+                let table_id = rows_table_id(body)?;
+                if sess
+                    .map_cache
+                    .get(&table_id)
+                    .is_some_and(|c| c.raw.as_slice() == body)
+                {
+                    continue;
+                }
                 let map = bl::parse_table_map(body)?;
                 let q = format!("{}.{}", map.db, map.table);
                 if sess.tracked.contains_key(&q) {
@@ -829,21 +837,6 @@ pub(crate) async fn drain_binlog(
                     // them onto the column defs by POSITION.
                     let mut map = map;
                     if let Some(sc) = sess.st.schemas.get(&q) {
-                        // Position is the ONLY link between the two lists, so
-                        // a length mismatch means they describe different
-                        // shapes of the same table: the catalog is read now,
-                        // the event describes the table as it was when the
-                        // change happened, and a DDL landed between them. A
-                        // column dropped from the middle shifts every position
-                        // after it, so stamping one column's signedness or
-                        // members onto another is silent, wrong, and limited
-                        // to the columns past the change — the hardest kind of
-                        // corruption to notice.
-                        //
-                        // Re-running does NOT help: the same events replay
-                        // against the same catalog. The only correct recovery
-                        // is to bootstrap this table again from the schema it
-                        // has now, which is why the message says so.
                         if sc.names.len() != map.cols.len() {
                             return Err(Error::InvalidInput(format!(
                                 "log_based: {q} has {} columns in the source catalog \
@@ -860,19 +853,8 @@ pub(crate) async fn drain_binlog(
                                 map.cols.len()
                             )));
                         }
-                        // The EVENT carries each column's type byte; the
-                        // catalog says what the table is NOW. A same-count
-                        // DDL in the gap (DROP a, ADD c / MODIFY x) slipped
-                        // past the length check and stamped one column's
-                        // attributes onto another — silent corruption (review
-                        // round 2 R2-1). Compare what maps unambiguously;
-                        // ENUM member order, unsigned flips and renames still
-                        // need binlog_row_metadata=FULL.
                         for (i, c) in map.cols.iter().enumerate() {
                             if let Some((expected, real)) = sc.kinds.get(i).copied().flatten() {
-                                // The folded 0xFE carries its real type in the
-                                // metadata (captured: ENUM/SET) — unfold the
-                                // event side before comparing (MASTER M-1).
                                 let got = crate::wire::mybinlog::event_real_type(c);
                                 let real_ok = real.is_none_or(|r| got == r);
                                 if expected != c.kind || !real_ok {
@@ -902,69 +884,116 @@ pub(crate) async fn drain_binlog(
                     // Registered only with its layout: a rows event can only
                     // decode against a map, so every op of a table reaches
                     // `drain_tx` with a layout for it.
-                    layout_for(sess, pool, &q).await?;
+                    let layout = layout_for(sess, pool, &q).await?;
+                    let pk_mask: Arc<Vec<bool>> = Arc::new(
+                        (0..layout.cols().len())
+                            .map(|i| layout.key_idx().contains(&i))
+                            .collect(),
+                    );
+                    let qname: Arc<str> = Arc::from(q.as_str());
                     sess.st.maps.insert(map.table_id, map);
+                    sess.map_cache.insert(
+                        table_id,
+                        CachedTableMap {
+                            raw: body.to_vec(),
+                            tracked: Some(TrackedTableMap {
+                                qname,
+                                layout,
+                                pk_mask,
+                            }),
+                        },
+                    );
                 } else {
-                    // An id names the table its LATEST map gave it. The server
-                    // hands ids out again after a restart, so an untracked
-                    // table can take a tracked one's old id; left in place,
-                    // the old binding decoded the untracked table's rows as
-                    // the tracked one's and applied them there (deep review
-                    // D14, K8). Every rows event follows its own TABLE_MAP.
                     sess.st.maps.remove(&map.table_id);
+                    sess.map_cache.insert(
+                        table_id,
+                        CachedTableMap {
+                            raw: body.to_vec(),
+                            tracked: None,
+                        },
+                    );
                 }
             }
             t if bl::is_rows(t) => {
                 // Cheap skip for untracked tables: the TABLE_MAP was never
                 // registered, so there is nothing to decode against.
                 let table_id = rows_table_id(body)?;
-                let Some(map) = sess.st.maps.get(&table_id).cloned() else {
+                let Some(map) = sess.st.maps.get(&table_id) else {
                     continue;
                 };
-                let q = format!("{}.{}", map.db, map.table);
-                let ev = bl::parse_rows(body, t, &map)?;
+                let Some(tm) = sess
+                    .map_cache
+                    .get(&table_id)
+                    .and_then(|c| c.tracked.as_ref())
+                else {
+                    continue;
+                };
+                let op_kind = bl::row_op(t)?;
+                // In replica mode (!changelog && !keep_old), Collapser only reads
+                // PK columns of old images on UPDATE and DELETE — skip decoding
+                // all non-PK before-image columns.
+                let old_keep = (!changelog && !sess.keep_old).then_some(tm.pk_mask.as_slice());
+                let ev = bl::parse_rows_filtered(body, t, map, old_keep)?;
                 if tx_buf.is_empty() {
                     tx_bytes = 0;
                     tx_win = 0;
                 }
                 let before = buf_bytes;
                 let first = tx_buf.len();
-                for msg in bl::to_messages(&mut sess.st, t, ev)? {
-                    match msg {
-                        // The layout came from the TABLE_MAP; bodies are built
-                        // at the commit, in `drain_tx`.
-                        PgoMessage::Relation(_) => {}
-                        PgoMessage::Insert { new, .. } => {
-                            buf_bytes += cells_bytes(&new);
-                            tx_buf.push((Arc::from(q.as_str()), TxOp::Insert(new)));
+                let key_idx = Some(tm.layout.key_idx());
+                // Charge the ONE shared event arena once (not once per row!).
+                buf_bytes += ev.arena_bytes;
+                tx_buf.reserve(ev.rows.len());
+                for (before_img, after) in ev.rows {
+                    match op_kind {
+                        bl::RowOp::Insert => {
+                            let new = after.ok_or_else(|| {
+                                Error::Transfer("mysql binlog: insert without image".into())
+                            })?;
+                            buf_bytes += tuple_meta_bytes(&new);
+                            tx_buf.push((tm.qname.clone(), TxOp::Insert(new)));
                         }
-                        PgoMessage::Update { old, new, .. } => {
-                            // BOTH images: a changelog keeps the old one too (a
-                            // PK change emits a D carrying it), so charging only
-                            // the new image let the window run to roughly twice
-                            // the budget before `hit_budget` noticed.
-                            buf_bytes += cells_bytes(&new)
-                                + old.as_ref().map_or(0, |o| cells_bytes(&o.tuple));
-                            tx_buf.push((
-                                Arc::from(q.as_str()),
-                                TxOp::Update(old.map(|o| o.tuple), new),
-                            ));
+                        bl::RowOp::Update => {
+                            let new = after.ok_or_else(|| {
+                                Error::Transfer("mysql binlog: update without after-image".into())
+                            })?;
+                            buf_bytes += tuple_meta_bytes(&new)
+                                + before_img.as_ref().map_or(0, tuple_meta_bytes);
+                            tx_buf.push((tm.qname.clone(), TxOp::Update(before_img, new)));
                         }
-                        PgoMessage::Delete { old, .. } => {
-                            buf_bytes += cells_bytes(&old.tuple);
-                            tx_buf.push((Arc::from(q.as_str()), TxOp::Delete(old.tuple)));
+                        bl::RowOp::Delete => {
+                            let old = before_img.ok_or_else(|| {
+                                Error::Transfer("mysql binlog: delete without image".into())
+                            })?;
+                            buf_bytes += tuple_meta_bytes(&old);
+                            tx_buf.push((tm.qname.clone(), TxOp::Delete(old)));
                         }
-                        _ => {}
                     }
                 }
                 tx_win += buf_bytes - before;
+                let first_tuple = tx_buf.get(first).and_then(|(_, op)| match op {
+                    TxOp::Insert(t) | TxOp::Delete(t) => Some(t),
+                    TxOp::Update(o, n) => o.as_ref().or(Some(n)),
+                    TxOp::Truncate => None,
+                });
                 tx_bytes += tx_buf[first..]
                     .iter()
-                    .map(|(t, op)| tx_charge(op, changelog, sess.keep_old, sess.layouts.get(&**t).map(|l| l.key_idx())))
+                    .enumerate()
+                    .map(|(idx, (_, op))| {
+                        tx_charge_seen(
+                            op,
+                            changelog,
+                            sess.keep_old,
+                            key_idx,
+                            if idx == 0 { None } else { first_tuple },
+                        )
+                    })
                     .sum::<usize>();
                 if tx_bytes > tx_limit.limit {
                     if changelog {
-                        return Err(crate::logbased::drain::tx_too_big(&q, tx_bytes, &tx_limit));
+                        return Err(crate::logbased::drain::tx_too_big(
+                            &tm.qname, tx_bytes, &tx_limit,
+                        ));
                     }
                     spill_tx(&mut tx_buf, &mut tx_spill)?;
                     buf_bytes = buf_bytes.saturating_sub(tx_win);
@@ -973,6 +1002,12 @@ pub(crate) async fn drain_binlog(
                 }
             }
             bl::TYPE_QUERY => {
+                if bl::is_begin_query(body) {
+                    tx_buf.clear();
+                    tx_spill = None;
+                    in_tx = true;
+                    continue;
+                }
                 let (db, sql) = bl::parse_query(body)?;
                 let head = sql.trim_start();
                 let verb = query_verb(head);
@@ -1135,6 +1170,7 @@ pub(crate) async fn drain_binlog(
                     sess.st.schemas.clear();
                     sess.layouts.clear();
                     sess.st.maps.clear();
+                    sess.map_cache.clear();
                     // …and a TRUNCATE is not only a schema event: it empties the
                     // table, and the destination has to hear about it. MySQL
                     // writes it as a QUERY, so there is no rows event and no XID
@@ -1321,19 +1357,36 @@ enum TxOp {
 /// entry (the table name's `Arc` is shared, a refcount, not a copy), the
 /// images, and what the commit builds from them (`key`: the table's key
 /// positions, for the replica lane's collapse).
-fn tx_charge(op: &TxOp, changelog: bool, keep_old: bool, key: Option<&[usize]>) -> usize {
-    use crate::logbased::drain::{row_charge, Lane};
+fn tx_charge_seen(
+    op: &TxOp,
+    changelog: bool,
+    keep_old: bool,
+    key: Option<&[usize]>,
+    frame_seen: Option<&Tuple>,
+) -> usize {
+    use crate::logbased::drain::{row_charge_seen, Lane};
     let entry = std::mem::size_of::<(Arc<str>, TxOp)>();
-    let lane = Lane { changelog, keep_old, key: if changelog { None } else { key } };
+    let lane = Lane {
+        changelog,
+        keep_old,
+        key: if changelog { None } else { key },
+    };
     match op {
-        TxOp::Insert(t) | TxOp::Delete(t) => row_charge(entry, None, Some(t), false, lane),
-        TxOp::Update(old, new) => row_charge(entry, old.as_ref(), Some(new), true, lane),
-        TxOp::Truncate => row_charge(entry, None, None, false, lane),
+        TxOp::Insert(t) | TxOp::Delete(t) => row_charge_seen(entry, None, Some(t), false, lane, frame_seen),
+        TxOp::Update(old, new) => row_charge_seen(entry, old.as_ref(), Some(new), true, lane, frame_seen),
+        TxOp::Truncate => row_charge_seen(entry, None, None, false, lane, frame_seen),
     }
 }
 
+/// Per-tuple metadata charge excluding the shared event arena (which is charged
+/// once per `RowsEvent` via `ev.arena_bytes`).
+#[inline]
+fn tuple_meta_bytes(row: &Tuple) -> usize {
+    row.cells.len() * 12 + 48
+}
+
 fn cells_bytes(row: &Tuple) -> usize {
-    std::iter::once(row.frame.len() + row.cells.len() * 12).sum::<usize>() + 48
+    row.frame.len() + row.cells.len() * 12 + 48
 }
 
 /// Charsets whose bytes are UTF-8 (or a strict subset), so a binlog string can
@@ -1400,20 +1453,33 @@ fn drain_tx(
             ))
         })
     };
-    for (table, op) in tx_buf.drain(..) {
+    let mut it = tx_buf.drain(..).peekable();
+    while let Some((table, first_op)) = it.next() {
         if changelog {
             if !changelogs.contains_key(table.as_ref()) {
                 let l = layout_of(&table)?;
-                changelogs.insert(table.to_string(), if keep_old { Changes::with_old(l) } else { Changes::new(l) });
+                changelogs.insert(
+                    table.to_string(),
+                    if keep_old {
+                        Changes::with_old(l)
+                    } else {
+                        Changes::new(l)
+                    },
+                );
             }
             let c = changelogs
                 .get_mut(table.as_ref())
                 .expect("changelog just ensured");
-            match op {
+            let apply_cl = |c: &mut Changes, op: TxOp| match op {
                 TxOp::Insert(row) => c.insert(row),
                 TxOp::Update(old, row) => c.update(old, row),
                 TxOp::Delete(old) => c.delete(old),
                 TxOp::Truncate => c.truncate(),
+            };
+            apply_cl(c, first_op);
+            while it.peek().is_some_and(|(nt, _)| Arc::ptr_eq(nt, &table)) {
+                let (_, op) = it.next().unwrap();
+                apply_cl(c, op);
             }
             continue;
         }
@@ -1424,11 +1490,19 @@ fn drain_tx(
             .get_mut(table.as_ref())
             .expect("collapser just ensured");
         c.at(pos);
-        match op {
-            TxOp::Insert(row) => c.insert(row)?,
-            TxOp::Update(old, row) => c.update(old.as_ref(), row)?,
-            TxOp::Delete(old) => c.delete(&old)?,
-            TxOp::Truncate => c.truncate(),
+        let apply_col = |c: &mut Collapser, op: TxOp| -> Result<()> {
+            match op {
+                TxOp::Insert(row) => c.insert(row)?,
+                TxOp::Update(old, row) => c.update(old.as_ref(), row)?,
+                TxOp::Delete(old) => c.delete(&old)?,
+                TxOp::Truncate => c.truncate(),
+            }
+            Ok(())
+        };
+        apply_col(c, first_op)?;
+        while it.peek().is_some_and(|(nt, _)| Arc::ptr_eq(nt, &table)) {
+            let (_, op) = it.next().unwrap();
+            apply_col(c, op)?;
         }
     }
     Ok(())
