@@ -1,7 +1,7 @@
 # Publish a release to PyPI via Trusted Publishing (OIDC — no token).
 # Triggered by pushing a v* tag. dist/ holds the manylinux x86_64 PGO wheel, built
 # by benchmarks/pgo-build.sh — the build every gate leg and published number ran on.
-# The macOS arm64 and manylinux aarch64 wheels and the sdist are built here, each
+# The macOS arm64, manylinux aarch64, and Windows x86_64 wheels and the sdist are built here, each
 # platform's unit tests run on that platform first, and each wheel is installed
 # and driven once before anything publishes. A push to the ci-wheels branch runs
 # everything except the publish, so the platform builds are proven before a tag.
@@ -59,6 +59,10 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             manylinux: "2014"
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            manylinux: "off"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -80,6 +84,7 @@ jobs:
       # Installed, imported, and driven into the native runtime once: a transfer
       # to a closed port must come back as a named Python error, not a crash.
       - name: Wheel installs and runs (${{ matrix.name }})
+        shell: bash
         run: |
           python -m pip install wheelhouse/*.whl
           python - <<'EOF'
@@ -138,7 +143,7 @@ jobs:
           bad=$(ls dist/ | grep -v -- "apitap-${v}[-.]" || true)
           if [ -n "$bad" ]; then echo "not version $v: $bad"; exit 1; fi
           [ "$(ls dist/*x86_64*.whl | wc -l)" = 1 ] || { echo "want exactly one x86_64 wheel"; exit 1; }
-          [ "$(ls dist/*.whl | wc -l)" = 3 ] && [ "$(ls dist/*.tar.gz | wc -l)" = 1 ] || { echo "want 3 wheels + 1 sdist"; exit 1; }
+          [ "$(ls dist/*.whl | wc -l)" = 4 ] && [ "$(ls dist/*.tar.gz | wc -l)" = 1 ] || { echo "want 4 wheels + 1 sdist"; exit 1; }
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:

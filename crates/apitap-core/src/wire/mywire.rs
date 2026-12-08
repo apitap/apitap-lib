@@ -551,6 +551,7 @@ async fn read_packet_raw(tcp: &mut TcpStream, seq: &mut u8) -> Result<Vec<u8>> {
 /// transfer over a tuning knob would be worse than the hang it prevents — the
 /// event-level deadline in `mysource` is the backstop that does not depend on
 /// the kernel cooperating.
+#[cfg(unix)]
 fn set_keepalive(tcp: &TcpStream) {
     use std::os::fd::AsRawFd;
     let fd = tcp.as_raw_fd();
@@ -579,6 +580,14 @@ fn set_keepalive(tcp: &TcpStream) {
         set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl);
         set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt);
     }
+}
+
+#[cfg(not(unix))]
+fn set_keepalive(tcp: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&ka);
 }
 
 impl MyWire {

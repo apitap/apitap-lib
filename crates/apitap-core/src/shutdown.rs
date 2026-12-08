@@ -74,7 +74,9 @@
 //! to ending the process. It does not disable [`request`], which is an explicit
 //! call and not something a scheduler can do to you by surprise.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 /// Has a stop been asked for — by a signal, or through [`request`]?
@@ -87,9 +89,11 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 /// `apitap.request_stop()` had its next SIGTERM, the process's FIRST, treated
 /// as the insistent second one and was killed mid-apply. The two questions are
 /// different and now have different answers.
+#[cfg(unix)]
 static SIGNALS: AtomicUsize = AtomicUsize::new(0);
 /// The previous SIGTERM handler, if we chained one. Read from inside a signal
 /// handler, so it lives in an atomic and never behind a lock.
+#[cfg(unix)]
 static PREV: AtomicUsize = AtomicUsize::new(0);
 /// Everything install/drop need to agree on, under one lock so that no thread
 /// can ever observe "no run is armed" while our handler is still the live
@@ -99,17 +103,21 @@ static PREV: AtomicUsize = AtomicUsize::new(0);
 /// good and pointing `PREV` at `on_sigterm` itself.
 static STATE: Mutex<State> = Mutex::new(State {
     depth: 0,
+    #[cfg(unix)]
     saved: None,
 });
 
 struct State {
     depth: usize,
+    #[cfg(unix)]
     saved: Option<Saved>,
 }
 
+#[cfg(unix)]
 struct Saved(libc::sigaction);
 // SAFETY: `sigaction` is plain C data — an integer, a bitmask and a couple of
 // pointers to code. Moving it between threads copies bytes and nothing else.
+#[cfg(unix)]
 unsafe impl Send for Saved {}
 
 /// Has a stop been asked for?
@@ -141,6 +149,7 @@ pub fn clear() {
     REQUESTED.store(false, Ordering::Relaxed);
 }
 
+#[cfg(unix)]
 extern "C" fn on_sigterm(sig: libc::c_int) {
     // Second signal of this armed period: give the operator what they asked
     // for. `signal` and `raise` are both on the async-signal-safe list; nothing
@@ -186,59 +195,62 @@ impl Guard {
         // regardless and a flag nothing ever clears would poison every later
         // run in the process.
         clear();
-        SIGNALS.store(0, Ordering::Relaxed);
-        if std::env::var("APITAP_GRACEFUL_STOP").as_deref() == Ok("0") {
-            return Guard;
-        }
-        // SAFETY: reading the current disposition with a null `act` is the
-        // documented no-change query; the struct is plain C data.
-        let cur = unsafe {
-            let mut cur: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut cur) != 0 {
+        #[cfg(unix)]
+        {
+            SIGNALS.store(0, Ordering::Relaxed);
+            if std::env::var("APITAP_GRACEFUL_STOP").as_deref() == Ok("0") {
                 return Guard;
             }
-            cur
-        };
-        if cur.sa_sigaction == libc::SIG_IGN || (cur.sa_flags & libc::SA_SIGINFO) != 0 {
-            // Deliberately ignored, or a three-argument handler we cannot call
-            // safely. Not ours to touch — see the module docs.
-            return Guard;
-        }
-        let ours = on_sigterm as *const () as usize;
-        let prev = if cur.sa_sigaction == libc::SIG_DFL || cur.sa_sigaction == ours {
-            // `ours` should be unreachable now that install and drop share a
-            // lock, but chaining a handler to itself is an unbounded recursion
-            // inside a signal handler, and the check costs one comparison.
-            0
-        } else {
-            cur.sa_sigaction
-        };
-        PREV.store(prev, Ordering::Relaxed);
-        // SAFETY: the handler performs relaxed atomic loads/stores, an optional
-        // call to the previous one-argument handler, and (on a second signal)
-        // `signal`/`raise` — all async-signal-safe. No SA_SIGINFO, so the
-        // one-argument prototype is the right one.
-        unsafe {
-            let mut act: libc::sigaction = std::mem::zeroed();
-            act.sa_sigaction = ours;
-            libc::sigemptyset(&mut act.sa_mask);
-            // Carry the host's restart behaviour rather than imposing ours:
-            // SA_RESTART belongs to the disposition, not to the thread, so
-            // forcing it on would silently turn every EINTR in the process into
-            // a restarted syscall for as long as the transfer runs. With no
-            // host handler, SA_RESTART is the kinder default — a library should
-            // not hand a caller a spurious EINTR they never had to handle.
-            act.sa_flags = if prev != 0 {
-                cur.sa_flags & libc::SA_RESTART
-            } else {
-                libc::SA_RESTART
+            // SAFETY: reading the current disposition with a null `act` is the
+            // documented no-change query; the struct is plain C data.
+            let cur = unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut cur) != 0 {
+                    return Guard;
+                }
+                cur
             };
-            if libc::sigaction(libc::SIGTERM, &act, std::ptr::null_mut()) != 0 {
-                PREV.store(0, Ordering::Relaxed);
+            if cur.sa_sigaction == libc::SIG_IGN || (cur.sa_flags & libc::SA_SIGINFO) != 0 {
+                // Deliberately ignored, or a three-argument handler we cannot call
+                // safely. Not ours to touch — see the module docs.
                 return Guard;
             }
+            let ours = on_sigterm as *const () as usize;
+            let prev = if cur.sa_sigaction == libc::SIG_DFL || cur.sa_sigaction == ours {
+                // `ours` should be unreachable now that install and drop share a
+                // lock, but chaining a handler to itself is an unbounded recursion
+                // inside a signal handler, and the check costs one comparison.
+                0
+            } else {
+                cur.sa_sigaction
+            };
+            PREV.store(prev, Ordering::Relaxed);
+            // SAFETY: the handler performs relaxed atomic loads/stores, an optional
+            // call to the previous one-argument handler, and (on a second signal)
+            // `signal`/`raise` — all async-signal-safe. No SA_SIGINFO, so the
+            // one-argument prototype is the right one.
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = ours;
+                libc::sigemptyset(&mut act.sa_mask);
+                // Carry the host's restart behaviour rather than imposing ours:
+                // SA_RESTART belongs to the disposition, not to the thread, so
+                // forcing it on would silently turn every EINTR in the process into
+                // a restarted syscall for as long as the transfer runs. With no
+                // host handler, SA_RESTART is the kinder default — a library should
+                // not hand a caller a spurious EINTR they never had to handle.
+                act.sa_flags = if prev != 0 {
+                    cur.sa_flags & libc::SA_RESTART
+                } else {
+                    libc::SA_RESTART
+                };
+                if libc::sigaction(libc::SIGTERM, &act, std::ptr::null_mut()) != 0 {
+                    PREV.store(0, Ordering::Relaxed);
+                    return Guard;
+                }
+            }
+            st.saved = Some(Saved(cur));
         }
-        st.saved = Some(Saved(cur));
         Guard
     }
 }
@@ -250,21 +262,24 @@ impl Drop for Guard {
         if st.depth > 0 {
             return;
         }
-        if let Some(Saved(old)) = st.saved.take() {
-            // Restore FIRST, clear the chain pointer second. A signal landing
-            // between the two finds the host's own handler already back in
-            // charge, which is the outcome we want; doing it the other way
-            // round leaves a window where our handler is still armed with
-            // nothing to chain to, and the host's handler never runs at all.
-            //
-            // SAFETY: `old` is the `sigaction` struct the kernel filled in for
-            // us at install time; putting it back is the documented restore.
-            unsafe {
-                libc::sigaction(libc::SIGTERM, &old, std::ptr::null_mut());
+        #[cfg(unix)]
+        {
+            if let Some(Saved(old)) = st.saved.take() {
+                // Restore FIRST, clear the chain pointer second. A signal landing
+                // between the two finds the host's own handler already back in
+                // charge, which is the outcome we want; doing it the other way
+                // round leaves a window where our handler is still armed with
+                // nothing to chain to, and the host's handler never runs at all.
+                //
+                // SAFETY: `old` is the `sigaction` struct the kernel filled in for
+                // us at install time; putting it back is the documented restore.
+                unsafe {
+                    libc::sigaction(libc::SIGTERM, &old, std::ptr::null_mut());
+                }
             }
+            PREV.store(0, Ordering::Relaxed);
+            SIGNALS.store(0, Ordering::Relaxed);
         }
-        PREV.store(0, Ordering::Relaxed);
-        SIGNALS.store(0, Ordering::Relaxed);
     }
 }
 
@@ -276,6 +291,10 @@ pub(crate) mod tests {
     /// an env var. Cargo runs tests on parallel threads, so without this they
     /// would read each other's handlers and pass or fail by timing.
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    mod unix_tests {
+    use super::*;
 
     fn disposition() -> usize {
         unsafe {
@@ -554,6 +573,7 @@ pub(crate) mod tests {
         }
         std::env::remove_var("APITAP_GRACEFUL_STOP");
         clear();
+    }
     }
 
     /// A guard that bails out (SIG_IGN, SA_SIGINFO, the opt-out) still holds a

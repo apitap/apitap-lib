@@ -69,19 +69,26 @@ fn start() {
 /// `/proc/uptime`): the `[mem]` lines' clock, so a phase's wall and CPU
 /// (and the wall it spent with the CPU idle) read off two lines.
 fn since_start() -> f64 {
-    let up: f64 = std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse().ok())
-        .unwrap_or(0.0);
-    let start = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| {
-        let rest = &s[s.rfind(')')? + 2..];
-        rest.split_whitespace().nth(19)?.parse::<f64>().ok()
-    });
-    // SAFETY: sysconf reads a constant.
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-    match start {
-        Some(t) if hz > 0.0 => up - t / hz,
-        _ => 0.0,
+    #[cfg(unix)]
+    {
+        let up: f64 = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0.0);
+        let start = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| {
+            let rest = &s[s.rfind(')')? + 2..];
+            rest.split_whitespace().nth(19)?.parse::<f64>().ok()
+        });
+        // SAFETY: sysconf reads a constant.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        match start {
+            Some(t) if hz > 0.0 => up - t / hz,
+            _ => 0.0,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0.0
     }
 }
 
