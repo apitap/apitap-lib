@@ -60,17 +60,21 @@ apitap.sql("""SELECT o_orderpriority, SUM(l_extendedprice * (1 - l_discount)) AS
 
 ## At a glance
 
-| | |
+| Capability | What ships |
 |---|---|
 | **Sources** | `postgres://` · `mysql://` (MySQL 8.x, MariaDB) · `clickhouse://` · `gsheets://` · `github://` (repo CSVs as tables) · `github+api://` (issues, PRs, commits… as typed tables) |
 | **Destinations** | `postgres://` · `mysql://` · `clickhouse://` · `bigquery://` · `gcs://` · `s3://` (AWS, MinIO, R2, any S3-compatible store) · `iceberg://` (REST catalogs with bearer auth) |
 | **Modes** | `replace` (default, atomic swap) · `append` · `merge` (Postgres, Iceberg) · `log_based` batch CDC from Postgres and MySQL/MariaDB into Postgres, ClickHouse, MySQL, BigQuery, Iceberg |
-| **SQL** | `apitap.sql()` joins and aggregates tables of different databases (all 22 TPC-H queries across Postgres × MySQL: CTEs, correlated subqueries, HAVING, LEFT JOIN) in apitap's own Rust engine, exact, in a 256 MB container; into a DataFrame (streamed), a destination, or an incremental view |
-| **DataFrames** | `apitap.read()` → polars, pyarrow, duckdb, pandas through the Arrow C stream protocol, zero-copy, no pyarrow dependency |
-| **Runtime** | CPython ≥ 3.9, `abi3` wheels: `manylinux_x86_64` (the PGO build every gate leg and number here ran on), `manylinux_aarch64` and macOS `arm64` (built and unit-tested in CI, not PGO, not gated), and an sdist; the engine is Rust, nothing in the data path is Python |
-| **Memory** | bounded by *pipes × buffers*, planned from the container's cgroup limits — never by table size; a 256 MB container moves 100 GB |
-| **Version** | 0.68.0 — pin exactly while pre-1.0 (`apitap==0.68.0`). **Upgrade from 0.67.2 or earlier:** (1) `log_based` tables from Postgres into a text destination (ClickHouse, files) that carry an `inet`/`cidr` column — or an `interval` column read through a role with a non-default `IntervalStyle` — must be **re-bootstrapped once**: older versions wrote bootstrap rows in a different spelling than the change stream (`10.0.0.2/32` vs `10.0.0.2`), and with such a column as PRIMARY KEY an UPDATE became a duplicate row and a DELETE missed. (2) `apitap.sql()` ordered, took MIN/MAX of, and in part grouped enum, `inet`, `interval`, array, JSON and unconstrained `numeric` columns (MySQL: ENUM, SET, TIME, JSON) by the bytes of their text, without an error; 0.68.0 answers them exactly or refuses by name before reading a row. (3) `inet` host values now print as Postgres displays them (`10.0.0.2`, no `/32`), and a domain over an integer reads as an integer. Incremental views created by 0.66–0.67 are adopted as they are |
-| **License** | MIT |
+| **Cross-DB SQL** | `apitap.sql()` joins and aggregates tables across different databases (all 22 TPC-H queries across Postgres × MySQL: CTEs, correlated subqueries, HAVING, LEFT JOIN) in apitap's own Rust engine, exact, inside a 256 MB container — into a streamed DataFrame, a destination table, or an incremental view |
+| **DataFrames** | `apitap.read()` → polars, pyarrow, duckdb, pandas via the Arrow C stream protocol, zero-copy, no pyarrow dependency |
+| **Runtime** | CPython ≥ 3.9, `abi3` wheels: `manylinux_x86_64` (the PGO build every gate leg and number here ran on), `manylinux_aarch64` and macOS `arm64` (built and unit-tested in CI, not PGO, not gated), plus sdist; the engine is Rust — nothing in the data path is Python |
+| **Memory** | Bounded by *pipes × buffers*, planned from the container's cgroup limits — never by table size; a 256 MB container moves 100 GB |
+| **Version & license** | `0.69.1` (pin `apitap==0.69.1` while pre-1.0) · MIT |
+
+> **What's new in `0.69.0` & `0.69.1`**
+> - **`0.69.1` — MySQL → ClickHouse RowBinary bulk & binlog CDC rewrite:** end-to-end safe-Rust `RbPlan` binary-row → `RowBinary` transcoder, vectored HTTP/1.1 chunked loader with zero-page-fault `ReclaimBuf` recycling, per-event arena binlog decoder skipping non-PK `UPDATE` before-images straight into `RowBinary`, and a cgroup-quota-sized Tokio runtime. Inside `0.5 vCPU / 256 MB`: **`1.81M rows/s`** (`5.53 s`, `75 MB` peak) on 10M × 15 OLTP cols, **`18.23 s`** (`82.5 MB` peak) on 11.8M × 15 wide cols (`4.86 GB`), **`100 tables × 1M` wide rows in `2m 43s` at `82 MB`**, and **`119.3K changes/s`** (`2.5×` faster) wide binlog CDC.
+> - **`0.69.0` — Apache Iceberg & shared Parquet speed round:** `3.9×` faster `iceberg://` `replace` inside `0.5 vCPU / 256 MB` (`48.3–49.7 s` and `128 MB` written vs `194.6 s` / `498 MB` on `0.68.0`), `append` +1M in `8.0–8.3 s`, `merge` 1M in `8.8–10.3 s`, zero-row steady idle `merge` (commits no snapshot), spec decimal widths (`INT32`/`INT64`/narrowest `FIXED`) + opt-in `int_encoding=delta` on Iceberg, full `numeric(38,s)` precision, PG 14+ `ctid` page spans for full transfers and `read()`, cursor-value spans on indexed date/timestamp deltas, and a `to_parquet()` consumer memory reserve keeping 256 MB runs ≤ 190 MB.
+> - **Upgrading from `≤ 0.67.2`:** re-bootstrap `log_based` Postgres → text-destination tables carrying `inet`/`cidr` or non-default `IntervalStyle` `interval` columns once (`10.0.0.2` spelling unified in `0.68.0`); incremental views from `0.66+` are adopted in place.
 
 ## Why apitap
 
@@ -80,40 +84,34 @@ those hours run on. An engine that is careful about memory and wire formats
 finishes the same job faster on the smallest container you can rent, and that
 difference is real money every hour, on every pipeline.
 
-Where that stands today, every number measured on the published wheel and
-checksum-validated against the source (environments are spelled out under
-*Performance, measured*):
+Every headline result below was measured on the published PyPI wheel inside a
+**`0.5 vCPU / 256 MB` container** (`--cpus=0.5 --memory=256m`) and
+checksum-validated against the source (full methodology, rival tuning and
+environments are under [Performance, measured](#performance-measured)):
 
-- **100 GB (232M rows, 15 columns) through a 0.5 vCPU / 256 MB container in 8m57s**,
-  peak RSS 170.8 MB; the same table also completes inside a **44 MB** cap. On
-  three dedicated machines the same zero-config call takes **30.3 s** (~3.3 GB/s).
-  The tools we compared against were OOM-killed in ~21 s on the small box and had
-  landed zero rows when cut on the big one.
-- **Ten 1M-row tables in one call, the tool alone capped at 0.5 vCPU / 256 MB:**
-  Postgres → ClickHouse in **18.4 s** at a 119 MB peak; MySQL → ClickHouse in
-  **36.1 s** at 99 MB. walshadow and ingestr were OOM-killed in every leg.
-- **CDC:** one 650K-event replication window, every tool at 0.5 vCPU / 256 MB —
-  apitap **12 s**, ape-dts 22 s, ingestr 78 s, pipelinewise 227 s, all row-matched.
-  A **30-table group** in one slot sustains **1.90M changes/min** pure catch-up on
-  half a core, checksum-exact, under 200 MB. At fleet scale (180M changes from
-  four sharded Postgres into one ClickHouse, both movers capped at 6 CPU / 2 GB)
-  apitap verifies 400/400 tables in 125 s of apply work at ~3 µs of CPU per
-  change; PeerDB had not finished when the 30-minute cap fell.
-- **DataFrames:** filter + group_by over **50M rows in 9.9 s on 0.5 vCPU / 256 MB**,
-  tying raw SQL run inside Postgres itself; polars/connectorx is OOM-killed on
-  that box and ADBC takes 45 s.
+| Workload (`0.5 vCPU / 256 MB` unless noted) | apitap | Peak RAM | Best rival in the same 256 MB box |
+|---|---|---:|---|
+| **MySQL → ClickHouse**, 10M × 15 OLTP cols (`0.69.1`) | **`5.53 s`** (`1.81M rows/s`) | `75.0 MB` | — |
+| **MySQL → ClickHouse**, 11.8M × 15 wide cols (`4.86 GB`, `0.69.1`) | **`18.23 s`** (`31.93 s` TLS) | `82.5 MB` | `mysql \| clickhouse-client` `249.8 s` (`13.7×`) · tuned `ingestr` `384.6 s` (`21.1×`) · tuned `Sling` `1,038.9 s` (`57.0×`) · `dlt` / `clickhouse-local` fail |
+| **MySQL → ClickHouse**, 100 tables × 1M wide rows (`41.3 GB`, `0.69.1`) | **`2m 43s`** (one call) | `82.0 MB` | — |
+| **Postgres → ClickHouse**, 232M rows (`101 GB`) | **`8m 57s`** (fits `44 MB` cap; `30.3 s` = `3.3 GB/s` on 3 dedicated hosts) | `170.8 MB` | `ingestr` & `dlt + pyarrow` OOM in ~21 s |
+| **Postgres → Iceberg**, 10M × 15 wide cols (`0.69.0`) | **`48.3–49.7 s`** (`128 MB` Parquet; `append` +1M `8.0–8.3 s`; `merge` 1M `8.8–10.3 s`; idle `merge` `0` rows) | `123–137 MB` | memory-bounded DuckDB `356.5 s`; default DuckDB, `PyIceberg`, `ingestr`, `dlt` OOM |
+| **MySQL → Iceberg**, 10M × 15 wide cols (`0.69.0`) | **`67.0–72.9 s`** (`198.0–203.1 s` on `0.68.0`) | — | — |
+| **MySQL binlog CDC → ClickHouse**, 1.50M wide changes (`0.69.1`) | **`12.60 s`** (`119.3K/s`; `296.4K/s` at `4 vCPU`) | `50.0 MB` | — |
+| **Postgres WAL CDC**, 650K-event window / 30-table group | **`12 s`** / **`1.90M changes/min`** (`180M` fleet apply in `125 s` at `6 CPU / 2 GB`) | `< 200 MB` | `ape-dts` `22 s` · `ingestr` `78 s` · `pipelinewise` `227 s` |
+| **DataFrames**, `read().lazy()` filter + `group_by` over 50M rows | **`9.9 s`** (ties in-DB SQL; `to_parquet` 10M wide in `39.9–40.5 s`) | `~180 MB` | `ADBC` `45.2 s` · `polars + connectorx` OOM |
 
-The next tiny-box goal is stated as plainly as the first one was: **3 million
-changes per minute of CDC on 0.5 vCPU / 256 MB**, with throughput that rises by
-itself when the box grows. Today's honest number is 1.9M/min catch-up and
-~1.5M/min keep-up; the design is written and is being executed one measured
-lever at a time. If a number here looks wrong or a workload goes badly, open an
-issue — this project has been corrected by its own failed runs more than once.
+The next tiny-box goals are stated just as plainly: **`≥ 1.5M rows/s` on
+15-column wide tables into `iceberg://` from Postgres and MySQL inside `0.5 vCPU
+/ 256 MB`**, and **3 million changes per minute of Postgres WAL CDC on `0.5 vCPU
+/ 256 MB`**, with throughput that scales up automatically when the container
+grows. If a number here looks wrong or a workload goes badly, open an issue —
+this project has been corrected by its own failed runs more than once.
 
-**Try it in a browser:** apitap.dev/lab runs the real PyPI wheel next to ingestr
-and dlt against a seeded Postgres and ClickHouse; pick the box (1 GB / 2 vCPU or
-256 MB / 0.5 vCPU), press run, and every result is row-count-verified before a
-number appears.
+**Try it in a browser:** `apitap.dev/lab` runs the real PyPI wheel next to
+`ingestr` and `dlt` against a seeded Postgres and ClickHouse; pick the box
+(`1 GB / 2 vCPU` or `256 MB / 0.5 vCPU`), press run, and every result is
+row-count-verified before a number appears.
 
 ## Quick start
 
@@ -174,18 +172,18 @@ keep running between runs.
 
 ## Connection URLs
 
-| scheme | form | notes |
+| Scheme | URL form | Options & defaults |
 |---|---|---|
-| Postgres | `postgres://user:pass@host:5432/db?sslmode=verify-full` | `sslmode` = `disable` · `prefer` · `require` · `verify-full` (`verify-ca` is refused by name — it cannot be expressed safely). TLS is **required for any non-loopback host** by default since 0.62 (`sslmode=verify-full`, appending to a URL that says nothing); Unix sockets and loopback are untouched, and a set `PGSSLMODE` counts as your explicit choice. A cleartext or MD5 password request on a channel that is not `verify-full` is refused (`APITAP_ALLOW_INSECURE_AUTH=1` overrides). Unqualified table names mean `public.` |
-| MySQL / MariaDB | `mysql://user:pass@host:3306/db?ssl-mode=verify_identity` | TLS is **required for any non-loopback host** since 0.55.1; `ssl-mode` = `disabled` (send in clear, on purpose) · `required` (encrypt, no verify) · `verify_identity` (default off-loopback; `verify_ca` is refused). Tables are `db.table`; the URL's database is the default |
-| ClickHouse | `clickhouse://user:pass@host:8123/db` · `clickhouse+https://…:8443/db` | HTTP interface; `wait_end_of_query=1` so a failed INSERT is a failed run; `session_timezone=UTC`; every request pins `limit=0`, `offset=0` and `*_overflow_mode=throw`, so a source user needs `readonly=2` (not 1) |
-| BigQuery | `bigquery://project/dataset?credentials=/path/key.json[&location=EU]` | service-account key; `GOOGLE_APPLICATION_CREDENTIALS` is the fallback. Bulk modes use the free load/copy-job path and work on sandbox projects; CDC needs billing (row-level DML) |
-| GCS | `gcs://bucket[/prefix]?format=csv\|parquet[&credentials=…]` | `csv` = one composed `.csv.gz` per table (atomic visibility); `parquet` = a directory of ZSTD parts |
-| S3-compatible | `s3://bucket[/prefix]?format=parquet[&endpoint=…][&region=…][&access_key_id=…&secret_access_key=…][&session_token=…]` | `AWS_*` env vars are the fallback; an explicit `endpoint` means path-style (MinIO, R2, OVH/Scaleway/Hetzner); SigV4 signed by hand, no SDK |
-| Iceberg | `iceberg://catalog-host[:port]/namespace?warehouse=…[&base=…][&token=…][&tls=0\|1][&endpoint=…][&region=…][&access_key_id=…&secret_access_key=…]` | a REST catalog that takes a bearer `token` or none (Lakekeeper, Polaris, Nessie, R2 Data Catalog); not AWS Glue REST or S3 Tables, which need SigV4-signed catalog calls; a token is static, so one that expires mid-run fails the run (nothing is committed); format-version 2, single-level namespace, data on `s3://` |
-| Google Sheets | `gsheets://<spreadsheet_id>?credentials=/path/key.json` | tabs are tables, row 1 the header, every column nullable text as displayed |
-| GitHub files | `github://owner/repo[/dir]?ref=main` | `.csv` files are tables (RFC 4180, streamed); `GITHUB_TOKEN`/`GH_TOKEN` for private repos and the 5,000/h rate limit |
-| GitHub API | `github+api://owner/repo` | `issues`, `pull_requests`, `commits`, `stargazers`, `releases`, `issue_comments`, `workflow_runs`, `branches`, `tags`, `labels` as typed tables plus a `raw` jsonb column; incremental where the API filters server-side |
+| **Postgres** | `postgres://user:pass@host:5432/db?sslmode=verify-full` | `sslmode` = `disable` · `prefer` · `require` · `verify-full` (`verify-ca` is refused by name — it cannot be expressed safely; `sslrootcert=/path/ca.crt` for a private CA). TLS is **required off-loopback** by default since `0.62` (`sslmode=verify-full` when unset); Unix sockets, loopback and an explicit `PGSSLMODE` are respected. Cleartext/MD5 auth on a non-`verify-full` channel is refused (`APITAP_ALLOW_INSECURE_AUTH=1` overrides). Unqualified tables default to `public.` |
+| **MySQL / MariaDB** | `mysql://user:pass@host:3306/db?ssl-mode=verify_identity` | TLS is **required off-loopback** since `0.55.1`; `ssl-mode` = `disabled` (clear on purpose) · `required` (encrypt, no verify) · `verify_identity` (default off-loopback; `verify_ca` is refused). Tables are `db.table`, defaulting to the URL database |
+| **ClickHouse** | `clickhouse://user:pass@host:8123/db`<br>`clickhouse+https://…:8443/db` | HTTP interface; sets `wait_end_of_query=1` (a failed `INSERT` fails the run), `session_timezone=UTC`, `limit=0`, `offset=0` and `*_overflow_mode=throw` (a source user needs `readonly=2`, not `1`) |
+| **BigQuery** | `bigquery://project/dataset?credentials=/path/key.json` | Optional `&location=EU`; falls back to `GOOGLE_APPLICATION_CREDENTIALS`. Bulk modes use the free load/copy-job path (works on sandbox projects); CDC needs billing (row-level DML) |
+| **GCS** | `gcs://bucket[/prefix]?format=csv\|parquet` | Optional `&credentials=/path/key.json`. `csv` = one composed `.csv.gz` per table (atomic visibility); `parquet` = directory of ZSTD parts |
+| **S3-compatible** | `s3://bucket[/prefix]?format=parquet[&endpoint=…]` | Optional `region`, `access_key_id`, `secret_access_key`, `session_token` (`AWS_*` env vars are the fallback). An explicit `endpoint` selects path-style addressing (MinIO, R2, OVH, Scaleway, Hetzner); SigV4 signed natively with no AWS SDK |
+| **Iceberg** | `iceberg://host[:port]/namespace?warehouse=s3://…` | REST catalog with optional `base`, bearer `token` (static; expiry mid-run fails with nothing committed), `tls=0\|1`, S3 `endpoint`/`region`/`access_key_id`/`secret_access_key`, and `int_encoding=plain\|delta`. Works with Lakekeeper, Polaris, Nessie, R2 Data Catalog (not SigV4-catalog AWS Glue REST / S3 Tables); format v2, single-level namespace, `s3://` storage. Default Parquet encoding is adaptive dictionary (`distinct ≤ rows/5` on group 1) + `PLAIN`; `int_encoding=delta` opts non-dictionary int/date/timestamp/decimal columns into `DELTA_BINARY_PACKED` (DuckDB, PyIceberg and PyArrow read directly; Spark/Flink vectorized reads require Iceberg ≥ 1.10) |
+| **Google Sheets** | `gsheets://<spreadsheet_id>?credentials=/path/key.json` | Tabs are tables, row 1 is the header, every column arrives as nullable displayed text |
+| **GitHub files** | `github://owner/repo[/dir]?ref=main` | `.csv` files become tables (RFC 4180, streamed); `GITHUB_TOKEN` / `GH_TOKEN` enables private repos and the 5,000/h rate limit |
+| **GitHub API** | `github+api://owner/repo` | `issues`, `pull_requests`, `commits`, `stargazers`, `releases`, `issue_comments`, `workflow_runs`, `branches`, `tags`, `labels` as typed tables + a `raw` jsonb column; incremental where the API filters server-side |
 
 A password containing `@ / ? # : [ ]` must be percent-encoded, or the URL means
 something else (`p@ss` turns `ss` into the host): `quote(password, safe='')`
@@ -194,6 +192,8 @@ is shown with the secret struck out and the offending character named.
 
 ## The API
 
+### `apitap.transfer()`
+
 ```python
 apitap.transfer(src, dst, table=None, *, tables=None, schema=None, dest_table=None,
                 mode="replace", cursor=None, parallel=None, chunk_bytes=None, durable=True,
@@ -201,19 +201,19 @@ apitap.transfer(src, dst, table=None, *, tables=None, schema=None, dest_table=No
                 changelog=False, slots=None) -> TransferReport
 ```
 
-| option | applies to | meaning |
+| Option | Applies to | Meaning |
 |---|---|---|
-| `table` / `tables` / `schema` | all | exactly one: a table (`schema.table` or bare), a list of tables, a `{table: mode}` dict (per-table modes; all `log_based` members share one slot), or every base table of a schema |
-| `dest_table` | single table | destination name; defaults to `table`. Multi-table runs keep source names |
+| `table` / `tables` / `schema` | all | Pass **exactly one**: a single table (`schema.table` or bare), a list of tables, a `{table: mode}` dict (per-table modes; all `log_based` members share one slot), or every base table of a schema |
+| `dest_table` | single table | Destination table name; defaults to `table`. Multi-table runs keep source names |
 | `mode` | all | `replace` · `append` · `merge` · `log_based` |
-| `cursor` | append/merge/read | integer or date/timestamp column; default = the integer primary key |
-| `parallel` | bulk/read | concurrent range pipes; default auto from the cgroup's CPU **and** memory; an explicit value is never overridden |
-| `chunk_bytes` | bulk | bytes coalesced per send, default 4 MiB (floor 64 KiB); the planner thins it to 2 MiB on memory-capped boxes |
-| `durable` | Postgres dest | `False` loads through an UNLOGGED staging table (~30% less wall); the swapped-in table stays unlogged until `ALTER TABLE … SET LOGGED` |
-| `engine`, `order_by`, `on_cluster` | ClickHouse dest | engine of the created table (any MergeTree family, Replicated included), its ORDER BY (default the cursor; the dedup key for Replacing engines), and `ON CLUSTER` DDL (requires a `Replicated*` engine). `append` into an existing table treats it as the authority and only checks engine family, arguments and ORDER BY agree |
-| `partition_by` | ClickHouse, BigQuery changelog | a column name = monthly partitions on it (both engines), or a verbatim ClickHouse expression; a `{table: clause}` dict for multi-table runs; default monthly on `_apitap_at` |
-| `changelog` | `log_based` into ClickHouse/BigQuery | `True` appends every change with `_apitap_op` (`I`/`U`/`D`/`T`, `B` for the bootstrap baseline), `_apitap_lsn`, `_apitap_seq`, `_apitap_at`, and derives a `<table>__current` view — nothing is ever updated or deleted |
-| `slots` | `log_based`, many tables, Postgres | drain the group over N replication slots in parallel (cut deterministically from the sorted table list; changing N renames the slots and is refused until the old state is cleared) |
+| `cursor` | append / merge / read | Integer or date/timestamp column; defaults to the integer primary key |
+| `parallel` | bulk / read | Concurrent range pipes; defaults to auto-planned from cgroup CPU **and** memory; an explicit value is never overridden |
+| `chunk_bytes` | bulk | Bytes coalesced per send, default `4 MiB` (floor `64 KiB`); thinned to `2 MiB` automatically on tight memory caps |
+| `durable` | Postgres dest | `False` loads via an `UNLOGGED` staging table (~30% faster wall); the swapped-in table stays unlogged until `ALTER TABLE … SET LOGGED` |
+| `engine`, `order_by`, `on_cluster` | ClickHouse dest | MergeTree family engine (`Replicated*` included), `ORDER BY` (string or `{table: clause}` dict; defaults to cursor, dedup key on `Replacing*`), and `ON CLUSTER` DDL (requires `Replicated*`). `append` into an existing table treats it as authoritative and verifies engine family, arguments and `ORDER BY` agree |
+| `partition_by` | ClickHouse, BigQuery changelog | Column name = monthly partitions on both engines, or verbatim ClickHouse expression; accepts `{table: clause}` for multi-table runs; defaults to monthly on `_apitap_at` |
+| `changelog` | `log_based` → ClickHouse / BigQuery | `True` appends every change with `_apitap_op` (`I`/`U`/`D`/`T`, `B` for bootstrap), `_apitap_lsn`, `_apitap_seq`, `_apitap_at`, and creates a `<table>__current` view — no part is ever mutated |
+| `slots` | `log_based`, many tables, Postgres | Drain the group across `N` parallel replication slots (deterministic partition of the sorted table list; changing `N` renames slots and is refused until old state is cleared) |
 
 **Results and errors.** `TransferReport(rows, elapsed_ms, parallel, tables)`;
 for a multi-table run `tables` is a tuple of `TableResult(table, rows,
@@ -226,17 +226,20 @@ carries `.report` when some tables of a multi-table run failed — the ones that
 succeeded are committed. The GIL is released for the whole transfer.
 `apitap.request_stop()` asks a running CDC drain to land its window and return.
 
+### `apitap.read()`
+
 ```python
 apitap.read(src, table=None, *, cursor=None, parallel=None, query=None, columns=None, where=None) -> Reader
 ```
 
-| `Reader` method | what you get |
+| `Reader` method / property | What you get |
 |---|---|
-| `.to_polars()` · `.to_arrow()` · `.to_pandas()` | the whole table, built as one batch per pipe in Rust (fewest FFI crossings) |
-| `.lazy()` | a polars LazyFrame over the stream; `.collect(engine="streaming")` runs in constant memory; the query's column projection **and** a conservative subset of its filter (arithmetic, comparisons, AND/OR, string `=`) are pushed into the SQL |
-| `.batches()` | small polars DataFrames, one per Arrow batch |
-| `.to_parquet(path, compression="zstd", row_group_bytes=None)` | table → Parquet file at constant memory; returns the row count |
-| `__arrow_c_stream__` | `pl.DataFrame(reader)`, `pa.table(reader)`, DuckDB, pandas — zero-copy |
+| `.to_polars()` · `.to_arrow()` · `.to_pandas()` | Whole table materialized as one Arrow batch per pipe in Rust (fewest FFI crossings) |
+| `.lazy()` | Polars `LazyFrame` over the stream; `.collect(engine="streaming")` runs in constant memory; column projection **and** a conservative filter subset (arithmetic, comparisons, `AND`/`OR`, string `=`) push down into SQL |
+| `.batches()` | Iterator of small Polars DataFrames, one per Arrow batch |
+| `.to_parquet(path, compression="zstd", row_group_bytes=None)` | Stream table → Parquet file at constant memory (writer residency is priced into the pipe count); returns row count |
+| `.columns` · `.parallel` | `.columns` probes column names without starting the stream; `.parallel` reports the pipes actually opened after the memory clamp |
+| `__arrow_c_stream__` | `pl.DataFrame(reader)`, `pa.table(reader)`, DuckDB, pandas — zero-copy Arrow C stream |
 
 `parallel=1` preserves source order; `columns=` reads a projection; `where=`
 is a row filter in the source's own SQL, run by the server (one expression,
@@ -256,22 +259,24 @@ probe ─► cursor & spans ─► negotiate wire format ─► stage ─► N p
    row estimate. Everything that can fail on types fails here.
 2. **Plan spans.** A full Postgres transfer or read splits by `ctid` page
    ranges (PG 14+ TID range scans, no index needed); a `delta` predicate
-   (append/merge), a server older than PG 14 and a partitioned parent keep the
-   integer-cursor split into contiguous key ranges (`parallel × 6`, so
-   stragglers balance); anything else streams as one span. The lazy plugin's pushed-down
-   filter ride inside every span statement.
+   (append/merge) splits by integer cursor ranges — or, on Postgres when a
+   `date`/`timestamp` cursor leads a valid btree index, by cursor-value ranges
+   so only the delta is scanned — while PG < 14 and partitioned parents keep
+   integer-cursor splits (`parallel × 6`, so stragglers balance); anything else
+   streams as one span. The lazy plugin's pushed-down filter rides inside every
+   span statement.
 3. **Negotiate the wire format** — the first format the destination accepts
    that the source can produce for every column:
 
-   | route | how bytes move |
+   | Route | How bytes move |
    |---|---|
-   | Postgres → Postgres | raw binary `COPY` passthrough: no row decode at all, like `psql \| psql` without the shell |
-   | Postgres → ClickHouse | binary `COPY` transcoded in flight to `RowBinary` (byte swaps, epoch rebasing, exact `numeric → Decimal`); TSV only for types RowBinary cannot carry |
-   | Postgres → MySQL | binary `COPY` rendered in flight as `LOAD DATA` text (exact `numeric` to `DECIMAL(65,30)`, `bytea` as HEX) |
-   | Postgres → BigQuery / GCS / S3 / Iceberg | binary `COPY` → typed Parquet column chunks (ZSTD-1), no `arrow` dependency; small cores take the CSV+gzip lane into BigQuery |
-   | MySQL → ClickHouse / Postgres / MySQL | binary-protocol rows read by apitap's own MySQL wire client and encoded straight into RowBinary / binary `COPY` / `LOAD DATA` text — one dispatch and at most one copy per cell |
-   | ClickHouse → ClickHouse | `RowBinary` relayed untouched, every column cast server-side to the exact destination type so the bytes are correct by construction |
-   | Sheets / GitHub → any | text rows framed into the destination's format |
+   | **Postgres → Postgres** | Raw binary `COPY` passthrough: zero row decode, like `psql \| psql` without the shell |
+   | **Postgres → ClickHouse** | Binary `COPY` transcoded in flight to `RowBinary` (byte swaps, epoch rebasing, exact `numeric → Decimal`); TSV fallback only for types `RowBinary` cannot carry |
+   | **Postgres → MySQL** | Binary `COPY` rendered in flight as `LOAD DATA` text (exact `numeric` up to `DECIMAL(65,30)`, `bytea` as HEX) |
+   | **Postgres → BigQuery / GCS / S3 / Iceberg** | Binary `COPY` → typed Parquet column chunks (ZSTD-1) built in allocation-free column arenas with adaptive per-column dictionaries (`distinct ≤ rows/5`, `PLAIN` elsewhere; opt-in `DELTA_BINARY_PACKED` on Iceberg via `int_encoding=delta`), lazy definition levels, and spec decimal widths (`INT32`/`INT64`/narrowest `FIXED` on Iceberg, `FIXED(16)` on plain Parquet lanes), no `arrow` dependency; small cores take CSV+gzip into BigQuery |
+   | **MySQL → ClickHouse / Postgres / MySQL** | Binary-protocol rows read by apitap's own MySQL wire client (`1 MiB` compacting RX window, reused connections) and transcoded via a compiled `RbPlan` tape straight into ClickHouse `RowBinary` over vectored HTTP/1.1 chunked streams with zero-page-fault `ReclaimBuf` recycling — or into binary `COPY` / `LOAD DATA` text |
+   | **ClickHouse → ClickHouse** | `RowBinary` relayed untouched, every column cast server-side to the exact destination type so bytes match by construction |
+   | **Sheets / GitHub → any** | Streamed text rows framed directly into the destination's native load format |
 
 4. **Stage.** A staging table (or object prefix) named with this run's
    identity is created; it mirrors the source DDL on same-engine routes and
@@ -286,21 +291,36 @@ probe ─► cursor & spans ─► negotiate wire format ─► stage ─► N p
    commit (Iceberg), or a server-side copy of parts (GCS/S3). A 0-row source
    never touches an existing table.
 
-**Parallelism and memory are planned, not hoped.** The pipe count starts from a
-per-route CPU profile — Postgres→Postgres `cores` (1–8), anything → ClickHouse
-`8 × cores` (2–32), MySQL → Postgres `4 × cores` (2–8), MySQL → MySQL `4 × cores`
-(2–16), → BigQuery `2 × cores` (2–8) — and is then **fitted to the cgroup memory
-limit**: 40 MiB reserved, then per pipe 10 × `chunk_bytes` plus whatever the
-destination lane holds (a Parquet pipe adds an 8 MiB part buffer, a 1 MiB frame
-buffer, a 2 MiB page and three row groups of 24/8/4 MiB, chosen to fit). When
-memory, not CPU, is the limit the chunk thins to 2 MiB before a pipe is dropped,
-so a 128 MB container is a differently shaped run, not a slower copy of the
-256 MB one. `APITAP_MEM_BUDGET` caps the budget below the cgroup when the
-container is shared. Multi-table runs share **one** pipe budget, scheduled
-largest-first with per-table grants re-fitted to real span counts, so peak
-memory stays at the single-table ceiling no matter how many tables you pass.
-`read()` plans the same way: `(mem − 56 MiB) / (4 × (workers + queue + 1))`
-per batch, clamped 1–32 MiB.
+### Planned parallelism & bounded memory
+
+Parallelism and memory are planned up front from the container's cgroup limits,
+never hoped:
+
+| Route | CPU pipe target (clamp) | Per-pipe memory model (`40 MiB` base reserved) |
+|---|---|---|
+| **Postgres → Postgres** | `1 × cores` (`1–8`) | `10 × chunk_bytes` |
+| **Postgres / ClickHouse → ClickHouse** | `8 × cores` (`2–32`) | `10 × chunk_bytes` |
+| **MySQL → ClickHouse** | `8 × cores` (`8–16`) | `10 × chunk_bytes` + recycled `ReclaimBuf` ring |
+| **MySQL → Postgres** | `4 × cores` (`2–8`) | `10 × chunk_bytes` |
+| **MySQL → MySQL** | `4 × cores` (`2–16`) | `10 × chunk_bytes` |
+| **Any → BigQuery / Parquet / Iceberg** | `2 × cores` (`2–8`) | `10 × chunk_bytes` + `8 MiB` part + `1 MiB` frame + `2 MiB` page + `24 / 8 / 4 MiB` row group (sized to fit) |
+
+- **Cgroup-quota Tokio runtime:** inside a `≤ 1`-core cgroup quota, bulk
+  transfers run on a single-threaded Tokio runtime — eliminating cross-thread
+  work-stealing overhead and Linux CFS multi-thread quota throttling.
+- **Thin chunks before fewer pipes:** when RAM (not CPU) is the bottleneck,
+  `chunk_bytes` thins from `4 MiB` to `2 MiB` before dropping a pipe, so a
+  `128 MB` container runs a differently shaped plan rather than a starved copy
+  of the `256 MB` one. `APITAP_MEM_BUDGET` caps the budget below the cgroup in
+  shared containers.
+- **Shared multi-table budget:** multi-table runs draw from **one** shared pipe
+  pool, scheduled largest-first with per-table grants re-fitted to real span
+  counts, keeping peak RAM at the single-table ceiling whether you move 1 table
+  or 100.
+- **`read()` and `.to_parquet()` reserves:** `read()` sizes Arrow batches as
+  `(mem − 56 MiB) / (4 × (workers + queue + 1))` (clamped `1–32 MiB`), and
+  `.to_parquet()` subtracts its PyArrow ParquetWriter consumer reserve first so
+  `256 MB` runs stay ≤ `190 MB`.
 
 ## Incremental sync (append and merge)
 
@@ -314,8 +334,13 @@ snapshot). Merge is not available on ClickHouse, MySQL or BigQuery — use
 - The watermark lives in **`_apitap_state`**, a plain table in the
   destination (`dest_table, source_id, cursor_col, watermark, mode, last_rows,
   synced_at`), written in the same transaction as the data on Postgres; on
-  Iceberg it is a table property committed in the same snapshot. On
-  ClickHouse, MySQL and BigQuery (no cross-statement transaction) the next run
+  Iceberg it is a table property committed in the same snapshot, accompanied on
+  `merge` by a boundary tie signature (`apitap.watermark-tie.<src>`: count and
+  order-independent 128-bit tuple digest at the max cursor) so `merge` keeps
+  `>=` without ever skipping a late tie while a steady idle merge moves **0
+  rows and commits no snapshot** (a stateless footer bootstrap that moves 0 rows
+  stores a properties-only watermark update once so subsequent idle runs are
+  stateful). On ClickHouse, MySQL and BigQuery (no cross-statement transaction) the next run
   takes the *greatest* of the state row and `max(cursor)` in the data — a crash
   between the two costs a bounded re-read, never a skip. BigQuery's state table
   is append-only (no DML on sandbox projects); readers take the newest row.
@@ -369,13 +394,13 @@ the watermark written in one statement. The next window drains while the
 previous one applies. Replaying a window is idempotent, so a crash anywhere
 converges on the next run.
 
-| destination | shape | notes |
+| Destination | Apply shape | Notes |
 |---|---|---|
-| Postgres | temp tables + `COPY` + `DELETE USING` + `INSERT SELECT`, one tx per table-window | a destination FK pointing into the group is refused at admission; a PK is added after bootstrap |
-| ClickHouse | MergeTree family; lightweight `DELETE` (patch parts on 25.7+) | `Replicated*` and `ON CLUSTER` tables are refused for CDC unless `APITAP_CH_CDC_ALLOW_REPLICATED=1` **and** the URL names one node; `changelog=True` makes a window one `INSERT` and never mutates a part |
-| MySQL | `TEMPORARY` tables + `LOAD DATA LOCAL` + `DELETE … JOIN` + `INSERT SELECT`, one tx | GTID-enforced destinations work |
-| BigQuery | all-STRING staging table + one `MERGE` per table inside a fenced transaction | needs a **billed** project (DML); `changelog=True` replaces the ~7 s MERGE floor with a load job plus one `INSERT … SELECT` |
-| Iceberg | data file + equality-delete file + watermark properties in **one** snapshot | single-column integer/text/uuid key, unpartitioned tables, format v2; Iceberg drains are the one destination the concurrency guard does not cover |
+| **Postgres** | Temp tables + `COPY` + `DELETE USING` + `INSERT SELECT`, one tx per table-window | A destination FK pointing into the group is refused at admission; a PK is added after bootstrap |
+| **ClickHouse** | MergeTree family; lightweight `DELETE` (patch parts on 25.7+); binary `pgoutput` (Postgres) and arena-decoded binlog events skipping non-PK `UPDATE` before-images (MySQL/MariaDB) stream directly as `RowBinary` | `Replicated*` and `ON CLUSTER` tables are refused for CDC unless `APITAP_CH_CDC_ALLOW_REPLICATED=1` **and** the URL names one node; `changelog=True` makes each window one `INSERT` and never mutates a part |
+| **MySQL** | `TEMPORARY` tables + `LOAD DATA LOCAL` + `DELETE … JOIN` + `INSERT SELECT`, one tx | GTID-enforced destinations work |
+| **BigQuery** | All-`STRING` staging table + one `MERGE` per table inside a fenced transaction | Needs a **billed** project (DML); `changelog=True` replaces the ~7 s `MERGE` floor with a load job plus one `INSERT … SELECT` |
+| **Iceberg** | Data file + equality-delete file + watermark properties in **one** snapshot | Single-column integer/text/uuid key, unpartitioned tables, format v2; Iceberg drains are the one destination the concurrency guard does not cover |
 
 **Groups and slots.** `tables=[…]` shares **one** slot: every member lands at
 the same LSN each window, one retention risk, one watermark; a group fails as a
@@ -426,15 +451,15 @@ three or more: one aggregated (fact) table, every other table joined by its
 key — single or two-column (`partsupp` on `(ps_partkey, ps_suppkey)`) — to a
 table already joined. Then:
 
-| piece | supported |
+| Construct | Supported |
 |---|---|
-| joins | `INNER JOIN … ON a.k = b.k` or the comma form with the equalities in `WHERE`; the key is an integer column on a database, while a sheet's, CSV's or GitHub API table's text key is read as an integer (`'010'` equals `'10'`, spaces are trimmed, an empty cell is NULL, a value that is not an integer is refused); a text column from a database, directly or through a CTE or derived table, is refused as a key |
-| `WHERE` | per-table conditions (comparisons, `BETWEEN`, `IN`, `LIKE`, `IS NULL`, `AND`/`OR`/`NOT`, date literals, folded constants) are pushed to that table's server; an `OR` across tables (TPC-H Q19) is checked here per matched row, its single-table parts implied to each server too; a comparison of a column of each table is checked on each joined row when both are numbers, both dates or both timestamps of one kind (`l.shipdate > o.orderdate`) |
-| subqueries | `IN` / `EXISTS` / `NOT IN` / `NOT EXISTS (SELECT …)`, including `IN (SELECT k … GROUP BY k HAVING SUM/COUNT/AVG(…) > x)` (TPC-H Q18) |
-| expressions | arithmetic in aggregates, `CASE WHEN … THEN … END` over one table, `EXTRACT(YEAR FROM col)`, derived tables `FROM (SELECT … ) AS t` without GROUP BY |
-| aggregates | `SUM`, `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `AVG`; decimals exact (i128, digit for digit), integer overflow widened, floats f64 |
-| result | `GROUP BY` (columns of any joined table), `ORDER BY` (exact for decimals), `LIMIT`, `HAVING`, `COUNT(DISTINCT col)`, a plain `SELECT` with no aggregate |
-| staged | `WITH` (CTEs, nested), derived tables with GROUP BY, scalar subqueries, correlated scalar subqueries used as a NULL-rejecting comparison (TPC-H Q2, Q17, Q20, Q22), `EXISTS` comparing two tables' columns (Q21), `LEFT JOIN … GROUP BY` the preserved table's key with `COUNT(*)` or aggregates of a joined-table column (Q13) |
+| **Joins** | `INNER JOIN … ON a.k = b.k` or comma form with equalities in `WHERE`; integer join keys on database tables, while a sheet/CSV/GitHub API text key is parsed as an integer (`'010'` equals `'10'`, spaces trimmed, empty cell is `NULL`, non-integer refused); database text join keys (direct, CTE, or derived) are refused |
+| **`WHERE`** | Per-table conditions (comparisons, `BETWEEN`, `IN`, `LIKE`, `IS NULL`, `AND`/`OR`/`NOT`, date literals, folded constants) push down to each server; cross-table `OR` (TPC-H Q19) evaluates per matched row while pushing single-table implied clauses; cross-table column comparisons (`l.shipdate > o.orderdate`) run on joined rows when both sides are numbers, dates, or same-kind timestamps |
+| **Subqueries** | `IN` / `EXISTS` / `NOT IN` / `NOT EXISTS (SELECT …)`, including `IN (SELECT k … GROUP BY k HAVING SUM/COUNT/AVG(…) > x)` (TPC-H Q18) |
+| **Expressions** | Arithmetic in aggregates, `CASE WHEN … THEN … END` over one table, `EXTRACT(YEAR FROM col)`, derived tables `FROM (SELECT …) AS t` without `GROUP BY` |
+| **Aggregates** | `SUM`, `COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`, `AVG`; decimals exact (`i128`, digit for digit), integer overflow widened, floats `f64` |
+| **Result clauses** | `GROUP BY` (columns of any joined table), `ORDER BY` (exact decimals), `LIMIT`, `HAVING`, `COUNT(DISTINCT col)`, plain `SELECT` without aggregates |
+| **Staged queries** | `WITH` (nested CTEs), derived tables with `GROUP BY`, scalar subqueries, correlated scalar subqueries as `NULL`-rejecting comparisons (TPC-H Q2, Q17, Q20, Q22), `EXISTS` comparing two tables' columns (Q21), `LEFT JOIN … GROUP BY` the preserved table's key with `COUNT(*)` or aggregates of a joined-table column (Q13) |
 
 Refused before a row is read, naming the piece: `SELECT *`, `UNION`, window
 functions, `WITH RECURSIVE`, `OFFSET`/`FETCH`/`LIMIT BY` at any depth, right
@@ -494,8 +519,8 @@ lineitem, partsupp and customer in PostgreSQL; orders, part, supplier, nation
 and region in MySQL. All 22 answers equal DuckDB's (decimals digit for digit;
 Q1's float `AVG` columns to the last digits of summation order).
 
-| query | wall | CPU | peak | | query | wall | CPU | peak |
-|---|---|---|---|---|---|---|---|---|
+| Query | Wall | CPU | Peak | | Query | Wall | CPU | Peak |
+|---|---:|---:|---:|---|---|---:|---:|---:|
 | Q1 | 62.2 s | 31.1 s | 200 MB | | Q12 | 12.8 s | 3.5 s | 98 MB |
 | Q2 | 30.7 s | 11.8 s | 130 MB | | Q13 | 171.6 s | 71.8 s | 259 MB |
 | Q3 | 39.8 s | 12.8 s | 162 MB | | Q14 | 12.6 s | 5.2 s | 165 MB |
@@ -579,22 +604,24 @@ argument as one scaled int8 (rerun without it on overflow).
   first (bootstrap) run stay killable, since a half-done bulk load has nothing
   worth keeping.
 
-Every one of these sentences is a row in the release gate's claim matrix,
-proved by a leg that asks the *server* what happened, not the exit code —
-including what a killed process leaves behind, produced on purpose against live
-databases. 0.63.0 shipped on **188 legs passed, 0 failed, 17 skipped** — every skip a
-capability the rig lacked (cloud credentials, a TLS container, an old
-wheel), named in the gate's output, because a skipped leg is a reported leg.
+Every one of these sentences is a row in the release gate's claim matrix
+(317 cells, 0 gaps), proved by a leg that asks the *server* what happened, not
+the exit code — including what a killed process leaves behind, produced on
+purpose against live databases. 0.69.0/0.69.1 ran **274 end-to-end gate legs**
+against live servers — every skip or missing-fixture leg is named explicitly in
+the gate's output, because a skipped leg is a reported leg.
 
 ## Operating it
 
-**Progress, with no flag.** On a terminal, one rewritten line every 2 s:
+### Live progress
+
+On an interactive terminal, one rewritten line every 2 s with zero flags:
 
 ```
 apitap ▸ bank_transfer · 6,261,134 rows · 2.37 GB · ≈63% (est) · 844K/s · 0:08 · 32 pipes
 ```
 
-Everywhere else — Airflow, Kubernetes, docker logs, cron — a plain `key=value`
+Everywhere else — Airflow, Kubernetes, `docker logs`, cron — a plain `key=value`
 line every 30 s, flushed per line, no ANSI:
 
 ```
@@ -609,149 +636,224 @@ schedule and a full source disk. `APITAP_PROGRESS=json` makes every line one
 JSON object for Loki/Fluentd. Security-relevant notes print even when progress
 is off.
 
-**Environment knobs** (all optional; the defaults are the measured ones):
+### Environment knobs
 
-| variable | default | effect |
+All knobs are optional; the built-in defaults are the measured ones:
+
+| Variable | Default | Effect |
 |---|---|---|
-| `APITAP_PROGRESS` / `APITAP_PROGRESS_INTERVAL` | auto · 2 s / 30 s | `0` silences, `json` structures; the cadence in seconds |
-| `APITAP_MEM_BUDGET` | the cgroup limit | plan pipes, batches and windows against a smaller number in a shared container (`200M`, `1G`) |
-| `APITAP_GRACEFUL_STOP` | `1` | `0` = die on the first SIGTERM instead of landing the window |
-| `APITAP_LEASE_TTL_SECS` | `300` (30–3600) | how long a drain's claim outlives its last renewal |
-| `APITAP_CDC_WINDOW_BYTES` | auto (≤ 24 MiB) | bytes buffered per CDC window; 32 MiB is the measured best at 256 MB |
-| `APITAP_WINDOW_MAX_SECS` | `3600` | wall-clock cap on one window |
-| `APITAP_TX_BUF_BYTES` | 7/8 of (memory limit − held − planned); 256 MiB with no limit | the one-transaction buffer cap (resident bytes): spill point of replica lanes, refusal of changelog lanes and views; above the memory limit it is refused |
-| `APITAP_REPLICATION_SILENCE_SECS` | `120` | silence budget on the replication socket (lower only) |
-| `APITAP_READ_COALESCE_US` | `5000` (µs) | how long the plain-TCP replication reader may wait for its window to fill before one `recvfrom` — epoll wakes on the first arrival, so each read otherwise carried ~5 KB; the 5 ms knee measured −6% CPU/change (the 0.59.0 `APITAP_READ_LOWAT` receive watermark was reverted: ET epoll parked the reader past `wal_sender_timeout`); a read that already has data is never delayed, so keepalives still flow; `0`/`off` disables (the A/B control) |
-| `APITAP_DECODE_WORKMEM` | server value | per-session `logical_decoding_work_mem`, ≤ 256 MiB |
-| `APITAP_CDC_APPLY_LANES` | auto (ClickHouse `min((mem−96 MiB)/20 MiB, 16·cores)` clamped 1–16; BigQuery ≤ 8; Postgres/MySQL 1) | concurrent table applies per window |
-| `APITAP_CH_MAX_BODY` | one request per pipe | cap each ClickHouse request body (`512K`, `64M`) for a proxy with a body limit |
-| `APITAP_CH_CDC_ALLOW_REPLICATED` | unset | allow CDC into a `Replicated*` table when the URL names a single node |
-| `APITAP_HTTP_CONNECT_TIMEOUT` / `APITAP_HTTP_READ_TIMEOUT` | `15` s / off | connect deadline; the read timeout is a *total* request deadline and stays off because a long load sends nothing until it is done — TCP keepalive detects dead peers instead |
-| `APITAP_ALLOW_INSECURE_AUTH` | `0` | accept a cleartext/MD5 password request on an unverified Postgres channel |
-| `APITAP_SLOT_WAL_WARN` | `4G` | retained-WAL threshold for the warning |
-| `APITAP_PG_BINARY` | auto | binary `pgoutput`: on by default for ClickHouse lanes whose every column type has a binary renderer (else text); `1` forces on, `0` forces off |
-| `APITAP_STATE_DIR` | `~/.apitap/views` | where `apitap.sql(mode="log_based")` keeps each view's state |
-| `APITAP_SQL_BUILD_BYTES` | 40% of the memory limit | the bytes an `apitap.sql()` key map may hold before the join splits into key-range passes |
-| `APITAP_SQL_GROUP_BYTES` | 1/8 of the memory limit | the bytes an `apitap.sql()` GROUP BY may hold before it is answered in parts of a GROUP BY column |
-| `APITAP_SQL_STAGE_BYTES` | 1/16 of the memory limit | the bytes all of a statement's stage tables (and a streamed answer) hold in memory together before they go to disk |
-| `APITAP_SQL_GRACE` | `1` | `0` = a key-range pass re-reads its probe range from the server instead of the grace spill to disk |
-| `APITAP_SQL_SNAPSHOT` | `1` | `0` = each `apitap.sql()` statement in its own snapshot (rows an UPDATE moves mid-query can be lost) |
-| `APITAP_SQL_KEY_FILTER` / `APITAP_SQL_PUSH_ARGS` | `0` | opt-in work on the source: a key bitmap filter / the aggregate argument computed by Postgres |
-| `APITAP_SQL_VIEW_PG_AGG` | `0` | `1` lets an incremental view's first run aggregate the non-GROUP BY Postgres side on its server |
-| `APITAP_DEBUG` | off | per-phase timings on stderr |
+| `APITAP_PROGRESS` / `APITAP_PROGRESS_INTERVAL` | `auto` · `2 s` / `30 s` | `0` silences, `json` emits structured JSON lines; cadence in seconds |
+| `APITAP_MEM_BUDGET` | cgroup limit | Plan pipes, batches and windows against a smaller budget in a shared container (`200M`, `1G`) |
+| `APITAP_RUNTIME_WORKERS` | cgroup CPU quota | Override Tokio runtime worker count (defaults to single-thread bulk runtime at `≤ 1` core) |
+| `APITAP_GRACEFUL_STOP` | `1` | `0` = exit on the first `SIGTERM` instead of landing the CDC window in flight |
+| `APITAP_LEASE_TTL_SECS` | `300` (`30–3600`) | Seconds a CDC drain's claim outlives its last lease renewal |
+| `APITAP_CDC_WINDOW_BYTES` | auto (`≤ 24 MiB`) | Bytes buffered per CDC window (`32 MiB` is the measured sweet spot at `256 MB`) |
+| `APITAP_WINDOW_MAX_SECS` | `3600` | Wall-clock cap on a single CDC window |
+| `APITAP_TX_BUF_BYTES` | `7/8 × (limit − held − planned)` (`256 MiB` uncapped) | Single-transaction resident buffer cap: spill point on replica lanes, refusal threshold on changelog lanes and views; values above the cgroup limit are refused |
+| `APITAP_REPLICATION_SILENCE_SECS` | `120` | Silence budget on the replication socket (may only be lowered) |
+| `APITAP_READ_COALESCE_US` | `5000` (µs) | Coalesce window before a plain-TCP replication `recvfrom` so `epoll` reads full chunks instead of ~5 KB wakeups (−6% CPU/change); reads with buffered data never wait, keeping keepalives immediate; `0`/`off` disables |
+| `APITAP_DECODE_WORKMEM` | server default | Per-session `logical_decoding_work_mem`, capped at `256 MiB` |
+| `APITAP_CDC_APPLY_LANES` | auto (`1–16` CH, `≤ 8` BQ, `1` PG/MY) | Concurrent table applies per CDC window (`min((mem − 96 MiB)/20 MiB, 16·cores)` on ClickHouse) |
+| `APITAP_CH_MAX_BODY` | one request per pipe | Cap each ClickHouse HTTP request body (`512K`, `64M`) behind proxies with body limits |
+| `APITAP_CH_CDC_ALLOW_REPLICATED` | unset | Allow CDC into a `Replicated*` ClickHouse table when the URL points at a single node |
+| `APITAP_HTTP_CONNECT_TIMEOUT` / `APITAP_HTTP_READ_TIMEOUT` | `15 s` / `off` | Connect deadline; total request read deadline stays `off` so long loads are monitored by TCP keepalive instead |
+| `APITAP_ALLOW_INSECURE_AUTH` | `0` | `1` accepts cleartext/MD5 password prompts on an unverified Postgres channel |
+| `APITAP_SLOT_WAL_WARN` | `4G` | Retained-WAL warning threshold |
+| `APITAP_PG_BINARY` | `auto` | Binary `pgoutput`: auto-enabled on ClickHouse lanes when every column has a binary renderer; `1` forces on, `0` forces text |
+| `APITAP_STATE_DIR` | `~/.apitap/views` | On-disk state directory for `apitap.sql(mode="log_based")` incremental views |
+| `APITAP_SQL_BUILD_BYTES` | `40%` of memory limit | Max bytes an `apitap.sql()` key map holds before splitting into key-range passes |
+| `APITAP_SQL_GROUP_BYTES` | `1/8` of memory limit | Max bytes an `apitap.sql()` `GROUP BY` holds before partitioning by a group column |
+| `APITAP_SQL_STAGE_BYTES` | `1/16` of memory limit | Combined in-memory budget for stage tables and streamed answers before spilling `8 MiB` disk chunks |
+| `APITAP_SQL_GRACE` | `1` | `0` re-reads probe ranges from the server instead of grace-spilling MySQL rows to disk |
+| `APITAP_SQL_SNAPSHOT` | `1` | `0` runs each `apitap.sql()` read in its own snapshot (concurrent `UPDATE`s can shift rows) |
+| `APITAP_SQL_KEY_FILTER` / `APITAP_SQL_PUSH_ARGS` | `0` | Opt-in source pushdown: send selective join keys as a Postgres bitmap filter / evaluate aggregate args on Postgres |
+| `APITAP_SQL_VIEW_PG_AGG` | `0` | `1` lets an incremental view's bootstrap pre-aggregate the non-`GROUP BY` Postgres side on Postgres |
+| `APITAP_DEBUG` | `off` | Print per-phase diagnostic timings to `stderr` |
 
 A/B escape hatches also exist (`APITAP_RAW_COPY=0`, `APITAP_MY_RAW=0`,
-`APITAP_MY_ARROW=0`, `APITAP_BATCH_BYTES`, `APITAP_BQ_APPLY_LANES`,
-`APITAP_BQ_CLUSTER=0`, `APITAP_GSHEETS_PAGE_ROWS`, and for `apitap.sql()`
-`APITAP_SQL_GATE=0`, `APITAP_SQL_NARROW=0`, `APITAP_SQL_OVERLAP=0`,
-`APITAP_SQL_PREFETCH=0`, `APITAP_SQL_PROBE_PIPES`, `APITAP_SQL_VIEW_BULK=0`,
-`APITAP_SQL_VIEW_BUCKET_BYTES`); they select slower reference lanes or force a
-shape for measuring and are not tuning knobs.
+`APITAP_MY_ARROW=0`, `APITAP_CH_RAW_HTTP=0`, `APITAP_BATCH_BYTES`,
+`APITAP_BQ_APPLY_LANES`, `APITAP_BQ_CLUSTER=0`, `APITAP_GSHEETS_PAGE_ROWS`, and
+for `apitap.sql()` `APITAP_SQL_GATE=0`, `APITAP_SQL_NARROW=0`,
+`APITAP_SQL_OVERLAP=0`, `APITAP_SQL_PREFETCH=0`, `APITAP_SQL_PROBE_PIPES`,
+`APITAP_SQL_VIEW_BULK=0`, `APITAP_SQL_VIEW_BUCKET_BYTES`); they select slower
+reference lanes or force a shape for measuring and are not tuning knobs.
 
-**Troubleshooting**
+### Troubleshooting
 
-| you see | why | do |
+| Symptom | Why it happens | Fix |
 |---|---|---|
-| `invalid port number`, or a connect error naming a host you never typed | a password with `@ / ? # : [ ]` is being read as URL syntax | `quote(password, safe='')` before building the URL |
-| `mysql source connect TLS: server does not support TLS` | TLS is required off-loopback and the server has none | add `?ssl-mode=disabled` to send in clear on purpose, or enable TLS |
-| `sslmode=verify-ca is not implemented` | chain-only verification cannot be expressed safely | use `verify-full` or `require` |
-| `postgres source connect TLS: server does not support TLS`, or a certificate error naming a private CA | TLS is required off-loopback by default and the server has none / a CA rustls's roots do not carry | set `?sslmode=require` (encrypt, no verify) or `?sslmode=disable` (clear, on purpose) in the URL, or point `sslrootcert=/path/ca.crt` at its CA |
-| ClickHouse `413 Payload Too Large` | a proxy (nginx) caps request bodies | `APITAP_CH_MAX_BODY=512K` (bulk: also `chunk_bytes=256*1024`) |
-| `log_based: … Replicated… refused` | CDC into a replicated/cluster table would apply on one replica | point at one node and set `APITAP_CH_CDC_ALLOW_REPLICATED=1`, or use a non-replicated table |
-| `locked: another apitap run is already loading this table` | a live peer, or a dead one's leftovers | wait; a dead drain clears itself after the lease TTL; a dead bulk run's object is named in the message — drop it once |
-| `wal_status = lost` / `binlog … purged` | the schedule paused past the source's retention | clear the table's `_apitap_state` rows (both `t` and `schema.t` spellings) and re-run: it re-bootstraps |
-| `one transaction … exceeds the cap` | a source transaction bigger than the buffer | split the writer's transaction, or raise `APITAP_TX_BUF_BYTES` within the box |
-| `state row tracks cursor 'x'` / `is CDC-managed` | the table is owned by another lane or cursor | keep that lane, or clear the state rows to hand it over |
-| `column 'c' is in the WAL but not in the … target` | the source gained a column | `mode="replace"` once to realign, then resume |
-| `string column … charset latin1` | non-UTF-8 text cannot round-trip through the CDC lane | convert the column to `utf8mb4` |
-| BigQuery CDC fails on DML | sandbox (no-billing) project | CDC into BigQuery needs billing; bulk modes work on sandbox |
+| `invalid port number`, or a connect error naming a host you never typed | A password containing `@ / ? # : [ ]` is being parsed as URL syntax | Percent-encode with `quote(password, safe='')` before building the URL |
+| `mysql source connect TLS: server does not support TLS` | TLS is required off-loopback and the server has none | Append `?ssl-mode=disabled` to opt into cleartext explicitly, or enable TLS |
+| `sslmode=verify-ca is not implemented` | Chain-only verification cannot be expressed safely | Use `verify-full` or `require` |
+| `postgres source connect TLS: server does not support TLS` / private-CA error | TLS is required off-loopback by default and the server lacks TLS or uses a private CA | Set `?sslmode=require` (encrypt, no verify), `?sslmode=disable` (clear on purpose), or `sslrootcert=/path/ca.crt` |
+| ClickHouse `413 Payload Too Large` | Reverse proxy (e.g. nginx) caps HTTP request bodies | Set `APITAP_CH_MAX_BODY=512K` (for bulk, also pass `chunk_bytes=256*1024`) |
+| `log_based: … Replicated… refused` | CDC into a replicated/cluster table would apply to one replica | Point the URL at a single node and set `APITAP_CH_CDC_ALLOW_REPLICATED=1`, or use a non-replicated table |
+| `locked: another apitap run is already loading this table` | Active peer run, or a killed bulk run's leftover staging object | Wait for active runs; killed CDC drains self-heal after `APITAP_LEASE_TTL_SECS`; drop the named staging object of a killed bulk run once |
+| `wal_status = lost` / `binlog … purged` | Schedule was paused longer than source log retention | Delete the table's `_apitap_state` rows (both `t` and `schema.t` spellings) and re-run to re-bootstrap |
+| `one transaction … exceeds the cap` | Single source transaction exceeds `APITAP_TX_BUF_BYTES` | Split the writer's transaction, or raise `APITAP_TX_BUF_BYTES` within the container limit |
+| `state row tracks cursor 'x'` / `is CDC-managed` | Destination table is already owned by another mode or cursor | Keep the existing mode/cursor, or clear `_apitap_state` rows to hand ownership over |
+| `column 'c' is in the WAL but not in the … target` | Source table gained a column | Run `mode="replace"` once to realign schema, then resume `log_based` |
+| `string column … charset latin1` | Non-UTF-8 MySQL text cannot round-trip losslessly through CDC | Convert the column to `utf8mb4` |
+| BigQuery CDC fails on DML | Sandbox (no-billing) GCP project | Enable billing for BigQuery CDC; bulk modes work on free sandbox projects |
 
 ## Performance, measured
 
-Every table here is a full refresh of the same 15-column table (ingestr's own
-benchmark schema and value generators), each tool in its own container with
-identical caps, stock Docker databases, warm runs, and the destination
-checksummed against the source (19 per-column aggregates) before a time counts.
-Rivals run their own documented best configuration. Timing is inside the
-container around the transfer only.
+Every benchmark below transfers the same 15-column benchmark schema (`ingestr`'s
+schema and value generators unless noted), each tool isolated in its own
+container with identical cgroup limits, stock Docker databases, warm runs, and
+the destination checksummed against the source (19 per-column aggregates or full
+15-column CRC32 order-independent digest) before a time counts. Every rival runs
+its documented best configuration. Timing is measured inside the container
+around the transfer call.
 
-**10M rows, every tool at 16 vCPU / 4 GB** (apitap from PyPI):
+### MySQL 8.0 → ClickHouse 24.8 at `0.5 vCPU / 256 MB` (`0.69.1`)
 
-| route | apitap | ingestr 1.0.75 | dlt default | dlt + pyarrow |
-|---|---|---|---|---|
-| Postgres → Postgres | **20.2 s** | 500 s | 2,604 s | 708 s |
-| Postgres → ClickHouse | **9.9 s** | 111 s | 1,893 s | 360 s |
-| MySQL → ClickHouse | **10.4 s** | 97 s | 2,231 s | failed (type inference) |
-| MySQL → Postgres | **22.5 s** | 481 s | 2,899 s | failed (type inference) |
-| Postgres → MySQL | **64.3 s** | 366 s | 329.7 s at 1M (52×) | 181.5 s at 1M (28×) |
-| Postgres → BigQuery | **28.4 s** | 860 s | 2,160 s | — |
+Cgroup: `--cpus=0.5 --memory=256m --memory-swap=256m`, `apitap 0.69.1` from PyPI,
+`n = 3` interleaved rounds, 15-column CRC32 digest verified. Source table:
+`11,800,000` rows × 15 wide columns (`4.86 GB` ClickHouse `RowBinary`, `5.04 GB`
+InnoDB). Every rival was tested on both its default settings and its best
+memory-tuned configuration inside `256 MB` (`GOMEMLIMIT=185MiB GOGC=50
+--batch-size 16 --page-size 10000` on native Go `ingestr`, `GOMEMLIMIT=195MiB
+GOGC=50` on native Go `Sling`, `chunk_size=5000` + `DOUBLE` precision hint on
+`dlt + pyarrow`, and 1-way vs 4-way calibrated C/C++ `mysql --quick |
+clickhouse-client`). `apitap` auto-plans `8` PK-range pipes with zero flags;
+every surviving contender saturated the `0.5 vCPU` quota (`cpu_s ≈ 0.48–0.50 ×
+wall_s`), so multiple streams do not exceed the half-core ceiling — the gap is
+CPU instructions per row. (On the 1M-row seed, an uncaged server-side `INSERT
+INTO … SELECT * FROM mysql(…)` inside ClickHouse takes `6.82 s` and truncates
+`DATETIME(6)` microseconds; `apitap 0.69.1` inside `0.5 vCPU / 256 MB` finishes
+the same 1M rows in `2.79 s` container wall / `1.57 s` pure transfer with exact
+microseconds.)
 
-dlt + connectorx was OOM-killed on every route at the same 4 GB. At 10M the
-Postgres → ClickHouse source itself is the wall: 16 parallel binary `COPY`s to
-`/dev/null` take ~11 s on that host with no tool involved. `durable=False` cuts
-pg → pg from ~24 s to **15.5 s** and mysql → pg from ~27 s to **19.5 s**.
+| Contender (`0.5 vCPU / 256 MB`, `11.8M × 15` wide cols, `n = 3` interleaved) | Outcome | Median wall (R1 / R2 / R3) | Median `memory.peak` | Wall ratio vs apitap |
+|---|---|---:|---:|---:|
+| **apitap 0.69.1** (`?ssl-mode=disabled`, `pipes=8`, pure transfer `16.49 s` = `295.7 MB/s`) | **PASS 3/3, 15-col CRC32 exact** | **`18.23 s`** (`17.85 / 19.03 / 18.23`) | **`82.5 MB`** | **`1.00×`** |
+| **apitap 0.69.1** (default TLS negotiated, `pipes=8`, pure transfer `30.35 s`) | **PASS 3/3, 15-col CRC32 exact** | **`31.93 s`** (`31.93 / 33.14 / 31.08`) | **`76.8 MB`** | `1.75×` |
+| `mysql 8.0 --quick \| clickhouse-client 24.8` (native C/C++ TSV pipe, 1-way fastest) | PASS 3/3 | `249.81 s` (`246.1 / 249.8 / 250.7`) | `131.6 MB` | `13.71×` slower |
+| `ingestr 1.1.82` (native Go, **tuned** `GOMEMLIMIT=185MiB`, `batch=16`; default OOMs in ~4 s 3/3) | PASS 3/3 | `384.59 s` (`383.4 / 384.6 / 388.8`) | `167.4 MB` | `21.10×` slower |
+| `Sling 1.6.9` (native Go, **tuned** `GOMEMLIMIT=195MiB GOGC=50`; default OOMs 2/3) | PASS 3/3 | `1,038.90 s` (`1022.8 / 1042.7 / 1038.9`) | `188.4 MB` | `57.00×` slower |
+| `dlt 1.33.0` (`pyarrow` **tuned** `chunk=5000`; default `connectorx` OOMs in ~10 s 3/3) | FAIL (>20m deadline, 0 rows; 1M seed took `144.6 s` at `256.0 MB`) | `>1,200.4 s` | `256.0 MB` | `>65.8×` slower |
+| `clickhouse-local 24.8` (`mysql() → remote()`, `max_block_size=4096`) | FAIL 3/3 (`MEMORY_LIMIT_EXCEEDED` at ~76 s) | aborted | `248.0 MB` | — |
 
-**The tool alone capped at 0.5 vCPU / 256 MB, databases uncapped** (0.57.0 from
-PyPI, three interleaved rounds):
+- **Standard OLTP 15-column shape (`10M × 15`, `1.05 GB` InnoDB):** **`5.53 s`
+  median / `5.12 s` best (`1.81M–1.95M rows/s`, `75 MB` peak)** inside `0.5 vCPU
+  / 256 MB` (`4.45 s` / `2.25M rows/s` at `16 vCPU / 4 GB`, `119 MB` peak).
+- **100 tables × 1M wide rows (`100M` rows, `41.3 GB` RowBinary) in one
+  `schema=` call:** **`163.3 s` (`2m 43s`) at `82 MB` peak** inside `0.5 vCPU /
+  256 MB` (`126.1 s` at `16 vCPU / 4 GB`, `248 MB` peak).
 
-| job | apitap | the other tool |
+### Apache Iceberg, S3 & Parquet at `0.5 vCPU / 256 MB` (`0.69.0`)
+
+Measured on `0.69.0` from PyPI (`n = 3`, 33-check truth suite + 4-reader
+verification across DuckDB, PyIceberg, PyArrow and REST catalog attach, plus a
+10-run memory gate with `0` OOMs). `apitap` auto-plans `2` `ctid`-span pipes on
+Postgres → Iceberg/S3 inside `256 MB`; raw `psql COPY BINARY → /dev/null` in the
+same `0.5 vCPU` cage takes `27.4–29.6 s` just to drain the source bytes:
+
+| Workload (`0.5 vCPU / 256 MB`, 10M × 15 wide cols unless noted) | `apitap 0.69.0` | `0.68.0` | Peak RAM & notes |
+|---|---:|---:|---|
+| **Postgres → `iceberg://` (`replace`)** | **`48.3–49.7 s`** | `188.7–196.5 s` | `123–137 MB` peak · `128 MB` Parquet written (was `498 MB`) over `2` `ctid` pipes |
+| **Postgres → `iceberg://` (`append` +1M)** | **`8.0–8.3 s`** | `19.7–20.7 s` | Cursor-value spans on the indexed delta |
+| **Postgres → `iceberg://` (`merge` 1M: 500K upd + 500K ins)** | **`8.8–10.3 s`** | `22.3–34.8 s` | Equality-delete + delta data files in 1 snapshot |
+| **Postgres → `iceberg://` (steady idle `merge`)** | **`0` rows, `0.15–0.18 s`** | `1–3` rows + a snapshot | Commits **no snapshot** (`apitap.watermark-tie.<src>`) |
+| **MySQL → `iceberg://` (`replace`)** | **`67.0–72.9 s`** | `198.0–203.1 s` | 33/33 truth checks exact on both builds |
+| **Postgres → `s3://` Parquet (`replace`)** | **`51.6–53.6 s`** | `185.7–189.0 s` | `139 MB` 10-run max peak |
+| **`apitap.read().to_parquet()`** | **`39.9–40.5 s`** | `70.9–73.5 s` | `176–185 MB` peak (`190 MB` 10-run max) vs `227–231 MB` on `0.68.0` |
+| **Postgres → `iceberg://` (`10 tables × 1M`, `linux/aarch64`, `n = 3` interleaved)** | **`19.9–20.6 s`** | `40.4–45.0 s` | One call, shared pipe budget, 10/10 tables exact |
+
+- **Rivals in the same `0.5 vCPU / 256 MB` cage (`10M × 15` Postgres →
+  Iceberg):** default DuckDB `2.0.1`, `PyIceberg` + ADBC/ConnectorX, `ingestr`,
+  and `dlt` all OOM; memory-bounded DuckDB finishes in `356.5 s` at `256 MB`
+  and `90.2 s` at `512 MB`.
+- **Vertical scaling (`10M × 15` Postgres → `iceberg://`, `replace / append +1M
+  / merge 1M`):** **`15.0 s / 3.05 s / 5.00 s`** at `2 vCPU / 1 GB`, and **`11.1 s
+  / 2.08 s / 5.10 s`** at `8 vCPU / 4 GB` (`0.68.0`: `49.2 s` / `30.6 s` replace;
+  the one cell `0.69.0` loses is `8 vCPU` `merge`, `5.10 s` vs `4.69 s`). At `16 vCPU / 4 GB`: Postgres → GCS
+  10M takes **`15.5 s`** (`csv.gz`) / **`18.2 s`** (Parquet) vs `ingestr` `124 s`
+  and `dlt` ~7–29 min; Postgres → S3/MinIO Parquet takes **`14.5 s`** vs `dlt`
+  `379 s` (`ingestr` OOM-killed with 0 objects).
+
+### Full-refresh matrix at `16 vCPU / 4 GB` (`10M × 15` rows)
+
+| Route | apitap | ingestr 1.0.75 | dlt default | dlt + pyarrow |
+|---|---:|---:|---:|---:|
+| **Postgres → Postgres** | **`20.2 s`** (`15.5 s` `durable=False`) | `500 s` | `2,604 s` | `708 s` |
+| **Postgres → ClickHouse** | **`9.9 s`** | `111 s` | `1,893 s` | `360 s` |
+| **MySQL → ClickHouse** | **`10.4 s`** (`4.45 s` OLTP shape in `0.69.1`) | `97 s` | `2,231 s` | failed (type inference) |
+| **MySQL → Postgres** | **`22.5 s`** (`19.5 s` `durable=False`) | `481 s` | `2,899 s` | failed (type inference) |
+| **Postgres → MySQL** | **`64.3 s`** | `366 s` | `329.7 s` at 1M (`52×`) | `181.5 s` at 1M (`28×`) |
+| **Postgres → BigQuery** | **`28.4 s`** | `860 s` | `2,160 s` | — |
+| **ClickHouse → ClickHouse** | **`8.4 s`** (`20.6 s` inside `256 MB`) | — | — | — |
+
+`dlt + connectorx` was OOM-killed on every route at the same `4 GB`. At 10M rows
+on Postgres → ClickHouse the source itself is the floor: 16 parallel binary
+`COPY` streams to `/dev/null` take ~11 s on that host with no tool involved.
+
+### Multi-table transfers & 100 GB scale at `0.5 vCPU / 256 MB`
+
+Three interleaved rounds, mover capped at `0.5 vCPU / 256 MB`, databases uncapped:
+
+| Job | apitap | Rival in the same 256 MB box |
 |---|---|---|
-| Postgres → ClickHouse, 10 × 1M rows, one call | **18.4 s**, 119 MB peak, 30/30 MATCH | walshadow 0.1.2: OOM-killed 6/6 legs (needs ~550 MB; lands all ten at 1 GB in ~125 s) |
-| MySQL → ClickHouse, 10 × 1M rows, one call | **36.1 s**, 99 MB peak, 30/30 MATCH | ingestr 1.1.61: OOM-killed 6/6 legs, 0 rows |
-| Postgres → ClickHouse **CDC**, 30 tables, 30M-row bootstrap | **63.8 s**, 105 MB peak, 60/60 MATCH; then 2.97M changes at a flat 65.6 MB | walshadow: OOM-killed 8/8 legs, ≤ 70,656 rows |
-| MySQL → ClickHouse **CDC**, 30 tables, 30M-row bootstrap | **106.2 s**, 119 MB peak, 60/60 MATCH; then 2.97M changes at a flat 55.5 MB | ingestr: refuses ClickHouse as a CDC destination |
-| Postgres → ClickHouse, 5M rows, apitap.dev/lab rig | **25.6 s** (29.1 s at 1 GB / 2 vCPU — fewer pipes, less insert contention) | ingestr 1.1.1 201 s; dlt 1.29 + pyarrow OOM-killed |
-| TPC-H, 10 tables × 1M / × 5M, Postgres → Postgres, one `schema=` call | **33 s / 168 s**, **52–53 MB** peak, 10/10 | dlt OOM-killed in 7–14 s; ingestr (10 sequential invocations) 327 s / 1,238 s |
+| **Postgres → ClickHouse**, 10 × 1M rows, one call | **`18.4 s`**, `119 MB` peak, 30/30 MATCH | `walshadow 0.1.2`: OOM-killed 6/6 legs (needs ~550 MB; ~125 s at 1 GB) |
+| **MySQL → ClickHouse**, 10 × 1M rows, one call | **`36.1 s`**, `99 MB` peak, 30/30 MATCH | `ingestr 1.1.61`: OOM-killed 6/6 legs, 0 rows |
+| **Postgres → ClickHouse CDC**, 30 tables, 30M-row bootstrap | **`63.8 s`**, `105 MB` peak, 60/60 MATCH; then 2.97M changes at flat `65.6 MB` | `walshadow`: OOM-killed 8/8 legs, ≤ 70,656 rows |
+| **MySQL → ClickHouse CDC**, 30 tables, 30M-row bootstrap | **`106.2 s`**, `119 MB` peak, 60/60 MATCH; then 2.97M changes at flat `55.5 MB` | `ingestr`: refuses ClickHouse as a CDC destination |
+| **Postgres → ClickHouse**, 5M rows (`apitap.dev/lab` rig) | **`25.6 s`** (`29.1 s` at `1 GB / 2 vCPU` — fewer pipes, less insert contention) | `ingestr 1.1.1`: `201 s`; `dlt 1.29 + pyarrow`: OOM-killed |
+| **Postgres → Postgres**, TPC-H 10 tables × 1M / × 5M, one `schema=` call | **`33 s` / `168 s`**, **`52–53 MB`** peak, 10/10 | `dlt`: OOM-killed in 7–14 s; `ingestr` (10 sequential runs): `327 s` / `1,238 s` |
 
-**Scale.** 232M rows / 101 GB, Postgres → ClickHouse, 0.5 vCPU / 256 MB: **8m57s**,
-170.8 MB peak (latest ingestr and dlt+pyarrow OOM-killed in ~21 s on the same
-box); the same table completes inside a **44 MB** cap. 100M rows / 46 GB at
-16 vCPU / 4 GB: **139.2 s** over 32 pipes (1.2 TB/hour, past the source's page
-cache). Three dedicated GCE machines over an internal VPC: the 232M-row table in
-**30.3 s** (~3.3 GB/s), the alternatives at 0 rows when cut.
+**100 GB scale:** `232M` rows (`101 GB`, 15 columns), Postgres → ClickHouse
+inside `0.5 vCPU / 256 MB` finishes in **`8m 57s`** at `170.8 MB` peak (`ingestr`
+and `dlt + pyarrow` OOM in ~21 s on the same box); the same 101 GB table also
+completes inside a **`44 MB`** memory cap. `100M` rows (`46 GB`) at `16 vCPU /
+4 GB`: **`139.2 s`** over 32 pipes (`1.2 TB/hour`, larger than the source's page
+cache). Across three dedicated GCE machines over an internal VPC, the 232M-row
+table moves in **`30.3 s`** (~`3.3 GB/s`).
 
-**CDC** (CDC side at 0.5 vCPU / 256 MB, writer unconstrained, every leg
-count- and digest-verified):
+### Batch CDC
 
-| shape | result |
+Mover capped at `0.5 vCPU / 256 MB` unless noted, writer unconstrained, every
+leg row-count and digest verified:
+
+| Workload | Measured result |
 |---|---|
-| 650K-event window, Postgres → Postgres, every tool at 0.5 vCPU / 256 MB | **apitap 12 s** · ape-dts 22 s · ingestr 78 s · pipelinewise 227 s; apitap's 12 s is the same on a 16-core box |
-| 650K-event backlog, MySQL → ClickHouse | **15.6 s**; ape-dts had not converged at 900 s |
-| 10 tables, 40M changes per source, 80M total | MySQL binlog **84K changes/s** (5 cols, updates) to **135K/s** (inserts); Postgres WAL **51K/s** (5 cols) to **34K/s** (15 wide cols) — the wide-row figure is 92% of what `pg_recvlogical` manages in the same cage just receiving the stream |
-| `changelog=True` vs replica | free on the Postgres lane; **+34%** on MySQL (**113.8K/s**) |
-| 30 tables in one group, 15 columns, 0.5 CPU | **31,679 changes/s = 1.90M/min** pure catch-up (15.35 µs of client CPU per change, 163 MB, 30/30); ~**1.50M/min** paced by a 35K/s writer. Flat above 1 CPU: a single-threaded drain and one `walsender` are the ceiling the 3M/min design removes |
-| 1 table, 0.59.0 wheel | kept up with a **2.19M/min** writer for 150 s at **0.40 core**, 101 MB peak, digest matched |
-| 100 tables, 100M changes, 1 core | `slots=4`: **278,947 changes/s** (2.29× one slot) |
-| 180M changes, 4 sharded Postgres → 1 ClickHouse, both movers at 6 CPU / 2 GB | apitap **125 s** of apply work, 400/400 tables verified, ~3 µs CPU/change; PeerDB (its own best configuration) DNF at ~89% when the 30-minute cap fell, ~47 µs/change, 5.9 of 6 cores pegged (n=1 per leg) |
-| the stress question: 1M changed rows per table per minute × 30 tables at 0.5 CPU | **no** — the slot was lost before a change committed, and the refusal said so |
+| **1.503M wide 15-col changes** (80% `UPDATE` / 10% `INSERT` / 10% `DELETE`), MySQL binlog → ClickHouse `ReplacingMergeTree` (`0.69.1`, `n = 3` interleaved) | **`12.60 s` (`119.3K changes/s`, `50 MB` peak)** at `0.5 vCPU / 256 MB` (`2.5×` faster than `0.69.0`); **`5.07 s` (`296.4K changes/s`, `316.8K/s` best, `49 MB` peak)** at `4 vCPU / 2 GB` |
+| **650K-event window**, Postgres → Postgres, all tools at `0.5 vCPU / 256 MB` | **apitap `12 s`** · `ape-dts` `22 s` · `ingestr` `78 s` · `pipelinewise` `227 s` (`12 s` unchanged on 16 cores) |
+| **650K-event backlog**, MySQL → ClickHouse (`0.25.0` baseline vs `ape-dts`) | **`15.6 s`**; `ape-dts` had not converged at `900 s` |
+| **10 tables, 40M changes/source** (80M total) | MySQL binlog **`84K–135K changes/s`** (5-col updates to inserts); Postgres WAL **`51K/s`** (5 cols) to **`34K/s`** (15 wide cols — 92% of raw `pg_recvlogical` stream speed in the same cage) |
+| **`changelog=True` vs replica** | Free on Postgres; **`+34%`** faster on MySQL (**`113.8K/s`**) |
+| **30 tables in one slot**, 15 columns, `0.5 vCPU` | **`31,679 changes/s` = `1.90M/min`** pure catch-up (`15.35 µs` client CPU/change, `163 MB`, 30/30); ~`1.50M/min` paced by a `35K/s` writer |
+| **1 table sustained live pacing** (`0.59.0` wheel) | Kept up with a **`2.19M/min`** writer for `150 s` at **`0.40` core**, `101 MB` peak, digest matched |
+| **100 tables, 100M changes**, `1 vCPU` | `slots=4`: **`278,947 changes/s`** (`2.29×` single slot) |
+| **180M changes, 4 sharded Postgres → 1 ClickHouse** (`6 CPU / 2 GB`) | apitap **`125 s`** apply work, `400/400` tables verified, `~3 µs` CPU/change; PeerDB (best config) DNF at ~89% when the 30-min cap fell (`~47 µs/change`, `5.9/6` cores pegged, `n = 1`) |
+| **Stress boundary:** 1M changes/table/min × 30 tables at `0.5 vCPU` | **Refused cleanly** — WAL slot was lost before commit and the error named the lost slot |
 
-**`read()`** (0.5 vCPU / 256 MB unless noted): 10M Postgres rows → polars in
-**13.2 s** at ~100 MB (bench box uncapped: 14.9 s vs connectorx 55.9 s, pandas
-295 s); 11.8M string-heavy MySQL rows in **29 s** at 126 MB, count-style scans in
-3.4 s (driver-based readers: 51 s); `.lazy()` filter + group_by over 50M rows in
-**9.9 s** at ~180 MB (polars/connectorx OOM-killed until 1–2 GB; ADBC 45.2 s);
-50M rows filtered and sunk to Parquet in **34 s**; a Postgres-50M × MySQL-50M
-join as one polars expression in 165 s on 4 cores, 154 s on the half-core box
-with both extracts concurrent.
+### DataFrames: `apitap.read()`
 
-**Files and lakes** (16 vCPU / 4 GB, every output read back with DuckDB and
-checksummed): Postgres → GCS 10M in **15.5 s** (csv.gz) / **18.2 s** (Parquet),
-ingestr 124 s, dlt ~7–29 min extrapolated; → S3/MinIO Parquet **14.5 s** (dlt
-379 s; ingestr OOM-killed with 0 objects); → Iceberg full 10.3M / append +1M /
-merge 1M upsert in **15.2 s · 2.2 s · 3.8 s** (dlt+pyiceberg OOM-killed;
-ingestr has no Iceberg destination). ClickHouse → ClickHouse 10M: **8.4 s**
-uncapped, **20.6 s** inside 256 MB.
+All inside `0.5 vCPU / 256 MB` unless noted:
 
-**What these numbers do not show.** Source and destination ran on one host
-(loopback) in most rows; a two-instance control landed within noise and a netem
-study found the gap *narrows* as RTT rises, so WAN production is slower than
-this and the margin is smaller. Databases were uncapped and ordinary-sized — a
-1.5 GB ClickHouse cannot receive a 5M-row insert from any tool. First-run
-install time is excluded for everyone. The CDC rows are a 15-column shape; row
-width moves every number. Two legs in the original runs failed because the
-benchmark filled its own disk and were re-run after cleanup; a comparison that
-retracted one of our own numbers (5.2× → 2.6× on `read()`) is recorded the same
-way.
+- **10M Postgres rows → Polars:** **`13.2 s`** at `~100 MB` (uncapped bench box:
+  `14.9 s` vs `connectorx` `55.9 s`, `pandas` `295 s`).
+- **11.8M string-heavy MySQL rows → Polars:** **`29 s`** at `126 MB`;
+  count-style scans in **`3.4 s`** (driver-based readers: `51 s`).
+- **`.lazy()` filter + `group_by` over 50M rows:** **`9.9 s`** at `~180 MB`
+  (`polars + connectorx` OOMs until 1–2 GB; `ADBC` `45.2 s`).
+- **Parquet & cross-DB Polars joins:** 10M × 15 wide rows via `.to_parquet()` in
+  **`39.9–40.5 s`** (`176–185 MB` peak); 50M filtered rows sunk to Parquet in
+  **`34 s`**; Postgres-50M × MySQL-50M join in Polars in **`154 s`** on `0.5
+  vCPU` (`165 s` on 4 cores).
+
+### What these numbers do not show
+
+Source and destination ran on one host (loopback) in most rows; a two-instance
+control landed within noise and a `netem` study found the gap *narrows* as RTT
+rises, so WAN production is slower than this and the margin is smaller.
+Databases were uncapped and ordinary-sized — a 1.5 GB ClickHouse cannot receive
+a 5M-row insert from any tool. First-run install time is excluded for everyone.
+The CDC rows use a 15-column shape; row width moves every number. Two legs in
+the original runs failed because the benchmark filled its own disk and were
+re-run after cleanup; a comparison that retracted one of our own numbers
+(`5.2×` → `2.6×` on `read()`) is recorded the same way.
 
 ## Type mapping
 
@@ -762,7 +864,7 @@ listed rides as text):
 |---|---|---|---|---|
 | `int2` · `int4` · `int8` | `Int16` · `Int32` · `Int64` | `SMALLINT` · `INT` · `BIGINT` | `INT64` | `long` |
 | `float4` · `float8` | `Float32` · `Float64` | `FLOAT` · `DOUBLE` | `FLOAT64` | `float` · `double` |
-| `numeric(p,s)`, p ≤ 38 | `Decimal(p,s)` | `DECIMAL(p,s)` (≤ 65,30) | `NUMERIC` / `BIGNUMERIC` | `decimal(p,s)` |
+| `numeric(p,s)`, p ≤ 38 | `Decimal(p,s)` | `DECIMAL(p,s)` (≤ 65,30) | `NUMERIC` / `BIGNUMERIC` | `decimal(p,s)` (`INT32` ≤ 9, `INT64` ≤ 18, minimum `FIXED` on Iceberg; `FIXED(16)` on plain Parquet) |
 | `numeric` unconstrained | `Float64` | `DOUBLE` (range-checked) | `BIGNUMERIC`, exact (FLOAT64 before 0.65.0) | text lane |
 | `bool` | `UInt8` | `TINYINT(1)` | `BOOL` (INT64 on the text lane before 0.65.0) | `boolean` |
 | `date` | `Date32` | `DATE` | `DATE` | `date` |
@@ -798,8 +900,11 @@ and collation included.
 - [x] Concurrency guard with run identity in every artifact name, leases that
       let a killed drain heal itself, SIGTERM that lands the window, progress
       in terminal / plain / JSON shapes
-- [ ] **3M changes/min of CDC on 0.5 vCPU / 256 MB**, scaling automatically
-      with the box (measured today: 1.90M/min catch-up)
+- [ ] **`≥ 1.5M rows/s` on 15-column wide tables into `iceberg://` from Postgres
+      and MySQL on 0.5 vCPU / 256 MB**, scaling automatically with cores and RAM
+- [ ] **3M changes/min of Postgres WAL CDC on 0.5 vCPU / 256 MB**, scaling
+      automatically with the box (measured today: 1.90M/min Postgres WAL catch-up;
+      7.16M/min = 119.3K/s MySQL binlog → ClickHouse in 0.69.1)
 - [x] `apitap.sql()`: joins and aggregates across databases in Rust, exact, one
       snapshot per Postgres server, incremental views over Postgres × MySQL
 - [x] `apitap.sql()`: all 22 TPC-H queries (CTEs, correlated subqueries,
@@ -833,13 +938,14 @@ the fast lanes *are* the product. A new destination is one `sink/<name>.rs`
 (plus a `logbased/dest_<name>.rs` for CDC) and its route-table arms; it then
 works with every source whose wire format it accepts.
 
-The release gate runs 243 end-to-end legs against live servers (Postgres with
-logical replication, MySQL 8.4, MariaDB, ClickHouse, MinIO and a REST Iceberg
-catalog, BigQuery, two older wheels for upgrade and rollback legs) and prints
-one verdict; a skipped leg is a reported leg. Longer write-ups — the benchmark
-ledgers with raw logs, the failure-mode catalogue, the CDC design and the
-3M/min plan, the per-release reviews — live under `benchmarks/`, `docs/`,
-`docs/design/` and `docs/review/` in this repository.
+The release gate runs 274 end-to-end legs (317 claim-matrix cells, 0 gaps)
+against live servers (Postgres with logical replication, MySQL 8.4, MariaDB,
+ClickHouse, MinIO and a REST Iceberg catalog, BigQuery, older wheels for upgrade
+and rollback legs) and prints one verdict; a skipped leg is a reported leg.
+Longer write-ups — the benchmark ledgers with raw logs, the failure-mode
+catalogue, the CDC design and the 3M/min plan, the per-release reviews — live
+under `benchmarks/`, `docs/`, `docs/design/` and `docs/review/` in this
+repository.
 
 ## License
 
