@@ -55,6 +55,8 @@ for _ in 1 2; do
     train "$PS" "$MYD" public.bench_data_1m   # pg->mysql (0.13.0): pgmytsv transcoder
     train "$PS" "$S3T" public.bench_data_1m   # s3 multipart + parquet encode
     train "$PS" "$ICET" public.bench_data_1m  # iceberg: same lane + REST commit
+    train "$MY" "$ICET" bench_my_1m            # mysql->iceberg (TLS): MyParquetFramer
+    train "$MY?ssl-mode=disabled" "$ICET" bench_my_1m  # mysql->iceberg (plaintext): MyParquetFramer
 done
 # log_based CDC (0.17.0): pgoutput decode + collapse + walsender are new hot
 # branches. Bootstrap + one drained window against the logical-wal source.
