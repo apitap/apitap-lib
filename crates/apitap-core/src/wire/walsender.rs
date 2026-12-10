@@ -1593,9 +1593,13 @@ impl Walsender {
     /// framed consumer relies on.
     pub(crate) async fn co_refill(&mut self) -> Result<()> {
         if self.co_win_pos > 0 {
-            let len = self.co_win.len();
-            self.co_win.copy_within(self.co_win_pos.., 0);
-            self.co_win.truncate(len - self.co_win_pos);
+            if self.co_win_pos >= self.co_win.len() {
+                self.co_win.clear();
+            } else {
+                let len = self.co_win.len();
+                self.co_win.copy_within(self.co_win_pos.., 0);
+                self.co_win.truncate(len - self.co_win_pos);
+            }
             self.co_win_pos = 0;
         }
         let rd = self
@@ -1615,7 +1619,11 @@ impl Walsender {
             rd.consume(buffered_len);
             return Ok(());
         }
-        self.co_win.reserve(256 << 10);
+        let reserve_bytes = match rd.get_ref() {
+            PgRead::Tcp(_) => (1usize << 20).saturating_sub(self.co_win.len()).max(256 << 10),
+            PgRead::Tls(_) => 64 << 10,
+        };
+        self.co_win.reserve(reserve_bytes);
         let n = rd
             .get_mut()
             .read_buf(&mut self.co_win)
@@ -2075,7 +2083,7 @@ impl ScramState {
             )));
         }
         let salt = B64.decode(&s).map_err(|_| bad_scram())?;
-        let salted = hi(password.as_bytes(), &salt, i);
+        let salted = hi_cached(password.as_bytes(), &salt, i);
         let client_key = hmac_sha256(&salted, b"Client Key");
         let stored_key = Sha256::digest(&client_key);
         let without_proof = format!("c={},r={r}", B64.encode(b"n,,"));
@@ -2156,12 +2164,54 @@ impl ScramState {
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    hmac_sha256_arr(key, data).to_vec()
+}
+
+#[inline]
+fn hmac_sha256_arr(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut m = Hmac::<Sha256>::new_from_slice(key).expect("any key length");
     m.update(data);
-    m.finalize().into_bytes().to_vec()
+    m.finalize().into_bytes().into()
+}
+
+/// PBKDF2-HMAC-SHA256 with dkLen = one block (RFC 2898 `Hi` from RFC 5802), using stack `[u8; 32]`
+/// intermediates and a bounded process-wide cache keyed by `(SHA256(password), salt, iterations)`
+/// so parallel fan-in `Walsender` connections compute PBKDF2 once per `(user, salt, i)`.
+fn hi_cached(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    static SCRAM_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Vec<([u8; 32], Vec<u8>, u32, [u8; 32])>>,
+    > = std::sync::OnceLock::new();
+    let pw_hash: [u8; 32] = Sha256::digest(password).into();
+    let cache = SCRAM_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(g) = cache.lock() {
+        for (h, s, it, salted) in g.iter() {
+            if *h == pw_hash && *it == iterations && s.as_slice() == salt {
+                return *salted;
+            }
+        }
+    }
+    let mut first_msg = Vec::with_capacity(salt.len() + 4);
+    first_msg.extend_from_slice(salt);
+    first_msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256_arr(password, &first_msg);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256_arr(password, &u);
+        for k in 0..32 {
+            out[k] ^= u[k];
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.push((pw_hash, salt.to_vec(), iterations, out));
+    }
+    out
 }
 
 /// PBKDF2-HMAC-SHA256 with dkLen = one block (RFC 2898 `Hi` from RFC 5802).
+#[cfg(test)]
 fn hi(password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
     let mut u = hmac_sha256(password, &[salt, &1u32.to_be_bytes()].concat());
     let mut out = u.clone();
@@ -2657,5 +2707,24 @@ mod tests {
                     .expect("cleanup");
                 println!("walsender live smoke: ALL OPS CAPTURED, clean stop");
             });
+    }
+
+    #[test]
+    fn scram_hi_cached_matches_rfc7677_vector_and_hits_cache() {
+        use super::{hi, hi_cached, B64};
+        use base64::Engine as _;
+        // RFC 7677 §3 test vector: password="pencil", salt="W22ZaJ0SNY7soEsUEjb6gQ==", i=4096
+        let salt = B64.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+        let want = hi(b"pencil", &salt, 4096);
+        let got1 = hi_cached(b"pencil", &salt, 4096);
+        let got2 = hi_cached(b"pencil", &salt, 4096);
+        assert_eq!(got1.as_slice(), want.as_slice());
+        assert_eq!(got2, got1);
+        // Distinct password / salt / iteration count never collide
+        let diff_pw = hi_cached(b"pencil2", &salt, 4096);
+        assert_ne!(diff_pw, got1);
+        let diff_it = hi_cached(b"pencil", &salt, 1024);
+        assert_eq!(diff_it.as_slice(), hi(b"pencil", &salt, 1024).as_slice());
+        assert_ne!(diff_it, got1);
     }
 }

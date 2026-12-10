@@ -470,6 +470,13 @@ async fn one<S: SrcScheme, D: DstScheme>(
         pipes: shape.pipes.min(profile.table_pipe_cap).max(1),
         ..shape
     };
+    let mem_share = super::mem_limit_bytes().map(|m| m / (denom as u64).max(1));
+    let reader_pipes = <D::Sink as crate::sink::Sink>::reader_fan_in(
+        shape.pipes,
+        opts.parallel.is_some(),
+        profile.table_pipe_cap,
+        mem_share,
+    );
     let cfg = SinkCfg {
         pg_overlap,
         ch_ddl,
@@ -480,7 +487,7 @@ async fn one<S: SrcScheme, D: DstScheme>(
         },
         publish_empty: opts.publish_empty,
     };
-    let src = S::connect(src_url, shape.pipes + 1).await?;
+    let src = S::connect(src_url, reader_pipes + 1).await?;
     let sink = D::connect(dst_url, dest_table, &cfg).await?;
     super::run(
         &src,
@@ -489,8 +496,8 @@ async fn one<S: SrcScheme, D: DstScheme>(
         opts,
         &profile,
         shape.chunk,
-        shape.pipes,
-        exact(shape.pipes),
+        reader_pipes,
+        exact(reader_pipes),
         started,
         &source_id,
     )

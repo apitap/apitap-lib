@@ -90,6 +90,25 @@ pub(crate) trait Loader: Send + 'static {
             ))
         }
     }
+    /// Direct Parquet encoder lane (MySQL binary row -> Parquet builders without
+    /// intermediate PGCOPY serialization).
+    fn parquet_direct_capable(&self) -> bool {
+        false
+    }
+    /// Synchronously feed a batch of decoded cells directly into this loader's
+    /// underlying [`crate::wire::bqparquet::ParquetEncoder`], returning `(rows_added, result)`.
+    fn with_parquet_encoder<R>(
+        &mut self,
+        _f: impl FnOnce(&mut crate::wire::bqparquet::ParquetEncoder) -> Result<(u64, R)>,
+    ) -> Result<R> {
+        Err(Error::Transfer(
+            "with_parquet_encoder on a loader that is not parquet_direct_capable".into(),
+        ))
+    }
+    /// Drain any ready multipart chunks produced by [`Loader::with_parquet_encoder`].
+    fn flush_parquet_parts(&mut self) -> impl Future<Output = Result<()>> + Send {
+        async move { Ok(()) }
+    }
     /// Close the stream cleanly. Returns rows ingested if this sink reports them
     /// (Postgres COPY does; ClickHouse counts via [`Sink::rows_staged`] instead).
     ///
@@ -182,6 +201,21 @@ pub(crate) trait Sink: Sized + Send + Sync {
     /// each held ~85 MiB (audit §3.15). The `10 × chunk` term is the
     /// pipeline's; this declares what the LOADER holds on top of it.
     fn pipe_residency(mode: Mode) -> PipeResidency;
+    /// How many lightweight source reader workers may fan into `writer_pipes`
+    /// sink writer slots on a single-table run when `parallel` is not pinned.
+    /// Default 1:1 (`writer_pipes`). Shared-encoder object-store sinks
+    /// (`IcebergSink`, `S3Sink`) fan `M` lightweight readers into `K` bounded
+    /// Parquet writers so capped containers saturate source DB range scans
+    /// without multiplying Parquet row-group + multipart memory.
+    fn reader_fan_in(
+        writer_pipes: usize,
+        explicit_parallel: bool,
+        table_pipe_cap: usize,
+        mem_limit: Option<u64>,
+    ) -> usize {
+        let _ = (explicit_parallel, table_pipe_cap, mem_limit);
+        writer_pipes
+    }
     /// Can this sink take `format` for THIS plan? Default yes; a sink whose
     /// fast lane can't represent some column (BigQuery's Parquet lane vs
     /// unconstrained NUMERIC, bytea, exotic udts) declines and negotiation

@@ -380,7 +380,7 @@ impl IcebergConn {
                 .map_err(|e| Error::Transfer(format!("iceberg: schema serialize: {e}")))?,
             "stage-create": false,
             "properties": {
-                "write.parquet.compression-codec": "zstd",
+                "write.parquet.compression-codec": "snappy",
                 "created-by": "apitap",
                 // Never the catalog's default: apitap writes v2 manifests and
                 // snapshots, which a v3 table would reject or mis-take (P2).
@@ -821,6 +821,11 @@ pub(crate) struct IcebergSink {
     delivered: Arc<Vec<Delivered>>,
     /// The planner's rung for this run's parquet row groups.
     row_group: RowGroup,
+    /// Maximum concurrent `ParquetEncoder + Multipart` writer slots (`shape.pipes`);
+    /// extra reader pipes fan into these slots round-robin.
+    max_writers: usize,
+    writers: Mutex<Vec<Arc<SharedIceWriter>>>,
+    next_loader: std::sync::atomic::AtomicUsize,
     field_ids: Arc<Vec<i32>>,
     field_required: Arc<Vec<bool>>,
     cursor: Option<(usize, bool)>,
@@ -872,6 +877,9 @@ impl IcebergSink {
             names: Arc::new(Vec::new()),
             delivered: Arc::new(Vec::new()),
             row_group: shape.row_group,
+            max_writers: shape.pipes.max(1),
+            writers: Mutex::new(Vec::new()),
+            next_loader: std::sync::atomic::AtomicUsize::new(0),
             field_ids: Arc::new(Vec::new()),
             field_required: Arc::new(Vec::new()),
             cursor: None,
@@ -1289,6 +1297,23 @@ impl crate::sink::Sink for IcebergSink {
         crate::wire::bqparquet::parquet_residency(mode == Mode::Merge)
     }
 
+    fn reader_fan_in(
+        writer_pipes: usize,
+        explicit_parallel: bool,
+        table_pipe_cap: usize,
+        mem_limit: Option<u64>,
+    ) -> usize {
+        if explicit_parallel || table_pipe_cap <= 1 {
+            return writer_pipes;
+        }
+        let target = match mem_limit {
+            Some(m) if m < (120 << 20) => writer_pipes,
+            Some(m) if m < (200 << 20) => writer_pipes.max(4),
+            _ => writer_pipes.max(8),
+        };
+        target.min(table_pipe_cap).max(writer_pipes)
+    }
+
     async fn dest_state(
         &mut self,
         plan: &mut TablePlan,
@@ -1498,52 +1523,92 @@ impl crate::sink::Sink for IcebergSink {
     }
 
     async fn loader(&self) -> Result<IcebergLoader> {
-        let s3 = self.s3.clone().expect("prepare ran");
-        let n = self.next_file.fetch_add(1, Ordering::Relaxed);
-        let key = format!("{}data/{}-{n:05}.parquet", self.key_prefix, self.run_id);
-        let path = format!("{}/data/{}-{n:05}.parquet", self.location, self.run_id);
-        // Lazy: nothing is requested until a part is full, and a file under
-        // one part lands as a single PUT — a 0-row pipe costs no request
-        // (F3; 0.68.0 created and aborted 2 uploads on every idle run).
-        let data = Multipart::lazy(key);
-        // Merge only: a second multipart streams the equality-delete keys in
-        // lockstep with the data file (one delete file per data file, I6).
-        let del = if self.merge_key.is_some() {
-            let dkey = format!(
-                "{}data/{}-{n:05}-deletes.parquet",
-                self.key_prefix, self.run_id
-            );
-            let dpath = format!(
-                "{}/data/{}-{n:05}-deletes.parquet",
-                self.location, self.run_id
-            );
-            Some((Multipart::lazy(dkey), dpath))
+        let ncols = self.names.len();
+        let idx = self
+            .next_loader
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut slots = self.writers.lock().expect("ice writers");
+        if idx < self.max_writers {
+            let s3 = self.s3.clone().expect("prepare ran");
+            let n = self.next_file.fetch_add(1, Ordering::Relaxed);
+            let key = format!("{}data/{}-{n:05}.parquet", self.key_prefix, self.run_id);
+            let path = format!("{}/data/{}-{n:05}.parquet", self.location, self.run_id);
+            // Lazy: nothing is requested until a part is full, and a file under
+            // one part lands as a single PUT — a 0-row pipe costs no request
+            // (F3; 0.68.0 created and aborted 2 uploads on every idle run).
+            let data = Multipart::lazy(key);
+            // Merge only: a second multipart streams the equality-delete keys in
+            // lockstep with the data file (one delete file per data file, I6).
+            let del = if self.merge_key.is_some() {
+                let dkey = format!(
+                    "{}data/{}-{n:05}-deletes.parquet",
+                    self.key_prefix, self.run_id
+                );
+                let dpath = format!(
+                    "{}/data/{}-{n:05}-deletes.parquet",
+                    self.location, self.run_id
+                );
+                Some((Multipart::lazy(dkey), dpath))
+            } else {
+                None
+            };
+            let mut pq = ParquetEncoder::new_ext(
+                self.names.as_ref().clone(),
+                self.delivered.as_ref().clone(),
+                self.cursor,
+                Some(self.field_ids.as_ref().clone()),
+                self.merge_key.map(|(i, _)| i),
+                self.row_group,
+                crate::wire::bqparquet::ParquetLane::Iceberg,
+            )?;
+            pq.require(&self.field_required);
+            pq.int_delta(self.conn.int_delta);
+            let tie_on = self.merge_key.is_some();
+            if tie_on {
+                pq.track_ties();
+            }
+            let data_out = pq.out.clone();
+            let key_out = pq.key_file.as_ref().map(|k| k.out.clone());
+            let pg_plan = if pq.can_batch_pg() {
+                Some(pq.pg_plan())
+            } else {
+                None
+            };
+            let pg_budget = pq.rg_budget_rem();
+            let slot = Arc::new(SharedIceWriter {
+                s3,
+                path,
+                enc: Mutex::new(pq),
+                pg_plan,
+                data_out,
+                key_out,
+                uploads: tokio::sync::Mutex::new(IceUploads { data, del }),
+                active_loaders: std::sync::atomic::AtomicUsize::new(1),
+                total_rows: AtomicU64::new(0),
+                aborted: std::sync::atomic::AtomicBool::new(false),
+                tie_on,
+                done: self.done.clone(),
+            });
+            slots.push(slot.clone());
+            Ok(IcebergLoader {
+                slot,
+                framer: crate::wire::bqparquet::PgParquetFramer::new(ncols),
+                cursor: crate::wire::bqparquet::PgCopyCursor::default(),
+                pg_budget,
+                own_rows: 0,
+            })
         } else {
-            None
-        };
-        let mut pq = ParquetEncoder::new_ext(
-            self.names.as_ref().clone(),
-            self.delivered.as_ref().clone(),
-            self.cursor,
-            Some(self.field_ids.as_ref().clone()),
-            self.merge_key.map(|(i, _)| i),
-            self.row_group,
-            crate::wire::bqparquet::ParquetLane::Iceberg,
-        )?;
-        pq.require(&self.field_required);
-        pq.int_delta(self.conn.int_delta);
-        if self.merge_key.is_some() {
-            pq.track_ties();
+            let slot = slots[idx % self.max_writers].clone();
+            slot.active_loaders
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(IcebergLoader {
+                slot,
+                framer: crate::wire::bqparquet::PgParquetFramer::new(ncols),
+                cursor: crate::wire::bqparquet::PgCopyCursor::default(),
+                pg_budget: self.row_group.bytes(),
+                own_rows: 0,
+            })
         }
-        Ok(IcebergLoader {
-            s3,
-            path,
-            data,
-            del,
-            pq,
-            rows: 0,
-            done: self.done.clone(),
-        })
     }
 
     /// F1: a merge whose whole delta is the stored boundary — every row at
@@ -2246,9 +2311,7 @@ fn write_delete_parquet(
     );
     let props = Arc::new(
         WriterProperties::builder()
-            .set_compression(Compression::ZSTD(
-                parquet::basic::ZstdLevel::try_new(1).expect("zstd level 1 is always valid"),
-            ))
+            .set_compression(Compression::SNAPPY)
             .build(),
     );
     let mut w = SerializedFileWriter::new(Vec::new(), schema, props)
@@ -2939,87 +3002,171 @@ impl CdcBound {
 }
 
 // ============================================================================
-// Loader — one parquet data file per worker, multipart-streamed
+// Loader — M lightweight readers fanning into K shared parquet data files
 // ============================================================================
 
-pub(crate) struct IcebergLoader {
+struct IceUploads {
+    data: Multipart,
+    del: Option<(Multipart, String)>,
+}
+
+pub(crate) struct SharedIceWriter {
     s3: S3Conn,
     path: String,
-    /// The data file's multipart upload.
-    data: Multipart,
-    /// Merge only: the key companion's multipart and its `s3://…` URI.
-    del: Option<(Multipart, String)>,
-    pq: ParquetEncoder,
-    rows: u64,
+    enc: Mutex<ParquetEncoder>,
+    pg_plan: Option<Arc<crate::wire::bqparquet::PgPqPlan>>,
+    data_out: crate::wire::bqparquet::SharedBuf,
+    key_out: Option<crate::wire::bqparquet::SharedBuf>,
+    uploads: tokio::sync::Mutex<IceUploads>,
+    active_loaders: std::sync::atomic::AtomicUsize,
+    total_rows: AtomicU64,
+    aborted: std::sync::atomic::AtomicBool,
+    tie_on: bool,
     done: Arc<Mutex<Vec<FileDone>>>,
 }
 
-impl crate::sink::Loader for IcebergLoader {
-    async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
-        self.rows += self.pq.push(&buf)?;
-        self.data.drain(&self.s3, &self.pq.out).await?;
-        if let (Some((d, _)), Some(k)) = (&mut self.del, &self.pq.key_file) {
-            d.drain(&self.s3, &k.out).await?;
+impl SharedIceWriter {
+    async fn drain_parts(&self) -> Result<()> {
+        let data_ready = self.data_out.has_ready();
+        let key_ready = self.key_out.as_ref().is_some_and(|k| k.has_ready());
+        if !data_ready && !key_ready {
+            return Ok(());
+        }
+        // Backpressure once 12 MiB (+4 MiB past one part) is queued while a
+        // sibling is uploading, capping peak transient upload RAM inside 256 MB
+        // while still overlapping ~1 full compressed row group of encoding with HTTP.
+        const URGENT_BUF: usize = crate::wire::bqparquet::SEND_THRESHOLD + (4 << 20);
+        let urgent = self.data_out.len() >= URGENT_BUF
+            || self
+                .key_out
+                .as_ref()
+                .is_some_and(|k| k.len() >= URGENT_BUF);
+        let mut up = if urgent {
+            self.uploads.lock().await
+        } else {
+            match self.uploads.try_lock() {
+                Ok(g) => g,
+                Err(_) => return Ok(()),
+            }
+        };
+        while let Some((b, crc)) = self.data_out.take_ready_with_crc32() {
+            up.data
+                .put_recycled_with_crc32(&self.s3, b, crc, &self.data_out)
+                .await?;
+        }
+        if let (Some((d, _)), Some(kout)) = (&mut up.del, &self.key_out) {
+            while let Some((b, crc)) = kout.take_ready_with_crc32() {
+                d.put_recycled_with_crc32(&self.s3, b, crc, kout).await?;
+            }
         }
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<u64> {
-        // A failed footer left both multipart uploads open, billed until
-        // discard's belt found them: finish consumes the loader, so nothing
-        // else can abort them (P2).
-        let key_rows = match self.pq.finish_file() {
-            Ok(k) => k,
+    async fn abort_uploads(&self) {
+        let up = self.uploads.lock().await;
+        up.data.abort(&self.s3).await;
+        if let Some((d, _)) = &up.del {
+            d.abort(&self.s3).await;
+        }
+    }
+
+    async fn finish_last(&self) -> Result<()> {
+        if self.aborted.load(Ordering::Acquire) {
+            self.abort_uploads().await;
+            return Err(crate::pipe::cancelled());
+        }
+        let mut up = self.uploads.lock().await;
+        {
+            let IceUploads { data, del } = &mut *up;
+            while let Some((b, crc)) = self.data_out.take_ready_with_crc32() {
+                if let Err(e) = data
+                    .put_recycled_with_crc32(&self.s3, b, crc, &self.data_out)
+                    .await
+                {
+                    data.abort(&self.s3).await;
+                    if let Some((d, _)) = del.as_ref() {
+                        d.abort(&self.s3).await;
+                    }
+                    return Err(e);
+                }
+            }
+            if let (Some((d, _)), Some(kout)) = (del.as_mut(), &self.key_out) {
+                while let Some((b, crc)) = kout.take_ready_with_crc32() {
+                    if let Err(e) = d.put_recycled_with_crc32(&self.s3, b, crc, kout).await {
+                        data.abort(&self.s3).await;
+                        d.abort(&self.s3).await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        let finish_res = {
+            let mut pq = self.enc.lock().expect("iceberg parquet enc");
+            pq.finish_file().map(|key_rows| {
+                let data_tail = pq.out.take_all_with_crc32();
+                let key_tail = pq.key_file.as_ref().map(|k| k.out.take_all_with_crc32());
+                let tie = pq.tie();
+                let wm = pq.wm.take();
+                (key_rows, data_tail, key_tail, tie, wm)
+            })
+        };
+        let (key_rows, data_tail, key_tail, tie, wm) = match finish_res {
+            Ok(v) => v,
             Err(e) => {
-                self.data.abort(&self.s3).await;
-                if let Some((d, _)) = &self.del {
+                up.data.abort(&self.s3).await;
+                if let Some((d, _)) = &up.del {
                     d.abort(&self.s3).await;
                 }
                 return Err(e);
             }
         };
-        let data_tail = self.pq.out.take_all();
-        let key_tail = self.pq.key_file.as_ref().map(|k| k.out.take_all());
-        // A 0-row worker still produced parquet header+footer bytes — don't
-        // land an empty data file in the manifest; abort both uploads instead.
-        if self.rows == 0 {
-            self.data.abort(&self.s3).await;
-            if let Some((d, _)) = &self.del {
+
+        let slot_rows = self.total_rows.load(Ordering::Acquire);
+        if slot_rows == 0 {
+            up.data.abort(&self.s3).await;
+            if let Some((d, _)) = &up.del {
                 d.abort(&self.s3).await;
             }
-            return Ok(0);
+            return Ok(());
         }
+
+        let data_mp = std::mem::replace(&mut up.data, Multipart::lazy(String::new()));
+        let del_mp = up.del.take();
+        drop(up);
+
         let mut delete = None;
-        if let Some((d, dpath)) = self.del.take() {
-            // The companion must hold exactly one key per data row, or the
-            // delete file would remove the wrong rows; check BEFORE either
-            // object completes (0.56.0 checked once at commit, after both).
+        if let Some((d, dpath)) = del_mp {
             let n = key_rows.unwrap_or(0);
-            if key_rows != Some(self.rows) {
-                self.data.abort(&self.s3).await;
+            if key_rows != Some(slot_rows) {
+                data_mp.abort(&self.s3).await;
                 d.abort(&self.s3).await;
                 return Err(Error::Transfer(format!(
-                    "iceberg merge: delete file has {n} keys for {} rows",
-                    self.rows
+                    "iceberg merge: delete file has {n} keys for {slot_rows} rows"
                 )));
             }
-            let d = match d.complete(&self.s3, key_tail.unwrap_or_default()).await {
+            let d = match match key_tail {
+                Some((kt, kcrc)) => d.complete_with_crc32(&self.s3, kt, kcrc).await,
+                None => d.complete(&self.s3, Vec::new()).await,
+            } {
                 Ok(d) => d,
                 Err(e) => {
-                    self.data.abort(&self.s3).await;
+                    data_mp.abort(&self.s3).await;
                     return Err(e);
                 }
             };
-            // The delete object is complete but not yet referenced: if the
-            // data completion fails, delete it so no orphan is left.
             delete = Some(DeleteDone {
                 path: dpath,
                 key: d.key.clone(),
-                rows: self.rows,
+                rows: slot_rows,
                 bytes: d.bytes,
             });
         }
-        let data = match self.data.complete(&self.s3, data_tail).await {
+        let (data_tail_bytes, data_tail_crc) = data_tail;
+        let data = match data_mp
+            .complete_with_crc32(&self.s3, data_tail_bytes, data_tail_crc)
+            .await
+        {
             Ok(d) => d,
             Err(e) => {
                 if let Some(del) = &delete {
@@ -3029,21 +3176,127 @@ impl crate::sink::Loader for IcebergLoader {
             }
         };
         self.done.lock().expect("done list").push(FileDone {
-            path: self.path,
+            path: self.path.clone(),
             key: data.key,
-            rows: self.rows,
+            rows: slot_rows,
             bytes: data.bytes,
-            tie: self.pq.tie(),
-            wm: self.pq.wm.take(),
+            tie,
+            wm,
             delete,
         });
-        Ok(self.rows)
+        Ok(())
+    }
+}
+
+pub(crate) struct IcebergLoader {
+    slot: Arc<SharedIceWriter>,
+    framer: crate::wire::bqparquet::PgParquetFramer,
+    cursor: crate::wire::bqparquet::PgCopyCursor,
+    pg_budget: usize,
+    own_rows: u64,
+}
+
+impl crate::sink::Loader for IcebergLoader {
+    fn framed_capable(&self) -> bool {
+        true
+    }
+
+    async fn send_framed(
+        &mut self,
+        win: &[u8],
+    ) -> Result<(usize, crate::wire::arrowcol::FramedPush)> {
+        if let Some(plan) = &self.slot.pg_plan {
+            use crate::wire::arrowcol::FramedPush;
+            use crate::wire::bqparquet::PgStageStop;
+            let mut pos = 0usize;
+            loop {
+                let (next_pos, stop) =
+                    self.framer.stage_pg_batch(win, pos, plan, self.pg_budget)?;
+                pos = next_pos;
+                if self.framer.st_rows() > 0 {
+                    let batch_n = self.framer.st_rows() as u64;
+                    let mut pq = self.slot.enc.lock().expect("iceberg parquet enc");
+                    pq.push_pg_staged(win, &mut self.framer)?;
+                    self.pg_budget = pq.rg_budget_rem();
+                    drop(pq);
+                    self.own_rows += batch_n;
+                }
+                match stop {
+                    PgStageStop::Full | PgStageStop::Trailer => {}
+                    PgStageStop::NeedMore => {
+                        self.slot.drain_parts().await?;
+                        return Ok((pos, FramedPush::NeedMore));
+                    }
+                    PgStageStop::Control => {
+                        self.slot.drain_parts().await?;
+                        return Ok((pos, FramedPush::Control));
+                    }
+                    PgStageStop::Straddle(left) => {
+                        self.slot.drain_parts().await?;
+                        return Ok((pos, FramedPush::Straddle(left)));
+                    }
+                }
+            }
+        }
+        let (consumed, state, rows) = {
+            let mut pq = self.slot.enc.lock().expect("iceberg parquet enc");
+            pq.push_pg_framed(&mut self.framer, win)?
+        };
+        self.own_rows += rows;
+        self.slot.drain_parts().await?;
+        Ok((consumed, state))
+    }
+
+    fn parquet_direct_capable(&self) -> bool {
+        !self.slot.tie_on
+    }
+
+    fn with_parquet_encoder<R>(
+        &mut self,
+        f: impl FnOnce(&mut ParquetEncoder) -> Result<(u64, R)>,
+    ) -> Result<R> {
+        let mut pq = self.slot.enc.lock().expect("iceberg parquet enc");
+        let (rows, out) = f(&mut pq)?;
+        drop(pq);
+        self.own_rows += rows;
+        Ok(out)
+    }
+
+    async fn flush_parquet_parts(&mut self) -> Result<()> {
+        self.slot.drain_parts().await
+    }
+
+    async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
+        let rows = {
+            let mut pq = self.slot.enc.lock().expect("iceberg parquet enc");
+            pq.push_via_cursor(&mut self.cursor, &buf)?
+        };
+        self.own_rows += rows;
+        self.slot.drain_parts().await
+    }
+
+    async fn finish(self) -> Result<u64> {
+        self.slot
+            .total_rows
+            .fetch_add(self.own_rows, Ordering::AcqRel);
+        let prev = self
+            .slot
+            .active_loaders
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.slot.finish_last().await?;
+        }
+        Ok(self.own_rows)
     }
 
     async fn abort(self, cause: Error) -> Error {
-        self.data.abort(&self.s3).await;
-        if let Some((d, _)) = &self.del {
-            d.abort(&self.s3).await;
+        self.slot.aborted.store(true, Ordering::Release);
+        let prev = self
+            .slot
+            .active_loaders
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.slot.abort_uploads().await;
         }
         cause
     }

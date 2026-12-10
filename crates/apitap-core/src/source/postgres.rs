@@ -790,8 +790,10 @@ impl Source for PgSource {
         };
         // The read's sockets planned once, before any opens (their room in
         // the receive buffers' share: W1 review R8).
-        // Only the read lane sizes its sockets; a transfer holds nothing.
-        let sockets = if matches!(mode, PgReadMode::FrameRaw) {
+        // Framed transfer sinks (Iceberg/S3) open up to 8 fan-in reader sockets
+        // at 256 MiB just like the read lane, so size their SO_RCVBUF by the same law.
+        let framed_transfer = matches!(mode, PgReadMode::FrameStrip) && pipes.any_framed_capable();
+        let sockets = if matches!(mode, PgReadMode::FrameRaw) || framed_transfer {
             crate::rcvbuf::Sockets::plan(pipes.len())
         } else {
             crate::rcvbuf::Sockets::unplanned(pipes.len())
@@ -1121,11 +1123,19 @@ async fn copy_out_worker<L: Loader>(
     snapshot: Option<std::sync::Arc<str>>,
     sockets: crate::rcvbuf::Sockets,
 ) -> Result<Rows> {
-    let mut out: Vec<u8> = Vec::with_capacity(chunk + 64 * 1024);
-    if matches!(mode, PgReadMode::FrameStrip) {
+    let framed_ok =
+        matches!(mode, PgReadMode::FrameRaw | PgReadMode::FrameStrip) && pipe.framed_capable();
+    let mut out: Vec<u8> = if framed_ok {
+        Vec::new()
+    } else {
+        Vec::with_capacity(chunk + 64 * 1024)
+    };
+    let mut strip_started = false;
+    if matches!(mode, PgReadMode::FrameStrip) && !framed_ok {
         // One synthetic stream header for the whole worker; each span's own header and
         // trailer are stripped so the spans concatenate into one valid COPY stream.
         crate::wire::pgcopy::header(&mut out);
+        strip_started = true;
     }
     // Raw COPY plane (FrameStrip only — binary COPY is timezone-proof, and
     // it is the lane read() and pg→pg bulk ride). sqlx's copy_out_raw hands
@@ -1146,13 +1156,13 @@ async fn copy_out_worker<L: Loader>(
     let raw_wanted = match std::env::var("APITAP_RAW_COPY").ok().as_deref() {
         Some("0") => false,
         Some("1") => !matches!(mode, PgReadMode::Text),
-        _ => matches!(mode, PgReadMode::FrameRaw | PgReadMode::Transcode(_)),
+        _ => matches!(mode, PgReadMode::FrameRaw | PgReadMode::Transcode(_)) || framed_ok,
     };
-    // The read lane (FrameRaw: read(), sql()) sizes its receive buffer by
-    // the law once the connection's round trip is known, and holds it in
-    // the memory account while the worker lives; the transfer planes keep
-    // the fixed 4 MiB `connect_sql` asks for.
-    let read_lane = matches!(mode, PgReadMode::FrameRaw);
+    // The read lane (FrameRaw: read(), sql()) and framed Parquet fan-in readers
+    // size their receive buffer by the law once the connection's round trip is
+    // known, and hold it in the memory account while the worker lives; the
+    // other transfer planes keep the fixed 4 MiB `connect_sql` asks for.
+    let read_lane = matches!(mode, PgReadMode::FrameRaw) || framed_ok;
     let mut _rcv = crate::rcvbuf::Reservation::default();
     let mut raw = if raw_wanted {
         let c = if read_lane {
@@ -1193,7 +1203,7 @@ async fn copy_out_worker<L: Loader>(
             if let Err(e) = ws.copy_out_start(&sql).await {
                 return Err(Error::Transfer(format!("COPY OUT: {e}")));
             }
-            if matches!(mode, PgReadMode::FrameRaw) && pipe.framed_capable() {
+            if framed_ok {
                 // Framed OWNED window: the builder walks the raw wire bytes
                 // in place (CopyData headers included) — the per-piece
                 // memcpy (13% of a 0.5-core read) is gone. The window
@@ -1224,6 +1234,19 @@ async fn copy_out_worker<L: Loader>(
                             // Cross-message element (legal, never observed
                             // from Postgres): ship the rest of this stream's
                             // payload bytes through the plain buffered path.
+                            let mut straddle_strip = if matches!(mode, PgReadMode::FrameStrip) {
+                                if !strip_started {
+                                    out.reserve(chunk + 64 * 1024);
+                                    crate::wire::pgcopy::header(&mut out);
+                                    strip_started = true;
+                                }
+                                let mut s = SpanStrip::new();
+                                // The span's PGCOPY header was already consumed by send_framed!
+                                s.skip_header_for_straddle();
+                                Some(s)
+                            } else {
+                                None
+                            };
                             loop {
                                 while left > 0 {
                                     if ws.co_window().is_empty() {
@@ -1232,13 +1255,26 @@ async fn copy_out_worker<L: Loader>(
                                         }
                                     }
                                     let take = ws.co_window().len().min(left);
-                                    piece.clear();
-                                    piece.extend_from_slice(&ws.co_window()[..take]);
-                                    ws.co_advance(take);
-                                    left -= take;
-                                    let fresh = pipe.reclaim().unwrap_or_default();
-                                    let full = std::mem::replace(&mut piece, fresh);
-                                    pipe.send(full).await?;
+                                    if let Some(st) = straddle_strip.as_mut() {
+                                        st.push(&ws.co_window()[..take], &mut out)?;
+                                        ws.co_advance(take);
+                                        left -= take;
+                                        if out.len() >= chunk {
+                                            let fresh = pipe
+                                                .reclaim()
+                                                .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024));
+                                            let full = std::mem::replace(&mut out, fresh);
+                                            pipe.send(full).await?;
+                                        }
+                                    } else {
+                                        piece.clear();
+                                        piece.extend_from_slice(&ws.co_window()[..take]);
+                                        ws.co_advance(take);
+                                        left -= take;
+                                        let fresh = pipe.reclaim().unwrap_or_default();
+                                        let full = std::mem::replace(&mut piece, fresh);
+                                        pipe.send(full).await?;
+                                    }
                                 }
                                 while ws.co_window().len() < 5 {
                                     if let Err(e) = ws.co_refill().await {
@@ -1282,7 +1318,12 @@ async fn copy_out_worker<L: Loader>(
                     pipe.send(full).await?;
                 }
             } else {
-                let mut state = match &mode {
+                if matches!(mode, PgReadMode::FrameStrip) && !strip_started {
+            out.reserve(chunk + 64 * 1024);
+            crate::wire::pgcopy::header(&mut out);
+            strip_started = true;
+        }
+        let mut state = match &mode {
                     PgReadMode::Transcode(cols) => SpanState::Rb(Transcoder::new(cols.clone())),
                     PgReadMode::MyTsv(cols) => SpanState::My(PgToMyTsv::new(cols.clone())),
                     _ => SpanState::Strip(SpanStrip::new()),
@@ -1352,6 +1393,11 @@ async fn copy_out_worker<L: Loader>(
             Ok(s) => s,
             Err(e) => return Err(Error::Transfer(format!("COPY OUT: {e}"))),
         };
+        if matches!(mode, PgReadMode::FrameStrip) && !strip_started {
+            out.reserve(chunk + 64 * 1024);
+            crate::wire::pgcopy::header(&mut out);
+            strip_started = true;
+        }
         let mut state = match &mode {
             PgReadMode::Transcode(cols) => SpanState::Rb(Transcoder::new(cols.clone())),
             PgReadMode::MyTsv(cols) => SpanState::My(PgToMyTsv::new(cols.clone())),
@@ -1389,7 +1435,7 @@ async fn copy_out_worker<L: Loader>(
             let _ = conn.execute("COMMIT").await;
         }
     }
-    if matches!(mode, PgReadMode::FrameStrip) {
+    if strip_started {
         crate::wire::pgcopy::trailer(&mut out);
     }
     if !out.is_empty() {

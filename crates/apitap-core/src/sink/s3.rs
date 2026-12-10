@@ -120,7 +120,7 @@ fn more_pages(body: &str, marker: bool, pages: u32, prefix: &str) -> Result<bool
 /// A part upload's integrity header. The body is sent UNSIGNED_PAYLOAD, so on
 /// a plain-http endpoint nothing caught a part corrupted in flight; with
 /// Content-MD5 the server refuses a mismatch (400 BadDigest) (P2).
-fn part_headers(body: &[u8]) -> [(&'static str, String); 1] {
+pub(crate) fn part_headers(body: &[u8]) -> [(&'static str, String); 1] {
     use base64::Engine as _;
     use md5::Digest as _;
     let digest = md5::Md5::digest(body);
@@ -128,6 +128,29 @@ fn part_headers(body: &[u8]) -> [(&'static str, String); 1] {
         "content-md5",
         base64::engine::general_purpose::STANDARD.encode(digest),
     )]
+}
+
+/// Base64-encoded big-endian CRC-32 checksum for S3 `x-amz-checksum-crc32`
+/// and `<ChecksumCRC32>` multipart completion tags.
+pub(crate) fn crc32_b64(crc: u32) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(crc.to_be_bytes())
+}
+
+pub(crate) fn complete_multipart_xml(parts: &[(u32, String, Option<String>)]) -> String {
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (n, etag, crc) in parts {
+        match crc {
+            Some(c) => xml.push_str(&format!(
+                "<Part><PartNumber>{n}</PartNumber><ETag>\"{etag}\"</ETag><ChecksumCRC32>{c}</ChecksumCRC32></Part>"
+            )),
+            None => xml.push_str(&format!(
+                "<Part><PartNumber>{n}</PartNumber><ETag>\"{etag}\"</ETag></Part>"
+            )),
+        }
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    xml
 }
 
 /// The five named entities and decimal/hex character references. An
@@ -455,6 +478,26 @@ impl S3Conn {
         content_sha256: &str,
         extra_amz: &[(&str, String)],
     ) -> Result<reqwest::Response> {
+        self.request_bytes(
+            method,
+            object_uri,
+            query,
+            bytes::Bytes::from(body),
+            content_sha256,
+            extra_amz,
+        )
+        .await
+    }
+
+    async fn request_bytes(
+        &self,
+        method: reqwest::Method,
+        object_uri: &str,
+        query: &[(String, String)],
+        body: bytes::Bytes,
+        content_sha256: &str,
+        extra_amz: &[(&str, String)],
+    ) -> Result<reqwest::Response> {
         let mut last = None;
         for attempt in 1..=crate::http::STORE_ATTEMPTS {
             let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -549,6 +592,42 @@ impl S3Conn {
         })
     }
 
+    /// Initiate a multipart upload requesting hardware-friendly `CRC32` part
+    /// checksums (`x-amz-checksum-algorithm: CRC32`). Returns `(upload_id,
+    /// crc32_enabled)`: servers that echo `x-amz-checksum-algorithm: CRC32`
+    /// (AWS S3, MinIO, R2) validate `x-amz-checksum-crc32` per part; older
+    /// S3 clones that ignore or reject (`400`/`501`) the header fall back
+    /// seamlessly to `Content-MD5`.
+    pub(crate) async fn create_multipart_crc32(&self, object: &str) -> Result<(String, bool)> {
+        let uri = self.uri_for(object);
+        let q = vec![("uploads".to_string(), String::new())];
+        let hdr = [("x-amz-checksum-algorithm", "CRC32".to_string())];
+        let r = self
+            .request(
+                reqwest::Method::POST,
+                &uri,
+                &q,
+                Vec::new(),
+                &payload_hash(b""),
+                &hdr,
+            )
+            .await?;
+        let code = r.status().as_u16();
+        if code == 400 || code == 501 {
+            return self.create_multipart(object).await.map(|id| (id, false));
+        }
+        let crc_ok = r
+            .headers()
+            .get("x-amz-checksum-algorithm")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case("CRC32"));
+        let body = Self::check(r, "create multipart").await?;
+        let id = xml_tag(&body, "UploadId").ok_or_else(|| {
+            Error::Transfer(format!("s3 create multipart: no UploadId in {body:.200}"))
+        })?;
+        Ok((id, crc_ok))
+    }
+
     /// Upload one part; returns its ETag for the completion manifest.
     pub(crate) async fn upload_part(
         &self,
@@ -557,20 +636,43 @@ impl S3Conn {
         part_number: u32,
         bytes: Vec<u8>,
     ) -> Result<String> {
+        self.upload_part_bytes(object, upload_id, part_number, bytes::Bytes::from(bytes))
+            .await
+    }
+
+    pub(crate) async fn upload_part_bytes(
+        &self,
+        object: &str,
+        upload_id: &str,
+        part_number: u32,
+        bytes: bytes::Bytes,
+    ) -> Result<String> {
+        let md5 = part_headers(&bytes);
+        self.upload_part_bytes_with_headers(object, upload_id, part_number, bytes, &md5)
+            .await
+    }
+
+    pub(crate) async fn upload_part_bytes_with_headers(
+        &self,
+        object: &str,
+        upload_id: &str,
+        part_number: u32,
+        bytes: bytes::Bytes,
+        extra_amz: &[(&str, String)],
+    ) -> Result<String> {
         let uri = self.uri_for(object);
         let q = vec![
             ("partNumber".to_string(), part_number.to_string()),
             ("uploadId".to_string(), upload_id.to_string()),
         ];
-        let md5 = part_headers(&bytes);
         let r = self
-            .request(
+            .request_bytes(
                 reqwest::Method::PUT,
                 &uri,
                 &q,
                 bytes,
                 UNSIGNED_PAYLOAD,
-                &md5,
+                extra_amz,
             )
             .await?;
         let etag = r
@@ -588,14 +690,19 @@ impl S3Conn {
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<()> {
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for (n, etag) in parts {
-            xml.push_str(&format!(
-                "<Part><PartNumber>{n}</PartNumber><ETag>\"{etag}\"</ETag></Part>"
-            ));
-        }
-        xml.push_str("</CompleteMultipartUpload>");
-        let body = xml.into_bytes();
+        let wrapped: Vec<(u32, String, Option<String>)> =
+            parts.iter().map(|(n, e)| (*n, e.clone(), None)).collect();
+        self.complete_multipart_parts(object, upload_id, &wrapped)
+            .await
+    }
+
+    pub(crate) async fn complete_multipart_parts(
+        &self,
+        object: &str,
+        upload_id: &str,
+        parts: &[(u32, String, Option<String>)],
+    ) -> Result<()> {
+        let body = complete_multipart_xml(parts).into_bytes();
         let hash = payload_hash(&body);
         let uri = self.uri_for(object);
         let q = vec![("uploadId".to_string(), upload_id.to_string())];
@@ -1204,6 +1311,7 @@ impl crate::sink::Sink for S3Sink {
     }
 
     async fn loader(&self) -> Result<S3Loader> {
+        let ncols = self.names.len();
         let n = self.next_part.fetch_add(1, Ordering::Relaxed);
         let object = format!("{}part-{n:05}.parquet", self.staging);
         let mp = Multipart::open(&self.conn, object).await?;
@@ -1216,6 +1324,7 @@ impl crate::sink::Sink for S3Sink {
                 None,
                 self.row_group,
             )?,
+            framer: crate::wire::bqparquet::PgParquetFramer::new(ncols),
             rows: 0,
         })
     }
@@ -1415,19 +1524,42 @@ pub(crate) struct Multipart {
     /// lands as one PUT instead of create + part + complete (round I F3:
     /// 0.68.0 created and aborted 2 uploads on every idle iceberg run).
     upload_id: Option<String>,
-    etags: Vec<(u32, String)>,
+    crc32_mode: bool,
+    parts: Vec<(u32, String, Option<String>)>,
     part_no: u32,
     /// Total bytes PUT, tail included once `complete` has run.
     pub(crate) bytes: u64,
 }
 
+/// Owned S3 multipart part buffer handed zero-copy to hyper via [`bytes::Bytes::from_owner`].
+/// Guarantees the `12 MiB` `Vec<u8>` returns to [`SharedBuf::give_back`] the instant hyper
+/// drops the last `Bytes` clone (even asynchronously after `send().await` returns).
+struct RecyclePartBuf {
+    buf: Vec<u8>,
+    recycle: SharedBuf,
+}
+
+impl AsRef<[u8]> for RecyclePartBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for RecyclePartBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.buf);
+        self.recycle.give_back(v);
+    }
+}
+
 impl Multipart {
     pub(crate) async fn open(conn: &S3Conn, key: String) -> Result<Self> {
-        let upload_id = Some(conn.create_multipart(&key).await?);
+        let (id, crc32_mode) = conn.create_multipart_crc32(&key).await?;
         Ok(Self {
             key,
-            upload_id,
-            etags: Vec::new(),
+            upload_id: Some(id),
+            crc32_mode,
+            parts: Vec::new(),
             part_no: 0,
             bytes: 0,
         })
@@ -1438,35 +1570,141 @@ impl Multipart {
         Self {
             key,
             upload_id: None,
-            etags: Vec::new(),
+            crc32_mode: false,
+            parts: Vec::new(),
             part_no: 0,
             bytes: 0,
         }
     }
 
+    async fn ensure_opened(&mut self, conn: &S3Conn) -> Result<()> {
+        if self.upload_id.is_none() {
+            let (id, crc32_mode) = conn.create_multipart_crc32(&self.key).await?;
+            self.upload_id = Some(id);
+            self.crc32_mode = crc32_mode;
+        }
+        Ok(())
+    }
+
     /// Upload one part. Parts need no alignment — only the ≥5 MiB floor for
     /// non-final parts, guaranteed by the send threshold; `complete`'s tail
     /// lifts the floor.
-    async fn put(&mut self, conn: &S3Conn, b: Vec<u8>) -> Result<()> {
+    pub(crate) async fn put(&mut self, conn: &S3Conn, b: Vec<u8>) -> Result<()> {
         if b.is_empty() {
             return Ok(());
         }
-        if self.upload_id.is_none() {
-            self.upload_id = Some(conn.create_multipart(&self.key).await?);
-        }
+        self.ensure_opened(conn).await?;
         self.part_no += 1;
         self.bytes += b.len() as u64;
         let id = self.upload_id.as_deref().expect("just opened");
-        let etag = conn.upload_part(&self.key, id, self.part_no, b).await?;
-        self.etags.push((self.part_no, etag));
+        let (hdr, crc_opt) = if self.crc32_mode {
+            let crc = crc32_b64(crc32fast::hash(&b));
+            ([("x-amz-checksum-crc32", crc.clone())], Some(crc))
+        } else {
+            (part_headers(&b), None)
+        };
+        let etag = conn
+            .upload_part_bytes_with_headers(&self.key, id, self.part_no, bytes::Bytes::from(b), &hdr)
+            .await?;
+        self.parts.push((self.part_no, etag, crc_opt));
+        Ok(())
+    }
+
+    /// Upload one part and return its `Vec<u8>` capacity to `recycle` once
+    /// hyper drops the uploaded request body.
+    pub(crate) async fn put_recycled(
+        &mut self,
+        conn: &S3Conn,
+        b: Vec<u8>,
+        recycle: &SharedBuf,
+    ) -> Result<()> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        self.ensure_opened(conn).await?;
+        self.part_no += 1;
+        self.bytes += b.len() as u64;
+        let id = self.upload_id.as_deref().expect("just opened");
+        let (hdr, crc_opt) = if self.crc32_mode {
+            let crc = crc32_b64(crc32fast::hash(&b));
+            ([("x-amz-checksum-crc32", crc.clone())], Some(crc))
+        } else {
+            (part_headers(&b), None)
+        };
+        let body = bytes::Bytes::from_owner(RecyclePartBuf {
+            buf: b,
+            recycle: recycle.clone(),
+        });
+        let etag = conn
+            .upload_part_bytes_with_headers(&self.key, id, self.part_no, body, &hdr)
+            .await?;
+        self.parts.push((self.part_no, etag, crc_opt));
+        Ok(())
+    }
+
+    /// Upload one part using a pre-computed `CRC32` checksum (falling back to
+    /// `Content-MD5` if the server did not negotiate CRC32) and return its
+    /// `Vec<u8>` capacity to `recycle` once hyper drops the uploaded request body.
+    pub(crate) async fn put_recycled_with_crc32(
+        &mut self,
+        conn: &S3Conn,
+        b: Vec<u8>,
+        crc_b64: String,
+        recycle: &SharedBuf,
+    ) -> Result<()> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        self.ensure_opened(conn).await?;
+        self.part_no += 1;
+        self.bytes += b.len() as u64;
+        let id = self.upload_id.as_deref().expect("just opened");
+        let (hdr, crc_opt) = if self.crc32_mode {
+            ([("x-amz-checksum-crc32", crc_b64.clone())], Some(crc_b64))
+        } else {
+            (part_headers(&b), None)
+        };
+        let body = bytes::Bytes::from_owner(RecyclePartBuf {
+            buf: b,
+            recycle: recycle.clone(),
+        });
+        let etag = conn
+            .upload_part_bytes_with_headers(&self.key, id, self.part_no, body, &hdr)
+            .await?;
+        self.parts.push((self.part_no, etag, crc_opt));
         Ok(())
     }
 
     /// Ship whatever `out` holds once it is a full part's worth.
     pub(crate) async fn drain(&mut self, conn: &S3Conn, out: &SharedBuf) -> Result<()> {
-        if let Some(b) = out.take_ready() {
-            self.put(conn, b).await?;
+        while let Some((b, crc)) = out.take_ready_with_crc32() {
+            self.put_recycled_with_crc32(conn, b, crc, out).await?;
         }
+        Ok(())
+    }
+
+    async fn put_with_crc32(
+        &mut self,
+        conn: &S3Conn,
+        b: Vec<u8>,
+        crc_b64: String,
+    ) -> Result<()> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        self.ensure_opened(conn).await?;
+        self.part_no += 1;
+        self.bytes += b.len() as u64;
+        let id = self.upload_id.as_deref().expect("just opened");
+        let (hdr, crc_opt) = if self.crc32_mode {
+            ([("x-amz-checksum-crc32", crc_b64.clone())], Some(crc_b64))
+        } else {
+            (part_headers(&b), None)
+        };
+        let etag = conn
+            .upload_part_bytes_with_headers(&self.key, id, self.part_no, bytes::Bytes::from(b), &hdr)
+            .await?;
+        self.parts.push((self.part_no, etag, crc_opt));
         Ok(())
     }
 
@@ -1484,7 +1722,36 @@ impl Multipart {
         let done = match self.put(conn, tail).await {
             Ok(()) => {
                 let id = self.upload_id.as_deref().expect("opened");
-                conn.complete_multipart(&self.key, id, &self.etags).await
+                conn.complete_multipart_parts(&self.key, id, &self.parts).await
+            }
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                self.abort(conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Like [`complete`], reusing a pre-computed `CRC32` checksum (or falling
+    /// back to `Content-MD5`) for the final multipart tail part.
+    pub(crate) async fn complete_with_crc32(
+        mut self,
+        conn: &S3Conn,
+        tail: Vec<u8>,
+        crc_b64: String,
+    ) -> Result<Multipart> {
+        if self.upload_id.is_none() {
+            self.bytes = tail.len() as u64;
+            conn.put_object(&self.key, tail).await?;
+            return Ok(self);
+        }
+        let done = match self.put_with_crc32(conn, tail, crc_b64).await {
+            Ok(()) => {
+                let id = self.upload_id.as_deref().expect("opened");
+                conn.complete_multipart_parts(&self.key, id, &self.parts).await
             }
             Err(e) => Err(e),
         };
@@ -1508,10 +1775,42 @@ pub(crate) struct S3Loader {
     conn: S3Conn,
     mp: Multipart,
     pq: ParquetEncoder,
+    framer: crate::wire::bqparquet::PgParquetFramer,
     rows: u64,
 }
 
 impl crate::sink::Loader for S3Loader {
+    fn framed_capable(&self) -> bool {
+        true
+    }
+
+    async fn send_framed(
+        &mut self,
+        win: &[u8],
+    ) -> Result<(usize, crate::wire::arrowcol::FramedPush)> {
+        let (consumed, state, rows) = self.pq.push_pg_framed(&mut self.framer, win)?;
+        self.rows += rows;
+        self.mp.drain(&self.conn, &self.pq.out).await?;
+        Ok((consumed, state))
+    }
+
+    fn parquet_direct_capable(&self) -> bool {
+        true
+    }
+
+    fn with_parquet_encoder<R>(
+        &mut self,
+        f: impl FnOnce(&mut ParquetEncoder) -> Result<(u64, R)>,
+    ) -> Result<R> {
+        let (rows, out) = f(&mut self.pq)?;
+        self.rows += rows;
+        Ok(out)
+    }
+
+    async fn flush_parquet_parts(&mut self) -> Result<()> {
+        self.mp.drain(&self.conn, &self.pq.out).await
+    }
+
     async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
         self.rows += self.pq.push(&buf)?;
         self.mp.drain(&self.conn, &self.pq.out).await
@@ -1525,14 +1824,14 @@ impl crate::sink::Loader for S3Loader {
             self.mp.abort(&self.conn).await;
             return Err(e);
         }
-        let pending = self.pq.out.take_all();
+        let (pending, crc) = self.pq.out.take_all_with_crc32();
         if self.mp.part_no == 0 && pending.is_empty() {
             // Nothing was ever produced (0-row worker): abort the upload so no
             // empty object lands; finalize's 0-row guard handles the rest.
             self.mp.abort(&self.conn).await;
             return Ok(0);
         }
-        self.mp.complete(&self.conn, pending).await?;
+        self.mp.complete_with_crc32(&self.conn, pending, crc).await?;
         Ok(self.rows)
     }
 
@@ -1571,6 +1870,18 @@ mod tests {
         assert_eq!(
             part_headers(b"abc")[0],
             ("content-md5", "kAFQmDzST7DWlj99KOF/cg==".to_string())
+        );
+        // Hardware-accelerated CRC32 S3 multipart vector & XML format
+        assert_eq!(
+            crc32_b64(crc32fast::hash(b"hello-crc32-multipart-probe")),
+            "4u4+3Q=="
+        );
+        assert_eq!(
+            complete_multipart_xml(&[
+                (1, "etag1".into(), Some("4u4+3Q==".into())),
+                (2, "etag2".into(), None),
+            ]),
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"etag1\"</ETag><ChecksumCRC32>4u4+3Q==</ChecksumCRC32></Part><Part><PartNumber>2</PartNumber><ETag>\"etag2\"</ETag></Part></CompleteMultipartUpload>"
         );
         // P2: entity-decoded, as AWS and MinIO escape keys.
         assert_eq!(

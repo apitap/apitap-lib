@@ -120,6 +120,16 @@ pub(crate) struct MyWire {
     /// `yield_now()` before the next refill so sibling pipes run while kernel
     /// `SO_RCVBUF` coalesces incoming frames.
     bulk_short_read: bool,
+    /// True when `io` is a TLS stream (whose `poll_read` decrypts at most one
+    /// 16 KiB TLS record per call even when `BufStream` holds 256 KiB).
+    is_tls: bool,
+    /// Pre-initialized `320 KiB` bulk window used when `is_tls` is true so
+    /// `tokio_rustls::TlsStream::poll_read` decrypts records directly in-place
+    /// without `ReadBuf::initialize_unfilled` zeroing uninitialized `BytesMut`
+    /// capacity AND without an intermediate `tls_scratch -> rd_buf` `memcpy`.
+    tls_buf: Vec<u8>,
+    tls_pos: usize,
+    tls_len: usize,
     seq: u8,
     /// Reused payload buffer — one packet at a time, continuations appended.
     buf: Vec<u8>,
@@ -687,8 +697,16 @@ impl MyWire {
 
         let mut me = Self {
             io,
-            rd_buf: bytes::BytesMut::with_capacity(1 << 20),
+            rd_buf: bytes::BytesMut::with_capacity(if use_tls { 64 << 10 } else { 1 << 20 }),
             bulk_short_read: false,
+            is_tls: use_tls,
+            tls_buf: if use_tls {
+                vec![0u8; 320 << 10]
+            } else {
+                Vec::new()
+            },
+            tls_pos: 0,
+            tls_len: 0,
             seq,
             buf: Vec::with_capacity(64 << 10),
             deprecate_eof: use_caps & CLIENT_DEPRECATE_EOF != 0,
@@ -800,11 +818,25 @@ impl MyWire {
     /// definitions) never issue two small syscalls per packet.
     async fn read_exact_into(
         io: &mut IoBox,
+        tls_buf: &mut [u8],
+        tls_pos: &mut usize,
+        tls_len: &mut usize,
         rd_buf: &mut bytes::BytesMut,
         mut dst: &mut [u8],
     ) -> Result<()> {
         use bytes::Buf as _;
-        if !rd_buf.is_empty() {
+        if *tls_pos < *tls_len {
+            let avail = *tls_len - *tls_pos;
+            let take = dst.len().min(avail);
+            dst[..take].copy_from_slice(&tls_buf[*tls_pos..*tls_pos + take]);
+            *tls_pos += take;
+            if *tls_pos == *tls_len {
+                *tls_pos = 0;
+                *tls_len = 0;
+            }
+            dst = &mut dst[take..];
+        }
+        if !dst.is_empty() && !rd_buf.is_empty() {
             let take = dst.len().min(rd_buf.len());
             dst[..take].copy_from_slice(&rd_buf[..take]);
             rd_buf.advance(take);
@@ -816,7 +848,7 @@ impl MyWire {
                 break;
             }
             if rd_buf.capacity() - rd_buf.len() < (64 << 10) {
-                rd_buf.reserve(256 << 10);
+                rd_buf.reserve(64 << 10);
             }
             let n = io.read_buf(rd_buf).await.map_err(io_err)?;
             if n == 0 {
@@ -833,7 +865,15 @@ impl MyWire {
     }
 
     async fn read_exact_buffered(&mut self, dst: &mut [u8]) -> Result<()> {
-        Self::read_exact_into(&mut self.io, &mut self.rd_buf, dst).await
+        Self::read_exact_into(
+            &mut self.io,
+            &mut self.tls_buf,
+            &mut self.tls_pos,
+            &mut self.tls_len,
+            &mut self.rd_buf,
+            dst,
+        )
+        .await
     }
 
     /// Read one packet payload into `self.buf` (16MB continuations appended).
@@ -841,7 +881,15 @@ impl MyWire {
         self.buf.clear();
         loop {
             let mut head = [0u8; 4];
-            Self::read_exact_into(&mut self.io, &mut self.rd_buf, &mut head).await?;
+            Self::read_exact_into(
+                &mut self.io,
+                &mut self.tls_buf,
+                &mut self.tls_pos,
+                &mut self.tls_len,
+                &mut self.rd_buf,
+                &mut head,
+            )
+            .await?;
             let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
             if head[3] != self.seq {
                 return Err(desync("packet sequence"));
@@ -852,7 +900,15 @@ impl MyWire {
                 return Err(desync("payload past max_allowed_packet"));
             }
             self.buf.resize(start + len, 0);
-            Self::read_exact_into(&mut self.io, &mut self.rd_buf, &mut self.buf[start..]).await?;
+            Self::read_exact_into(
+                &mut self.io,
+                &mut self.tls_buf,
+                &mut self.tls_pos,
+                &mut self.tls_len,
+                &mut self.rd_buf,
+                &mut self.buf[start..],
+            )
+            .await?;
             if len < 0xFF_FFFF {
                 return Ok(&self.buf);
             }
@@ -1064,6 +1120,119 @@ impl MyWire {
     ) -> Result<bool> {
         use bytes::Buf as _;
         const WINDOW: usize = 1 << 20;
+        if self.is_tls {
+            // If `execute()` left a few trailing bytes in `rd_buf` after column defs,
+            // move them once into `tls_buf` so the entire resultset streams directly
+            // in-place out of `tls_buf` with zero per-record `memcpy` or `memset`.
+            if !self.rd_buf.is_empty() {
+                if self.tls_pos > 0 {
+                    self.tls_buf.copy_within(self.tls_pos..self.tls_len, 0);
+                    self.tls_len -= self.tls_pos;
+                    self.tls_pos = 0;
+                }
+                let need = self.tls_len + self.rd_buf.len();
+                if self.tls_buf.len() < need {
+                    self.tls_buf.resize(need.max(512 << 10), 0);
+                }
+                self.tls_buf[self.tls_len..need].copy_from_slice(&self.rd_buf);
+                self.tls_len = need;
+                self.rd_buf.clear();
+            }
+            loop {
+                if self.tls_pos < self.tls_len {
+                    let step = handler(FrameView::Batch {
+                        buf: &self.tls_buf[self.tls_pos..self.tls_len],
+                        deprecate_eof: self.deprecate_eof,
+                        seq: self.seq,
+                    })?;
+                    self.seq = step.seq;
+                    if step.consumed > 0 {
+                        self.tls_pos += step.consumed;
+                        if self.tls_pos == self.tls_len {
+                            self.tls_pos = 0;
+                            self.tls_len = 0;
+                        }
+                    }
+                    if step.end {
+                        return Ok(false);
+                    }
+                    if step.paused {
+                        return Ok(true);
+                    }
+                    let rem = self.tls_len - self.tls_pos;
+                    if rem >= 4 {
+                        let p0 = self.tls_pos;
+                        let len = u32::from_le_bytes([
+                            self.tls_buf[p0],
+                            self.tls_buf[p0 + 1],
+                            self.tls_buf[p0 + 2],
+                            0,
+                        ]) as usize;
+                        if len >= 0xFF_FFFF {
+                            return match self.next_row().await? {
+                                Some(p) => {
+                                    let _ = handler(FrameView::Giant(p))?;
+                                    Ok(true)
+                                }
+                                None => Ok(false),
+                            };
+                        }
+                    }
+                }
+                if self.bulk_short_read {
+                    self.bulk_short_read = false;
+                    tokio::task::yield_now().await;
+                }
+                if self.tls_pos > 0 {
+                    self.tls_buf.copy_within(self.tls_pos..self.tls_len, 0);
+                    self.tls_len -= self.tls_pos;
+                    self.tls_pos = 0;
+                }
+                let need_cap = if self.tls_len >= 4 {
+                    let len = u32::from_le_bytes([
+                        self.tls_buf[0],
+                        self.tls_buf[1],
+                        self.tls_buf[2],
+                        0,
+                    ]) as usize;
+                    (4 + len).max(self.tls_len + (64 << 10)).max(512 << 10)
+                } else {
+                    (self.tls_len + (384 << 10)).max(512 << 10)
+                };
+                if self.tls_buf.len() < need_cap {
+                    self.tls_buf.resize(need_cap, 0);
+                }
+                let first = self
+                    .io
+                    .read(&mut self.tls_buf[self.tls_len..])
+                    .await
+                    .map_err(io_err)?;
+                if first == 0 {
+                    return Err(io_err(std::io::Error::from(
+                        std::io::ErrorKind::UnexpectedEof,
+                    )));
+                }
+                self.tls_len += first;
+                let mut total = first;
+                while total < (384 << 10) && self.tls_len < self.tls_buf.len() {
+                    use futures::FutureExt as _;
+                    match self
+                        .io
+                        .read(&mut self.tls_buf[self.tls_len..])
+                        .now_or_never()
+                    {
+                        Some(Ok(0)) | None => break,
+                        Some(Ok(more)) => {
+                            self.tls_len += more;
+                            total += more;
+                        }
+                        Some(Err(e)) => return Err(io_err(e)),
+                    }
+                }
+                self.bulk_short_read = total < (4 << 10);
+            }
+        }
+
         loop {
             if !self.rd_buf.is_empty() {
                 let step = handler(FrameView::Batch {
@@ -1511,6 +1680,10 @@ mod tests {
             io: Box::new(io) as IoBox,
             rd_buf: bytes::BytesMut::new(),
             bulk_short_read: false,
+            is_tls: false,
+            tls_buf: Vec::new(),
+            tls_pos: 0,
+            tls_len: 0,
             seq: 0,
             buf: Vec::new(),
             deprecate_eof: true,

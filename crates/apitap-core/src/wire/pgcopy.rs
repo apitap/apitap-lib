@@ -594,6 +594,10 @@ impl SpanStrip {
         }
     }
 
+    pub(crate) fn skip_header_for_straddle(&mut self) {
+        self.hdr_len = 19;
+    }
+
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) fn push(&mut self, mut b: &[u8], out: &mut Vec<u8>) -> Result<()> {
         if self.hdr_len < 19 {
