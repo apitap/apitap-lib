@@ -184,6 +184,34 @@ impl<L: Loader> Pipe<L> {
         self.inner.as_ref().is_some_and(|l| l.framed_capable())
     }
 
+    pub(crate) fn parquet_direct_capable(&self) -> bool {
+        self.inner.as_ref().is_some_and(|l| l.parquet_direct_capable())
+    }
+
+    pub(crate) fn with_parquet_encoder<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::wire::bqparquet::ParquetEncoder) -> Result<(u64, R)>,
+    ) -> Result<R> {
+        if self.latch.is_set() {
+            return Err(cancelled());
+        }
+        self.inner
+            .as_mut()
+            .expect("pipe consumed")
+            .with_parquet_encoder(f)
+    }
+
+    pub(crate) async fn flush_parquet_parts(&mut self) -> Result<()> {
+        if self.latch.is_set() {
+            return Err(cancelled());
+        }
+        self.inner
+            .as_mut()
+            .expect("pipe consumed")
+            .flush_parquet_parts()
+            .await
+    }
+
     // NO finish, NO abort, NO into_inner. `drive` is MODULE-PRIVATE.
 
     /// Consume this pipe exactly once: run the body, then finish or abort the
@@ -477,6 +505,14 @@ impl<L: Loader> Pipes<L> {
     /// The pipes opened (a read sizes each socket's receive buffer by it).
     pub(crate) fn len(&self) -> usize {
         self.pipes.len()
+    }
+
+    pub(crate) fn any_framed_capable(&self) -> bool {
+        self.pipes.iter().any(Pipe::framed_capable)
+    }
+
+    pub(crate) fn any_parquet_direct_capable(&self) -> bool {
+        self.pipes.iter().any(Pipe::parquet_direct_capable)
     }
 
     pub(crate) async fn run<B: PipeBody<L> + 'static>(
@@ -1424,13 +1460,24 @@ mod tests {
                 "send_slice",
                 "send_framed",
                 "reclaim",
-                "framed_capable"
+                "framed_capable",
+                "parquet_direct_capable",
+                "with_parquet_encoder",
+                "flush_parquet_parts"
             ],
             "Pipe's pub(crate) surface changed: a source could finish or abort a loader"
         );
         assert_eq!(
             fn_names_in(src, "impl<L: Loader> Pipes<L> {"),
-            ["open", "for_read", "len", "run", "run_inline"],
+            [
+                "open",
+                "for_read",
+                "len",
+                "any_framed_capable",
+                "any_parquet_direct_capable",
+                "run",
+                "run_inline"
+            ],
             "Pipes' pub(crate) surface changed"
         );
         for line in src.lines() {

@@ -3,6 +3,7 @@
 
 pub(crate) mod arrowcol;
 pub(crate) mod bqparquet;
+pub(crate) mod pqfast;
 pub(crate) mod csvout;
 pub(crate) mod mybinlog;
 pub(crate) mod mytsv;

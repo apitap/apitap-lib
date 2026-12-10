@@ -360,7 +360,8 @@ fn dec_bytes_to_scaled_i128(s: &[u8], scale: u32) -> Result<i128> {
 /// `p <= 18` (`width <= 8`). Avoids `i128` multiply/overflow math on every
 /// digit; falls back to [`dec_bytes_to_scaled_i128`] for >18 digits so
 /// exactness and overflow checks remain identical.
-#[inline]
+#[cold]
+#[inline(never)]
 fn dec_bytes_to_scaled_i64(s: &[u8], scale: u32) -> Result<i64> {
     if s.len() > 20 || scale > 18 {
         let v = dec_bytes_to_scaled_i128(s, scale)?;
@@ -449,7 +450,24 @@ fn dec_bytes_to_scaled_i64(s: &[u8], scale: u32) -> Result<i64> {
     }
 }
 
-/// Branchless fast-path decimal parser for MySQL binary-protocol NEWDECIMAL
+/// SWAR 4-ASCII-digit parser on a little-endian `u32`: validates all 4 bytes are
+/// `'0'..='9'` in parallel (zero branches per digit) and returns `0..=9999`.
+#[inline(always)]
+fn parse_4digits_u32(w: u32) -> Option<u64> {
+    let d = w.wrapping_sub(0x3030_3030);
+    if ((d | 0x3939_3939u32.wrapping_sub(w)) & 0x8080_8080) != 0 {
+        return None;
+    }
+    let pairs = ((d & 0x00FF_00FF) * 10) + ((d >> 8) & 0x00FF_00FF);
+    Some((((pairs & 0x0000_FFFF) * 100) + (pairs >> 16)) as u64)
+}
+
+#[inline(always)]
+fn parse_4digits_swar(b: &[u8; 4]) -> Option<u64> {
+    parse_4digits_u32(u32::from_le_bytes(*b))
+}
+
+/// Branchless SWAR fast-path decimal parser for MySQL binary-protocol NEWDECIMAL
 /// values with fixed `.dddd` fractional digits (`p <= 18`), falling back to
 /// [`dec_bytes_to_scaled_i64`] on non-canonical spellings or `i64::MIN`.
 #[inline(always)]
@@ -465,19 +483,118 @@ fn dec_i64_fast(b: &[u8], scale: u32) -> Result<i64> {
             };
             if dot_pos > start && (b.len() - start - 1) <= 18 {
                 let mut acc: u64 = 0;
+                let mut ok = true;
                 let mut bad_digit = 0u8;
-                for &c in &b[start..dot_pos] {
-                    let d = c.wrapping_sub(b'0');
-                    bad_digit |= d.saturating_sub(9);
-                    acc = acc * 10 + (d as u64);
+                let int_s = &b[start..dot_pos];
+                let ilen = int_s.len();
+                if ilen <= 4 {
+                    let lo_w: u32 = match ilen {
+                        1 => 0x0030_3030 | ((int_s[0] as u32) << 24),
+                        2 => {
+                            0x0000_3030
+                                | ((u16::from_le_bytes([int_s[0], int_s[1]]) as u32) << 16)
+                        }
+                        3 => {
+                            0x0000_0030
+                                | ((int_s[0] as u32) << 8)
+                                | ((u16::from_le_bytes([int_s[1], int_s[2]]) as u32) << 16)
+                        }
+                        _ => u32::from_le_bytes([int_s[0], int_s[1], int_s[2], int_s[3]]),
+                    };
+                    if let Some(lo) = parse_4digits_u32(lo_w) {
+                        acc = lo;
+                    } else {
+                        ok = false;
+                    }
+                } else if ilen <= 8 {
+                    let w8: u64 = if ilen == 8 {
+                        u64::from_le_bytes(int_s[..8].try_into().unwrap())
+                    } else {
+                        let pad_bits = (8 - ilen) * 8;
+                        let hi4 =
+                            u32::from_le_bytes([int_s[0], int_s[1], int_s[2], int_s[3]]) as u64;
+                        let lo4 = u32::from_le_bytes([
+                            int_s[ilen - 4],
+                            int_s[ilen - 3],
+                            int_s[ilen - 2],
+                            int_s[ilen - 1],
+                        ]) as u64;
+                        (0x3030_3030_3030_3030u64 >> (ilen * 8))
+                            | (hi4 << pad_bits)
+                            | (lo4 << 32)
+                    };
+                    if let (Some(hi), Some(lo)) = (
+                        parse_4digits_u32(w8 as u32),
+                        parse_4digits_u32((w8 >> 32) as u32),
+                    ) {
+                        acc = hi * 10_000 + lo;
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    let mut i = 0usize;
+                    while i + 4 <= ilen {
+                        if let Some(chunk) = parse_4digits_swar(int_s[i..i + 4].try_into().unwrap())
+                        {
+                            acc = acc * 10_000 + chunk;
+                            i += 4;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        while i < ilen {
+                            let d = int_s[i].wrapping_sub(b'0');
+                            bad_digit |= d.saturating_sub(9);
+                            acc = acc * 10 + (d as u64);
+                            i += 1;
+                        }
+                    }
                 }
-                for &c in &b[dot_pos + 1..] {
-                    let d = c.wrapping_sub(b'0');
-                    bad_digit |= d.saturating_sub(9);
-                    acc = acc * 10 + (d as u64);
-                }
-                if bad_digit == 0 {
-                    return Ok(if neg { -(acc as i64) } else { acc as i64 });
+                if ok {
+                    let frac_s = &b[dot_pos + 1..];
+                    if sc == 4 {
+                        if let Some(chunk) =
+                            parse_4digits_swar(frac_s[..4].try_into().unwrap())
+                        {
+                            acc = acc * 10_000 + chunk;
+                        } else {
+                            ok = false;
+                        }
+                    } else if sc == 2 {
+                        let w2 = 0x0000_3030u32
+                            | ((u16::from_le_bytes([frac_s[0], frac_s[1]]) as u32) << 16);
+                        if let Some(chunk) = parse_4digits_u32(w2) {
+                            acc = acc * 100 + chunk;
+                        } else {
+                            ok = false;
+                        }
+                    } else {
+                        let mut j = 0usize;
+                        while j + 4 <= frac_s.len() {
+                            if let Some(chunk) =
+                                parse_4digits_swar(frac_s[j..j + 4].try_into().unwrap())
+                            {
+                                acc = acc * 10_000 + chunk;
+                                j += 4;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            while j < frac_s.len() {
+                                let d = frac_s[j].wrapping_sub(b'0');
+                                bad_digit |= d.saturating_sub(9);
+                                acc = acc * 10 + (d as u64);
+                                j += 1;
+                            }
+                        }
+                    }
+                    if ok && bad_digit == 0 {
+                        return Ok(if neg { -(acc as i64) } else { acc as i64 });
+                    }
                 }
             }
         }
@@ -584,7 +701,8 @@ fn bin_datetime_micros_fast(b: &[u8]) -> Result<i64> {
 /// Days from the Unix epoch for a civil date (Howard Hinnant's algorithm) — the hot
 /// path avoids chrono and uses a 12-entry month-offset table + division-free fast
 /// path for years 1600..2399.
-#[inline]
+#[cold]
+#[inline(never)]
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     const MONTH_DOY: [i64; 12] = [306, 337, 0, 31, 61, 92, 122, 153, 184, 214, 245, 275];
     let y = if m <= 2 { y - 1 } else { y } as i64;
@@ -617,6 +735,8 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 
 /// MySQL binary-protocol DATE payload `[len][year u16 LE][month][day]` → days since
 /// the Unix epoch. Zero-length = the invalid zero date; refuse it.
+#[cold]
+#[inline(never)]
 fn bin_date_days(b: &[u8]) -> Result<i64> {
     if b.len() < 5 || b[0] < 4 {
         return Err(Error::Transfer("malformed/zero binary DATE".into()));
@@ -641,6 +761,8 @@ fn bin_date_days(b: &[u8]) -> Result<i64> {
 /// `[len][year u16][month][day][hour][min][sec][micros u32]` (len ∈ 4/7/11) → Unix
 /// micros. The session runs UTC, so this is absolute for TIMESTAMP and wall-as-UTC for
 /// DATETIME.
+#[cold]
+#[inline(never)]
 fn bin_datetime_micros(b: &[u8]) -> Result<i64> {
     if b.is_empty() || b[0] < 4 || b.len() < 1 + b[0] as usize {
         return Err(Error::Transfer("malformed/zero binary DATETIME".into()));
@@ -2089,6 +2211,11 @@ impl Source for MySqlSource {
                     }
                 }
             };
+        let sockets = if pipes.any_parquet_direct_capable() && pipes.len() > 2 {
+            crate::rcvbuf::Sockets::plan(pipes.len())
+        } else {
+            crate::rcvbuf::Sockets::unplanned(pipes.len())
+        };
         pipes
             .run(stmts, |_| match &wire {
                 Some(w) => MyBody::Raw {
@@ -2097,6 +2224,7 @@ impl Source for MySqlSource {
                     wire: w.clone(),
                     chunk,
                     idle_wires: self.idle_wires.clone(),
+                    sockets: sockets.clone(),
                 },
                 None => MyBody::Row {
                     pool: self.pool.clone(),
@@ -2122,6 +2250,7 @@ enum MyBody {
         wire: std::sync::Arc<Vec<MyAr>>,
         chunk: usize,
         idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
+        sockets: crate::rcvbuf::Sockets,
     },
 }
 
@@ -2135,7 +2264,8 @@ impl<L: Loader> PipeBody<L> for MyBody {
                 wire,
                 chunk,
                 idle_wires,
-            } => raw_transfer_worker(url, spans, enc, wire, pipe, chunk, idle_wires).await,
+                sockets,
+            } => raw_transfer_worker(url, spans, enc, wire, pipe, chunk, idle_wires, sockets).await,
         }
     }
 }
@@ -2284,6 +2414,20 @@ async fn row_worker<L: Loader>(
 /// async-stream yields, tracing spans) is gone. Wire slices are identical to
 /// what [`raw_cell`] hands over, so the encoders don't know which plane fed
 /// them.
+#[cold]
+#[inline(never)]
+fn mysql_row_pkt_err(p: &[u8]) -> Error {
+    let msg = if p.len() >= 10 && p[3] == b'#' {
+        String::from_utf8_lossy(&p[9..]).into_owned()
+    } else if p.len() >= 3 {
+        String::from_utf8_lossy(&p[3..]).into_owned()
+    } else {
+        "mysql error".into()
+    };
+    Error::Transfer(format!("mysql error: {msg}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn raw_transfer_worker<L: Loader>(
     url: std::sync::Arc<str>,
     spans: Spans,
@@ -2292,6 +2436,7 @@ async fn raw_transfer_worker<L: Loader>(
     pipe: &mut Pipe<L>,
     chunk: usize,
     idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
+    sockets: crate::rcvbuf::Sockets,
 ) -> Result<Rows> {
     let dbg = row_timers();
     let (mut t_fetch, t_enc, mut t_send) = (
@@ -2300,6 +2445,7 @@ async fn raw_transfer_worker<L: Loader>(
         std::time::Duration::ZERO,
     );
     let use_slice = matches!(&enc, MyEnc::RowBinary(_)) && pipe.send_slice_capable();
+    let use_parquet_direct = matches!(&enc, MyEnc::PgCopy(_)) && pipe.parquet_direct_capable();
     let mut slice_out: Vec<u8> = if use_slice {
         vec![0u8; chunk + 128 * 1024]
     } else {
@@ -2307,19 +2453,51 @@ async fn raw_transfer_worker<L: Loader>(
     };
     let mut out_len = 0usize;
     let mut force_flush = false;
-    let mut out: Vec<u8> = if use_slice {
+    let mut out: Vec<u8> = if use_slice || use_parquet_direct {
         Vec::new()
     } else {
         Vec::with_capacity(chunk + 64 * 1024)
     };
     let mut row_tmp = [0u8; 1024];
     let mut pending_rows = 0u64;
-    if let MyEnc::PgCopy(_) = &enc {
+    if matches!(&enc, MyEnc::PgCopy(_)) && !use_parquet_direct {
         pgc::header(&mut out);
     }
+    let (can_batch_my, mut rg_budget) = if use_parquet_direct {
+        pipe.with_parquet_encoder(|pq| Ok((0, (pq.can_batch_mysql(), pq.rg_budget_rem()))))?
+    } else {
+        (false, 0)
+    };
+    let my_pq_plan = if use_parquet_direct && can_batch_my {
+        Some(MyPqPlan::compile(&wire))
+    } else {
+        None
+    };
+    let mut my_stager = crate::wire::bqparquet::MyParquetStager::new(
+        if my_pq_plan.is_some() { wire.len() } else { 0 },
+    );
+    let mut my_caches = if my_pq_plan.is_some() {
+        vec![MyColCache::default(); wire.len()]
+    } else {
+        Vec::new()
+    };
     let mut w = match idle_wires.lock().ok().and_then(|mut g| g.pop()) {
         Some(conn) => conn,
         None => MyWire::connect(&url).await?,
+    };
+    let _rcv = if use_parquet_direct && sockets.pipes > 2 {
+        if w.raw_fd() >= 0 {
+            crate::rcvbuf::apply(
+                w.raw_fd(),
+                sockets,
+                crate::rcvbuf::Plane::My,
+                &crate::rcvbuf::endpoint_of(&url),
+            )
+        } else {
+            crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
+        }
+    } else {
+        crate::rcvbuf::Reservation::default()
     };
     while let Some(sql) = spans.next()? {
         let (sid, ncols) = match w.prepare(&sql).await {
@@ -2554,6 +2732,166 @@ async fn raw_transfer_worker<L: Loader>(
                     })
                     .await?
                 }
+                MyEnc::PgCopy(_) if use_parquet_direct => {
+                    let mut batch_rows = 0u64;
+                    let more = if let Some(pq_plan) = &my_pq_plan {
+                        w.raw_frames_until(|view| match view {
+                            mywire::FrameView::Batch {
+                                buf,
+                                deprecate_eof,
+                                mut seq,
+                            } => {
+                                let mut at = 0usize;
+                                let mut end = false;
+                                let mut paused = false;
+                                while !end && !paused && buf.len() - at >= 4 {
+                                    my_stager.reset();
+                                    let step = stage_my_packet_batch(
+                                        buf,
+                                        at,
+                                        deprecate_eof,
+                                        seq,
+                                        rg_budget,
+                                        pq_plan,
+                                        &mut my_stager,
+                                        &mut my_caches,
+                                    )?;
+                                    seq = step.seq;
+                                    end = step.end;
+                                    if step.consumed == 0 {
+                                        break;
+                                    }
+                                    at += step.consumed;
+                                    if my_stager.st_rows > 0 {
+                                        let flushed = my_stager.st_rows as u64;
+                                        let (ready, next_budget) =
+                                            pipe.with_parquet_encoder(|pq| {
+                                                pq.push_my_staged(&my_stager, buf)?;
+                                                Ok((
+                                                    flushed,
+                                                    (pq.out.has_ready(), pq.rg_budget_rem()),
+                                                ))
+                                            })?;
+                                        rg_budget = next_budget;
+                                        batch_rows += flushed;
+                                        my_stager.reset();
+                                        if ready {
+                                            paused = true;
+                                        }
+                                    }
+                                }
+                                Ok(mywire::FrameStep {
+                                    consumed: at,
+                                    seq,
+                                    end,
+                                    paused,
+                                })
+                            }
+                            mywire::FrameView::Giant(giant) => {
+                                let (ready, next_budget) = pipe.with_parquet_encoder(|pq| {
+                                    decode_raw_mysql_parquet_row(giant, &wire, pq)?;
+                                    Ok((1, (pq.out.has_ready(), pq.rg_budget_rem())))
+                                })?;
+                                rg_budget = next_budget;
+                                batch_rows += 1;
+                                Ok(mywire::FrameStep {
+                                    consumed: 0,
+                                    seq: 0,
+                                    end: false,
+                                    paused: ready,
+                                })
+                            }
+                        })
+                        .await?
+                    } else {
+                        w.raw_frames_until(|view| {
+                            pipe.with_parquet_encoder(|pq| match view {
+                                mywire::FrameView::Batch {
+                                    buf,
+                                    deprecate_eof,
+                                    mut seq,
+                                } => {
+                                    let mut at = 0usize;
+                                    let mut end = false;
+                                    let mut paused = false;
+                                    let mut added = 0u64;
+                                    while buf.len() - at >= 4 {
+                                        let len = u32::from_le_bytes([
+                                            buf[at],
+                                            buf[at + 1],
+                                            buf[at + 2],
+                                            0,
+                                        ]) as usize;
+                                        if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
+                                            break;
+                                        }
+                                        if buf[at + 3] != seq {
+                                            return Err(Error::Transfer(
+                                                "mysql wire: protocol out of sync (packet sequence)"
+                                                    .into(),
+                                            ));
+                                        }
+                                        let p = &buf[at + 4..at + 4 + len];
+                                        match p.first() {
+                                            Some(0x00) => {
+                                                decode_raw_mysql_parquet_row(p, &wire, pq)?;
+                                                added += 1;
+                                                if (added & 63) == 0 && pq.out.has_ready() {
+                                                    paused = true;
+                                                }
+                                            }
+                                            Some(0xFF) => {
+                                                return Err(mysql_row_pkt_err(p));
+                                            }
+                                            Some(0xFE) if deprecate_eof || p.len() <= 5 => {
+                                                end = true;
+                                            }
+                                            _ => {
+                                                return Err(Error::Transfer(
+                                                    "mysql wire: protocol out of sync (row packet header)"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }
+                                        seq = seq.wrapping_add(1);
+                                        at += 4 + len;
+                                        if end || paused {
+                                            break;
+                                        }
+                                    }
+                                    batch_rows += added;
+                                    Ok((
+                                        added,
+                                        mywire::FrameStep {
+                                            consumed: at,
+                                            seq,
+                                            end,
+                                            paused,
+                                        },
+                                    ))
+                                }
+                                mywire::FrameView::Giant(giant) => {
+                                    decode_raw_mysql_parquet_row(giant, &wire, pq)?;
+                                    batch_rows += 1;
+                                    Ok((
+                                        1,
+                                        mywire::FrameStep {
+                                            consumed: 0,
+                                            seq: 0,
+                                            end: false,
+                                            paused: pq.out.has_ready(),
+                                        },
+                                    ))
+                                }
+                            })
+                        })
+                        .await?
+                    };
+                    if batch_rows > 0 {
+                        crate::progress::add_rows(batch_rows);
+                    }
+                    more
+                }
                 _ => {
                     w.rows_buffered_until(|p| {
                         match &enc {
@@ -2589,7 +2927,13 @@ async fn raw_transfer_worker<L: Loader>(
             if let Some(tf) = tf {
                 t_fetch += tf.elapsed();
             }
-            if use_slice {
+            if use_parquet_direct {
+                let ts = dbg.then(std::time::Instant::now);
+                pipe.flush_parquet_parts().await?;
+                if let Some(ts) = ts {
+                    t_send += ts.elapsed();
+                }
+            } else if use_slice {
                 if out_len >= chunk || ((force_flush || !out.is_empty()) && out_len > 0) {
                     let ts = dbg.then(std::time::Instant::now);
                     crate::progress::add_rows(std::mem::take(&mut pending_rows));
@@ -2634,7 +2978,9 @@ async fn raw_transfer_worker<L: Loader>(
             g.push(w);
         }
     }
-    if use_slice {
+    if use_parquet_direct {
+        pipe.flush_parquet_parts().await?;
+    } else if use_slice {
         if out_len > 0 {
             crate::progress::add_rows(std::mem::take(&mut pending_rows));
             pipe.send_slice(&slice_out[..out_len]).await?;
@@ -2815,6 +3161,1080 @@ where
         pos += b.len();
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct MyColCache {
+    last_len: u8,
+    last_w0: u64,
+    last_w1: u64,
+    last_val: i64,
+    min_len: u8,
+    min_key: u64,
+    min_base_us: i64,
+}
+
+/// Pre-compiled instruction tape for staging non-NULL binary-protocol MySQL rows
+/// into [`crate::wire::bqparquet::MyParquetStager`], fusing contiguous fixed numeric
+/// tuples, temporal tuples, and variable-width string runs while skipping per-cell
+/// `MyAr` matching and null-bitmap checks.
+#[derive(Clone, Copy)]
+enum MyPqOp {
+    /// Fused 8-column OLTP prefix `(I32, Str/Bin x3, I16, I32, I64|F64, I64|F64)`.
+    I32Str3Fixed2488(usize),
+    /// Fused 7-column OLTP suffix `(Dec, I8, Date, DateTime, DateTime, Str/Bin x2)`.
+    DecBoolDateDt2Str2 { col: usize, scale: u32 },
+    /// Fused 4-column fixed numeric block `(I16, I32, I64|F64, I64|F64)` = 22 wire bytes.
+    Fixed2488(usize),
+    /// Fused 5-column fixed numeric block `(I64|F64, I16, I32, I64|F64, I64|F64)` = 30 wire bytes.
+    Fixed82488(usize),
+    /// Fused 4-column temporal block `(I8, Date, DateTime, DateTime)`.
+    BoolDateDt2(usize),
+    /// Unrolled 2-column run of `MyAr::Str | MyAr::Bin`.
+    Str2(usize),
+    /// Unrolled 3-column run of `MyAr::Str | MyAr::Bin`.
+    Str3(usize),
+    /// Contiguous run of `MyAr::Str | MyAr::Bin` columns (`start..start + count`).
+    StrRun { start: usize, count: usize },
+    I8(usize),
+    U8(usize),
+    I16(usize),
+    U16(usize),
+    I32(usize),
+    U32(usize),
+    I64(usize),
+    U64Dec(usize),
+    Dec { col: usize, scale: u32 },
+    Date(usize),
+    DateTime(usize),
+}
+
+struct MyPqPlan {
+    encs: Vec<MyAr>,
+    ops: Vec<MyPqOp>,
+    bm_len: usize,
+}
+
+impl MyPqPlan {
+    fn compile(wire: &[MyAr]) -> Self {
+        let is_i64_bits = |a: MyAr| matches!(a, MyAr::I64 | MyAr::F64);
+        let is_str = |a: MyAr| matches!(a, MyAr::Str | MyAr::Bin);
+        let mut ops = Vec::with_capacity(wire.len());
+        let mut i = 0usize;
+        while i < wire.len() {
+            if i + 8 <= wire.len()
+                && matches!(wire[i], MyAr::I32)
+                && is_str(wire[i + 1])
+                && is_str(wire[i + 2])
+                && is_str(wire[i + 3])
+                && matches!(wire[i + 4], MyAr::I16)
+                && matches!(wire[i + 5], MyAr::I32)
+                && is_i64_bits(wire[i + 6])
+                && is_i64_bits(wire[i + 7])
+            {
+                ops.push(MyPqOp::I32Str3Fixed2488(i));
+                i += 8;
+                continue;
+            }
+            if i + 7 <= wire.len() {
+                if let MyAr::Dec { scale } = wire[i] {
+                    if matches!(wire[i + 1], MyAr::I8)
+                        && matches!(wire[i + 2], MyAr::Date)
+                        && matches!(wire[i + 3], MyAr::DateTime)
+                        && matches!(wire[i + 4], MyAr::DateTime)
+                        && is_str(wire[i + 5])
+                        && is_str(wire[i + 6])
+                    {
+                        ops.push(MyPqOp::DecBoolDateDt2Str2 { col: i, scale });
+                        i += 7;
+                        continue;
+                    }
+                }
+            }
+            if i + 5 <= wire.len()
+                && is_i64_bits(wire[i])
+                && matches!(wire[i + 1], MyAr::I16)
+                && matches!(wire[i + 2], MyAr::I32)
+                && is_i64_bits(wire[i + 3])
+                && is_i64_bits(wire[i + 4])
+            {
+                ops.push(MyPqOp::Fixed82488(i));
+                i += 5;
+                continue;
+            }
+            if i + 4 <= wire.len()
+                && matches!(wire[i], MyAr::I16)
+                && matches!(wire[i + 1], MyAr::I32)
+                && is_i64_bits(wire[i + 2])
+                && is_i64_bits(wire[i + 3])
+            {
+                ops.push(MyPqOp::Fixed2488(i));
+                i += 4;
+                continue;
+            }
+            if i + 4 <= wire.len()
+                && matches!(wire[i], MyAr::I8)
+                && matches!(wire[i + 1], MyAr::Date)
+                && matches!(wire[i + 2], MyAr::DateTime)
+                && matches!(wire[i + 3], MyAr::DateTime)
+            {
+                ops.push(MyPqOp::BoolDateDt2(i));
+                i += 4;
+                continue;
+            }
+            if is_str(wire[i]) {
+                let mut j = i + 1;
+                while j < wire.len() && is_str(wire[j]) {
+                    j += 1;
+                }
+                let count = j - i;
+                ops.push(match count {
+                    2 => MyPqOp::Str2(i),
+                    3 => MyPqOp::Str3(i),
+                    _ => MyPqOp::StrRun { start: i, count },
+                });
+                i = j;
+                continue;
+            }
+            let op = match wire[i] {
+                MyAr::I8 => MyPqOp::I8(i),
+                MyAr::U8 => MyPqOp::U8(i),
+                MyAr::I16 => MyPqOp::I16(i),
+                MyAr::U16 | MyAr::Year => MyPqOp::U16(i),
+                MyAr::I32 => MyPqOp::I32(i),
+                MyAr::U32 | MyAr::F32 => MyPqOp::U32(i),
+                MyAr::I64 | MyAr::F64 => MyPqOp::I64(i),
+                MyAr::U64Dec => MyPqOp::U64Dec(i),
+                MyAr::Dec { scale } => MyPqOp::Dec { col: i, scale },
+                MyAr::Date => MyPqOp::Date(i),
+                MyAr::DateTime => MyPqOp::DateTime(i),
+                MyAr::Str | MyAr::Bin => unreachable!("handled by StrRun above"),
+            };
+            ops.push(op);
+            i += 1;
+        }
+        let bm_len = (wire.len() + 7 + 2) / 8;
+        Self {
+            encs: wire.to_vec(),
+            ops,
+            bm_len,
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_my_date_cached(b: &[u8], c: &mut MyColCache) -> Result<i32> {
+    if b.len() == 5 && b[0] == 4 {
+        let key = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as u64;
+        if c.last_len == 5 && c.last_w0 == key {
+            return Ok(c.last_val as i32);
+        }
+        let ym = key & 0x00FF_FFFF;
+        let day = (key >> 24) as u32;
+        if c.min_len == 5 && c.min_key == ym && (1..=28).contains(&day) {
+            let d = c.min_base_us as i32 + (day as i32);
+            c.last_len = 5;
+            c.last_w0 = key;
+            c.last_val = d as i64;
+            return Ok(d);
+        }
+        let d = bin_date_days_fast(b)?;
+        c.last_len = 5;
+        c.last_w0 = key;
+        c.last_val = d as i64;
+        c.min_len = 5;
+        c.min_key = ym;
+        c.min_base_us = (d - (day as i32)) as i64;
+        return Ok(d);
+    }
+    bin_date_days_fast(b)
+}
+
+#[inline(always)]
+fn decode_my_datetime_cached(b: &[u8], c: &mut MyColCache) -> Result<i64> {
+    let tot = b.len();
+    if tot == 12 {
+        let w0 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let w1 = u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64;
+        if c.last_len == 12 && c.last_w0 == w0 && c.last_w1 == w1 {
+            return Ok(c.last_val);
+        }
+        let min_key = w0 & 0x00FF_FFFF_FFFF_FFFF;
+        let sec = w0 >> 56;
+        if c.min_len == 12 && c.min_key == min_key && sec < 60 && w1 < 1_000_000 {
+            let v = c.min_base_us + (sec as i64) * 1_000_000 + (w1 as i64);
+            c.last_len = 12;
+            c.last_w0 = w0;
+            c.last_w1 = w1;
+            c.last_val = v;
+            return Ok(v);
+        }
+    } else if tot == 8 {
+        let w0 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        if c.last_len == 8 && c.last_w0 == w0 {
+            return Ok(c.last_val);
+        }
+        let min_key = w0 & 0x00FF_FFFF_FFFF_FFFF;
+        let sec = w0 >> 56;
+        if c.min_len == 8 && c.min_key == min_key && sec < 60 {
+            let v = c.min_base_us + (sec as i64) * 1_000_000;
+            c.last_len = 8;
+            c.last_w0 = w0;
+            c.last_val = v;
+            return Ok(v);
+        }
+    }
+    decode_my_datetime_miss(b, c)
+}
+
+#[inline(never)]
+fn decode_my_datetime_miss(b: &[u8], c: &mut MyColCache) -> Result<i64> {
+    let tot = b.len();
+    let v = bin_datetime_micros_fast(b)?;
+    if tot == 12 {
+        let w0 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let w1 = u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64;
+        let min_key = w0 & 0x00FF_FFFF_FFFF_FFFF;
+        let sec = w0 >> 56;
+        let sec_us = (sec as i64) * 1_000_000 + (w1 as i64);
+        c.last_len = 12;
+        c.last_w0 = w0;
+        c.last_w1 = w1;
+        c.last_val = v;
+        c.min_len = 12;
+        c.min_key = min_key;
+        c.min_base_us = v - sec_us;
+    } else if tot == 8 {
+        let w0 = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let min_key = w0 & 0x00FF_FFFF_FFFF_FFFF;
+        let sec = w0 >> 56;
+        c.last_len = 8;
+        c.last_w0 = w0;
+        c.last_val = v;
+        c.min_len = 8;
+        c.min_key = min_key;
+        c.min_base_us = v - (sec as i64) * 1_000_000;
+    }
+    Ok(v)
+}
+
+#[cold]
+#[inline(never)]
+fn stage_my_dec_wide(
+    b: &[u8],
+    scale: u32,
+    i: usize,
+    k: usize,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+) -> Result<()> {
+    let x = dec_bytes_to_scaled_i128(b, scale)?;
+    stager.ensure_wide(i, k)[k] = x;
+    Ok(())
+}
+
+#[inline(always)]
+fn stage_my_dec(
+    b: &[u8],
+    scale: u32,
+    i: usize,
+    k: usize,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+) -> Result<()> {
+    if !stager.col_wide[i] && b.len() <= 20 && scale <= 18 {
+        if let Ok(v) = dec_i64_fast(b, scale) {
+            stager.st_i64[i][k] = v;
+            return Ok(());
+        }
+    }
+    stage_my_dec_wide(b, scale, i, k, stager)
+}
+
+struct MyStageBatchStep {
+    consumed: usize,
+    seq: u8,
+    end: bool,
+}
+
+/// Stage up to `MY_ST_K` binary-protocol MySQL row packets (or until `rg_budget` / `EOF` /
+/// incomplete frame) outside `raw_transfer_worker`'s async state machine, with a zero-dispatch
+/// specialized loop for the 15-column OLTP shape `[I32Str3Fixed2488(0), DecBoolDateDt2Str2]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage_my_packet_batch(
+    buf: &[u8],
+    start_at: usize,
+    deprecate_eof: bool,
+    mut seq: u8,
+    rg_budget: usize,
+    pq_plan: &MyPqPlan,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<MyStageBatchStep> {
+    use crate::wire::bqparquet::MY_ST_K;
+    let ncols = pq_plan.encs.len();
+    assert!(
+        ncols <= stager.col_nulls.len()
+            && ncols <= stager.col_wide.len()
+            && ncols <= stager.st_i64.len()
+            && ncols <= stager.st_i128.len()
+            && ncols <= stager.st_off.len()
+            && ncols <= stager.st_len.len()
+            && ncols <= caches.len()
+    );
+    let mut at = start_at;
+    let mut end = false;
+    let mut staged_wire = 0usize;
+    let col_overhead = ncols * 8;
+
+    if pq_plan.bm_len == 3 && ncols == 15 {
+        if let [MyPqOp::I32Str3Fixed2488(0), MyPqOp::DecBoolDateDt2Str2 { col: 8, scale }] =
+            pq_plan.ops.as_slice()
+        {
+            let scale = *scale;
+            while buf.len() - at >= 4 {
+                let len =
+                    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], 0]) as usize;
+                if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
+                    break;
+                }
+                if buf[at + 3] != seq {
+                    return Err(Error::Transfer(
+                        "mysql wire: protocol out of sync (packet sequence)".into(),
+                    ));
+                }
+                let p_off = at + 4;
+                let p = &buf[p_off..p_off + len];
+                match p.first() {
+                    Some(0x00) => {
+                        let k = stager.st_rows;
+                        assert!(k < MY_ST_K);
+                        let bm = p.get(1..4).ok_or_else(trunc_row)?;
+                        if (bm[0] | bm[1] | bm[2]) == 0 {
+                            let mut pos = 4usize;
+                            let b0 = p.get(pos..pos + 4).ok_or_else(trunc_row)?;
+                            pos += 4;
+                            stager.st_i64[0][k] =
+                                i32::from_le_bytes([b0[0], b0[1], b0[2], b0[3]]) as i64;
+                            {
+                                let offs = &mut stager.st_off[1..4];
+                                let lens = &mut stager.st_len[1..4];
+                                stage_one_my_str(p, p_off, &mut pos, &mut offs[0][k], &mut lens[0][k])?;
+                                stage_one_my_str(p, p_off, &mut pos, &mut offs[1][k], &mut lens[1][k])?;
+                                stage_one_my_str(p, p_off, &mut pos, &mut offs[2][k], &mut lens[2][k])?;
+                            }
+                            let bf = p.get(pos..pos + 22).ok_or_else(trunc_row)?;
+                            pos += 22;
+                            {
+                                let cols = &mut stager.st_i64[4..8];
+                                cols[0][k] = i16::from_le_bytes([bf[0], bf[1]]) as i64;
+                                cols[1][k] =
+                                    i32::from_le_bytes([bf[2], bf[3], bf[4], bf[5]]) as i64;
+                                cols[2][k] = i64::from_le_bytes(bf[6..14].try_into().unwrap());
+                                cols[3][k] = i64::from_le_bytes(bf[14..22].try_into().unwrap());
+                            }
+                            let dec_b = take_dec_slice(p, &mut pos)?;
+                            stage_my_dec(dec_b, scale, 8, k, stager)?;
+                            stage_my_bool_date_dt2(p, &mut pos, 9, k, stager, caches)?;
+                            {
+                                let offs = &mut stager.st_off[13..15];
+                                let lens = &mut stager.st_len[13..15];
+                                stage_one_my_str(p, p_off, &mut pos, &mut offs[0][k], &mut lens[0][k])?;
+                                stage_one_my_str(p, p_off, &mut pos, &mut offs[1][k], &mut lens[1][k])?;
+                            }
+                            stager.st_rows = k + 1;
+                        } else {
+                            stage_my_row_with_nulls(
+                                p,
+                                p_off,
+                                k,
+                                bm,
+                                &pq_plan.encs,
+                                stager,
+                                caches,
+                            )?;
+                        }
+                        staged_wire += len + col_overhead;
+                        seq = seq.wrapping_add(1);
+                        at += 4 + len;
+                        if stager.st_rows >= MY_ST_K || staged_wire >= rg_budget {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(0xFF) => return Err(mysql_row_pkt_err(p)),
+                    Some(0xFE) if deprecate_eof || p.len() <= 5 => {
+                        end = true;
+                    }
+                    _ => {
+                        return Err(Error::Transfer(
+                            "mysql wire: protocol out of sync (row packet header)".into(),
+                        ));
+                    }
+                }
+                seq = seq.wrapping_add(1);
+                at += 4 + len;
+                if end {
+                    break;
+                }
+            }
+            return Ok(MyStageBatchStep {
+                consumed: at - start_at,
+                seq,
+                end,
+            });
+        }
+    }
+
+    stage_my_packet_batch_general(
+        buf,
+        start_at,
+        deprecate_eof,
+        seq,
+        rg_budget,
+        pq_plan,
+        stager,
+        caches,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage_my_packet_batch_general(
+    buf: &[u8],
+    start_at: usize,
+    deprecate_eof: bool,
+    mut seq: u8,
+    rg_budget: usize,
+    pq_plan: &MyPqPlan,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<MyStageBatchStep> {
+    use crate::wire::bqparquet::MY_ST_K;
+    let ncols = pq_plan.encs.len();
+    let mut at = start_at;
+    let mut end = false;
+    let mut staged_wire = 0usize;
+    let col_overhead = ncols * 8;
+    while buf.len() - at >= 4 {
+        let len = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], 0]) as usize;
+        if len >= 0xFF_FFFF || buf.len() - at - 4 < len {
+            break;
+        }
+        if buf[at + 3] != seq {
+            return Err(Error::Transfer(
+                "mysql wire: protocol out of sync (packet sequence)".into(),
+            ));
+        }
+        let p_off = at + 4;
+        let p = &buf[p_off..p_off + len];
+        match p.first() {
+            Some(0x00) => {
+                stage_raw_mysql_parquet_row_unchecked_cols(
+                    buf,
+                    p_off,
+                    len,
+                    pq_plan,
+                    stager,
+                    caches,
+                )?;
+                staged_wire += len + col_overhead;
+                seq = seq.wrapping_add(1);
+                at += 4 + len;
+                if stager.st_rows >= MY_ST_K || staged_wire >= rg_budget {
+                    break;
+                }
+                continue;
+            }
+            Some(0xFF) => return Err(mysql_row_pkt_err(p)),
+            Some(0xFE) if deprecate_eof || p.len() <= 5 => {
+                end = true;
+            }
+            _ => {
+                return Err(Error::Transfer(
+                    "mysql wire: protocol out of sync (row packet header)".into(),
+                ));
+            }
+        }
+        seq = seq.wrapping_add(1);
+        at += 4 + len;
+        if end {
+            break;
+        }
+    }
+    Ok(MyStageBatchStep {
+        consumed: at - start_at,
+        seq,
+        end,
+    })
+}
+
+/// Stage one binary-protocol MySQL row packet (`buf[p_off..p_off + p_len]`) into
+/// `stager` at slot `stager.st_rows`, assuming the caller already asserted column slice
+/// lengths once for the batch.
+#[inline(always)]
+fn stage_raw_mysql_parquet_row_unchecked_cols(
+    buf: &[u8],
+    p_off: usize,
+    p_len: usize,
+    plan: &MyPqPlan,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<()> {
+    use crate::wire::bqparquet::MY_ST_K;
+    let p = &buf[p_off..p_off + p_len];
+    let k = stager.st_rows;
+    assert!(k < MY_ST_K);
+    let bm_len = plan.bm_len;
+    let bm = p.get(1..1 + bm_len).ok_or_else(trunc_row)?;
+    let no_nulls = match bm_len {
+        1 => bm[0] == 0,
+        2 => (bm[0] | bm[1]) == 0,
+        3 => (bm[0] | bm[1] | bm[2]) == 0,
+        _ => bm.iter().all(|&x| x == 0),
+    };
+    if no_nulls {
+        return stage_my_row_no_nulls(p, p_off, k, plan, stager, caches);
+    }
+    stage_my_row_with_nulls(p, p_off, k, bm, &plan.encs, stager, caches)
+}
+
+/// Stage one binary-protocol MySQL row packet (`buf[p_off..p_off + p_len]`) into
+/// `stager` at slot `stager.st_rows`, pre-decoding fixed primitives, temporals,
+/// and decimals outside the `ParquetEncoder` mutex while leaving `Str`/`Bin` as
+/// zero-copy `(offset, len)` slices into `buf`.
+#[inline(always)]
+#[allow(dead_code)]
+fn stage_raw_mysql_parquet_row(
+    buf: &[u8],
+    p_off: usize,
+    p_len: usize,
+    plan: &MyPqPlan,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<()> {
+    let ncols = plan.encs.len();
+    assert!(
+        ncols <= stager.col_nulls.len()
+            && ncols <= stager.col_wide.len()
+            && ncols <= stager.st_i64.len()
+            && ncols <= stager.st_i128.len()
+            && ncols <= stager.st_off.len()
+            && ncols <= stager.st_len.len()
+            && ncols <= caches.len()
+    );
+    stage_raw_mysql_parquet_row_unchecked_cols(buf, p_off, p_len, plan, stager, caches)
+}
+
+#[inline(always)]
+fn stage_one_my_str(
+    p: &[u8],
+    p_off: usize,
+    pos: &mut usize,
+    off_out: &mut u32,
+    len_out: &mut u32,
+) -> Result<()> {
+    let cur = *pos;
+    let b0 = *p.get(cur).ok_or_else(trunc_row)?;
+    if b0 < 0xFB {
+        let l = b0 as usize;
+        let val_pos = cur + 1;
+        let end = val_pos + l;
+        if end > p.len() {
+            return Err(trunc_row());
+        }
+        *off_out = (p_off + val_pos) as u32;
+        *len_out = l as u32;
+        *pos = end;
+        Ok(())
+    } else if b0 == 0xFC {
+        let hdr = p.get(cur + 1..cur + 3).ok_or_else(trunc_row)?;
+        let l = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+        let val_pos = cur + 3;
+        let end = val_pos + l;
+        if end > p.len() {
+            return Err(trunc_row());
+        }
+        *off_out = (p_off + val_pos) as u32;
+        *len_out = l as u32;
+        *pos = end;
+        Ok(())
+    } else {
+        let (lv, hv) = mywire::lenenc(&p[cur..])?;
+        let l = lv as usize;
+        let val_pos = cur + hv;
+        let end = val_pos
+            .checked_add(l)
+            .filter(|&e| e <= p.len())
+            .ok_or_else(trunc_row)?;
+        *off_out = (p_off + val_pos) as u32;
+        *len_out = l as u32;
+        *pos = end;
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn stage_my_bool_date_dt2(
+    p: &[u8],
+    pos: &mut usize,
+    c: usize,
+    k: usize,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<()> {
+    let cur = *pos;
+    if cur + 7 <= p.len() && p[cur + 1] == 4 {
+        let l1 = p[cur + 6] as usize;
+        let off2 = cur + 7 + l1;
+        if (l1 == 7 || l1 == 11) && off2 < p.len() {
+            let l2 = p[off2] as usize;
+            let end = off2 + 1 + l2;
+            if (l2 == 7 || l2 == 11) && end <= p.len() {
+                let v0 = (p[cur] as i8) as i64;
+                let v1 = decode_my_date_cached(&p[cur + 1..cur + 6], &mut caches[c + 1])? as i64;
+                let dt1 = &p[cur + 6..off2];
+                let dt2 = &p[off2..end];
+                let v2 = decode_my_datetime_cached(dt1, &mut caches[c + 2])?;
+                let v3 = if l1 == l2
+                    && u64::from_ne_bytes(dt1[..8].try_into().unwrap())
+                        == u64::from_ne_bytes(dt2[..8].try_into().unwrap())
+                    && (l1 == 7
+                        || u32::from_ne_bytes(dt1[8..12].try_into().unwrap())
+                            == u32::from_ne_bytes(dt2[8..12].try_into().unwrap()))
+                {
+                    v2
+                } else {
+                    decode_my_datetime_cached(dt2, &mut caches[c + 3])?
+                };
+                let cols = &mut stager.st_i64[c..c + 4];
+                cols[0][k] = v0;
+                cols[1][k] = v1;
+                cols[2][k] = v2;
+                cols[3][k] = v3;
+                *pos = end;
+                return Ok(());
+            }
+        }
+    }
+    {
+        let mut pcur = cur;
+        let b_bool = *p.get(pcur).ok_or_else(trunc_row)?;
+        pcur += 1;
+        let v0 = (b_bool as i8) as i64;
+
+        let l_date = *p.get(pcur).ok_or_else(trunc_row)? as usize;
+        let t_date = 1 + l_date;
+        let bd = p.get(pcur..pcur + t_date).ok_or_else(trunc_row)?;
+        pcur += t_date;
+        let v1 = decode_my_date_cached(bd, &mut caches[c + 1])? as i64;
+
+        let l_dt1 = *p.get(pcur).ok_or_else(trunc_row)? as usize;
+        let t_dt1 = 1 + l_dt1;
+        let bdt1 = p.get(pcur..pcur + t_dt1).ok_or_else(trunc_row)?;
+        pcur += t_dt1;
+        let v2 = decode_my_datetime_cached(bdt1, &mut caches[c + 2])?;
+
+        let l_dt2 = *p.get(pcur).ok_or_else(trunc_row)? as usize;
+        let t_dt2 = 1 + l_dt2;
+        let bdt2 = p.get(pcur..pcur + t_dt2).ok_or_else(trunc_row)?;
+        pcur += t_dt2;
+        let v3 = if bdt1 == bdt2 {
+            v2
+        } else {
+            decode_my_datetime_cached(bdt2, &mut caches[c + 3])?
+        };
+
+        let cols = &mut stager.st_i64[c..c + 4];
+        cols[0][k] = v0;
+        cols[1][k] = v1;
+        cols[2][k] = v2;
+        cols[3][k] = v3;
+        *pos = pcur;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn stage_my_row_no_nulls(
+    p: &[u8],
+    p_off: usize,
+    k: usize,
+    plan: &MyPqPlan,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<()> {
+    assert!(k < crate::wire::bqparquet::MY_ST_K);
+    let mut pos = 1 + plan.bm_len;
+    for &op in &plan.ops {
+        match op {
+            MyPqOp::I32Str3Fixed2488(c) => {
+                let b0 = p.get(pos..pos + 4).ok_or_else(trunc_row)?;
+                pos += 4;
+                stager.st_i64[c][k] = i32::from_le_bytes([b0[0], b0[1], b0[2], b0[3]]) as i64;
+                {
+                    let offs = &mut stager.st_off[c + 1..c + 4];
+                    let lens = &mut stager.st_len[c + 1..c + 4];
+                    stage_one_my_str(p, p_off, &mut pos, &mut offs[0][k], &mut lens[0][k])?;
+                    stage_one_my_str(p, p_off, &mut pos, &mut offs[1][k], &mut lens[1][k])?;
+                    stage_one_my_str(p, p_off, &mut pos, &mut offs[2][k], &mut lens[2][k])?;
+                }
+                let bf = p.get(pos..pos + 22).ok_or_else(trunc_row)?;
+                pos += 22;
+                let cols = &mut stager.st_i64[c + 4..c + 8];
+                cols[0][k] = i16::from_le_bytes([bf[0], bf[1]]) as i64;
+                cols[1][k] = i32::from_le_bytes([bf[2], bf[3], bf[4], bf[5]]) as i64;
+                cols[2][k] = i64::from_le_bytes(bf[6..14].try_into().unwrap());
+                cols[3][k] = i64::from_le_bytes(bf[14..22].try_into().unwrap());
+            }
+            MyPqOp::DecBoolDateDt2Str2 { col: c, scale } => {
+                let b = take_dec_slice(p, &mut pos)?;
+                stage_my_dec(b, scale, c, k, stager)?;
+                stage_my_bool_date_dt2(p, &mut pos, c + 1, k, stager, caches)?;
+                let offs = &mut stager.st_off[c + 5..c + 7];
+                let lens = &mut stager.st_len[c + 5..c + 7];
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[0][k], &mut lens[0][k])?;
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[1][k], &mut lens[1][k])?;
+            }
+            MyPqOp::Fixed82488(c) => {
+                let b = p.get(pos..pos + 30).ok_or_else(trunc_row)?;
+                pos += 30;
+                let cols = &mut stager.st_i64[c..c + 5];
+                cols[0][k] = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                cols[1][k] = i16::from_le_bytes([b[8], b[9]]) as i64;
+                cols[2][k] = i32::from_le_bytes([b[10], b[11], b[12], b[13]]) as i64;
+                cols[3][k] = i64::from_le_bytes(b[14..22].try_into().unwrap());
+                cols[4][k] = i64::from_le_bytes(b[22..30].try_into().unwrap());
+            }
+            MyPqOp::Fixed2488(c) => {
+                let b = p.get(pos..pos + 22).ok_or_else(trunc_row)?;
+                pos += 22;
+                let cols = &mut stager.st_i64[c..c + 4];
+                cols[0][k] = i16::from_le_bytes([b[0], b[1]]) as i64;
+                cols[1][k] = i32::from_le_bytes([b[2], b[3], b[4], b[5]]) as i64;
+                cols[2][k] = i64::from_le_bytes(b[6..14].try_into().unwrap());
+                cols[3][k] = i64::from_le_bytes(b[14..22].try_into().unwrap());
+            }
+            MyPqOp::BoolDateDt2(c) => {
+                stage_my_bool_date_dt2(p, &mut pos, c, k, stager, caches)?;
+            }
+            MyPqOp::Str2(s) => {
+                let offs = &mut stager.st_off[s..s + 2];
+                let lens = &mut stager.st_len[s..s + 2];
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[0][k], &mut lens[0][k])?;
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[1][k], &mut lens[1][k])?;
+            }
+            MyPqOp::Str3(s) => {
+                let offs = &mut stager.st_off[s..s + 3];
+                let lens = &mut stager.st_len[s..s + 3];
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[0][k], &mut lens[0][k])?;
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[1][k], &mut lens[1][k])?;
+                stage_one_my_str(p, p_off, &mut pos, &mut offs[2][k], &mut lens[2][k])?;
+            }
+            MyPqOp::StrRun { start, count } => {
+                let offs = &mut stager.st_off[start..start + count];
+                let lens = &mut stager.st_len[start..start + count];
+                for idx in 0..count {
+                    stage_one_my_str(p, p_off, &mut pos, &mut offs[idx][k], &mut lens[idx][k])?;
+                }
+            }
+            MyPqOp::I8(i) => {
+                let b = *p.get(pos).ok_or_else(trunc_row)?;
+                pos += 1;
+                stager.st_i64[i][k] = (b as i8) as i64;
+            }
+            MyPqOp::U8(i) => {
+                let b = *p.get(pos).ok_or_else(trunc_row)?;
+                pos += 1;
+                stager.st_i64[i][k] = b as i64;
+            }
+            MyPqOp::I16(i) => {
+                let b = p.get(pos..pos + 2).ok_or_else(trunc_row)?;
+                pos += 2;
+                stager.st_i64[i][k] = i16::from_le_bytes([b[0], b[1]]) as i64;
+            }
+            MyPqOp::U16(i) => {
+                let b = p.get(pos..pos + 2).ok_or_else(trunc_row)?;
+                pos += 2;
+                stager.st_i64[i][k] = u16::from_le_bytes([b[0], b[1]]) as i64;
+            }
+            MyPqOp::I32(i) => {
+                let b = p.get(pos..pos + 4).ok_or_else(trunc_row)?;
+                pos += 4;
+                stager.st_i64[i][k] = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64;
+            }
+            MyPqOp::U32(i) => {
+                let b = p.get(pos..pos + 4).ok_or_else(trunc_row)?;
+                pos += 4;
+                stager.st_i64[i][k] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64;
+            }
+            MyPqOp::I64(i) => {
+                let b = p.get(pos..pos + 8).ok_or_else(trunc_row)?;
+                pos += 8;
+                stager.st_i64[i][k] = i64::from_le_bytes(b.try_into().unwrap());
+            }
+            MyPqOp::U64Dec(i) => {
+                let b = p.get(pos..pos + 8).ok_or_else(trunc_row)?;
+                pos += 8;
+                let x = u64::from_le_bytes(b.try_into().unwrap()) as i128;
+                stager.ensure_wide(i, k)[k] = x;
+            }
+            MyPqOp::Dec { col: i, scale } => {
+                let b = take_dec_slice(p, &mut pos)?;
+                stage_my_dec(b, scale, i, k, stager)?;
+            }
+            MyPqOp::Date(i) => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let tot = 1 + l;
+                let b = p.get(pos..pos + tot).ok_or_else(trunc_row)?;
+                pos += tot;
+                stager.st_i64[i][k] = decode_my_date_cached(b, &mut caches[i])? as i64;
+            }
+            MyPqOp::DateTime(i) => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let tot = 1 + l;
+                let b = p.get(pos..pos + tot).ok_or_else(trunc_row)?;
+                pos += tot;
+                stager.st_i64[i][k] = decode_my_datetime_cached(b, &mut caches[i])?;
+            }
+        }
+    }
+    stager.st_rows = k + 1;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn stage_my_row_with_nulls(
+    p: &[u8],
+    p_off: usize,
+    k: usize,
+    bm: &[u8],
+    encs: &[MyAr],
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+    caches: &mut [MyColCache],
+) -> Result<()> {
+    #[inline(always)]
+    fn take<'a>(p: &'a [u8], pos: usize, n: usize) -> Result<&'a [u8]> {
+        pos.checked_add(n)
+            .and_then(|end| p.get(pos..end))
+            .ok_or_else(trunc_row)
+    }
+    let mut pos = 1 + bm.len();
+    for (i, &enc) in encs.iter().enumerate() {
+        let bit = i + 2;
+        if bm[bit >> 3] & (1 << (bit & 7)) != 0 {
+            stager.set_null(i, k);
+            continue;
+        }
+        match enc {
+            MyAr::I8 => {
+                let b = take(p, pos, 1)?;
+                pos += 1;
+                stager.st_i64[i][k] = (b[0] as i8) as i64;
+            }
+            MyAr::U8 => {
+                let b = take(p, pos, 1)?;
+                pos += 1;
+                stager.st_i64[i][k] = b[0] as i64;
+            }
+            MyAr::I16 => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                stager.st_i64[i][k] = i16::from_le_bytes([b[0], b[1]]) as i64;
+            }
+            MyAr::U16 | MyAr::Year => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                stager.st_i64[i][k] = u16::from_le_bytes([b[0], b[1]]) as i64;
+            }
+            MyAr::I32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                stager.st_i64[i][k] = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64;
+            }
+            MyAr::U32 | MyAr::F32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                stager.st_i64[i][k] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64;
+            }
+            MyAr::I64 | MyAr::F64 => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                stager.st_i64[i][k] = i64::from_le_bytes(b.try_into().unwrap());
+            }
+            MyAr::U64Dec => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                let x = u64::from_le_bytes(b.try_into().unwrap()) as i128;
+                stager.ensure_wide(i, k)[k] = x;
+            }
+            MyAr::Dec { scale } => {
+                let b = take_dec_slice(p, &mut pos)?;
+                stage_my_dec(b, scale, i, k, stager)?;
+            }
+            MyAr::Date => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let tot = 1 + l;
+                let b = take(p, pos, tot)?;
+                pos += tot;
+                stager.st_i64[i][k] = decode_my_date_cached(b, &mut caches[i])? as i64;
+            }
+            MyAr::DateTime => {
+                let l = *p.get(pos).ok_or_else(trunc_row)? as usize;
+                let tot = 1 + l;
+                let b = take(p, pos, tot)?;
+                pos += tot;
+                stager.st_i64[i][k] = decode_my_datetime_cached(b, &mut caches[i])?;
+            }
+            MyAr::Str | MyAr::Bin => {
+                let (l, h) = match p.get(pos) {
+                    Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+                    _ => {
+                        let (lv, hv) = mywire::lenenc(&p[pos..])?;
+                        (lv as usize, hv)
+                    }
+                };
+                let _ = take(p, pos + h, l)?;
+                stager.st_off[i][k] = (p_off + pos + h) as u32;
+                stager.st_len[i][k] = l as u32;
+                pos += h + l;
+            }
+        }
+    }
+    stager.st_rows = k + 1;
+    Ok(())
+}
+
+/// Walk one raw binary-protocol MySQL row payload straight into a
+/// [`crate::wire::bqparquet::ParquetEncoder`] — bypasses `MyEnc::PgCopy`
+/// completely (no big-endian byte swaps, no `u64 -> ASCII -> PG NUMERIC -> i128`,
+/// no `0x01` jsonb copy, no intermediate `out: Vec<u8>`).
+#[cold]
+#[inline(never)]
+fn decode_raw_mysql_parquet_row(
+    p: &[u8],
+    encs: &[MyAr],
+    pq: &mut crate::wire::bqparquet::ParquetEncoder,
+) -> Result<()> {
+    #[inline(always)]
+    fn take<'a>(p: &'a [u8], pos: usize, n: usize) -> Result<&'a [u8]> {
+        pos.checked_add(n)
+            .and_then(|end| p.get(pos..end))
+            .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))
+    }
+    let n = encs.len();
+    let bm_len = (n + 7 + 2) / 8;
+    let bm = take(p, 1, bm_len)?;
+    let mut pos = 1 + bm_len;
+    for (i, &enc) in encs.iter().enumerate() {
+        let bit = i + 2;
+        if bm[bit >> 3] & (1 << (bit & 7)) != 0 {
+            pq.push_direct_null(i)?;
+            continue;
+        }
+        match enc {
+            MyAr::I8 => {
+                let b = take(p, pos, 1)?;
+                pos += 1;
+                pq.push_direct_i64(i, (b[0] as i8) as i64)?;
+            }
+            MyAr::U8 => {
+                let b = take(p, pos, 1)?;
+                pos += 1;
+                pq.push_direct_i64(i, b[0] as i64)?;
+            }
+            MyAr::I16 => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                pq.push_direct_i64(i, i16::from_le_bytes([b[0], b[1]]) as i64)?;
+            }
+            MyAr::U16 | MyAr::Year => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                pq.push_direct_i64(i, u16::from_le_bytes([b[0], b[1]]) as i64)?;
+            }
+            MyAr::I32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                pq.push_direct_i64(i, i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)?;
+            }
+            MyAr::U32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                pq.push_direct_i64(i, u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64)?;
+            }
+            MyAr::I64 => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                pq.push_direct_i64(i, i64::from_le_bytes(b.try_into().unwrap()))?;
+            }
+            MyAr::U64Dec => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                pq.push_direct_dec_i128(i, u64::from_le_bytes(b.try_into().unwrap()) as i128)?;
+            }
+            MyAr::F32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                pq.push_direct_f32(i, f32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+            }
+            MyAr::F64 => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                pq.push_direct_f64(i, f64::from_le_bytes(b.try_into().unwrap()))?;
+            }
+            MyAr::Dec { scale } => {
+                let (l, h) = match p.get(pos) {
+                    Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+                    _ => {
+                        let (lv, hv) = mywire::lenenc(&p[pos..])?;
+                        (lv as usize, hv)
+                    }
+                };
+                let b = take(p, pos + h, l)?;
+                pos += h + l;
+                if b.len() <= 20 && scale <= 18 {
+                    match dec_i64_fast(b, scale) {
+                        Ok(v) => pq.push_direct_dec_i64(i, v)?,
+                        Err(_) => pq.push_direct_dec_i128(i, dec_bytes_to_scaled_i128(b, scale)?)?,
+                    }
+                } else {
+                    pq.push_direct_dec_i128(i, dec_bytes_to_scaled_i128(b, scale)?)?;
+                }
+            }
+            MyAr::Date => {
+                let l = *p
+                    .get(pos)
+                    .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))?
+                    as usize;
+                let b = take(p, pos, 1 + l)?;
+                pos += 1 + l;
+                pq.push_direct_date_days(i, bin_date_days_fast(b)?)?;
+            }
+            MyAr::DateTime => {
+                let l = *p
+                    .get(pos)
+                    .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))?
+                    as usize;
+                let b = take(p, pos, 1 + l)?;
+                pos += 1 + l;
+                pq.push_direct_ts_micros(i, bin_datetime_micros_fast(b)?)?;
+            }
+            MyAr::Str | MyAr::Bin => {
+                let (l, h) = match p.get(pos) {
+                    Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+                    _ => {
+                        let (lv, hv) = mywire::lenenc(&p[pos..])?;
+                        (lv as usize, hv)
+                    }
+                };
+                let b = take(p, pos + h, l)?;
+                pos += h + l;
+                pq.push_direct_bytes(i, b)?;
+            }
+        }
+    }
+    pq.finish_direct_row()
 }
 
 /// Walk one raw row payload straight into the Arrow builder — the read
@@ -3533,5 +4953,338 @@ mod tests {
         let mut fused_out = Vec::new();
         encode_raw_rowbinary_row(&pkt_null, &compiled, &mut row_tmp, &mut fused_out).unwrap();
         assert_eq!(fused_out, ref_out);
+    }
+
+    /// Round II (r2cand4): compiled `MyPqPlan` (`Fixed2488`, `StrRun`, direct `Dec`/`Date`,
+    /// `12`-byte & `8`-byte `DateTime` caches, mid-batch `i64 -> i128` decimal widening,
+    /// and nullable rows) matches `decode_raw_mysql_parquet_row` row-for-row.
+    #[test]
+    fn compiled_mysql_parquet_plan_matches_direct_decoder_across_runs_and_nulls() {
+        use crate::plan::Delivered;
+        use crate::wire::bqparquet::{MyParquetStager, ParquetEncoder, ParquetLane, RowGroup, MY_ST_K};
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        let wire = vec![
+            MyAr::I32,
+            MyAr::Str,
+            MyAr::Str,
+            MyAr::I16,
+            MyAr::I32,
+            MyAr::I64,
+            MyAr::F64,
+            MyAr::Dec { scale: 4 },
+            MyAr::Date,
+            MyAr::DateTime,
+            MyAr::DateTime,
+            MyAr::Dec { scale: 2 },
+        ];
+        let names: Vec<String> = (0..wire.len()).map(|i| format!("c{i}")).collect();
+        let delivered = vec![
+            Delivered::Int { bytes: 4, unsigned: false },
+            Delivered::Text,
+            Delivered::Text,
+            Delivered::Int { bytes: 2, unsigned: false },
+            Delivered::Int { bytes: 4, unsigned: false },
+            Delivered::Int { bytes: 8, unsigned: false },
+            Delivered::Float64,
+            Delivered::Decimal { p: 18, s: 4 },
+            Delivered::Date,
+            Delivered::DateTime { utc: true },
+            Delivered::DateTime { utc: true },
+            Delivered::Decimal { p: 30, s: 2 },
+        ];
+        let plan = MyPqPlan::compile(&wire);
+        let mut stager = MyParquetStager::new(wire.len());
+        let mut caches = vec![MyColCache::default(); wire.len()];
+
+        let mut staged_enc = ParquetEncoder::new_ext(
+            names.clone(),
+            delivered.clone(),
+            None,
+            Some((1..=wire.len() as i32).collect()),
+            None,
+            RowGroup::Test(64 << 10),
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let mut ref_enc = ParquetEncoder::new_ext(
+            names,
+            delivered,
+            None,
+            Some((1..=wire.len() as i32).collect()),
+            None,
+            RowGroup::Test(64 << 10),
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+
+        let mut stream_buf = Vec::new();
+        let mut pkt_ranges = Vec::new();
+        for r in 0..310u32 {
+            let start = stream_buf.len();
+            if r % 29 == 7 {
+                // Nullable row: col 5 (I64, bit 7 = 0x80 in bm[0]) and col 10 (DateTime, bit 12 = 0x10 in bm[1]) NULL
+                stream_buf.extend_from_slice(&[0x00, 0x80, 0x10]);
+                stream_buf.extend_from_slice(&(r as i32).to_le_bytes());
+                stream_buf.push(4);
+                stream_buf.extend_from_slice(b"UPD2");
+                let s2 = format!("user_{r}@example.com");
+                stream_buf.push(s2.len() as u8);
+                stream_buf.extend_from_slice(s2.as_bytes());
+                stream_buf.extend_from_slice(&(-(r as i16)).to_le_bytes());
+                stream_buf.extend_from_slice(&(r as i32 * 10).to_le_bytes());
+                // col 5 NULL
+                stream_buf.extend_from_slice(&((r as f64) * 1.125).to_le_bytes());
+                let d1 = format!("{}.{:04}", r, r % 10_000);
+                stream_buf.push(d1.len() as u8);
+                stream_buf.extend_from_slice(d1.as_bytes());
+                stream_buf.extend_from_slice(&[4, 0xE4, 0x07, 2, 1 + (r % 28) as u8]);
+                stream_buf.extend_from_slice(&[11, 0xEA, 0x07, 8, 1, 18, 35, 15]);
+                stream_buf.extend_from_slice(&333_892u32.to_le_bytes());
+                // col 10 NULL
+                let d2 = format!("-{}.25", (r as u128) * 10_000_000_000_000_000u128);
+                stream_buf.push(d2.len() as u8);
+                stream_buf.extend_from_slice(d2.as_bytes());
+            } else {
+                stream_buf.extend_from_slice(&[0x00, 0x00, 0x00]);
+                stream_buf.extend_from_slice(&(r as i32).to_le_bytes());
+                stream_buf.push(4);
+                stream_buf.extend_from_slice(b"UPD2");
+                let s2 = if r % 19 == 0 {
+                    "x".repeat(300)
+                } else {
+                    format!("user_{r}@example.com")
+                };
+                if s2.len() >= 251 {
+                    stream_buf.push(0xFC);
+                    stream_buf.extend_from_slice(&(s2.len() as u16).to_le_bytes());
+                } else {
+                    stream_buf.push(s2.len() as u8);
+                }
+                stream_buf.extend_from_slice(s2.as_bytes());
+                stream_buf.extend_from_slice(&((r as i16) - 50).to_le_bytes());
+                stream_buf.extend_from_slice(&(r as i32 * 10).to_le_bytes());
+                stream_buf.extend_from_slice(&(r as i64 * 1_000_000).to_le_bytes());
+                stream_buf.extend_from_slice(&((r as f64) * 1.125).to_le_bytes());
+                let d1 = format!("{}.{:04}", r, r % 10_000);
+                stream_buf.push(d1.len() as u8);
+                stream_buf.extend_from_slice(d1.as_bytes());
+                stream_buf.extend_from_slice(&[4, 0xE4, 0x07, 1 + ((r / 28) % 12) as u8, 1 + (r % 28) as u8]);
+                // Col 9: constant 12-byte DATETIME(6)
+                stream_buf.extend_from_slice(&[11, 0xEA, 0x07, 8, 1, 18, 35, 15]);
+                stream_buf.extend_from_slice(&333_892u32.to_le_bytes());
+                // Col 10: 8-byte whole-second DATETIME incrementing across minute boundaries
+                let min = ((r / 60) % 60) as u8;
+                let sec = (r % 60) as u8;
+                stream_buf.extend_from_slice(&[7, 0xE4, 0x07, 1, 1, 0, min, sec]);
+                // Col 11: starts narrow i64 for first 10 rows of batch, then widens mid-batch to > i64::MAX!
+                let d2 = if (r % (MY_ST_K as u32)) < 10 {
+                    format!("{r}.50")
+                } else {
+                    format!("{}.75", 100_000_000_000_000_000_000u128 + r as u128)
+                };
+                stream_buf.push(d2.len() as u8);
+                stream_buf.extend_from_slice(d2.as_bytes());
+            }
+            let end = stream_buf.len();
+            pkt_ranges.push((start, end - start));
+        }
+
+        for &(off, len) in &pkt_ranges {
+            decode_raw_mysql_parquet_row(&stream_buf[off..off + len], &wire, &mut ref_enc).unwrap();
+            stage_raw_mysql_parquet_row(&stream_buf, off, len, &plan, &mut stager, &mut caches)
+                .unwrap();
+            if stager.st_rows == MY_ST_K {
+                staged_enc.push_my_staged(&stager, &stream_buf).unwrap();
+                stager.reset();
+            }
+        }
+        if stager.st_rows > 0 {
+            staged_enc.push_my_staged(&stager, &stream_buf).unwrap();
+            stager.reset();
+        }
+        staged_enc.finish_file().unwrap();
+        ref_enc.finish_file().unwrap();
+
+        let got_r = SerializedFileReader::new(bytes::Bytes::from(staged_enc.out.take_all())).unwrap();
+        let want_r = SerializedFileReader::new(bytes::Bytes::from(ref_enc.out.take_all())).unwrap();
+        let mut count = 0usize;
+        for (gr, wr) in got_r.get_row_iter(None).unwrap().zip(want_r.get_row_iter(None).unwrap()) {
+            assert_eq!(gr.unwrap(), wr.unwrap(), "row {count}");
+            count += 1;
+        }
+        assert_eq!(count, 310);
+    }
+
+    #[test]
+    fn swar_decimal_and_str_run_0xfc_and_fused_temporals_hold() {
+        // 1. SWAR 4-digit parser boundary tests (valid digits + adjacent '/' 0x2F, ':' 0x3A, high-bit)
+        assert_eq!(parse_4digits_swar(b"0000"), Some(0));
+        assert_eq!(parse_4digits_swar(b"9999"), Some(9999));
+        assert_eq!(parse_4digits_swar(b"5901"), Some(5901));
+        assert_eq!(parse_4digits_swar(b"/123"), None);
+        assert_eq!(parse_4digits_swar(b"123:"), None);
+        assert_eq!(parse_4digits_swar(b"1/23"), None);
+        assert_eq!(parse_4digits_swar(b"12:3"), None);
+        assert_eq!(parse_4digits_swar(&[0xB0, b'1', b'2', b'3']), None);
+        assert_eq!(parse_4digits_swar(&[b'1', b'2', b'3', 0x00]), None);
+
+        // 2. `dec_i64_fast` vs `dec_bytes_to_scaled_i64` across 1..=14 int digits + `.dddd`, signs, edge chars
+        let dec_cases = [
+            "0.0000",
+            "-0.0001",
+            "+1.2345",
+            "12.3456",
+            "-123.4567",
+            "1234.5678",
+            "-12345.6789",
+            "12345678.9012",
+            "12345678901234.5678",
+            "-99999999999999.9999",
+            "12345",
+            "123.45",
+        ];
+        for s in dec_cases {
+            assert_eq!(
+                dec_i64_fast(s.as_bytes(), 4).unwrap(),
+                dec_bytes_to_scaled_i64(s.as_bytes(), 4).unwrap(),
+                "decimal mismatch for {s}"
+            );
+        }
+        assert!(dec_i64_fast(b"12/4.5678", 4).is_err());
+        assert!(dec_i64_fast(b"1234.56:8", 4).is_err());
+        assert_eq!(
+            dec_i64_fast(b"123456.789012", 6).unwrap(),
+            dec_bytes_to_scaled_i64(b"123456.789012", 6).unwrap()
+        );
+
+        // 3. Fused `BoolDateDt2` + `StrRun` `0xFC` (250, 251, 300B) + constant 12B & incrementing 8B DT
+        use crate::wire::bqparquet::{MyParquetStager, MY_ST_K};
+        let wire = vec![
+            MyAr::I8,
+            MyAr::Date,
+            MyAr::DateTime,
+            MyAr::DateTime,
+            MyAr::Str,
+            MyAr::Str,
+        ];
+        let plan = MyPqPlan::compile(&wire);
+        assert!(
+            matches!(plan.ops.first(), Some(MyPqOp::BoolDateDt2(0))),
+            "expected BoolDateDt2 op at col 0"
+        );
+        let mut stager = MyParquetStager::new(wire.len());
+        let mut caches = vec![MyColCache::default(); wire.len()];
+        let mut buf = Vec::new();
+        let mut ranges = Vec::new();
+        for r in 0..130u32 {
+            let start = buf.len();
+            buf.extend_from_slice(&[0x00, 0x00]); // header + 1B null bitmap (all 0)
+            buf.push((r & 1) as u8);
+            buf.extend_from_slice(&[4, 0xE4, 0x07, 1 + ((r / 28) % 12) as u8, 1 + (r % 28) as u8]);
+            // Constant 12B DATETIME(6) for first 65 rows, then switches to 8B to exercise fallback
+            if r < 65 {
+                buf.extend_from_slice(&[11, 0xEA, 0x07, 8, 1, 18, 35, 15]);
+                buf.extend_from_slice(&333_892u32.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&[7, 0xEA, 0x07, 8, 1, 18, 35, (r % 60) as u8]);
+            }
+            // Incrementing 8B DATETIME across minute boundaries
+            buf.extend_from_slice(&[7, 0xE4, 0x07, 1, 1, 0, ((r / 60) % 60) as u8, (r % 60) as u8]);
+            // StrRun testing 250B (<0xFB), 251B (0xFC), and 300B (0xFC)
+            let lens = [250usize, 251usize, 300usize];
+            let l1 = lens[(r as usize) % 3];
+            let l2 = lens[((r as usize) + 1) % 3];
+            for (l, ch) in [(l1, b'a'), (l2, b'b')] {
+                if l < 251 {
+                    buf.push(l as u8);
+                } else {
+                    buf.push(0xFC);
+                    buf.extend_from_slice(&(l as u16).to_le_bytes());
+                }
+                buf.resize(buf.len() + l, ch);
+            }
+            let end = buf.len();
+            ranges.push((start, end - start));
+        }
+        assert!(ranges.len() < MY_ST_K);
+        for (idx, &(off, len)) in ranges.iter().enumerate() {
+            stage_raw_mysql_parquet_row(&buf, off, len, &plan, &mut stager, &mut caches).unwrap();
+            let p = &buf[off..off + len];
+            let mut got_cells = Vec::new();
+            walk_raw_cells(p, &wire, |ci, cell| {
+                got_cells.push((ci, cell.unwrap().to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(stager.st_i64[0][idx], (got_cells[0].1[0] as i8) as i64);
+            assert_eq!(
+                stager.st_i64[1][idx],
+                bin_date_days(&got_cells[1].1).unwrap()
+            );
+            assert_eq!(
+                stager.st_i64[2][idx],
+                bin_datetime_micros(&got_cells[2].1).unwrap()
+            );
+            assert_eq!(
+                stager.st_i64[3][idx],
+                bin_datetime_micros(&got_cells[3].1).unwrap()
+            );
+            for ci in [4usize, 5usize] {
+                let so = stager.st_off[ci][idx] as usize;
+                let sl = stager.st_len[ci][idx] as usize;
+                assert_eq!(&buf[so..so + sl], got_cells[ci].1.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn pure_register_dec_i64_fast_and_same_month_date_cache_match_reference() {
+        // 1. dec_i64_fast across integer lengths 1..=14, signs, and scales 1, 2, 4, 6
+        let prefixes = ["", "-", "+"];
+        let digits = "12345678901234";
+        for sc in [1u32, 2, 4, 6] {
+            let frac = &"987654"[..sc as usize];
+            for ilen in 1..=14usize {
+                if ilen + sc as usize > 18 {
+                    continue;
+                }
+                for pfx in prefixes {
+                    let s = format!("{pfx}{}.{frac}", &digits[..ilen]);
+                    let got = dec_i64_fast(s.as_bytes(), sc).unwrap();
+                    let want = dec_bytes_to_scaled_i64(s.as_bytes(), sc).unwrap();
+                    assert_eq!(got, want, "mismatch on {s} scale={sc}");
+                }
+            }
+        }
+        // Zero and non-digit rejection
+        assert_eq!(dec_i64_fast(b"0.0100", 4).unwrap(), 100);
+        assert_eq!(dec_i64_fast(b"-0.0100", 4).unwrap(), -100);
+        assert!(dec_i64_fast(b"12a4.5678", 4).is_err());
+        assert!(dec_i64_fast(b"1234.5x78", 4).is_err());
+
+        // 2. decode_my_date_cached day-by-day across 2020 (leap) + 2021 + partial-date rejection
+        let mut cache = MyColCache::default();
+        for year in [2020u16, 2021u16, 2024u16] {
+            let y_le = year.to_le_bytes();
+            let leap = year % 4 == 0;
+            for month in 1u8..=12 {
+                let max_day: u8 = match month {
+                    2 => if leap { 29 } else { 28 },
+                    4 | 6 | 9 | 11 => 30,
+                    _ => 31,
+                };
+                for day in 1u8..=max_day {
+                    let raw = [4u8, y_le[0], y_le[1], month, day];
+                    let got = decode_my_date_cached(&raw, &mut cache).unwrap();
+                    let want = bin_date_days(&raw).unwrap() as i32;
+                    assert_eq!(got, want, "date mismatch {year}-{month:02}-{day:02}");
+                }
+            }
+        }
+        // Partial dates with month=0 or day=0 must still fail even with a warm cache
+        let y24 = 2024u16.to_le_bytes();
+        assert!(decode_my_date_cached(&[4, y24[0], y24[1], 0, 5], &mut cache).is_err());
+        assert!(decode_my_date_cached(&[4, y24[0], y24[1], 5, 0], &mut cache).is_err());
     }
 }

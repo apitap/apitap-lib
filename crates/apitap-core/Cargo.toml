@@ -85,7 +85,7 @@ sqlparser = { version = "0.55", features = ["visitor"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Low-level writer only (no arrow): the BigQuery Parquet lane builds column
 # chunks straight from Postgres binary COPY values. snap = SNAPPY pages.
-parquet = { version = "54", default-features = false, features = ["snap", "zstd"] }
+parquet = { version = "54", default-features = false, features = ["snap", "zstd", "experimental"] }
 iceberg = "0.10.0"
 uuid = { version = "1.24.0", features = ["v4"] }
 async-trait = "0.1.91"
