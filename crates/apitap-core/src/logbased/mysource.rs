@@ -181,6 +181,62 @@ pub(crate) async fn binlog_retention_report(pool: &sqlx::MySqlPool, our_file: &s
     }
 }
 
+/// Single-RTT combined check + retention gauge over one `SHOW BINARY LOGS` call:
+/// returns `Ok(false)` when `require_present` is true and `our_file` is no
+/// longer retained (purged), otherwise emits the `binlog.retention` gauge/warn
+/// and returns `Ok(true)`.
+pub(crate) async fn check_and_report_binlog(
+    pool: &sqlx::MySqlPool,
+    our_file: &str,
+    require_present: bool,
+) -> Result<bool> {
+    use sqlx::Row;
+    let rows = sqlx::query("SHOW BINARY LOGS")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| Error::Transfer(format!("SHOW BINARY LOGS: {e}")))?;
+    if rows.is_empty() {
+        return Ok(true);
+    }
+    let names: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>(0).ok())
+        .collect();
+    if names.is_empty() {
+        return Ok(true);
+    }
+    let Some(idx) = names.iter().position(|n| n == our_file) else {
+        return Ok(!require_present);
+    };
+    let total: u64 = rows
+        .iter()
+        .filter_map(|r| r.try_get::<u64, _>(1).ok())
+        .sum();
+    crate::progress::gauge(
+        "binlog.retention",
+        &[
+            ("resume_file", our_file.to_string()),
+            ("files_retained", names.len().to_string()),
+            ("files_before_ours", idx.to_string()),
+            ("retained_bytes", total.to_string()),
+            ("at_purge_edge", (idx == 0).to_string()),
+        ],
+    );
+    if idx == 0 && names.len() > 1 {
+        crate::progress::warn(&format!(
+            "binlog retention: this pipeline resumes from {our_file}, which is \
+             the OLDEST binlog the server still has ({} retained). The next \
+             rotation plus purge takes the position out from under it, and the \
+             recovery from that is a full re-bootstrap, not a retry. Either \
+             drain more often or raise the server's retention \
+             (binlog_expire_logs_seconds) above the longest gap between runs.",
+            names.len(),
+        ));
+    }
+    Ok(true)
+}
+
+#[allow(dead_code)]
 pub(crate) async fn binlog_file_present(pool: &sqlx::MySqlPool, file: &str) -> Result<bool> {
     // SHOW BINARY LOGS lists Log_name plus File_size (and Encrypted on newer
     // servers), so bind by name and read the first column only.
@@ -258,6 +314,59 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// Refuse loudly the server settings that would silently corrupt a CDC
 /// stream, instead of decoding garbage.
 pub(crate) async fn precheck(pool: &sqlx::MySqlPool) -> Result<()> {
+    // Single-RTT fast path for MySQL 8.0+ (avoids 6 sequential
+    // `SHOW VARIABLES LIKE ...` scans of `performance_schema.session_variables`).
+    // MariaDB or older MySQL lacking any variable falls through cleanly below.
+    if let Ok((ver, lb, bf, bri, rvo, btc)) = sqlx::query_as::<
+        _,
+        (String, String, String, String, String, String),
+    >(
+        "SELECT CAST(VERSION() AS CHAR), \
+                IF(@@log_bin, 'ON', 'OFF'), \
+                CAST(@@binlog_format AS CHAR), \
+                CAST(@@binlog_row_image AS CHAR), \
+                CAST(IFNULL(@@binlog_row_value_options, '') AS CHAR), \
+                IF(@@binlog_transaction_compression, 'ON', 'OFF')",
+    )
+    .fetch_one(pool)
+    .await
+    {
+        if !ver.to_ascii_lowercase().contains("mariadb") {
+            let want = [
+                ("log_bin", lb.as_str(), "ON", "binary logging is off — set log_bin=ON"),
+                ("binlog_format", bf.as_str(), "ROW", "binlog_format must be ROW"),
+                (
+                    "binlog_row_image",
+                    bri.as_str(),
+                    "FULL",
+                    "binlog_row_image must be FULL — MINIMAL and NOBLOB omit the primary key \
+                     and unchanged columns from the after-image, which cannot be replicated \
+                     faithfully. SET GLOBAL binlog_row_image = 'FULL' (and restart writers so \
+                     their sessions pick it up)",
+                ),
+            ];
+            for (var, val, expect, hint) in want {
+                if !val.eq_ignore_ascii_case(expect) {
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: {var}={val} — {hint}"
+                    )));
+                }
+            }
+            if !rvo.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "log_based: binlog_row_value_options={rvo} ships JSON diffs — set it empty"
+                )));
+            }
+            if btc.eq_ignore_ascii_case("ON") {
+                return Err(Error::InvalidInput(
+                    "log_based: binlog_transaction_compression=ON wraps events in \
+                     compressed payloads — turn it off for this source"
+                        .into(),
+                ));
+            }
+            return Ok(());
+        }
+    }
     let (ver,): (String,) = sqlx::query_as("SELECT VERSION()")
         .fetch_one(pool)
         .await
@@ -507,8 +616,10 @@ pub(crate) struct CachedTableMap {
 #[derive(Clone)]
 pub(crate) struct TrackedTableMap {
     qname: Arc<str>,
+    slot: u32,
     layout: Arc<Layout>,
     pk_mask: Arc<Vec<bool>>,
+    raw_plan: Option<Arc<bl::BinlogRawPlan>>,
 }
 
 #[derive(Default)]
@@ -523,6 +634,9 @@ pub(crate) struct MySession {
     /// run's keys; every body a window builds carries the one it was built
     /// with. Cleared in the same statement as the schemas, at every DDL.
     pub layouts: HashMap<String, Arc<Layout>>,
+    /// Dense table-name slots referenced by `tx_buf` (`(u32, TxOp)`), avoiding
+    /// per-row `Arc<str>` atomic clones/drops.
+    pub slot_names: Vec<Arc<str>>,
     /// Raw TABLE_MAP cache keyed by `table_id`: MySQL repeats the identical
     /// TABLE_MAP before every ROWS event; matching raw bytes skip re-parsing,
     /// re-validating, and re-allocating. Cleared at every DDL alongside schemas.
@@ -534,10 +648,27 @@ pub(crate) struct MySession {
     /// Incremental views: changelog bodies also keep each update's old
     /// image (`Changes::olds`).
     pub keep_old: bool,
+    /// ClickHouse replica mode: allow zero-copy `TupleCells::BinlogRaw` rows.
+    pub raw_binlog: bool,
     /// A committed transaction whose ops went to disk past
     /// `APITAP_TX_BUF_BYTES` (A2), replayed in window-sized chunks by the next
     /// drains before the binlog is read again.
     pub replay: Option<MyReplay>,
+}
+
+impl MySession {
+    fn slot_for(&mut self, qname: &Arc<str>) -> u32 {
+        if let Some(i) = self
+            .slot_names
+            .iter()
+            .position(|s| s.as_ref() == qname.as_ref())
+        {
+            return i as u32;
+        }
+        let idx = self.slot_names.len() as u32;
+        self.slot_names.push(qname.clone());
+        idx
+    }
 }
 
 /// A spilled MySQL transaction being replayed: the file front to back, then
@@ -592,16 +723,21 @@ fn from_stream(op: crate::logbased::drain::StreamOp) -> TxOp {
 }
 
 /// Move the open transaction's buffered ops to its spill file (A2).
-fn spill_tx(tx_buf: &mut Vec<(Arc<str>, TxOp)>, spill: &mut Option<TxSpill>) -> Result<()> {
+fn spill_tx(
+    tx_buf: &mut Vec<(u32, TxOp)>,
+    slot_names: &[Arc<str>],
+    spill: &mut Option<TxSpill>,
+) -> Result<()> {
     if spill.is_none() {
         *spill = Some((crate::logbased::spill::SpillFile::create()?, Vec::new()));
     }
     let (f, names) = spill.as_mut().expect("spill just ensured");
-    for (t, op) in tx_buf.drain(..) {
-        let slot = match names.iter().position(|n| *n == t) {
+    for (tslot, op) in tx_buf.drain(..) {
+        let t = &slot_names[tslot as usize];
+        let slot = match names.iter().position(|n| n.as_ref() == t.as_ref()) {
             Some(i) => i,
             None => {
-                names.push(t);
+                names.push(t.clone());
                 names.len() - 1
             }
         };
@@ -661,14 +797,41 @@ pub(crate) async fn drain_binlog(
     max_secs: u64,
     max_buf_bytes: usize,
     changelog: bool,
+    inflight_apply_bytes: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<DrainOutcome> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_secs);
+    w.set_binlog_catching_up(start < stop_line);
     let mut collapsers: HashMap<String, Collapser> = HashMap::new();
     // changelog=true captures every operation verbatim instead of collapsing
     // the window; the layout's key is what lets a PK-changing update emit
     // D-then-U exactly like the Postgres lane does.
     let mut changelogs: HashMap<String, Changes> = HashMap::new();
-    let mut tx_buf: Vec<(Arc<str>, TxOp)> = Vec::new();
+    let mut tx_buf: Vec<(u32, TxOp)> = Vec::new();
+    let mut raw_tx: Vec<RawTxEvent> = Vec::new();
+    let mut raw_tx_bytes = 0usize;
+    let mut raw_tx_raw_bytes = 0usize;
+    let mut raw_tx_body_bytes = 0usize;
+    let mut raw_tx_bpr = 0usize;
+    let use_live_ram = !changelog
+        && !sess.keep_old
+        && sess.raw_binlog
+        && std::env::var("APITAP_CDC_WINDOW_BYTES").is_err();
+    let explicit_tx_cap = crate::logbased::drain::env_tx_override();
+    let dyn_cap: Option<usize> = if use_live_ram {
+        crate::pipeline::mem_limit_bytes().map(|c| {
+            let inflight_now = inflight_apply_bytes
+                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire))
+                as u64;
+            let held_base = crate::logbased::drain::anon_now_bytes()
+                .unwrap_or(40 << 20)
+                .saturating_sub(inflight_now);
+            usize::try_from((c * 3 / 4).saturating_sub(held_base))
+                .unwrap_or(usize::MAX)
+                .max(8 << 20)
+        })
+    } else {
+        None
+    };
     // A transaction is open, tracked OR NOT (deep review 3, R18): an
     // untracked one's rows are skipped below and never enter `tx_buf`, so an
     // empty `tx_buf` on its own cannot tell "between transactions" from
@@ -700,7 +863,7 @@ pub(crate) async fn drain_binlog(
     // A spilled transaction committed: hand out its next chunk and read
     // nothing from the binlog until the last one is out (A2).
     if let Some(mut rp) = sess.replay.take() {
-        let mut chunk: Vec<(Arc<str>, TxOp)> = Vec::new();
+        let mut chunk: Vec<(u32, TxOp)> = Vec::new();
         let mut done = false;
         loop {
             match rp.next_op()? {
@@ -708,20 +871,30 @@ pub(crate) async fn drain_binlog(
                     done = true;
                     break;
                 }
-                Some(op) => {
-                    buf_bytes += match &op.1 {
+                Some((tname, op)) => {
+                    buf_bytes += match &op {
                         TxOp::Insert(t) | TxOp::Delete(t) => cells_bytes(t),
                         TxOp::Update(o, n) => cells_bytes(n) + o.as_ref().map_or(0, cells_bytes),
                         TxOp::Truncate => 0,
                     };
-                    chunk.push(op);
+                    let slot = sess.slot_for(&tname);
+                    chunk.push((slot, op));
                     if buf_bytes >= max_buf_bytes {
                         break;
                     }
                 }
             }
         }
-        drain_tx(&mut chunk, changelog, sess.keep_old, &sess.layouts, &mut changelogs, &mut collapsers, rp.commit)?;
+        drain_tx(
+            &mut chunk,
+            &sess.slot_names,
+            changelog,
+            sess.keep_old,
+            &sess.layouts,
+            &mut changelogs,
+            &mut collapsers,
+            rp.commit,
+        )?;
         let id = WindowId::chunk(start, rp.commit, rp.k, done)?;
         if std::env::var("APITAP_DEBUG").is_ok() {
             eprintln!(
@@ -746,27 +919,12 @@ pub(crate) async fn drain_binlog(
     }
 
     loop {
-        if std::time::Instant::now() > deadline || crate::shutdown::requested() {
-            // Wall-clock stop, or a SIGTERM. Either way the position this
-            // window reports is the last COMPLETE transaction's, so the
-            // window applies whole and the watermark that follows is true.
-            //
-            // BETWEEN TRANSACTIONS ONLY (MASTER M-4): a mid-flight break
-            // dropped tx_buf while the stream kept flowing, and the next
-            // window read the transaction's tail without its BEGIN —
-            // committing it and advancing the watermark past the lost head
-            // (about once per 30 s window under steady writes). Mid-flight,
-            // the deadline and SIGTERM defer to the COMMIT.
-            //
-            // That includes a transaction with nothing for us (R18): its
-            // rows never enter `tx_buf`, so `tx_buf.is_empty()` alone read
-            // "inside an untracked transaction" as "between transactions"
-            // and broke mid-stream with nothing gained — every run re-read
-            // the same bytes, green, and never reached the tracked changes
-            // behind them.
-            if tx_buf.is_empty() && !in_tx {
-                break;
-            }
+        if tx_buf.is_empty()
+            && raw_tx.is_empty()
+            && !in_tx
+            && (std::time::Instant::now() > deadline || crate::shutdown::requested())
+        {
+            break;
         }
         let raw = match w.next_binlog_event_in(EVENT_SILENCE_LIMIT).await? {
             BinlogRead::Event(ev) => ev,
@@ -890,7 +1048,13 @@ pub(crate) async fn drain_binlog(
                             .map(|i| layout.key_idx().contains(&i))
                             .collect(),
                     );
+                    let raw_plan = if sess.raw_binlog {
+                        bl::BinlogRawPlan::new(&map.cols, layout.key_idx()).map(Arc::new)
+                    } else {
+                        None
+                    };
                     let qname: Arc<str> = Arc::from(q.as_str());
+                    let slot = sess.slot_for(&qname);
                     sess.st.maps.insert(map.table_id, map);
                     sess.map_cache.insert(
                         table_id,
@@ -898,8 +1062,10 @@ pub(crate) async fn drain_binlog(
                             raw: body.to_vec(),
                             tracked: Some(TrackedTableMap {
                                 qname,
+                                slot,
                                 layout,
                                 pk_mask,
+                                raw_plan,
                             }),
                         },
                     );
@@ -929,9 +1095,114 @@ pub(crate) async fn drain_binlog(
                     continue;
                 };
                 let op_kind = bl::row_op(t)?;
-                // In replica mode (!changelog && !keep_old), Collapser only reads
-                // PK columns of old images on UPDATE and DELETE — skip decoding
-                // all non-PK before-image columns.
+                // Event-level zero-copy fast path for ClickHouse replica mode:
+                // buffer raw `ROWS` event Bytes (~150 rows per entry!) until
+                // commit, then decode in parallel across cores straight into
+                // `Collapser::*_i64` without per-row `tx_buf` / `tx_charge_seen`
+                // or `before_img` Tuple allocations.
+                let use_raw_tx = !changelog
+                    && !sess.keep_old
+                    && sess.raw_binlog
+                    && tx_buf.is_empty()
+                    && tx_spill.is_none()
+                    && tm.raw_plan.is_some();
+                if use_raw_tx {
+                    const RAW_ROW_COLLAPSE_BYTES: usize = 192;
+                    let plan = tm.raw_plan.as_ref().unwrap().clone();
+                    // Calibrate bytes-per-row on the first bulk event (>= 2 KiB)
+                    // and periodically every 256 events so `raw_tx` accurately
+                    // prices both pinned `MyWire` bytes AND per-row `Collapser`
+                    // commit overhead (map_i64 + upserts + finish Vec<Tuple>).
+                    if (raw_tx_bpr == 0 && body.len() >= 2048)
+                        || (raw_tx.len() & 255) == 16
+                    {
+                        if let Some((rows, payload)) = bl::count_raw_rows(body, t, &plan) {
+                            if payload > 0 {
+                                let bpr = (payload / rows.max(1)).max(1);
+                                raw_tx_bpr = if raw_tx_bpr == 0 {
+                                    bpr
+                                } else {
+                                    raw_tx_bpr.min(bpr)
+                                };
+                                raw_tx_bytes = raw_tx_raw_bytes
+                                    .saturating_add(
+                                        raw_tx
+                                            .len()
+                                            .saturating_mul(std::mem::size_of::<RawTxEvent>()),
+                                    )
+                                    .saturating_add(
+                                        (raw_tx_body_bytes / raw_tx_bpr)
+                                            .saturating_mul(RAW_ROW_COLLAPSE_BYTES),
+                                    );
+                            }
+                        }
+                    }
+                    let min_bpr = if op_kind == bl::RowOp::Update { 10 } else { 5 };
+                    let bpr_eff = if raw_tx_bpr > 0 { raw_tx_bpr } else { min_bpr };
+                    let est_rows = (body.len() / bpr_eff).max(1);
+                    let ev_charge = raw
+                        .len()
+                        .saturating_add(std::mem::size_of::<RawTxEvent>())
+                        .saturating_add(est_rows.saturating_mul(RAW_ROW_COLLAPSE_BYTES));
+                    let raw_tx_cap = if let Some(env_cap) = explicit_tx_cap {
+                        env_cap
+                    } else if let Some(cap) = dyn_cap {
+                        let inflight_now = inflight_apply_bytes
+                            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+                        let cur_live: usize =
+                            collapsers.values().map(|c| c.live_ram_bytes()).sum();
+                        let room = cap.saturating_sub(inflight_now).saturating_sub(cur_live);
+                        (room * 3 / 4).max(1 << 20)
+                    } else {
+                        tx_limit.limit
+                    };
+                    if raw_tx_bytes.saturating_add(ev_charge) <= raw_tx_cap {
+                        raw_tx_bytes = raw_tx_bytes.saturating_add(ev_charge);
+                        raw_tx_raw_bytes = raw_tx_raw_bytes.saturating_add(raw.len());
+                        raw_tx_body_bytes = raw_tx_body_bytes.saturating_add(body.len());
+                        raw_tx.push(RawTxEvent {
+                            slot: tm.slot,
+                            table_id,
+                            kind: t,
+                            body_len: body.len() as u32,
+                            raw,
+                            plan,
+                            pk_mask: tm.pk_mask.clone(),
+                        });
+                        continue;
+                    }
+                    // Giant single transaction past `tx_limit`: stream buffered
+                    // raw events directly to `SpillFile` one event at a time
+                    // (releasing each `MyWire` buffer immediately, never
+                    // materializing a second giant `tx_buf` in RAM).
+                    spill_raw_tx(
+                        &mut raw_tx,
+                        &sess.st.maps,
+                        &sess.slot_names,
+                        &mut tx_spill,
+                    )?;
+                    raw_tx_bytes = 0;
+                    raw_tx_raw_bytes = 0;
+                    raw_tx_body_bytes = 0;
+                    raw_tx_bpr = 0;
+                    tx_bytes = 0;
+                    tx_win = 0;
+                } else if !raw_tx.is_empty() {
+                    // Mixed transaction (a non-raw_plan table joined after raw
+                    // events): materialize `raw_tx` first to preserve exact order.
+                    materialize_raw_tx_into_buf(
+                        &mut raw_tx,
+                        &sess.st.maps,
+                        &mut tx_buf,
+                        &mut buf_bytes,
+                        &mut tx_win,
+                    )?;
+                    tx_bytes += raw_tx_bytes;
+                    raw_tx_bytes = 0;
+                    raw_tx_raw_bytes = 0;
+                    raw_tx_body_bytes = 0;
+                    raw_tx_bpr = 0;
+                }
                 let old_keep = (!changelog && !sess.keep_old).then_some(tm.pk_mask.as_slice());
                 let ev = bl::parse_rows_filtered(body, t, map, old_keep)?;
                 if tx_buf.is_empty() {
@@ -941,6 +1212,7 @@ pub(crate) async fn drain_binlog(
                 let before = buf_bytes;
                 let first = tx_buf.len();
                 let key_idx = Some(tm.layout.key_idx());
+                let tslot = tm.slot;
                 // Charge the ONE shared event arena once (not once per row!).
                 buf_bytes += ev.arena_bytes;
                 tx_buf.reserve(ev.rows.len());
@@ -951,7 +1223,7 @@ pub(crate) async fn drain_binlog(
                                 Error::Transfer("mysql binlog: insert without image".into())
                             })?;
                             buf_bytes += tuple_meta_bytes(&new);
-                            tx_buf.push((tm.qname.clone(), TxOp::Insert(new)));
+                            tx_buf.push((tslot, TxOp::Insert(new)));
                         }
                         bl::RowOp::Update => {
                             let new = after.ok_or_else(|| {
@@ -959,14 +1231,14 @@ pub(crate) async fn drain_binlog(
                             })?;
                             buf_bytes += tuple_meta_bytes(&new)
                                 + before_img.as_ref().map_or(0, tuple_meta_bytes);
-                            tx_buf.push((tm.qname.clone(), TxOp::Update(before_img, new)));
+                            tx_buf.push((tslot, TxOp::Update(before_img, new)));
                         }
                         bl::RowOp::Delete => {
                             let old = before_img.ok_or_else(|| {
                                 Error::Transfer("mysql binlog: delete without image".into())
                             })?;
                             buf_bytes += tuple_meta_bytes(&old);
-                            tx_buf.push((tm.qname.clone(), TxOp::Delete(old)));
+                            tx_buf.push((tslot, TxOp::Delete(old)));
                         }
                     }
                 }
@@ -989,13 +1261,18 @@ pub(crate) async fn drain_binlog(
                         )
                     })
                     .sum::<usize>();
-                if tx_bytes > tx_limit.limit {
+                let eff_tx_limit = if !changelog && tx_spill.is_some() {
+                    tx_limit.limit.min(8 << 20)
+                } else {
+                    tx_limit.limit
+                };
+                if tx_bytes > eff_tx_limit {
                     if changelog {
                         return Err(crate::logbased::drain::tx_too_big(
                             &tm.qname, tx_bytes, &tx_limit,
                         ));
                     }
-                    spill_tx(&mut tx_buf, &mut tx_spill)?;
+                    spill_tx(&mut tx_buf, &sess.slot_names, &mut tx_spill)?;
                     buf_bytes = buf_bytes.saturating_sub(tx_win);
                     tx_bytes = 0;
                     tx_win = 0;
@@ -1004,6 +1281,11 @@ pub(crate) async fn drain_binlog(
             bl::TYPE_QUERY => {
                 if bl::is_begin_query(body) {
                     tx_buf.clear();
+                    raw_tx.clear();
+                    raw_tx_bytes = 0;
+                    raw_tx_raw_bytes = 0;
+                    raw_tx_body_bytes = 0;
+                    raw_tx_bpr = 0;
                     tx_spill = None;
                     in_tx = true;
                     continue;
@@ -1015,6 +1297,11 @@ pub(crate) async fn drain_binlog(
                     // Transaction opens: anything buffered from a torn
                     // previous attempt is stale.
                     tx_buf.clear();
+                    raw_tx.clear();
+                    raw_tx_bytes = 0;
+                    raw_tx_raw_bytes = 0;
+                    raw_tx_body_bytes = 0;
+                    raw_tx_bpr = 0;
                     tx_spill = None;
                     in_tx = true;
                 } else if verb == QueryVerb::Rollback {
@@ -1022,13 +1309,18 @@ pub(crate) async fn drain_binlog(
                     // rows were applied by whatever drained next — a DDL's
                     // implicit commit (MASTER M-39).
                     tx_buf.clear();
+                    raw_tx.clear();
+                    raw_tx_bytes = 0;
+                    raw_tx_raw_bytes = 0;
+                    raw_tx_body_bytes = 0;
+                    raw_tx_bpr = 0;
                     tx_spill = None;
                     in_tx = false;
                 } else if verb == QueryVerb::RollbackTo {
                     // Which of the buffered rows the savepoint undid is not in
                     // the event. Guessing either way is wrong data, so a
                     // partial rollback over tracked changes stops the run.
-                    if !tx_buf.is_empty() || tx_spill.is_some() {
+                    if !tx_buf.is_empty() || !raw_tx.is_empty() || tx_spill.is_some() {
                         return Err(Error::Transfer(format!(
                             "binlog: a transaction touching a tracked table rolled back \
                              to a savepoint ({head:?}) at {}:{} — the binlog does not say \
@@ -1070,7 +1362,10 @@ pub(crate) async fn drain_binlog(
                     if let Some((f, names)) = tx_spill.take() {
                         // Spilled (A2): it replays from the next window on, in
                         // chunks; this window ends at the previous commit.
-                        let tail: Vec<_> = tx_buf.drain(..).collect();
+                        let tail: Vec<_> = tx_buf
+                            .drain(..)
+                            .map(|(s, op)| (sess.slot_names[s as usize].clone(), op))
+                            .collect();
                         sess.replay = Some(MyReplay {
                             file: Some(f.into_reader()?),
                             tail: tail.into_iter(),
@@ -1081,21 +1376,59 @@ pub(crate) async fn drain_binlog(
                         hit_budget = true;
                         break;
                     }
+                    let commit_pos = pack_pos(&sess.file, h.log_pos);
+                    if !raw_tx.is_empty() {
+                        drain_raw_tx(
+                            &mut raw_tx,
+                            &sess.slot_names,
+                            &sess.st.maps,
+                            &sess.layouts,
+                            &mut collapsers,
+                            commit_pos,
+                            &mut buf_bytes,
+                        )?;
+                        raw_tx_bytes = 0;
+                        raw_tx_raw_bytes = 0;
+                        raw_tx_body_bytes = 0;
+                        raw_tx_bpr = 0;
+                    }
                     drain_tx(
                         &mut tx_buf,
+                        &sess.slot_names,
                         changelog,
                         sess.keep_old,
                         &sess.layouts,
                         &mut changelogs,
                         &mut collapsers,
-                        pack_pos(&sess.file, h.log_pos),
+                        commit_pos,
                     )?;
                     in_tx = false;
-                    end_mark = pack_pos(&sess.file, h.log_pos);
+                    end_mark = commit_pos;
                     if end_mark >= stop_line {
+                        w.set_binlog_catching_up(false);
                         break;
                     }
-                    if buf_bytes >= max_buf_bytes {
+                    let window_full = if use_live_ram {
+                        let limit = if let Some(cap) = dyn_cap {
+                            let inflight_now = inflight_apply_bytes
+                                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+                            (cap.saturating_sub(inflight_now) * 3 / 4).max(4 << 20)
+                        } else {
+                            256 << 20
+                        };
+                        let mut cur: usize =
+                            collapsers.values().map(|c| c.live_ram_bytes()).sum();
+                        if cur >= limit {
+                            for c in collapsers.values_mut() {
+                                c.compact_slabs();
+                            }
+                            cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
+                        }
+                        cur >= limit
+                    } else {
+                        buf_bytes >= max_buf_bytes
+                    };
+                    if window_full {
                         hit_budget = true;
                         break;
                     }
@@ -1150,14 +1483,31 @@ pub(crate) async fn drain_binlog(
                             h.log_pos
                         )));
                     }
+                    let ddl_pos = pack_pos(&sess.file, h.log_pos);
+                    if !raw_tx.is_empty() {
+                        drain_raw_tx(
+                            &mut raw_tx,
+                            &sess.slot_names,
+                            &sess.st.maps,
+                            &sess.layouts,
+                            &mut collapsers,
+                            ddl_pos,
+                            &mut buf_bytes,
+                        )?;
+                        raw_tx_bytes = 0;
+                        raw_tx_raw_bytes = 0;
+                        raw_tx_body_bytes = 0;
+                        raw_tx_bpr = 0;
+                    }
                     drain_tx(
                         &mut tx_buf,
+                        &sess.slot_names,
                         changelog,
                         sess.keep_old,
                         &sess.layouts,
                         &mut changelogs,
                         &mut collapsers,
-                        pack_pos(&sess.file, h.log_pos),
+                        ddl_pos,
                     )?;
                     // The implicit commit is a transaction boundary too.
                     in_tx = false;
@@ -1226,9 +1576,12 @@ pub(crate) async fn drain_binlog(
                                 // none to give it, and every apply of such a
                                 // window failed for want of a column list.
                                 layout_for(sess, pool, &t).await?;
-                                tx_buf.push((Arc::from(t.as_str()), TxOp::Truncate));
+                                let qname: Arc<str> = Arc::from(t.as_str());
+                                let slot = sess.slot_for(&qname);
+                                tx_buf.push((slot, TxOp::Truncate));
                                 drain_tx(
                                     &mut tx_buf,
+                                    &sess.slot_names,
                                     changelog,
                                     sess.keep_old,
                                     &sess.layouts,
@@ -1274,7 +1627,10 @@ pub(crate) async fn drain_binlog(
                 if let Some((f, names)) = tx_spill.take() {
                     // Spilled (A2): it replays from the next window on, in
                     // chunks; this window ends at the previous commit.
-                    let tail: Vec<_> = tx_buf.drain(..).collect();
+                    let tail: Vec<_> = tx_buf
+                        .drain(..)
+                        .map(|(s, op)| (sess.slot_names[s as usize].clone(), op))
+                        .collect();
                     sess.replay = Some(MyReplay {
                         file: Some(f.into_reader()?),
                         tail: tail.into_iter(),
@@ -1285,21 +1641,58 @@ pub(crate) async fn drain_binlog(
                     hit_budget = true;
                     break;
                 }
+                let commit_pos = pack_pos(&sess.file, h.log_pos);
+                if !raw_tx.is_empty() {
+                    drain_raw_tx(
+                        &mut raw_tx,
+                        &sess.slot_names,
+                        &sess.st.maps,
+                        &sess.layouts,
+                        &mut collapsers,
+                        commit_pos,
+                        &mut buf_bytes,
+                    )?;
+                    raw_tx_bytes = 0;
+                    raw_tx_raw_bytes = 0;
+                    raw_tx_body_bytes = 0;
+                    raw_tx_bpr = 0;
+                }
                 drain_tx(
                     &mut tx_buf,
+                    &sess.slot_names,
                     changelog,
                     sess.keep_old,
                     &sess.layouts,
                     &mut changelogs,
                     &mut collapsers,
-                    pack_pos(&sess.file, h.log_pos),
+                    commit_pos,
                 )?;
                 in_tx = false;
-                end_mark = pack_pos(&sess.file, h.log_pos);
+                end_mark = commit_pos;
                 if end_mark >= stop_line {
+                    w.set_binlog_catching_up(false);
                     break;
                 }
-                if buf_bytes >= max_buf_bytes {
+                let window_full = if use_live_ram {
+                    let limit = if let Some(cap) = dyn_cap {
+                        let inflight_now = inflight_apply_bytes
+                            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+                        (cap.saturating_sub(inflight_now) * 3 / 4).max(4 << 20)
+                    } else {
+                        256 << 20
+                    };
+                    let mut cur: usize = collapsers.values().map(|c| c.live_ram_bytes()).sum();
+                    if cur >= limit {
+                        for c in collapsers.values_mut() {
+                            c.compact_slabs();
+                        }
+                        cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
+                    }
+                    cur >= limit
+                } else {
+                    buf_bytes >= max_buf_bytes
+                };
+                if window_full {
                     hit_budget = true;
                     break;
                 }
@@ -1308,13 +1701,18 @@ pub(crate) async fn drain_binlog(
                 // MariaDB opens a transaction with a GTID event — there is no
                 // `BEGIN` QUERY event to clear a torn attempt's leftovers.
                 tx_buf.clear();
+                raw_tx.clear();
+                raw_tx_bytes = 0;
+                raw_tx_raw_bytes = 0;
+                raw_tx_body_bytes = 0;
+                raw_tx_bpr = 0;
                 tx_spill = None;
                 in_tx = true;
             }
             t if bl::skippable(t) => {
                 // Heartbeats carry the live position: they let an idle
                 // stream reach the stop-line (and the deadline check above).
-                if h.log_pos > 0 && tx_buf.is_empty() {
+                if h.log_pos > 0 && tx_buf.is_empty() && raw_tx.is_empty() {
                     let m = pack_pos(&sess.file, h.log_pos);
                     if m > end_mark {
                         end_mark = m;
@@ -1330,6 +1728,7 @@ pub(crate) async fn drain_binlog(
         }
     }
 
+    w.set_binlog_catching_up(false);
     Ok(DrainOutcome {
         // The MySQL lane is text-native end to end; RowBinary bodies are a
         // Postgres-source feature (P4).
@@ -1338,6 +1737,502 @@ pub(crate) async fn drain_binlog(
         id: WindowId::new(start, end_mark),
         hit_budget,
     })
+}
+
+struct RawTxEvent {
+    slot: u32,
+    table_id: u64,
+    kind: u8,
+    body_len: u32,
+    raw: bytes::Bytes,
+    plan: Arc<bl::BinlogRawPlan>,
+    pk_mask: Arc<Vec<bool>>,
+}
+
+/// Stream buffered `raw_tx` events directly into the transaction's spill file
+/// one event at a time, dropping each event's `MyWire` buffer immediately so
+/// spilling a giant single transaction never materializes a second full
+/// `tx_buf` in RAM.
+fn spill_raw_tx(
+    raw_tx: &mut Vec<RawTxEvent>,
+    maps: &HashMap<u64, bl::TableMap>,
+    slot_names: &[Arc<str>],
+    spill: &mut Option<TxSpill>,
+) -> Result<()> {
+    if spill.is_none() {
+        *spill = Some((crate::logbased::spill::SpillFile::create()?, Vec::new()));
+    }
+    let (f, names) = spill.as_mut().expect("spill just ensured");
+    for ev in std::mem::take(raw_tx) {
+        let map = maps.get(&ev.table_id).ok_or_else(|| {
+            Error::Transfer(format!(
+                "mysql binlog: missing table map {} during raw tx spill",
+                ev.table_id
+            ))
+        })?;
+        let t = &slot_names[ev.slot as usize];
+        let slot = match names.iter().position(|n| n.as_ref() == t.as_ref()) {
+            Some(i) => i,
+            None => {
+                names.push(t.clone());
+                names.len() - 1
+            }
+        };
+        let slot = u16::try_from(slot)
+            .map_err(|_| Error::Transfer("log_based: one transaction past 65535 tables".into()))?;
+        let op_kind = bl::row_op(ev.kind)?;
+        let parsed = {
+            let body = &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+            bl::parse_rows_filtered(body, ev.kind, map, Some(ev.pk_mask.as_slice()))?
+        };
+        // Release this event's refcount on the 1 MiB MyWire buffer before
+        // writing its rows to disk so RSS drops progressively during spill.
+        drop(ev);
+        for (before_img, after) in parsed.rows {
+            let op = match op_kind {
+                bl::RowOp::Insert => {
+                    let new = after.ok_or_else(|| {
+                        Error::Transfer("mysql binlog: insert without image".into())
+                    })?;
+                    TxOp::Insert(new)
+                }
+                bl::RowOp::Update => {
+                    let new = after.ok_or_else(|| {
+                        Error::Transfer("mysql binlog: update without after-image".into())
+                    })?;
+                    TxOp::Update(before_img, new)
+                }
+                bl::RowOp::Delete => {
+                    let old = before_img.ok_or_else(|| {
+                        Error::Transfer("mysql binlog: delete without image".into())
+                    })?;
+                    TxOp::Delete(old)
+                }
+            };
+            f.push(slot, &to_stream(op), 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn materialize_raw_tx_into_buf(
+    raw_tx: &mut Vec<RawTxEvent>,
+    maps: &HashMap<u64, bl::TableMap>,
+    tx_buf: &mut Vec<(u32, TxOp)>,
+    buf_bytes: &mut usize,
+    tx_win: &mut usize,
+) -> Result<()> {
+    let before = *buf_bytes;
+    for ev in raw_tx.drain(..) {
+        let map = maps.get(&ev.table_id).ok_or_else(|| {
+            Error::Transfer(format!(
+                "mysql binlog: missing table map {} during raw tx fallback",
+                ev.table_id
+            ))
+        })?;
+        let body = &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+        let op_kind = bl::row_op(ev.kind)?;
+        let parsed = bl::parse_rows_filtered(body, ev.kind, map, Some(ev.pk_mask.as_slice()))?;
+        *buf_bytes += parsed.arena_bytes;
+        tx_buf.reserve(parsed.rows.len());
+        for (before_img, after) in parsed.rows {
+            match op_kind {
+                bl::RowOp::Insert => {
+                    let new = after.ok_or_else(|| {
+                        Error::Transfer("mysql binlog: insert without image".into())
+                    })?;
+                    *buf_bytes += tuple_meta_bytes(&new);
+                    tx_buf.push((ev.slot, TxOp::Insert(new)));
+                }
+                bl::RowOp::Update => {
+                    let new = after.ok_or_else(|| {
+                        Error::Transfer("mysql binlog: update without after-image".into())
+                    })?;
+                    *buf_bytes += tuple_meta_bytes(&new)
+                        + before_img.as_ref().map_or(0, tuple_meta_bytes);
+                    tx_buf.push((ev.slot, TxOp::Update(before_img, new)));
+                }
+                bl::RowOp::Delete => {
+                    let old = before_img.ok_or_else(|| {
+                        Error::Transfer("mysql binlog: delete without image".into())
+                    })?;
+                    *buf_bytes += tuple_meta_bytes(&old);
+                    tx_buf.push((ev.slot, TxOp::Delete(old)));
+                }
+            }
+        }
+    }
+    *tx_win += *buf_bytes - before;
+    Ok(())
+}
+
+/// Fold one decoded raw binlog ROWS event into `collapsers`, copying only
+/// surviving after-images into `Collapser`'s compact 256 KiB `TupleSlab` (so
+/// `ev.raw` and its dead `before_img` bytes drop immediately) and falling back
+/// to `parse_rows_filtered` when `parse_rows_raw_idx` returned `None`.
+#[allow(clippy::too_many_arguments)]
+fn fold_raw_tx_event(
+    ev: RawTxEvent,
+    res: Result<Option<Vec<bl::RawRowIdxOp>>>,
+    reserve_est: usize,
+    cur_slot: &mut Option<u32>,
+    slot_names: &[Arc<str>],
+    maps: &HashMap<u64, bl::TableMap>,
+    layouts: &HashMap<String, Arc<Layout>>,
+    collapsers: &mut HashMap<String, Collapser>,
+    pos: u64,
+    buf_bytes: &mut usize,
+) -> Result<()> {
+    let table = &slot_names[ev.slot as usize];
+    if *cur_slot != Some(ev.slot) {
+        if !collapsers.contains_key(table.as_ref()) {
+            let l = layouts.get(table.as_ref()).cloned().ok_or_else(|| {
+                Error::Transfer(format!(
+                    "log_based: no column layout for {table} — decoder invariant broken"
+                ))
+            })?;
+            let mut c = Collapser::new(l);
+            if reserve_est > 0 {
+                c.reserve_hint_i64(reserve_est);
+            }
+            collapsers.insert(table.to_string(), c);
+        }
+        *cur_slot = Some(ev.slot);
+    }
+    let c = collapsers
+        .get_mut(table.as_ref())
+        .expect("collapser just ensured");
+    c.at(pos);
+    let body = &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+    match res? {
+        Some(ops) => {
+            *buf_bytes += ev.body_len as usize + ops.len() * 48;
+            let plan_id = c.intern_binlog_plan(&ev.plan);
+            for op in ops {
+                match op {
+                    bl::RawRowIdxOp::Insert {
+                        pk,
+                        off,
+                        len,
+                        pk_rel,
+                    } => {
+                        let slice = &body[off as usize..(off + len) as usize];
+                        c.upsert_binlog_raw_i64(pk, slice, pk_rel, plan_id);
+                    }
+                    bl::RawRowIdxOp::UpdateSame {
+                        pk,
+                        off,
+                        len,
+                        pk_rel,
+                    } => {
+                        let slice = &body[off as usize..(off + len) as usize];
+                        c.upsert_binlog_raw_i64(pk, slice, pk_rel, plan_id);
+                    }
+                    bl::RawRowIdxOp::Rekey {
+                        old_pk,
+                        new_pk,
+                        off,
+                        len,
+                        pk_rel,
+                    } => {
+                        let slice = &body[off as usize..(off + len) as usize];
+                        c.rekey_binlog_raw_i64(old_pk, new_pk, slice, pk_rel, plan_id);
+                    }
+                    bl::RawRowIdxOp::Delete(pk) => c.delete_i64(pk),
+                }
+            }
+        }
+        None => {
+            // Fallback for partial-bitmap, NULL PK, or UNSIGNED BIGINT > i64::MAX.
+            let map = maps.get(&ev.table_id).ok_or_else(|| {
+                Error::Transfer(format!(
+                    "mysql binlog: missing table map {} during raw tx fallback",
+                    ev.table_id
+                ))
+            })?;
+            let op_kind = bl::row_op(ev.kind)?;
+            let parsed =
+                bl::parse_rows_filtered(body, ev.kind, map, Some(ev.pk_mask.as_slice()))?;
+            *buf_bytes += parsed.arena_bytes;
+            for (before_img, after) in parsed.rows {
+                match op_kind {
+                    bl::RowOp::Insert => {
+                        let new = after.ok_or_else(|| {
+                            Error::Transfer("mysql binlog: insert without image".into())
+                        })?;
+                        *buf_bytes += tuple_meta_bytes(&new);
+                        c.insert(new)?;
+                    }
+                    bl::RowOp::Update => {
+                        let new = after.ok_or_else(|| {
+                            Error::Transfer("mysql binlog: update without after-image".into())
+                        })?;
+                        *buf_bytes += tuple_meta_bytes(&new)
+                            + before_img.as_ref().map_or(0, tuple_meta_bytes);
+                        c.update(before_img.as_ref(), new)?;
+                    }
+                    bl::RowOp::Delete => {
+                        let old = before_img.ok_or_else(|| {
+                            Error::Transfer("mysql binlog: delete without image".into())
+                        })?;
+                        *buf_bytes += tuple_meta_bytes(&old);
+                        c.delete(&old)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+type RawDecodeOut = Vec<Result<Option<Vec<bl::RawRowIdxOp>>>>;
+type RawDecodeJob = (Arc<Vec<RawTxEvent>>, std::ops::Range<usize>);
+
+/// Lazy persistent 3-worker pool for multi-core raw binlog ROWS event decoding:
+/// initialized ONLY on containers with `>= 1.75` cores (zero threads / zero RAM
+/// on `0.5c / 256m`). Eliminates `120+` `pthread_create` + `mmap(2 MiB)` +
+/// `munmap(2 MiB)` syscalls per run from per-commit `std::thread::scope`.
+struct RawDecodePool {
+    workers: Vec<(
+        std::sync::mpsc::SyncSender<RawDecodeJob>,
+        std::sync::mpsc::Receiver<RawDecodeOut>,
+    )>,
+}
+
+impl RawDecodePool {
+    fn new(n_bg: usize) -> Self {
+        let mut workers = Vec::with_capacity(n_bg);
+        for idx in 0..n_bg {
+            let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<RawDecodeJob>(1);
+            let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<RawDecodeOut>(1);
+            let _ = std::thread::Builder::new()
+                .name(format!("apitap-mybinlog-{idx}"))
+                .spawn(move || {
+                    while let Ok((events, range)) = job_rx.recv() {
+                        let out: RawDecodeOut = events[range]
+                            .iter()
+                            .map(|ev| {
+                                let body =
+                                    &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+                                bl::parse_rows_raw_idx(body, ev.kind, &ev.plan)
+                            })
+                            .collect();
+                        // Release this worker's Arc refcount BEFORE unblocking
+                        // the caller's `res_rx.recv()` -> `Arc::try_unwrap`.
+                        drop(events);
+                        if res_tx.send(out).is_err() {
+                            break;
+                        }
+                    }
+                });
+            workers.push((job_tx, res_rx));
+        }
+        Self { workers }
+    }
+
+    fn decode_batch(
+        &self,
+        batch: Vec<RawTxEvent>,
+        workers: usize,
+    ) -> (Vec<RawTxEvent>, RawDecodeOut) {
+        let batch_len = batch.len();
+        let n_total = workers.min(self.workers.len() + 1).min(batch_len);
+        let chunk_sz = batch_len.div_ceil(n_total);
+        let batch_arc = Arc::new(batch);
+        let mut active_bg = 0usize;
+        let mut start = chunk_sz;
+        while start < batch_len && active_bg < self.workers.len() {
+            let end = (start + chunk_sz).min(batch_len);
+            self.workers[active_bg]
+                .0
+                .send((batch_arc.clone(), start..end))
+                .expect("raw binlog decode worker alive");
+            active_bg += 1;
+            start = end;
+        }
+        // Caller thread decodes slice 0 directly while the 1..3 background
+        // workers decode slices 1..n_total concurrently.
+        let mut out: RawDecodeOut = Vec::with_capacity(batch_len);
+        let first_end = chunk_sz.min(batch_len);
+        for ev in &batch_arc[..first_end] {
+            let body = &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+            out.push(bl::parse_rows_raw_idx(body, ev.kind, &ev.plan));
+        }
+        for i in 0..active_bg {
+            let part = self.workers[i]
+                .1
+                .recv()
+                .expect("raw binlog decode worker result");
+            out.extend(part);
+        }
+        let batch_owned = Arc::try_unwrap(batch_arc)
+            .ok()
+            .expect("all raw binlog decode workers returned");
+        (batch_owned, out)
+    }
+}
+
+fn raw_decode_pool() -> &'static std::sync::Mutex<RawDecodePool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<RawDecodePool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(RawDecodePool::new(3)))
+}
+
+/// Decode all buffered raw binlog ROWS events of one committed transaction
+/// (streaming one event at a time on single-core cages, or in L3-friendly
+/// 256-event batches across a persistent 3-worker pool + caller thread on
+/// multi-core containers) and fold them straight into `Collapser::*_i64` in
+/// exact event order.
+fn drain_raw_tx(
+    raw_tx: &mut Vec<RawTxEvent>,
+    slot_names: &[Arc<str>],
+    maps: &HashMap<u64, bl::TableMap>,
+    layouts: &HashMap<String, Arc<Layout>>,
+    collapsers: &mut HashMap<String, Collapser>,
+    pos: u64,
+    buf_bytes: &mut usize,
+) -> Result<()> {
+    let events = std::mem::take(raw_tx);
+    let n_ev = events.len();
+    let n_workers = if n_ev >= 8 {
+        let cores = crate::pipeline::cpu_limit_cores().unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64)
+        });
+        if cores < 1.75 {
+            1
+        } else {
+            (cores.floor() as usize).clamp(2, 4).min(n_ev)
+        }
+    } else {
+        1
+    };
+
+    let mut cur_slot: Option<u32> = None;
+
+    if n_workers <= 1 {
+        struct DirectCollapserSink<'a> {
+            c: &'a mut Collapser,
+            plan_id: u16,
+        }
+        impl bl::RawRowSink for DirectCollapserSink<'_> {
+            #[inline]
+            fn on_insert(&mut self, _row_ord: u32, pk: i64, row_bytes: &[u8], pk_rel: u16) {
+                self.c.upsert_binlog_raw_i64(pk, row_bytes, pk_rel, self.plan_id);
+            }
+            #[inline]
+            fn on_update_same(&mut self, _row_ord: u32, pk: i64, row_bytes: &[u8], pk_rel: u16) {
+                self.c.upsert_binlog_raw_i64(pk, row_bytes, pk_rel, self.plan_id);
+            }
+            #[inline]
+            fn on_rekey(
+                &mut self,
+                _row_ord: u32,
+                old_pk: i64,
+                new_pk: i64,
+                row_bytes: &[u8],
+                pk_rel: u16,
+            ) {
+                self.c
+                    .rekey_binlog_raw_i64(old_pk, new_pk, row_bytes, pk_rel, self.plan_id);
+            }
+            #[inline]
+            fn on_delete(&mut self, _row_ord: u32, pk: i64) {
+                self.c.delete_i64(pk);
+            }
+        }
+        for ev in events {
+            let table = &slot_names[ev.slot as usize];
+            if cur_slot != Some(ev.slot) {
+                if !collapsers.contains_key(table.as_ref()) {
+                    let l = layouts.get(table.as_ref()).cloned().ok_or_else(|| {
+                        Error::Transfer(format!(
+                            "log_based: no column layout for {table} — decoder invariant broken"
+                        ))
+                    })?;
+                    let mut c = Collapser::new(l);
+                    c.reserve_hint_i64(n_ev.saturating_mul(16).min(262_144));
+                    collapsers.insert(table.to_string(), c);
+                }
+                cur_slot = Some(ev.slot);
+            }
+            let c = collapsers
+                .get_mut(table.as_ref())
+                .expect("collapser just ensured");
+            c.at(pos);
+            let plan_id = c.intern_binlog_plan(&ev.plan);
+            let body = &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+            let mut sink = DirectCollapserSink { c, plan_id };
+            match bl::fold_rows_raw_direct(body, ev.kind, &ev.plan, &mut sink)? {
+                Some(nrows) => {
+                    *buf_bytes += ev.body_len as usize + (nrows as usize) * 48;
+                }
+                None => {
+                    fold_raw_tx_event(
+                        ev,
+                        Ok(None),
+                        0,
+                        &mut cur_slot,
+                        slot_names,
+                        maps,
+                        layouts,
+                        collapsers,
+                        pos,
+                        buf_bytes,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    const BATCH_EVENTS: usize = 256;
+    let mut it = events.into_iter();
+    loop {
+        let batch: Vec<RawTxEvent> = it.by_ref().take(BATCH_EVENTS).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        let workers = n_workers.min(batch_len);
+        let (batch, decoded): (Vec<RawTxEvent>, RawDecodeOut) = if workers <= 1 {
+            let dec = batch
+                .iter()
+                .map(|ev| {
+                    let body = &ev.raw[bl::HEADER_LEN..bl::HEADER_LEN + ev.body_len as usize];
+                    bl::parse_rows_raw_idx(body, ev.kind, &ev.plan)
+                })
+                .collect();
+            (batch, dec)
+        } else {
+            raw_decode_pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .decode_batch(batch, workers)
+        };
+
+        let mut batch_ops: usize = 0;
+        for res in &decoded {
+            if let Ok(Some(ops)) = res {
+                batch_ops += ops.len();
+            }
+        }
+        let reserve_est = batch_ops.saturating_mul(n_ev.div_ceil(batch_len));
+
+        for (ev, res) in batch.into_iter().zip(decoded.into_iter()) {
+            fold_raw_tx_event(
+                ev,
+                res,
+                reserve_est,
+                &mut cur_slot,
+                slot_names,
+                maps,
+                layouts,
+                collapsers,
+                pos,
+                buf_bytes,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 enum TxOp {
@@ -1365,7 +2260,7 @@ fn tx_charge_seen(
     frame_seen: Option<&Tuple>,
 ) -> usize {
     use crate::logbased::drain::{row_charge_seen, Lane};
-    let entry = std::mem::size_of::<(Arc<str>, TxOp)>();
+    let entry = std::mem::size_of::<(u32, TxOp)>();
     let lane = Lane {
         changelog,
         keep_old,
@@ -1382,11 +2277,11 @@ fn tx_charge_seen(
 /// once per `RowsEvent` via `ev.arena_bytes`).
 #[inline]
 fn tuple_meta_bytes(row: &Tuple) -> usize {
-    row.cells.len() * 12 + 48
+    row.meta_bytes()
 }
 
 fn cells_bytes(row: &Tuple) -> usize {
-    row.frame.len() + row.cells.len() * 12 + 48
+    row.frame.len() + row.meta_bytes()
 }
 
 /// Charsets whose bytes are UTF-8 (or a strict subset), so a binlog string can
@@ -1438,7 +2333,8 @@ fn non_utf8_string_columns<'a>(
 /// is a broken decoder invariant (a map is registered only with its layout,
 /// and the TRUNCATE arm resolves one first), and is an error, never a skip.
 fn drain_tx(
-    tx_buf: &mut Vec<(Arc<str>, TxOp)>,
+    tx_buf: &mut Vec<(u32, TxOp)>,
+    slot_names: &[Arc<str>],
     changelog: bool,
     keep_old: bool,
     layouts: &HashMap<String, Arc<Layout>>,
@@ -1454,10 +2350,11 @@ fn drain_tx(
         })
     };
     let mut it = tx_buf.drain(..).peekable();
-    while let Some((table, first_op)) = it.next() {
+    while let Some((slot, first_op)) = it.next() {
+        let table = &slot_names[slot as usize];
         if changelog {
             if !changelogs.contains_key(table.as_ref()) {
-                let l = layout_of(&table)?;
+                let l = layout_of(table)?;
                 changelogs.insert(
                     table.to_string(),
                     if keep_old {
@@ -1477,14 +2374,14 @@ fn drain_tx(
                 TxOp::Truncate => c.truncate(),
             };
             apply_cl(c, first_op);
-            while it.peek().is_some_and(|(nt, _)| Arc::ptr_eq(nt, &table)) {
+            while it.peek().is_some_and(|(ns, _)| *ns == slot) {
                 let (_, op) = it.next().unwrap();
                 apply_cl(c, op);
             }
             continue;
         }
         if !collapsers.contains_key(table.as_ref()) {
-            collapsers.insert(table.to_string(), Collapser::new(layout_of(&table)?));
+            collapsers.insert(table.to_string(), Collapser::new(layout_of(table)?));
         }
         let c = collapsers
             .get_mut(table.as_ref())
@@ -1500,7 +2397,7 @@ fn drain_tx(
             Ok(())
         };
         apply_col(c, first_op)?;
-        while it.peek().is_some_and(|(nt, _)| Arc::ptr_eq(nt, &table)) {
+        while it.peek().is_some_and(|(ns, _)| *ns == slot) {
             let (_, op) = it.next().unwrap();
             apply_col(c, op)?;
         }
@@ -1862,7 +2759,7 @@ fn starts_with_word(s: &str, w: &str) -> bool {
 
 /// What a binlog QUERY event's statement means to the drain loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueryVerb {
+pub(crate) enum QueryVerb {
     Begin,
     Commit,
     Ddl,
@@ -1912,7 +2809,7 @@ fn strip_leading_noise(mut s: &str) -> &str {
     }
 }
 
-fn query_verb(head: &str) -> QueryVerb {
+pub(crate) fn query_verb(head: &str) -> QueryVerb {
     let head = strip_leading_noise(head);
     if starts_with_word(head, "begin") {
         QueryVerb::Begin
@@ -2302,13 +3199,14 @@ mod truncate_tests {
         let l = Layout::for_test(&["id", "v"], &[], &["id"]);
         let layouts: HashMap<String, Arc<Layout>> =
             [("bench.t".to_string(), l.clone())].into_iter().collect();
-        let key: Arc<str> = Arc::from("bench.t");
+        let slots: Vec<Arc<str>> = vec![Arc::from("bench.t"), Arc::from("bench.other")];
 
         // replica lane: no body yet, only the truncate
         let mut collapsers: HashMap<String, Collapser> = HashMap::new();
-        let mut buf = vec![(key.clone(), TxOp::Truncate)];
+        let mut buf = vec![(0u32, TxOp::Truncate)];
         drain_tx(
             &mut buf,
+            &slots,
             false,
             false,
             &layouts,
@@ -2330,9 +3228,10 @@ mod truncate_tests {
 
         // changelog lane: one T record, and the layout
         let mut changelogs: HashMap<String, Changes> = HashMap::new();
-        let mut buf = vec![(key.clone(), TxOp::Truncate)];
+        let mut buf = vec![(0u32, TxOp::Truncate)];
         drain_tx(
             &mut buf,
+            &slots,
             true,
             false,
             &layouts,
@@ -2355,11 +3254,12 @@ mod truncate_tests {
         for changelog in [false, true] {
             let cell = |s: &str| Cell::Text(bytes::Bytes::copy_from_slice(s.as_bytes()));
             let mut buf = vec![(
-                Arc::from("bench.other"),
+                1u32,
                 TxOp::Insert(Tuple::from_cells(&[cell("1"), cell("x")])),
             )];
             let e = drain_tx(
                 &mut buf,
+                &slots,
                 changelog,
                 false,
                 &layouts,
@@ -2382,15 +3282,12 @@ mod truncate_tests {
         let l = Layout::for_test(&["id", "v"], &[], &["id"]);
         let layouts: HashMap<String, Arc<Layout>> =
             [("bench.t".to_string(), l)].into_iter().collect();
-        let key: Arc<str> = Arc::from("bench.t");
+        let slots: Vec<Arc<str>> = vec![Arc::from("bench.t")];
         let mut collapsers: HashMap<String, Collapser> = HashMap::new();
-        let mut buf = vec![
-            (key.clone(), ins("1")),
-            (key.clone(), TxOp::Truncate),
-            (key, ins("2")),
-        ];
+        let mut buf = vec![(0u32, ins("1")), (0u32, TxOp::Truncate), (0u32, ins("2"))];
         drain_tx(
             &mut buf,
+            &slots,
             false,
             false,
             &layouts,
@@ -2483,5 +3380,165 @@ mod tests {
         for s in ["BEGIN", "INSERT INTO t VALUES (1)", "COMMIT", "SAVEPOINT s"] {
             assert!(!is_ddl(s), "{s}");
         }
+    }
+
+    #[test]
+    fn raw_decode_pool_releases_arc_before_try_unwrap() {
+        let cols = vec![bl::ColDef {
+            kind: 3, // MT_LONG
+            meta: 0,
+            nullable: false,
+            unsigned: false,
+            binary: false,
+            labels: None,
+        }];
+        let plan = Arc::new(bl::BinlogRawPlan::new(&cols, &[0]).expect("plan"));
+        let pk_mask = Arc::new(vec![true]);
+        // Minimal 1-row WRITE_ROWS_V2 event (19-byte header + body).
+        let mut raw = vec![0u8; bl::HEADER_LEN];
+        raw.extend_from_slice(&[1, 0, 0, 0, 0, 0]); // table_id
+        raw.extend_from_slice(&[0, 0]); // flags
+        raw.extend_from_slice(&[2, 0]); // extra len = 2
+        raw.push(1); // ncols = 1
+        raw.push(0x01); // present bitmap
+        raw.push(0x00); // null bitmap
+        raw.extend_from_slice(&42i32.to_le_bytes()); // row pk = 42
+        let body_len = (raw.len() - bl::HEADER_LEN) as u32;
+        let raw_bytes = bytes::Bytes::from(raw);
+        let pool = RawDecodePool::new(3);
+        for _ in 0..200 {
+            let batch: Vec<RawTxEvent> = (0..16)
+                .map(|_| RawTxEvent {
+                    slot: 0,
+                    table_id: 1,
+                    kind: 30, // EV_WRITE_ROWS
+                    body_len,
+                    raw: raw_bytes.clone(),
+                    plan: plan.clone(),
+                    pk_mask: pk_mask.clone(),
+                })
+                .collect();
+            let (returned, decoded) = pool.decode_batch(batch, 4);
+            assert_eq!(returned.len(), 16);
+            assert_eq!(decoded.len(), 16);
+            for r in decoded {
+                let ops = r.unwrap().unwrap();
+                assert_eq!(ops.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn spill_raw_tx_streams_to_disk_and_replays_in_order() {
+        let cols = vec![
+            bl::ColDef {
+                kind: 3, // MT_LONG
+                meta: 0,
+                nullable: false,
+                unsigned: false,
+                binary: false,
+                labels: None,
+            },
+            bl::ColDef {
+                kind: 8, // MT_LONGLONG
+                meta: 0,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: None,
+            },
+        ];
+        let plan = Arc::new(bl::BinlogRawPlan::new(&cols, &[0]).expect("plan"));
+        let pk_mask = Arc::new(vec![true, false]);
+        let mut maps = HashMap::new();
+        maps.insert(
+            1u64,
+            bl::TableMap {
+                table_id: 1,
+                db: "bench".to_string(),
+                table: "tc_y".to_string(),
+                cols,
+            },
+        );
+        let slot_names: Vec<Arc<str>> = vec![Arc::from("bench.tc_y")];
+        let mut raw_tx = Vec::new();
+        for ev_idx in 0..3i32 {
+            let mut raw = vec![0u8; bl::HEADER_LEN];
+            raw.extend_from_slice(&[1, 0, 0, 0, 0, 0]); // table_id
+            raw.extend_from_slice(&[0, 0]); // flags
+            raw.extend_from_slice(&[2, 0]); // extra len = 2
+            raw.push(2); // ncols = 2
+            raw.push(0x03); // present1
+            raw.push(0x03); // present2 (UPDATE)
+            for row_i in 0..2i32 {
+                let id = ev_idx * 2 + row_i + 1;
+                // before image
+                raw.push(0x00);
+                raw.extend_from_slice(&id.to_le_bytes());
+                raw.extend_from_slice(&(i64::from(id) * 10).to_le_bytes());
+                // after image
+                raw.push(0x00);
+                raw.extend_from_slice(&id.to_le_bytes());
+                raw.extend_from_slice(&(i64::from(id) * 10 + 1).to_le_bytes());
+            }
+            let body_len = (raw.len() - bl::HEADER_LEN) as u32;
+            let body = &raw[bl::HEADER_LEN..];
+            let (rows, payload) = bl::count_raw_rows(body, 31, &plan).expect("count_raw_rows");
+            assert_eq!(rows, 2);
+            assert!(payload > 0);
+            raw_tx.push(RawTxEvent {
+                slot: 0,
+                table_id: 1,
+                kind: 31, // EV_UPDATE_ROWS
+                body_len,
+                raw: bytes::Bytes::from(raw),
+                plan: plan.clone(),
+                pk_mask: pk_mask.clone(),
+            });
+        }
+        let mut spill: Option<TxSpill> = None;
+        spill_raw_tx(&mut raw_tx, &maps, &slot_names, &mut spill).expect("spill_raw_tx");
+        assert!(raw_tx.is_empty());
+        let (f, names) = spill.take().expect("spill created");
+        let mut replay = MyReplay {
+            file: Some(f.into_reader().expect("reader")),
+            tail: Vec::new().into_iter(),
+            names,
+            commit: 99,
+            k: 0,
+        };
+        let mut seen = Vec::new();
+        while let Some((tname, op)) = replay.next_op().expect("next_op") {
+            assert_eq!(tname.as_ref(), "bench.tc_y");
+            match op {
+                TxOp::Update(_, after) => {
+                    let id = match after.get(0) {
+                        Some(crate::wire::pgoutput::Cellv::Text(b)) => {
+                            std::str::from_utf8(b).unwrap().to_string()
+                        }
+                        other => panic!("unexpected pk cell: {other:?}"),
+                    };
+                    let val = match after.get(1) {
+                        Some(crate::wire::pgoutput::Cellv::Text(b)) => {
+                            std::str::from_utf8(b).unwrap().to_string()
+                        }
+                        other => panic!("unexpected val cell: {other:?}"),
+                    };
+                    seen.push((id, val));
+                }
+                _ => panic!("expected Update op"),
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("1".to_string(), "11".to_string()),
+                ("2".to_string(), "21".to_string()),
+                ("3".to_string(), "31".to_string()),
+                ("4".to_string(), "41".to_string()),
+                ("5".to_string(), "51".to_string()),
+                ("6".to_string(), "61".to_string()),
+            ]
+        );
     }
 }

@@ -162,67 +162,475 @@ pub(crate) enum Cellv<'a> {
     UnchangedToast,
 }
 
-/// One row: the frame it arrived in plus range cells. Clone = one refcount
-/// bump + one small memcpy of the range vec, however wide the row is.
-#[derive(Debug, Clone, PartialEq)]
+/// Backing storage for a `Tuple`'s cell index:
+/// - `Owned`: standalone `Vec<CellR>` (tests, rendered tuples, spill reader).
+/// - `Slab`: subslice `(slab, off, len)` of an event-wide `Arc<Vec<CellR>>`.
+/// - `PgoRaw`: zero-alloc view straight into the validated pgoutput wire frame.
+/// - `BinlogRaw`: zero-alloc view straight into a MySQL binlog packed binary
+///   row slice with pre-extracted single integer PK.
+#[derive(Debug, Clone)]
+pub(crate) enum TupleCells {
+    Owned(Box<[CellR]>),
+    Slab(std::sync::Arc<Vec<CellR>>, u32, u16),
+    PgoRaw {
+        body_off: u32,
+        ncols: u16,
+        has_toast: bool,
+    },
+    BinlogRaw {
+        plan: std::sync::Arc<crate::wire::mybinlog::BinlogRawPlan>,
+        row_off: u32,
+        row_len: u32,
+        pk_rel_off: u16,
+    },
+}
+
+/// Sequential zero-allocation iterator over a `Tuple`'s borrowed `Cellv<'_>`.
+pub(crate) enum TupleViews<'a> {
+    Slice {
+        frame: &'a [u8],
+        iter: std::slice::Iter<'a, CellR>,
+    },
+    PgoRaw {
+        frame: &'a [u8],
+        pos: usize,
+        rem: usize,
+    },
+}
+
+impl<'a> Iterator for TupleViews<'a> {
+    type Item = Cellv<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            TupleViews::Slice { frame, iter } => iter.next().map(|c| match *c {
+                CellR::Null => Cellv::Null,
+                CellR::Text(o, l) => Cellv::Text(&frame[o as usize..(o + l) as usize]),
+                CellR::UnchangedToast => Cellv::UnchangedToast,
+            }),
+            TupleViews::PgoRaw { frame, pos, rem } => {
+                if *rem == 0 {
+                    return None;
+                }
+                *rem -= 1;
+                let tag = frame[*pos];
+                *pos += 1;
+                match tag {
+                    b'n' => Some(Cellv::Null),
+                    b'u' => Some(Cellv::UnchangedToast),
+                    b't' | b'b' => {
+                        let p = *pos;
+                        let len =
+                            u32::from_be_bytes([frame[p], frame[p + 1], frame[p + 2], frame[p + 3]])
+                                as usize;
+                        let start = p + 4;
+                        *pos = start + len;
+                        Some(Cellv::Text(&frame[start..start + len]))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = match self {
+            TupleViews::Slice { iter, .. } => iter.len(),
+            TupleViews::PgoRaw { rem, .. } => *rem,
+        };
+        (n, Some(n))
+    }
+}
+
+/// Chunked 256 KiB `BytesMut` slab allocator for compact surviving CDC row
+/// images (`BinlogRaw` after-images and `PgoRaw` tuple bodies): unpins large
+/// network receive buffers (`MyWire` 1 MiB windows / `before_img` slices) so
+/// every surviving slice shares a dense 256 KiB `Bytes` allocation that frees
+/// cleanly on overwrite or compaction.
+pub(crate) struct TupleSlab {
+    buf: bytes::BytesMut,
+    chunk_cap: usize,
+}
+
+impl Default for TupleSlab {
+    fn default() -> Self {
+        Self::new(256 << 10)
+    }
+}
+
+impl TupleSlab {
+    pub(crate) fn new(chunk_cap: usize) -> Self {
+        Self {
+            buf: bytes::BytesMut::new(),
+            chunk_cap: chunk_cap.max(4096),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn alloc(&mut self, slice: &[u8]) -> bytes::Bytes {
+        let len = slice.len();
+        if len == 0 {
+            return bytes::Bytes::new();
+        }
+        if len > self.chunk_cap {
+            return bytes::Bytes::copy_from_slice(slice);
+        }
+        if self.buf.capacity() < len {
+            self.buf = bytes::BytesMut::with_capacity(self.chunk_cap);
+        }
+        self.buf.extend_from_slice(slice);
+        self.buf.split_to(len).freeze()
+    }
+}
+
+/// One row: the frame it arrived in plus cell descriptors.
+#[derive(Debug, Clone)]
 pub(crate) struct Tuple {
     pub frame: bytes::Bytes,
-    pub cells: Vec<CellR>,
+    pub cells: TupleCells,
+}
+
+impl PartialEq for Tuple {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        if matches!(self.cells, TupleCells::BinlogRaw { .. })
+            || matches!(other.cells, TupleCells::BinlogRaw { .. })
+        {
+            return self.to_cells() == other.to_cells();
+        }
+        self.views().eq(other.views())
+    }
 }
 
 impl Tuple {
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.cells.len()
-    }
-    #[inline]
-    pub(crate) fn view(&self, i: usize) -> Cellv<'_> {
-        match self.cells[i] {
-            CellR::Null => Cellv::Null,
-            CellR::Text(o, l) => Cellv::Text(&self.frame[o as usize..(o + l) as usize]),
-            CellR::UnchangedToast => Cellv::UnchangedToast,
+        match &self.cells {
+            TupleCells::Owned(v) => v.len(),
+            TupleCells::Slab(_, _, l) => *l as usize,
+            TupleCells::PgoRaw { ncols, .. } => *ncols as usize,
+            TupleCells::BinlogRaw { plan, .. } => plan.cols.len(),
         }
     }
+
+    #[inline]
+    pub(crate) fn fast_pk_i64(&self) -> Option<i64> {
+        match &self.cells {
+            TupleCells::BinlogRaw {
+                plan,
+                row_off,
+                row_len,
+                pk_rel_off,
+            } => Some(plan.read_pk_i64(
+                &self.frame[*row_off as usize..(*row_off + *row_len) as usize],
+                *pk_rel_off,
+            )),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn binlog_raw(&self) -> Option<(&[u8], &crate::wire::mybinlog::BinlogRawPlan)> {
+        match &self.cells {
+            TupleCells::BinlogRaw {
+                row_off,
+                row_len,
+                plan,
+                ..
+            } => Some((
+                &self.frame[*row_off as usize..(*row_off + *row_len) as usize],
+                plan,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Materialize a `BinlogRaw` tuple to a standard text-rendered `Tuple` (no-op
+    /// clone for tuples already in text/pgoutput form).
+    pub(crate) fn to_text_tuple(&self) -> Result<Tuple> {
+        match &self.cells {
+            TupleCells::BinlogRaw {
+                row_off,
+                row_len,
+                plan,
+                ..
+            } => plan.decode_to_text(&self.frame[*row_off as usize..(*row_off + *row_len) as usize]),
+            _ => Ok(self.clone()),
+        }
+    }
+
+    /// Resident heap bytes attributable to this tuple's `cells` storage (0 for
+    /// zero-alloc `PgoRaw`/`BinlogRaw`, exact slice size for shared `Slab`,
+    /// capacity + malloc header for `Owned`).
+    #[inline]
+    pub(crate) fn cells_charge_bytes(&self) -> usize {
+        match &self.cells {
+            TupleCells::Owned(v) => v.len() * std::mem::size_of::<CellR>() + 16,
+            TupleCells::Slab(_, _, l) => (*l as usize) * std::mem::size_of::<CellR>(),
+            TupleCells::PgoRaw { .. } | TupleCells::BinlogRaw { .. } => 0,
+        }
+    }
+
+    /// Per-tuple cell-metadata bytes for window budget accounting.
+    #[inline]
+    pub(crate) fn meta_bytes(&self) -> usize {
+        match &self.cells {
+            TupleCells::Owned(v) => v.len() * 12 + 48,
+            TupleCells::Slab(_, _, l) => (*l as usize) * 12 + 48,
+            TupleCells::PgoRaw { .. } | TupleCells::BinlogRaw { .. } => 64,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn view(&self, i: usize) -> Cellv<'_> {
+        match &self.cells {
+            TupleCells::Owned(v) => match v[i] {
+                CellR::Null => Cellv::Null,
+                CellR::Text(o, l) => Cellv::Text(&self.frame[o as usize..(o + l) as usize]),
+                CellR::UnchangedToast => Cellv::UnchangedToast,
+            },
+            TupleCells::Slab(s, off, _) => match s[*off as usize + i] {
+                CellR::Null => Cellv::Null,
+                CellR::Text(o, l) => Cellv::Text(&self.frame[o as usize..(o + l) as usize]),
+                CellR::UnchangedToast => Cellv::UnchangedToast,
+            },
+            TupleCells::PgoRaw { body_off, .. } => {
+                let frame = &self.frame[..];
+                let mut pos = *body_off as usize;
+                for _ in 0..i {
+                    let tag = frame[pos];
+                    pos += 1;
+                    if tag == b't' || tag == b'b' {
+                        let len = u32::from_be_bytes([
+                            frame[pos],
+                            frame[pos + 1],
+                            frame[pos + 2],
+                            frame[pos + 3],
+                        ]) as usize;
+                        pos += 4 + len;
+                    }
+                }
+                let tag = frame[pos];
+                pos += 1;
+                match tag {
+                    b'n' => Cellv::Null,
+                    b'u' => Cellv::UnchangedToast,
+                    b't' | b'b' => {
+                        let len = u32::from_be_bytes([
+                            frame[pos],
+                            frame[pos + 1],
+                            frame[pos + 2],
+                            frame[pos + 3],
+                        ]) as usize;
+                        Cellv::Text(&frame[pos + 4..pos + 4 + len])
+                    }
+                    _ => unreachable!("validated pgoutput cell tag"),
+                }
+            }
+            TupleCells::BinlogRaw { .. } => {
+                unreachable!("view() called directly on BinlogRaw tuple — materialize via to_text_tuple()")
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn get(&self, i: usize) -> Option<Cellv<'_>> {
-        if i < self.cells.len() {
+        if i < self.len() {
             Some(self.view(i))
         } else {
             None
         }
     }
-    pub(crate) fn views(&self) -> impl Iterator<Item = Cellv<'_>> + '_ {
-        (0..self.cells.len()).map(|i| self.view(i))
-    }
-    pub(crate) fn has_toast(&self) -> bool {
-        self.cells
-            .iter()
-            .any(|c| matches!(c, CellR::UnchangedToast))
-    }
-    /// Materialize owned cells — the residue tail's format. Rare by design.
-    pub(crate) fn to_cells(&self) -> Vec<Cell> {
-        self.cells
-            .iter()
-            .map(|c| match *c {
-                CellR::Null => Cell::Null,
-                CellR::Text(o, l) => Cell::Text(self.frame.slice(o as usize..(o + l) as usize)),
-                CellR::UnchangedToast => Cell::UnchangedToast,
-            })
-            .collect()
-    }
-    /// Build a Tuple that owns freshly rendered bytes (the MySQL lane, whose
-    /// decoder renders values rather than slicing a shared frame).
-    pub(crate) fn from_rendered(frame: Vec<u8>, cells: Vec<CellR>) -> Self {
-        Self {
-            frame: bytes::Bytes::from(frame),
-            cells,
+
+    #[inline]
+    pub(crate) fn views(&self) -> TupleViews<'_> {
+        match &self.cells {
+            TupleCells::Owned(v) => TupleViews::Slice {
+                frame: &self.frame[..],
+                iter: v.iter(),
+            },
+            TupleCells::Slab(s, off, len) => TupleViews::Slice {
+                frame: &self.frame[..],
+                iter: s[*off as usize..*off as usize + *len as usize].iter(),
+            },
+            TupleCells::PgoRaw {
+                body_off, ncols, ..
+            } => TupleViews::PgoRaw {
+                frame: &self.frame[..],
+                pos: *body_off as usize,
+                rem: *ncols as usize,
+            },
+            TupleCells::BinlogRaw { .. } => {
+                unreachable!("views() called directly on BinlogRaw tuple — materialize via to_text_tuple()")
+            }
         }
     }
 
-    /// Build a Tuple referencing a shared event-level arena buffer (zero
-    /// per-row frame allocation and zero `shrink_to_fit` realloc).
+    #[inline]
+    pub(crate) fn has_toast(&self) -> bool {
+        match &self.cells {
+            TupleCells::Owned(v) => v.iter().any(|c| matches!(c, CellR::UnchangedToast)),
+            TupleCells::Slab(s, off, len) => s[*off as usize..*off as usize + *len as usize]
+                .iter()
+                .any(|c| matches!(c, CellR::UnchangedToast)),
+            TupleCells::PgoRaw { has_toast, .. } => *has_toast,
+            TupleCells::BinlogRaw { .. } => false,
+        }
+    }
+
+    /// Materialize owned cells — the residue tail's format. Rare by design.
+    pub(crate) fn to_cells(&self) -> Vec<Cell> {
+        match &self.cells {
+            TupleCells::Owned(v) => v
+                .iter()
+                .map(|c| match *c {
+                    CellR::Null => Cell::Null,
+                    CellR::Text(o, l) => Cell::Text(self.frame.slice(o as usize..(o + l) as usize)),
+                    CellR::UnchangedToast => Cell::UnchangedToast,
+                })
+                .collect(),
+            TupleCells::Slab(s, off, len) => s[*off as usize..*off as usize + *len as usize]
+                .iter()
+                .map(|c| match *c {
+                    CellR::Null => Cell::Null,
+                    CellR::Text(o, l) => Cell::Text(self.frame.slice(o as usize..(o + l) as usize)),
+                    CellR::UnchangedToast => Cell::UnchangedToast,
+                })
+                .collect(),
+            TupleCells::PgoRaw {
+                body_off, ncols, ..
+            } => {
+                let mut out = Vec::with_capacity(*ncols as usize);
+                let frame = &self.frame[..];
+                let mut pos = *body_off as usize;
+                for _ in 0..*ncols {
+                    let tag = frame[pos];
+                    pos += 1;
+                    match tag {
+                        b'n' => out.push(Cell::Null),
+                        b'u' => out.push(Cell::UnchangedToast),
+                        b't' | b'b' => {
+                            let len = u32::from_be_bytes([
+                                frame[pos],
+                                frame[pos + 1],
+                                frame[pos + 2],
+                                frame[pos + 3],
+                            ]) as usize;
+                            let start = pos + 4;
+                            out.push(Cell::Text(self.frame.slice(start..start + len)));
+                            pos = start + len;
+                        }
+                        _ => unreachable!("validated pgoutput cell tag"),
+                    }
+                }
+                out
+            }
+            TupleCells::BinlogRaw {
+                row_off,
+                row_len,
+                plan,
+                ..
+            } => plan
+                .decode_to_text(&self.frame[*row_off as usize..(*row_off + *row_len) as usize])
+                .expect("validated binlog raw row")
+                .to_cells(),
+        }
+    }
+
+    /// Build a Tuple that owns freshly rendered bytes.
+    pub(crate) fn from_rendered(frame: Vec<u8>, cells: Vec<CellR>) -> Self {
+        Self {
+            frame: bytes::Bytes::from(frame),
+            cells: TupleCells::Owned(cells.into_boxed_slice()),
+        }
+    }
+
+    /// Build a Tuple referencing a shared event-level arena buffer.
     pub(crate) fn from_shared(frame: bytes::Bytes, cells: Vec<CellR>) -> Self {
-        Self { frame, cells }
+        Self {
+            frame,
+            cells: TupleCells::Owned(cells.into_boxed_slice()),
+        }
+    }
+
+    /// Build a Tuple referencing both a shared byte arena and a shared CellR slab.
+    pub(crate) fn from_slab(
+        frame: bytes::Bytes,
+        slab: std::sync::Arc<Vec<CellR>>,
+        off: u32,
+        len: u16,
+    ) -> Self {
+        Self {
+            frame,
+            cells: TupleCells::Slab(slab, off, len),
+        }
+    }
+
+    /// Build a zero-alloc Tuple pointing at a packed MySQL binlog binary row.
+    pub(crate) fn from_binlog_raw(
+        frame: bytes::Bytes,
+        row_off: u32,
+        row_len: u32,
+        pk_rel_off: u16,
+        plan: std::sync::Arc<crate::wire::mybinlog::BinlogRawPlan>,
+    ) -> Self {
+        Self {
+            frame,
+            cells: TupleCells::BinlogRaw {
+                plan,
+                row_off,
+                row_len,
+                pk_rel_off,
+            },
+        }
+    }
+
+    /// Build a zero-alloc Tuple pointing at a validated pgoutput wire tuple body.
+    pub(crate) fn from_pgo_raw(
+        frame: bytes::Bytes,
+        body_off: u32,
+        ncols: u16,
+        has_toast: bool,
+    ) -> Self {
+        Self {
+            frame,
+            cells: TupleCells::PgoRaw {
+                body_off,
+                ncols,
+                has_toast,
+            },
+        }
+    }
+
+    /// Repack a raw tuple's live payload into `slab` so fragmented old 256 KiB
+    /// slabs drop cleanly on compaction. Returns the repacked live byte length.
+    #[inline]
+    pub(crate) fn repack_into(&mut self, slab: &mut TupleSlab) -> usize {
+        match &mut self.cells {
+            TupleCells::BinlogRaw {
+                row_off, row_len, ..
+            } => {
+                let s = *row_off as usize;
+                let l = *row_len as usize;
+                let fresh = slab.alloc(&self.frame[s..s + l]);
+                self.frame = fresh;
+                *row_off = 0;
+                l
+            }
+            TupleCells::PgoRaw { body_off, .. } => {
+                let s = *body_off as usize;
+                let l = self.frame.len().saturating_sub(s);
+                let fresh = slab.alloc(&self.frame[s..]);
+                self.frame = fresh;
+                *body_off = 0;
+                l
+            }
+            TupleCells::Owned(_) | TupleCells::Slab(_, _, _) => self.frame.len(),
+        }
     }
 
     /// Build from owned cells by concatenation — test rigs and slow paths.
@@ -304,33 +712,23 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
     fn tuple(&mut self, oids: Option<&[u32]>, keep_binary: bool) -> Result<Tuple> {
-        let n = self.u16()? as usize;
-        let mut cells = Vec::with_capacity(n);
-        // Indices of `'b'` cells (their CellR ranges point at BINARY bytes
-        // until the rebuild below). Vec::new() never allocates until the
-        // first push, so the text-mode fast path pays nothing for this.
-        let mut bin_idx: Vec<usize> = Vec::new();
-        for i in 0..n {
-            cells.push(match self.u8()? {
-                b'n' => CellR::Null,
-                b'u' => CellR::UnchangedToast,
+        let n_u16 = self.u16()?;
+        let n = n_u16 as usize;
+        let body_off = self.pos as u32;
+        let mut any_bin = false;
+        let mut has_toast = false;
+        for _ in 0..n {
+            match self.u8()? {
+                b'n' => {}
+                b'u' => has_toast = true,
                 b't' => {
                     let len = self.u32()? as usize;
-                    // A RANGE into the frame — no slice_ref, no refcount, no
-                    // promotion. An empty value is Text(o, 0), still `Text`,
-                    // never `Null` — that distinction is load-bearing (module
-                    // docs + the empty-string test).
-                    let start = self.pos as u32;
                     self.take(len)?;
-                    CellR::Text(start, len as u32)
                 }
-                // 'b': send-format bytes (the session passed `binary 'true'`).
                 b'b' => {
                     let len = self.u32()? as usize;
-                    let start = self.pos as u32;
                     self.take(len)?;
-                    bin_idx.push(i);
-                    CellR::Text(start, len as u32)
+                    any_bin = true;
                 }
                 other => {
                     return Err(Error::Transfer(format!(
@@ -338,24 +736,23 @@ impl<'a> Reader<'a> {
                         other as char
                     )))
                 }
-            });
+            }
         }
-        if bin_idx.is_empty() || keep_binary {
-            // `keep_binary` (a RowBinary destination body) wants the
-            // send-format bytes UNTOUCHED: the destination renderer
-            // transcodes them straight to ClickHouse RowBinary, so the
-            // text rebuild below — one allocation and one text render per
-            // row — is skipped entirely. Text streams take the same exit
-            // (nothing to rebuild).
+        if !any_bin || keep_binary {
+            // Zero-alloc `PgoRaw`: every cell tag and length was just bounds-
+            // validated above, so `Tuple` points straight into the refcounted
+            // `Bytes` frame with zero `Vec<CellR>` heap allocation.
             return Ok(Tuple {
                 frame: self.src.clone(),
-                cells,
+                cells: TupleCells::PgoRaw {
+                    body_off,
+                    ncols: n_u16,
+                    has_toast,
+                },
             });
         }
-        // Binary tuple: rebuild an OWNED frame with every `'b'` cell rendered
-        // to its PG-text form and every `'t'` cell copied through. One
-        // allocation per row — the deliberate trade: this rendering otherwise
-        // runs inside the pegged walsender.
+        // Binary tuple on a text-mode consumer: rebuild an OWNED frame with
+        // every `'b'` cell rendered to its PG-text form and `'t'` copied through.
         let oids = oids.ok_or_else(|| {
             Error::Transfer(
                 "pgoutput: binary tuple for a relation whose Relation message \
@@ -370,24 +767,33 @@ impl<'a> Reader<'a> {
                 oids.len()
             )));
         }
-        let mut frame = Vec::with_capacity(self.pos);
+        let mut frame = Vec::with_capacity(self.pos.saturating_sub(body_off as usize));
         let mut out_cells = Vec::with_capacity(n);
-        let mut bi = 0usize;
-        for (i, c) in cells.iter().enumerate() {
-            match *c {
-                CellR::Null => out_cells.push(CellR::Null),
-                CellR::UnchangedToast => out_cells.push(CellR::UnchangedToast),
-                CellR::Text(o, l) => {
+        let mut p = body_off as usize;
+        for &oid in oids.iter() {
+            let tag = self.b[p];
+            p += 1;
+            match tag {
+                b'n' => out_cells.push(CellR::Null),
+                b'u' => out_cells.push(CellR::UnchangedToast),
+                b't' | b'b' => {
+                    let len = u32::from_be_bytes([
+                        self.b[p],
+                        self.b[p + 1],
+                        self.b[p + 2],
+                        self.b[p + 3],
+                    ]) as usize;
+                    let raw = &self.b[p + 4..p + 4 + len];
+                    p += 4 + len;
                     let start = frame.len() as u32;
-                    let raw = &self.src[o as usize..(o + l) as usize];
-                    if bin_idx.get(bi) == Some(&i) {
-                        bi += 1;
-                        pgbindec::render(oids[i], raw, &mut frame)?;
+                    if tag == b'b' {
+                        pgbindec::render(oid, raw, &mut frame)?;
                     } else {
                         frame.extend_from_slice(raw);
                     }
                     out_cells.push(CellR::Text(start, frame.len() as u32 - start));
                 }
+                _ => unreachable!("validated pgoutput cell tag"),
             }
         }
         Ok(Tuple::from_rendered(frame, out_cells))

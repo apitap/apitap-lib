@@ -30,6 +30,9 @@ pub(crate) struct MyCtx {
     pub dest_table: String,
     pub pk_cols: Vec<String>,
     pub source_id: String,
+    /// Catalog schema already fetched in `resolve()` so `drain_binlog` avoids a
+    /// duplicate `information_schema.columns` round-trip on the first TABLE_MAP.
+    pub schema: crate::wire::mybinlog::TableSchema,
 }
 
 /// A replica id derived from the group identity: stable across runs (so a
@@ -52,7 +55,7 @@ pub(crate) struct MyCtx {
 /// source still tells an operator WHICH pipeline a connection belongs to —
 /// which was the real value of stability — while the low 16 bits carry a
 /// per-connection nonce so two of them can coexist.
-fn replica_id(seed: &str) -> u32 {
+pub(crate) fn replica_id(seed: &str) -> u32 {
     let mut h: u32 = 2_166_136_261;
     for b in seed.as_bytes() {
         h ^= *b as u32;
@@ -92,20 +95,41 @@ pub(crate) async fn resolve(
         // drain applied zero changes, forever (MASTER M-44). The catalog's
         // own spelling is the one the binlog uses. The state identity
         // (`source_id`) keeps the user's spelling, so nothing moves on disk.
-        let canonical: Option<(String, String)> = sqlx::query_as(
+        let allow_fk = std::env::var("APITAP_MY_ALLOW_FK_CASCADE").is_ok_and(|v| v == "1");
+        let canon_fut = sqlx::query_as::<_, (String, String)>(
             "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR) FROM information_schema.tables \
              WHERE table_schema = ? AND table_name = ?",
         )
         .bind(&db)
         .bind(&bare)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| Error::Transfer(format!("log_based: resolve {db}.{bare}: {e}")))?;
+        .fetch_optional(pool);
+        let schema_fut = fetch_schema(pool, &db, &bare);
+        let fk_fut = async {
+            if allow_fk {
+                Ok(Vec::new())
+            } else {
+                sqlx::query_as::<_, (String, String, String, String)>(
+                    "SELECT CAST(constraint_name AS CHAR), CAST(referenced_table_name AS CHAR), \
+                            CAST(delete_rule AS CHAR), CAST(update_rule AS CHAR) \
+                     FROM information_schema.referential_constraints \
+                     WHERE constraint_schema = ? AND table_name = ? \
+                       AND (delete_rule IN ('CASCADE', 'SET NULL', 'SET DEFAULT') \
+                         OR update_rule IN ('CASCADE', 'SET NULL', 'SET DEFAULT'))",
+                )
+                .bind(&db)
+                .bind(&bare)
+                .fetch_all(pool)
+                .await
+            }
+        };
+        let (canon_res, schema_res, fk_res) = tokio::join!(canon_fut, schema_fut, fk_fut);
+        let canonical = canon_res
+            .map_err(|e| Error::Transfer(format!("log_based: resolve {db}.{bare}: {e}")))?;
         let qualified = match &canonical {
             Some((d, b)) => format!("{d}.{b}"),
             None => format!("{db}.{bare}"),
         };
-        let sc = fetch_schema(pool, &db, &bare).await?;
+        let sc = schema_res?;
         let pk_cols: Vec<String> = sc
             .names
             .iter()
@@ -119,7 +143,22 @@ pub(crate) async fn resolve(
                  need an identity. Add a PK first."
             )));
         }
-        refuse_fk_cascade(pool, &db, &bare, &qualified).await?;
+        let fks = fk_res
+            .map_err(|e| Error::Transfer(format!("log_based: foreign keys of {qualified}: {e}")))?;
+        if let Some((name, parent, del, upd)) = fks.first() {
+            return Err(Error::InvalidInput(format!(
+                "log_based: {qualified} is the child of foreign key {name} (ON DELETE {del}, \
+                 ON UPDATE {upd}) on {parent}: InnoDB applies those actions to {qualified} without \
+                 writing them to the binlog, so its destination would keep rows the source \
+                 removed. Use ON DELETE/UPDATE RESTRICT (or NO ACTION) and delete children \
+                 explicitly, or set APITAP_MY_ALLOW_FK_CASCADE=1 if {parent}'s rows are never \
+                 deleted or re-keyed. And if the key was ADDED while a drain was already \
+                 running, the rows it cascaded away in the meantime are missing at the \
+                 destination and a plain re-run resumes past them: clear {qualified}'s \
+                 _apitap_state row to re-bootstrap it (the admission check cannot see a \
+                 key that appears mid-run; the binlog DDL arm is where that closes)"
+            )));
+        }
         let dest_table = if single {
             opts.dest_table.clone().unwrap_or_else(|| bare.clone())
         } else {
@@ -131,6 +170,7 @@ pub(crate) async fn resolve(
             dest_table,
             pk_cols,
             source_id: format!("mysql:{db}.{bare}"),
+            schema: sc,
         });
     }
     Ok(out)
@@ -143,6 +183,7 @@ pub(crate) async fn resolve(
 /// silently (deep review 2, N17). Refused, naming the constraint;
 /// `APITAP_MY_ALLOW_FK_CASCADE=1` is for a deployment that knows those
 /// parent changes never happen.
+#[allow(dead_code)]
 async fn refuse_fk_cascade(pool: &MySqlPool, db: &str, bare: &str, qualified: &str) -> Result<()> {
     if std::env::var("APITAP_MY_ALLOW_FK_CASCADE").is_ok_and(|v| v == "1") {
         return Ok(());
@@ -189,7 +230,7 @@ pub(crate) async fn control_pool(src_url: &str) -> Result<MySqlPool> {
     // by declining on the server's behalf.
     let url = crate::dialect::mysql::secure_url(src_url);
     MySqlPoolOptions::new()
-        .max_connections(2)
+        .max_connections(4)
         .connect(&url)
         .await
         // Diagnosed against the user's URL, like the bulk lane's connect: the
@@ -267,6 +308,7 @@ where
 /// Later runs: drain windows from `start` to the live stop-line, handing
 /// each window to `apply_window` (which lands it and returns once every
 /// destination committed) before the next window is drained.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drain_windows(
     src_url: &str,
     pool: &MySqlPool,
@@ -283,9 +325,19 @@ pub(crate) async fn drain_windows(
     win_tx: tokio::sync::mpsc::Sender<DrainOutcome>,
     // Incremental views: keep each update's old image (`Changes::olds`).
     keep_old: bool,
+    // ClickHouse replica mode: scan full single-int-PK binlog rows zero-copy
+    // as `TupleCells::BinlogRaw` and transcode directly to ClickHouse RowBinary.
+    raw_binlog: bool,
+    // Optional in-flight apply RAM backpressure (live-RAM 1-window collapse on
+    // raw-binlog ClickHouse cages).
+    inflight: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )>,
 ) -> Result<u64> {
-    mysource::precheck(pool).await?;
-    let (live_file, live_pos) = master_position(pool).await?;
+    let (pre_res, pos_res) = tokio::join!(mysource::precheck(pool), master_position(pool));
+    pre_res?;
+    let (live_file, live_pos) = pos_res?;
     let live = pack_pos(&live_file, live_pos);
     let mut stop_line = cap.map_or(live, |c| c.min(live));
     // Follow mode (the MySQL twin of the Postgres lane's APITAP_FOLLOW_SECS):
@@ -329,10 +381,11 @@ pub(crate) async fn drain_windows(
     // Position 4 is the first event after a file's magic header.
     let start_pos = pos.max(4);
 
-    // Resuming into a purged binlog is a HOLE, not a hiccup: check before
-    // asking the server, so the user gets the reason and the remedy instead of
+    // Resuming into a purged binlog is a HOLE, not a hiccup: check AND emit
+    // the retention gauge in ONE `SHOW BINARY LOGS` round-trip before opening
+    // the binlog stream, so the user gets the reason and the remedy instead of
     // MySQL's error 1236.
-    if start > 0 && !mysource::binlog_file_present(pool, &start_file).await? {
+    if !mysource::check_and_report_binlog(pool, &start_file, start > 0).await? {
         return Err(Error::InvalidInput(format!(
             "log_based: the binlog this run must resume from ({start_file}, position {start_pos}) is no longer on the server — it was purged by the server's own retention (binlog_expire_logs_seconds / expire_logs_days / PURGE BINARY LOGS) while this table was not being drained. Every change between that position and now is gone from the log, so resuming would skip them silently. Recovery is a fresh bootstrap: clear this table's apitap state on the destination and re-run. To prevent it, keep binlog retention longer than the longest gap between runs."
         )));
@@ -340,19 +393,26 @@ pub(crate) async fn drain_windows(
 
     // The raw binlog plane gets the same default (review P0-4): mywire's
     // own default is PREFERRED{explicit:false}, a silent downgrade.
-    let mut w = MyWire::connect(&crate::dialect::mysql::secure_url(src_url))
-        .await
-        .map_err(|e| with_tls_hint(e, src_url))?;
+    // Overlap `MyWire::connect` with the pool's `(WHO, @@global.binlog_checksum)`
+    // probe in one round-trip.
+    const WHO: &str = "SELECT CONCAT(@@hostname, ':', @@port, ':', @@server_id)";
+    let wire_url = crate::dialect::mysql::secure_url(src_url);
+    let (w_res, pool_probe) = tokio::join!(
+        MyWire::connect(&wire_url),
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR), \
+                    CAST(@@global.binlog_checksum AS CHAR)",
+        )
+        .fetch_one(pool),
+    );
+    let mut w = w_res.map_err(|e| with_tls_hint(e, src_url))?;
+    let (pool_side, global_checksum) =
+        pool_probe.map_err(|e| Error::Transfer(format!("probe server identity: {e}")))?;
     // The binlog connection must be on the server the pool read the schema,
     // the positions and the bootstrap from. Behind a load balancer or a
     // Galera VIP each connection may land on a different node, whose binlog
     // has other files at other positions: the dump would stream another
     // server's history against this one's watermark (MASTER M-43).
-    const WHO: &str = "SELECT CONCAT(@@hostname, ':', @@port, ':', @@server_id)";
-    let pool_side: String = sqlx::query_scalar(WHO)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| Error::Transfer(format!("probe server identity: {e}")))?;
     let wire_side = w.query_text(WHO).await?.unwrap_or_default();
     if wire_side != pool_side {
         return Err(Error::InvalidInput(format!(
@@ -362,10 +422,6 @@ pub(crate) async fn drain_windows(
              nothing on another node. Point log_based at one server directly"
         )));
     }
-    // Same moment the Postgres lane reports its slot's WAL: once per run,
-    // before the stream opens, so an unattended pipeline has a number to alert
-    // on rather than only a failure to react to.
-    mysource::binlog_retention_report(pool, &start_file).await;
     w.binlog_dump(
         replica_id(group_seed),
         &start_file,
@@ -374,14 +430,6 @@ pub(crate) async fn drain_windows(
     )
     .await?;
 
-    // The dump's first event is an artificial ROTATE, sent before any
-    // FORMAT_DESCRIPTION, with the checksum the session negotiated:
-    // @master_binlog_checksum = @@global.binlog_checksum (mywire). The FDEs
-    // that follow set it per file.
-    let global_checksum: String = sqlx::query_scalar("SELECT @@global.binlog_checksum")
-        .fetch_one(pool)
-        .await
-        .map_err(|e| Error::Transfer(format!("probe binlog_checksum: {e}")))?;
     let mut sess = MySession {
         no_checksum: global_checksum.eq_ignore_ascii_case("NONE"),
         file: start_file,
@@ -390,11 +438,53 @@ pub(crate) async fn drain_windows(
             .map(|c| (c.qualified.clone(), c.pk_cols.clone()))
             .collect::<HashMap<_, _>>(),
         keep_old,
+        raw_binlog,
         ..Default::default()
+    };
+    for c in ctxs {
+        let l = std::sync::Arc::new(crate::logbased::window::Layout::from_mysql(
+            &c.qualified,
+            &c.schema,
+            &c.pk_cols,
+        )?);
+        sess.st.schemas.insert(c.qualified.clone(), c.schema.clone());
+        sess.layouts.insert(c.qualified.clone(), l);
+    }
+
+    let cage_dyn_cap: Option<usize> = if raw_binlog
+        && !changelog
+        && !keep_old
+        && std::env::var("APITAP_CDC_WINDOW_BYTES").is_err()
+    {
+        crate::pipeline::mem_limit_bytes().map(|c| {
+            let held = crate::logbased::drain::anon_now_bytes().unwrap_or(40 << 20);
+            usize::try_from((c * 3 / 4).saturating_sub(held))
+                .unwrap_or(usize::MAX)
+                .max(8 << 20)
+        })
+    } else {
+        None
     };
 
     let mut watermark = start;
     loop {
+        if let (Some((ref inflight_bytes, ref notify)), Some(cap)) = (&inflight, cage_dyn_cap) {
+            while inflight_bytes
+                .load(std::sync::atomic::Ordering::Acquire)
+                .saturating_add(48 << 20)
+                > cap
+            {
+                let notified = notify.notified();
+                if inflight_bytes
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .saturating_add(48 << 20)
+                    <= cap
+                {
+                    break;
+                }
+                notified.await;
+            }
+        }
         let o = drain_binlog(
             &mut w,
             pool,
@@ -404,6 +494,7 @@ pub(crate) async fn drain_windows(
             max_secs,
             max_buf_bytes,
             changelog,
+            inflight.as_ref().map(|(b, _)| b.as_ref()),
         )
         .await?;
         let hit_budget = o.hit_budget;
@@ -426,7 +517,15 @@ pub(crate) async fn drain_windows(
             }
             continue;
         }
+        let est = o.ram_bytes_est();
+        if let Some((ref inflight_bytes, _)) = inflight {
+            inflight_bytes.fetch_add(est, std::sync::atomic::Ordering::AcqRel);
+        }
         if win_tx.send(o).await.is_err() {
+            if let Some((ref inflight_bytes, ref notify)) = inflight {
+                inflight_bytes.fetch_sub(est, std::sync::atomic::Ordering::AcqRel);
+                notify.notify_waiters();
+            }
             // Apply task died — its JoinHandle carries the real error.
             break;
         }

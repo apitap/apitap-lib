@@ -333,6 +333,14 @@ pub(crate) trait Fence: LeaseStore {
     fn serial_commit(&self) -> bool {
         false
     }
+    /// True when this process's own fence handle knows with certainty that it
+    /// never created any run-scoped scratch tables for `(dest_table, token)`
+    /// during this run (e.g. ClickHouse `insert_only` ReplacingMergeTree never
+    /// creates `CdcDelete` or `ChangelogTmp`), so `give_back` may skip
+    /// `sweep_run` for our own token without touching dead-peer sweeps.
+    fn own_scratch_clean(&self, _dest_table: &str, _token: &str) -> bool {
+        false
+    }
     fn open_unit<'a>(
         &'a self,
         keys: &[String],
@@ -594,15 +602,17 @@ async fn give_back<F: Fence>(
     let mut all = true;
     for (t, a) in held {
         let (g, bare) = dest.guard(&t);
-        if let Err(e) = g.sweep_run(&bare, token).await {
-            eprintln!(
-                "apitap: {}: could not drop this run's scratch ({e}); its claim is kept so the \
-                 next run collects it after the TTL and retries the drop",
-                g.dest_label(&bare)
-            );
-            a.abandon();
-            all = false;
-            continue;
+        if !dest.own_scratch_clean(&t, token) {
+            if let Err(e) = g.sweep_run(&bare, token).await {
+                eprintln!(
+                    "apitap: {}: could not drop this run's scratch ({e}); its claim is kept so the \
+                     next run collects it after the TTL and retries the drop",
+                    g.dest_label(&bare)
+                );
+                a.abandon();
+                all = false;
+                continue;
+            }
         }
         match crate::guard::release(&*g, a).await {
             Ok(proof) => g.lease_close(proof).await,

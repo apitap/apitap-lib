@@ -20,7 +20,7 @@
 
 use crate::error::{Error, Result};
 use crate::lease::Watermark;
-use crate::logbased::collapse::Collapsed;
+use crate::logbased::collapse::{Collapsed, DeleteSet, Key, ResidueOp};
 use crate::logbased::replay::WindowId;
 use crate::logbased::resolve::{resolve_window, Image, Source};
 use crate::logbased::rowtext::{decode_bytea, strip_utc_offset};
@@ -29,7 +29,7 @@ use crate::plan::Delivered;
 use crate::sink::iceberg::CdcWindow;
 use crate::wire::bqparquet::{ParquetEncoder, RowGroup};
 use crate::wire::pgcopy as pgc;
-use crate::wire::pgoutput::Cell;
+use crate::wire::pgoutput::{Cell, Cellv, Tuple};
 
 pub(crate) use store::{IceStore, IceUnit};
 
@@ -96,11 +96,12 @@ impl IceDest {
         dest_table: &str,
         qualified_src: &str,
         w: Option<&TableWindow<Collapsed>>,
+        binary: bool,
         id: &WindowId,
         source_id: &str,
         src: &Source<'_>,
     ) -> Result<(u64, Watermark)> {
-        apply_unit(u, dest_table, qualified_src, w, id, source_id, src).await
+        apply_unit(u, dest_table, qualified_src, w, binary, id, source_id, src).await
     }
 }
 
@@ -109,11 +110,13 @@ impl IceDest {
 /// watermark its close commits it with. A window with nothing to write stages
 /// nothing, and its close commits the watermark alone. `qualified_src` names
 /// the source table the TOAST refetch reads.
+#[allow(clippy::too_many_arguments)]
 async fn apply_unit(
     u: &mut IceUnit<'_>,
     dest_table: &str,
     qualified_src: &str,
     w: Option<&TableWindow<Collapsed>>,
+    binary: bool,
     id: &WindowId,
     source_id: &str,
     src: &Source<'_>,
@@ -132,7 +135,8 @@ async fn apply_unit(
     let (wal_cols, oids) = (l.cols(), l.oids());
     let pk = single_pk(l.key_cols())?;
     let pk_i = l.key_idx()[0];
-    let key_int = match oids[pk_i] {
+    let pk_oid = oids[pk_i];
+    let key_int = match pk_oid {
         20 | 21 | 23 => true,
         25 | 1043 | 2950 => false,
         other => {
@@ -145,90 +149,186 @@ async fn apply_unit(
 
     let bound = u.bind(dest_table, wal_cols, oids).await?;
 
-    // Replay the residue tail over the set-phase upserts into one entry per
-    // key; unresolved TOAST holes go back to the source.
-    let mut r = resolve_window(w);
-    src.refetch_masked(&mut r, qualified_src, pk, wal_cols, oids)
-        .await?;
-
-    // Delete-set: every touched key (deleted or re-landed), each once. A
-    // TRUNCATE window starts from an empty manifest list — nothing old to
-    // delete.
-    let (mut del_ints, mut del_texts) = (Vec::new(), Vec::new());
-    if !c.truncate {
-        for (key, _) in r.rows() {
-            let k = key[0].as_slice();
+    // Fast path (`c.residue.is_empty()` — 99.99% of windows): `Collapser::finish`
+    // already resolved every surviving row into `c.upserts` (each key once) and
+    // every delete-only key into `c.deletes.without_live_upserts()` (disjoint,
+    // each once). Skip `resolve_window` (`HashMap` + `Tuple::to_cells` clones)
+    // and, when `binary == true`, stage send-format `Tuple`s directly into
+    // `ParquetEncoder::push_pg_tuple` without building an intermediate PGCOPY
+    // byte buffer.
+    let (del_ints, del_texts, data) = if c.residue.is_empty() {
+        let mut del_ints = Vec::new();
+        let mut del_texts = Vec::new();
+        if !c.truncate {
+            let cap = c.upserts.len() + c.deletes.without_live_upserts().len();
             if key_int {
-                del_ints.push(parse_int_key(k)?);
+                del_ints.reserve(cap);
             } else {
-                del_texts.push(
-                    String::from_utf8(k.to_vec())
-                        .map_err(|_| Error::Transfer("log_based: non-UTF8 key value".into()))?,
-                );
+                del_texts.reserve(cap);
+            }
+            for row in &c.upserts {
+                let Some(Cellv::Text(k)) = row.get(pk_i) else {
+                    return Err(Error::Transfer(
+                        "log_based: missing/NULL primary key in collapsed upsert".into(),
+                    ));
+                };
+                push_delete_key(k, pk_oid, binary, key_int, &mut del_ints, &mut del_texts)?;
+            }
+            for key in c.deletes.without_live_upserts() {
+                push_delete_key(
+                    key[0].as_slice(),
+                    pk_oid,
+                    binary,
+                    key_int,
+                    &mut del_ints,
+                    &mut del_texts,
+                )?;
             }
         }
-    }
 
-    let n_rows = r
-        .rows()
-        .filter(|(_, image)| !matches!(image, Image::Delete))
-        .count() as u64;
-    let data = if n_rows > 0 {
-        let mut enc = ParquetEncoder::new_ext(
-            wal_cols.to_vec(),
-            bound.delivered().to_vec(),
-            None,
-            Some(bound.field_ids().to_vec()),
-            None,
-            RowGroup::cdc_window(),
-            crate::wire::bqparquet::ParquetLane::Iceberg,
-        )?;
-        enc.require(bound.field_required());
-        enc.int_delta(u.int_delta());
-        let mut chunk = Vec::with_capacity(256 << 10);
-        pgc::header(&mut chunk);
-        let mut sent = 0u64;
-        for (_, image) in r.rows() {
-            let row: &[Cell] = match image {
-                Image::Row(row) => row,
-                Image::Delete => continue,
-                Image::Masked { .. } => {
-                    return Err(Error::Transfer(
-                        "log_based: unchanged-TOAST cell survived the refetch — bug".into(),
-                    ))
+        let n_rows = c.upserts.len() as u64;
+        let data = if n_rows > 0 {
+            let mut enc = ParquetEncoder::new_ext(
+                wal_cols.to_vec(),
+                bound.delivered().to_vec(),
+                None,
+                Some(bound.field_ids().to_vec()),
+                None,
+                RowGroup::cdc_window(),
+                crate::wire::bqparquet::ParquetLane::Iceberg,
+            )?;
+            enc.require(bound.field_required());
+            enc.int_delta(u.int_delta());
+            if binary {
+                for row in &c.upserts {
+                    enc.push_pg_tuple(row)?;
                 }
-            };
-            pgc::tuple_start(row.len(), &mut chunk);
-            for (cell, d) in row.iter().zip(bound.delivered().iter()) {
-                match cell {
-                    Cell::Null => pgc::null_field(&mut chunk),
-                    Cell::Text(t) => encode_cell(t, d, &mut chunk)?,
-                    Cell::UnchangedToast => {
-                        return Err(Error::Transfer(
-                            "log_based: unchanged-TOAST cell reached the encode \
-                             path — bug"
-                                .into(),
-                        ))
+                enc.finish_file()?;
+            } else {
+                let mut chunk = Vec::with_capacity(256 << 10);
+                pgc::header(&mut chunk);
+                let mut sent = 0u64;
+                for row in &c.upserts {
+                    pgc::tuple_start(row.len(), &mut chunk);
+                    for (cell, d) in row.views().zip(bound.delivered().iter()) {
+                        match cell {
+                            Cellv::Null => pgc::null_field(&mut chunk),
+                            Cellv::Text(t) => encode_cell(t, d, &mut chunk)?,
+                            Cellv::UnchangedToast => {
+                                return Err(Error::Transfer(
+                                    "log_based: unchanged-TOAST cell reached the encode \
+                                     path — bug"
+                                        .into(),
+                                ))
+                            }
+                        }
+                    }
+                    if chunk.len() >= (1 << 20) {
+                        sent += enc.push(&chunk)?;
+                        chunk.clear();
                     }
                 }
-            }
-            if chunk.len() >= (1 << 20) {
+                pgc::trailer(&mut chunk);
                 sent += enc.push(&chunk)?;
-                chunk.clear();
+                enc.finish_file()?;
+                if sent != n_rows {
+                    return Err(Error::Transfer(format!(
+                        "log_based: parquet encoder consumed {sent} of {n_rows} rows — bug"
+                    )));
+                }
+            }
+            let bytes = enc.out.take_all();
+            Some((bytes, n_rows))
+        } else {
+            None
+        };
+        (del_ints, del_texts, data)
+    } else {
+        // Residue path (unchanged-TOAST updates): when the stream arrived in
+        // binary send format, render it into PG text first so `resolve_window`
+        // and `src.refetch_masked` (which queries `::text`) operate on uniform
+        // text cells.
+        let rendered;
+        let w_text = if binary {
+            rendered = window_binary_to_text(dest_table, w)?;
+            &rendered
+        } else {
+            w
+        };
+        let mut r = resolve_window(w_text);
+        src.refetch_masked(&mut r, qualified_src, pk, wal_cols, oids)
+            .await?;
+
+        let (mut del_ints, mut del_texts) = (Vec::new(), Vec::new());
+        if !c.truncate {
+            for (key, _) in r.rows() {
+                let k = key[0].as_slice();
+                push_delete_key(k, pk_oid, false, key_int, &mut del_ints, &mut del_texts)?;
             }
         }
-        pgc::trailer(&mut chunk);
-        sent += enc.push(&chunk)?;
-        enc.finish_file()?;
-        if sent != n_rows {
-            return Err(Error::Transfer(format!(
-                "log_based: parquet encoder consumed {sent} of {n_rows} rows — bug"
-            )));
-        }
-        let bytes = std::mem::take(&mut *enc.out.0.lock().expect("parquet buf"));
-        Some((bytes, n_rows))
-    } else {
-        None
+
+        let n_rows = r
+            .rows()
+            .filter(|(_, image)| !matches!(image, Image::Delete))
+            .count() as u64;
+        let data = if n_rows > 0 {
+            let mut enc = ParquetEncoder::new_ext(
+                wal_cols.to_vec(),
+                bound.delivered().to_vec(),
+                None,
+                Some(bound.field_ids().to_vec()),
+                None,
+                RowGroup::cdc_window(),
+                crate::wire::bqparquet::ParquetLane::Iceberg,
+            )?;
+            enc.require(bound.field_required());
+            enc.int_delta(u.int_delta());
+            let mut chunk = Vec::with_capacity(256 << 10);
+            pgc::header(&mut chunk);
+            let mut sent = 0u64;
+            for (_, image) in r.rows() {
+                let row: &[Cell] = match image {
+                    Image::Row(row) => row,
+                    Image::Delete => continue,
+                    Image::Masked { .. } => {
+                        return Err(Error::Transfer(
+                            "log_based: unchanged-TOAST cell survived the refetch — bug".into(),
+                        ))
+                    }
+                };
+                pgc::tuple_start(row.len(), &mut chunk);
+                for (cell, d) in row.iter().zip(bound.delivered().iter()) {
+                    match cell {
+                        Cell::Null => pgc::null_field(&mut chunk),
+                        Cell::Text(t) => encode_cell(t, d, &mut chunk)?,
+                        Cell::UnchangedToast => {
+                            return Err(Error::Transfer(
+                                "log_based: unchanged-TOAST cell reached the encode \
+                                 path — bug"
+                                    .into(),
+                            ))
+                        }
+                    }
+                }
+                if chunk.len() >= (1 << 20) {
+                    sent += enc.push(&chunk)?;
+                    chunk.clear();
+                }
+            }
+            pgc::trailer(&mut chunk);
+            sent += enc.push(&chunk)?;
+            enc.finish_file()?;
+            if sent != n_rows {
+                return Err(Error::Transfer(format!(
+                    "log_based: parquet encoder consumed {sent} of {n_rows} rows — bug"
+                )));
+            }
+            let bytes = enc.out.take_all();
+            Some((bytes, n_rows))
+        } else {
+            None
+        };
+        (del_ints, del_texts, data)
     };
 
     if data.is_none() && del_ints.is_empty() && del_texts.is_empty() && !c.truncate {
@@ -263,7 +363,11 @@ async fn apply_unit(
 fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
     match d {
         Delivered::Int { .. } => {
-            let v: i64 = text(t)?.parse().map_err(|_| bad_cell(t, "integer"))?;
+            let v: i64 = parse_int_key(t).or_else(|_| {
+                text(t)?
+                    .parse()
+                    .map_err(|_| bad_cell(t, "integer"))
+            })?;
             pgc::field(&v.to_be_bytes(), out);
         }
         Delivered::Float32 => {
@@ -282,19 +386,29 @@ fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
         },
         Delivered::Decimal { .. } => pgc::numeric_field_from_str(text(t)?, out)?,
         Delivered::Date => {
-            let d = chrono::NaiveDate::parse_from_str(text(t)?, "%Y-%m-%d")
-                .map_err(|_| bad_cell(t, "date"))?;
-            let unix = d
-                .signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch"))
-                .num_days() as i32;
-            pgc::field(&(unix - pgc::PG_EPOCH_DAYS).to_be_bytes(), out);
+            let unix_days = if let Some(days) = parse_iso_date_days(t) {
+                days
+            } else {
+                let d = chrono::NaiveDate::parse_from_str(text(t)?, "%Y-%m-%d")
+                    .map_err(|_| bad_cell(t, "date"))?;
+                d.signed_duration_since(
+                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch"),
+                )
+                .num_days() as i32
+            };
+            pgc::field(&(unix_days - pgc::PG_EPOCH_DAYS).to_be_bytes(), out);
         }
         Delivered::DateTime { utc } => {
             let s = if *utc { strip_utc_offset(t)? } else { t };
-            let dt = chrono::NaiveDateTime::parse_from_str(text(s)?, "%Y-%m-%d %H:%M:%S%.f")
-                .map_err(|_| bad_cell(t, "timestamp"))?;
-            let us = dt.and_utc().timestamp_micros() - pgc::PG_EPOCH_MICROS;
-            pgc::field(&us.to_be_bytes(), out);
+            let unix_us = if let Some(us) = parse_iso_ts_micros(s) {
+                us
+            } else {
+                let dt = chrono::NaiveDateTime::parse_from_str(text(s)?, "%Y-%m-%d %H:%M:%S%.f")
+                    .map_err(|_| bad_cell(t, "timestamp"))?;
+                dt.and_utc().timestamp_micros()
+            };
+            let pg_us = unix_us - pgc::PG_EPOCH_MICROS;
+            pgc::field(&pg_us.to_be_bytes(), out);
         }
         Delivered::Uuid => {
             let u = uuid::Uuid::parse_str(text(t)?).map_err(|_| bad_cell(t, "uuid"))?;
@@ -305,6 +419,230 @@ fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
         Delivered::Bytes => pgc::field(&decode_bytea(t)?, out),
     }
     Ok(())
+}
+
+#[inline]
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m64 = m as u64;
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+#[inline]
+fn parse_u32_digits(b: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v * 10 + d as u32;
+    }
+    Some(v)
+}
+
+#[inline]
+fn parse_iso_date_days(b: &[u8]) -> Option<i32> {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y = parse_u32_digits(&b[0..4])? as i64;
+    let m = parse_u32_digits(&b[5..7])?;
+    let d = parse_u32_digits(&b[8..10])?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    i32::try_from(days_from_civil(y, m, d)).ok()
+}
+
+#[inline]
+fn parse_iso_ts_micros(b: &[u8]) -> Option<i64> {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b' ' && b[10] != b'T')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let y = parse_u32_digits(&b[0..4])? as i64;
+    let m = parse_u32_digits(&b[5..7])?;
+    let d = parse_u32_digits(&b[8..10])?;
+    let hh = parse_u32_digits(&b[11..13])?;
+    let mm = parse_u32_digits(&b[14..16])?;
+    let ss = parse_u32_digits(&b[17..19])?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
+    let mut micros = 0i64;
+    let rest = &b[19..];
+    if !rest.is_empty() {
+        let frac = rest.strip_prefix(b".")?;
+        if frac.is_empty() || frac.len() > 6 {
+            return None;
+        }
+        let mut mul = 100_000i64;
+        for &c in frac {
+            let dig = c.wrapping_sub(b'0');
+            if dig > 9 {
+                return None;
+            }
+            micros += dig as i64 * mul;
+            mul /= 10;
+        }
+    }
+    let days = days_from_civil(y, m, d);
+    let secs = hh as i64 * 3600 + mm as i64 * 60 + ss as i64;
+    days.checked_mul(86_400)?
+        .checked_add(secs)?
+        .checked_mul(1_000_000)?
+        .checked_add(micros)
+}
+
+#[inline]
+fn push_delete_key(
+    k: &[u8],
+    pk_oid: u32,
+    binary: bool,
+    key_int: bool,
+    del_ints: &mut Vec<i64>,
+    del_texts: &mut Vec<String>,
+) -> Result<()> {
+    if key_int {
+        let v = if binary {
+            parse_binary_int_key(k, pk_oid)?
+        } else {
+            parse_int_key(k)?
+        };
+        del_ints.push(v);
+    } else if binary && pk_oid == 2950 {
+        let u = uuid::Uuid::from_slice(k)
+            .map_err(|_| Error::Transfer("log_based: invalid binary uuid key".into()))?;
+        del_texts.push(u.hyphenated().to_string());
+    } else {
+        del_texts.push(
+            String::from_utf8(k.to_vec())
+                .map_err(|_| Error::Transfer("log_based: non-UTF8 key value".into()))?,
+        );
+    }
+    Ok(())
+}
+
+#[inline]
+fn parse_binary_int_key(k: &[u8], oid: u32) -> Result<i64> {
+    match (oid, k.len()) {
+        (21, 2) => Ok(i16::from_be_bytes([k[0], k[1]]) as i64),
+        (23, 4) => Ok(i32::from_be_bytes([k[0], k[1], k[2], k[3]]) as i64),
+        (20, 8) => Ok(i64::from_be_bytes([
+            k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7],
+        ])),
+        _ => Err(Error::Transfer(format!(
+            "log_based: binary integer key (oid {oid}) had unexpected length {}",
+            k.len()
+        ))),
+    }
+}
+
+/// Convert a binary-mode collapsed window into PG text cells for the rare
+/// `UnchangedToast` residue path (`resolve_window` + `refetch_masked`).
+fn window_binary_to_text(
+    table: &str,
+    w: &TableWindow<Collapsed>,
+) -> Result<TableWindow<Collapsed>> {
+    use crate::wire::pgbindec;
+    use crate::wire::pgoutput::CellR;
+    let (c, l) = (w.body(), w.layout());
+    let oids = l.oids();
+    let key_oids: Vec<u32> = l.key_idx().iter().map(|&i| oids[i]).collect();
+
+    let render_key = |k: &Key| -> Result<Key> {
+        k.iter()
+            .zip(key_oids.iter())
+            .map(|(raw, &oid)| {
+                let mut out = Vec::with_capacity(raw.len().max(16));
+                pgbindec::render(oid, raw, &mut out)?;
+                Ok(out)
+            })
+            .collect()
+    };
+    let render_cells = |cells: &[Cell]| -> Result<Vec<Cell>> {
+        cells
+            .iter()
+            .zip(oids.iter())
+            .map(|(cell, &oid)| match cell {
+                Cell::Null => Ok(Cell::Null),
+                Cell::UnchangedToast => Ok(Cell::UnchangedToast),
+                Cell::Text(raw) => {
+                    let mut out = Vec::with_capacity(raw.len().max(16));
+                    pgbindec::render(oid, raw, &mut out)?;
+                    Ok(Cell::Text(bytes::Bytes::from(out)))
+                }
+            })
+            .collect()
+    };
+    let render_tuple = |t: &Tuple| -> Result<Tuple> {
+        let mut frame = Vec::with_capacity(t.frame.len());
+        let mut cells = Vec::with_capacity(t.len());
+        for (cell, &oid) in t.views().zip(oids.iter()) {
+            match cell {
+                Cellv::Null => cells.push(CellR::Null),
+                Cellv::UnchangedToast => cells.push(CellR::UnchangedToast),
+                Cellv::Text(raw) => {
+                    let start = frame.len() as u32;
+                    pgbindec::render(oid, raw, &mut frame)?;
+                    cells.push(CellR::Text(start, frame.len() as u32 - start));
+                }
+            }
+        }
+        Ok(Tuple::from_rendered(frame, cells))
+    };
+
+    let del_keys: Vec<Key> = c.deletes.iter().map(render_key).collect::<Result<_>>()?;
+    let deletes = DeleteSet::from_partitioned(del_keys, c.deletes.no_upsert_len());
+    let upserts: Vec<Tuple> = c.upserts.iter().map(render_tuple).collect::<Result<_>>()?;
+    let residue: Vec<ResidueOp> = c
+        .residue
+        .iter()
+        .map(|op| match op {
+            ResidueOp::MaskedUpdate { key, row } => Ok(ResidueOp::MaskedUpdate {
+                key: render_key(key)?,
+                row: render_cells(row)?,
+            }),
+            ResidueOp::Upsert { row } => Ok(ResidueOp::Upsert {
+                row: render_cells(row)?,
+            }),
+            ResidueOp::Delete { key } => Ok(ResidueOp::Delete {
+                key: render_key(key)?,
+            }),
+            ResidueOp::Rekey {
+                old_key,
+                new_key,
+                row,
+            } => Ok(ResidueOp::Rekey {
+                old_key: render_key(old_key)?,
+                new_key: render_key(new_key)?,
+                row: render_cells(row)?,
+            }),
+        })
+        .collect::<Result<_>>()?;
+
+    TableWindow::seal(
+        table,
+        w.layout_arc(),
+        Collapsed {
+            deletes,
+            upserts,
+            residue,
+            residue_at: c.residue_at.clone(),
+            truncate: c.truncate,
+            events: c.events,
+        },
+    )
 }
 
 fn text(t: &[u8]) -> Result<&str> {
@@ -821,5 +1159,85 @@ mod tests {
                 t.close(h, vec![]).await.unwrap();
                 t.release().await;
             });
+    }
+
+    #[test]
+    fn binary_pk_and_push_pg_tuple_match_pgcopy() {
+        let mut del_i = Vec::new();
+        let mut del_s = Vec::new();
+        push_delete_key(&(-5i16).to_be_bytes(), 21, true, true, &mut del_i, &mut del_s).unwrap();
+        push_delete_key(&42i32.to_be_bytes(), 23, true, true, &mut del_i, &mut del_s).unwrap();
+        push_delete_key(&9_000_000_000i64.to_be_bytes(), 20, true, true, &mut del_i, &mut del_s).unwrap();
+        let u = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        push_delete_key(u.as_bytes(), 2950, true, false, &mut del_i, &mut del_s).unwrap();
+        push_delete_key(b"hello", 25, true, false, &mut del_i, &mut del_s).unwrap();
+        assert_eq!(del_i, vec![-5, 42, 9_000_000_000]);
+        assert_eq!(
+            del_s,
+            vec!["550e8400-e29b-41d4-a716-446655440000", "hello"]
+        );
+        assert_eq!(parse_iso_date_days(b"2026-12-10"), Some(20797));
+        assert_eq!(
+            parse_iso_ts_micros(b"2026-12-10 14:35:09.123456"),
+            Some(
+                chrono::NaiveDateTime::parse_from_str(
+                    "2026-12-10 14:35:09.123456",
+                    "%Y-%m-%d %H:%M:%S%.f"
+                )
+                .unwrap()
+                .and_utc()
+                .timestamp_micros()
+            )
+        );
+
+        let cols = vec!["id".to_string(), "name".to_string(), "d".to_string()];
+        let deliv = vec![
+            Delivered::Int {
+                bytes: 8,
+                unsigned: false,
+            },
+            Delivered::Text,
+            Delivered::Date,
+        ];
+        let mut enc_direct = ParquetEncoder::new_ext(
+            cols.clone(),
+            deliv.clone(),
+            None,
+            Some(vec![1, 2, 3]),
+            None,
+            RowGroup::cdc_window(),
+            crate::wire::bqparquet::ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let mut enc_copy = ParquetEncoder::new_ext(
+            cols,
+            deliv,
+            None,
+            Some(vec![1, 2, 3]),
+            None,
+            RowGroup::cdc_window(),
+            crate::wire::bqparquet::ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let tup = Tuple::from_cells(&[
+            Cell::Text(bytes::Bytes::copy_from_slice(&42i64.to_be_bytes())),
+            Cell::Text(bytes::Bytes::from_static(b"alice")),
+            Cell::Text(bytes::Bytes::copy_from_slice(&(20797 - pgc::PG_EPOCH_DAYS).to_be_bytes())),
+        ]);
+        enc_direct.push_pg_tuple(&tup).unwrap();
+        enc_direct.finish_file().unwrap();
+        let b_direct = enc_direct.out.take_all();
+
+        let mut chunk = Vec::new();
+        pgc::header(&mut chunk);
+        pgc::tuple_start(3, &mut chunk);
+        pgc::field(&42i64.to_be_bytes(), &mut chunk);
+        pgc::field(b"alice", &mut chunk);
+        pgc::field(&(20797 - pgc::PG_EPOCH_DAYS).to_be_bytes(), &mut chunk);
+        pgc::trailer(&mut chunk);
+        enc_copy.push(&chunk).unwrap();
+        enc_copy.finish_file().unwrap();
+        let b_copy = enc_copy.out.take_all();
+        assert_eq!(b_direct, b_copy);
     }
 }

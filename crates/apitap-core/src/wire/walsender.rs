@@ -107,6 +107,9 @@ pub(crate) struct FrameScanner {
     /// keepalive (N10): half the silence budget, at most 30 s.
     ping: std::time::Duration,
     coalesce_us: u64,
+    /// True when the last socket read returned `< 64 KiB` (live steady-state
+    /// trickle); false during full-speed catch-up so backlogs never sleep.
+    short_read: bool,
 }
 
 /// The scan window's fill target: one syscall per ~1 MiB instead of one per
@@ -121,6 +124,7 @@ impl FrameScanner {
             silence: crate::logbased::drain::silence_budget(),
             ping: ping_interval(crate::logbased::drain::silence_budget()),
             coalesce_us: read_coalesce_us(),
+            short_read: false,
         }
     }
 
@@ -159,12 +163,6 @@ impl FrameScanner {
     /// per refill that keeps the half-open guarantee (G0.5). `false` when a
     /// ping interval passed with nothing to read.
     async fn refill(&mut self, rd: &mut BufReader<PgRead>) -> Result<bool> {
-        // The pre-refill coalescing sleep stays: it lets one recv carry more
-        // than the first arriving frame (L2, measured 2026-10-08). Only when
-        // the window is empty — a carried partial frame is never delayed.
-        if self.coalesce_us > 0 && self.win.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_micros(self.coalesce_us)).await;
-        }
         let buffered = {
             let b = rd.buffer();
             if b.is_empty() {
@@ -179,7 +177,16 @@ impl FrameScanner {
             self.quiet_since = None;
             return Ok(true);
         }
-        if self.win.capacity() == self.win.len() {
+        // Coalesce tiny steady-state packets ONLY when the window drained AND
+        // the previous socket read was short, so carried partial WAL frames
+        // and full-speed backlogs never incur extra 5 ms timer sleeps.
+        if self.coalesce_us > 0 && self.win.is_empty() && self.short_read {
+            tokio::time::sleep(std::time::Duration::from_micros(self.coalesce_us)).await;
+        }
+        // Ensure at least 64 KiB of spare capacity before `read_buf` so the
+        // tail of a 1 MiB BytesMut never chops kernel TCP buffers into tiny
+        // sub-KB reads.
+        if self.win.capacity() - self.win.len() < (64 << 10) {
             self.win.reserve(SCAN_WINDOW);
         }
         let silent = || {
@@ -223,6 +230,14 @@ impl FrameScanner {
                 "walsender: stream ended unexpectedly".into(),
             ));
         }
+        // On TLS (`PgRead::Tls`), rustls yields at most one 16 KiB decrypted
+        // record per `poll_read` even during a full-speed backlog, so full
+        // 16 KiB TLS records must not be treated as short reads.
+        let short_thresh = match rd.get_ref() {
+            PgRead::Tcp(_) => 64 << 10,
+            PgRead::Tls(_) => 16 << 10,
+        };
+        self.short_read = n < short_thresh;
         self.quiet_since = None;
         Ok(true)
     }

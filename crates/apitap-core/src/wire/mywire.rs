@@ -147,6 +147,9 @@ pub(crate) struct MyWire {
     /// True when the last binlog socket refill returned a short read (< 64 KiB),
     /// signalling steady-state pacing rather than a full-speed catch-up backlog.
     binlog_short_read: bool,
+    /// True while the binlog drain is actively catching up behind `stop_line`;
+    /// suppresses the 5 ms steady-state coalescing sleep on short reads.
+    binlog_catching_up: bool,
 }
 
 pub(crate) struct MyConnInfo {
@@ -612,15 +615,23 @@ impl MyWire {
             .await
             .map_err(io_err)?;
         tcp.set_nodelay(true).map_err(io_err)?;
-        // Only set explicit SO_RCVBUF when `net.core.rmem_max` honors >= 2 MiB;
-        // on kernels where `rmem_max` is 208 KiB, leaving TCP autotuning active
-        // allows `tcp_rmem[2]` (4–6 MiB) instead of clamping to 208 KiB.
-        if std::fs::read_to_string("/proc/sys/net/core/rmem_max")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .is_some_and(|m| m >= (2 << 20))
-        {
-            let _ = socket2::SockRef::from(&tcp).set_recv_buffer_size(2 << 20);
+        // Honor explicit `APITAP_RECV_BUF_BYTES`; otherwise set 2 MiB only when
+        // `net.core.rmem_max` honors >= 2 MiB (leaving TCP autotuning active on
+        // kernels with a small 208 KiB `rmem_max`).
+        match crate::rcvbuf::env_buf() {
+            crate::rcvbuf::EnvBuf::Bytes(sz) => {
+                let _ = socket2::SockRef::from(&tcp).set_recv_buffer_size(sz);
+            }
+            crate::rcvbuf::EnvBuf::Autotune => {}
+            crate::rcvbuf::EnvBuf::Unset => {
+                if std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .is_some_and(|m| m >= (2 << 20))
+                {
+                    let _ = socket2::SockRef::from(&tcp).set_recv_buffer_size(2 << 20);
+                }
+            }
         }
         set_keepalive(&tcp);
         #[cfg(unix)]
@@ -714,6 +725,7 @@ impl MyWire {
             binlog_buf: bytes::BytesMut::new(),
             binlog_cap: 0,
             binlog_short_read: false,
+            binlog_catching_up: false,
         };
         me.authenticate(info, &hs, use_caps, use_tls).await?;
         // TIMESTAMP columns then arrive as UTC wall time — the same session
@@ -969,6 +981,79 @@ impl MyWire {
             Some(0xFF) => Err(parse_err(&p[1..])),
             _ => Err(desync("exec response")),
         }
+    }
+
+    /// Execute `SHOW BINLOG EVENTS IN '<file>' FROM <from_pos> LIMIT <skip>, 1`
+    /// over `COM_QUERY` (MySQL refuses `SHOW BINLOG EVENTS` in prepared
+    /// statements with error 1295) and return column 1 (`Pos`) of the first
+    /// row, or `None` if no row was returned. Leaves the connection clean for
+    /// immediate `binlog_dump_flags` on the same socket.
+    pub(crate) async fn show_binlog_event_pos(
+        &mut self,
+        file: &str,
+        from_pos: u32,
+        skip: u64,
+    ) -> Result<Option<u64>> {
+        let escaped = file.replace('\\', "\\\\").replace('\'', "''");
+        let sql = format!(
+            "SHOW BINLOG EVENTS IN '{escaped}' FROM {from_pos} LIMIT {skip}, 1"
+        );
+        self.seq = 0;
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03);
+        cmd.extend_from_slice(sql.as_bytes());
+        self.write_packet(&cmd).await?;
+
+        let deprecate_eof = self.deprecate_eof;
+        let p = self.read_packet().await?;
+        match p.first() {
+            Some(0xFF) => return Err(parse_err(&p[1..])),
+            Some(0x00) => return Ok(None),
+            None => return Err(desync("empty SHOW BINLOG EVENTS response")),
+            _ => {}
+        }
+        let (ncols, _) = lenenc(p)?;
+        let ncols = ncols as usize;
+        for _ in 0..ncols {
+            self.read_packet().await?;
+        }
+        if !deprecate_eof {
+            self.read_packet().await?;
+        }
+
+        let mut out_pos: Option<u64> = None;
+        loop {
+            let row = self.read_packet().await?;
+            match row.first() {
+                Some(0xFF) => return Err(parse_err(&row[1..])),
+                Some(0xFE) if (deprecate_eof && row.len() < 0xFF_FFFF) || row.len() <= 9 => {
+                    break;
+                }
+                _ => {
+                    if out_pos.is_none() && ncols >= 2 {
+                        // Text protocol row: length-encoded strings (0xFB = NULL).
+                        let mut o = 0usize;
+                        if row.get(o) == Some(&0xFB) {
+                            o += 1;
+                        } else {
+                            let (n0, w0) = lenenc(&row[o..])?;
+                            o += w0 + n0 as usize;
+                        }
+                        if o < row.len() && row[o] != 0xFB {
+                            let (n1, w1) = lenenc(&row[o..])?;
+                            let start = o + w1;
+                            let end = start + n1 as usize;
+                            if end <= row.len() {
+                                if let Ok(s) = std::str::from_utf8(&row[start..end]) {
+                                    out_pos = s.trim().parse::<u64>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out_pos)
     }
 
     /// COM_STMT_PREPARE → (statement id, column count).
@@ -1327,26 +1412,39 @@ impl MyWire {
         pos: u32,
         heartbeat_secs: u64,
     ) -> Result<()> {
-        // Mirror the server's checksum setting — without this the server
-        // refuses to stream to a >=5.6 replica when binlog_checksum=CRC32.
-        self.exec("SET @master_binlog_checksum = @@global.binlog_checksum")
-            .await?;
+        self.binlog_dump_flags(server_id, file, pos, 0, heartbeat_secs)
+            .await
+    }
+
+    /// Variant of [`binlog_dump`](Self::binlog_dump) allowing explicit
+    /// `COM_BINLOG_DUMP` flags (e.g. `0x01` = `BINLOG_DUMP_NON_BLOCK` so
+    /// catch-up shard workers receive immediate EOF instead of blocking).
+    pub(crate) async fn binlog_dump_flags(
+        &mut self,
+        server_id: u32,
+        file: &str,
+        pos: u32,
+        flags: u16,
+        heartbeat_secs: u64,
+    ) -> Result<()> {
+        // Mirror the server's checksum setting, heartbeat interval, and a 1 h
+        // net_write_timeout (spilled tx replay pauses socket reads) in one RTT.
         let ns = heartbeat_secs.max(1) * 1_000_000_000;
-        self.exec(&format!("SET @master_heartbeat_period = {ns}"))
-            .await?;
-        // A spilled transaction replays in chunks with no read of this socket
-        // in between (A2); at the default 60 s the server ended a dump whose
-        // writes stayed blocked that long, and the next run re-read the same
-        // transaction into the same stall.
-        self.exec("SET SESSION net_write_timeout = 3600").await?;
+        self.exec(&format!(
+            "SET @master_binlog_checksum = @@global.binlog_checksum, \
+             @master_heartbeat_period = {ns}, \
+             @@session.net_write_timeout = 3600"
+        ))
+        .await?;
         self.binlog_cap = MAX_PAYLOAD.min(crate::logbased::drain::tx_buf_limit());
         self.binlog_buf = bytes::BytesMut::with_capacity(1 << 20);
         self.binlog_short_read = false;
+        self.binlog_catching_up = false;
         self.seq = 0;
         let mut cmd = Vec::with_capacity(11 + file.len());
         cmd.push(0x12); // COM_BINLOG_DUMP
         cmd.extend_from_slice(&pos.to_le_bytes());
-        cmd.extend_from_slice(&0u16.to_le_bytes()); // flags: 0 = block/stream
+        cmd.extend_from_slice(&flags.to_le_bytes());
         cmd.extend_from_slice(&server_id.to_le_bytes());
         cmd.extend_from_slice(file.as_bytes());
         self.write_packet(&cmd).await
@@ -1576,6 +1674,14 @@ impl MyWire {
         }
     }
 
+    /// Hint whether the binlog drain is actively catching up behind `stop_line`:
+    /// while true, `refill_binlog_window` skips the 5 ms steady-state coalescing
+    /// sleep so short reads never stall catch-up throughput.
+    #[inline]
+    pub(crate) fn set_binlog_catching_up(&mut self, catching_up: bool) {
+        self.binlog_catching_up = catching_up;
+    }
+
     async fn refill_binlog_window(
         &mut self,
         silence: std::time::Duration,
@@ -1588,10 +1694,9 @@ impl MyWire {
             self.rd_buf.clear();
             return Ok(true);
         }
-        // Coalesce tiny steady-state packets (5 ms) ONLY when the window drained
-        // AND the previous read was short (< 64 KiB), so full-speed catch-up
-        // backlogs never sleep.
-        if self.binlog_buf.is_empty() && self.binlog_short_read {
+        // Coalesce tiny steady-state packets (5 ms) ONLY when not catching up,
+        // the window drained, AND the previous read was short (< 64 KiB).
+        if !self.binlog_catching_up && self.binlog_buf.is_empty() && self.binlog_short_read {
             tokio::time::sleep(std::time::Duration::from_micros(5_000)).await;
         }
         let target_spare = min_need.max(window);
@@ -1671,6 +1776,182 @@ impl MyWire {
     }
 }
 
+/// Borrowed event slice from [`FlatBinlogReader`] (zero `BytesMut::split_to`,
+/// zero atomic refcounts, zero per-event heap allocation).
+pub(crate) enum FlatBinlogEvent<'a> {
+    Event(&'a [u8]),
+    Eof,
+    TimedOut,
+}
+
+/// Zero-atomic flat-buffer MySQL binlog packet reader backed by a single reused
+/// `512 KiB` `Vec<u8>`. Avoids `700 MiB` of `BytesMut` reallocation and
+/// page-fault churn on high-speed parallel binlog catch-up streams.
+pub(crate) struct FlatBinlogReader {
+    buf: Vec<u8>,
+    pos: usize,
+    carry: Vec<u8>,
+}
+
+impl FlatBinlogReader {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.max(64 << 10)),
+            pos: 0,
+            carry: Vec::new(),
+        }
+    }
+
+    async fn refill(
+        &mut self,
+        w: &mut MyWire,
+        silence: std::time::Duration,
+        min_need: usize,
+    ) -> Result<bool> {
+        if self.pos > 0 {
+            let rem = self.buf.len() - self.pos;
+            if rem == 0 {
+                self.buf.clear();
+            } else {
+                self.buf.copy_within(self.pos.., 0);
+                self.buf.truncate(rem);
+            }
+            self.pos = 0;
+        }
+        if !w.rd_buf.is_empty() {
+            self.buf.extend_from_slice(&w.rd_buf);
+            w.rd_buf.clear();
+            return Ok(true);
+        }
+        if !w.binlog_buf.is_empty() {
+            self.buf.extend_from_slice(&w.binlog_buf);
+            w.binlog_buf.clear();
+            return Ok(true);
+        }
+        let want = min_need.max(256 << 10);
+        if self.buf.capacity() - self.buf.len() < min_need.max(64 << 10) {
+            self.buf.reserve(want);
+        }
+        let n = match tokio::time::timeout(silence, w.io.read_buf(&mut self.buf)).await {
+            Ok(r) => r.map_err(io_err)?,
+            Err(_) => return Ok(false),
+        };
+        if n == 0 {
+            return Err(desync("binlog stream closed mid-packet"));
+        }
+        Ok(true)
+    }
+
+    /// Read the next binlog event as a borrowed `&[u8]` slice directly inside
+    /// `self.buf` (or `self.carry` for rare `>= 16 MiB` multi-packet events).
+    pub(crate) async fn next_event<'a>(
+        &'a mut self,
+        w: &mut MyWire,
+        silence: std::time::Duration,
+    ) -> Result<FlatBinlogEvent<'a>> {
+        let cap = if w.binlog_cap > 0 {
+            w.binlog_cap
+        } else {
+            MAX_PAYLOAD.min(crate::logbased::drain::tx_buf_limit())
+        };
+        loop {
+            let avail = self.buf.len() - self.pos;
+            if avail >= 4 {
+                let p = self.pos;
+                let len = u32::from_le_bytes([
+                    self.buf[p],
+                    self.buf[p + 1],
+                    self.buf[p + 2],
+                    0,
+                ]) as usize;
+                if len > cap {
+                    return Err(Error::Transfer(format!(
+                        "mysql binlog: one event is past {} MiB (APITAP_TX_BUF_BYTES)",
+                        cap >> 20
+                    )));
+                }
+                if len < 0xFF_FFFF {
+                    if avail >= 4 + len {
+                        if self.buf[p + 3] != w.seq {
+                            return Err(desync("packet sequence"));
+                        }
+                        w.seq = w.seq.wrapping_add(1);
+                        let start = p + 4;
+                        let end = start + len;
+                        self.pos = end;
+                        let payload = &self.buf[start..end];
+                        return match payload.first() {
+                            Some(0x00) => Ok(FlatBinlogEvent::Event(&payload[1..])),
+                            Some(0xFF) => Err(parse_err(&payload[1..])),
+                            Some(0xFE) if payload.len() <= 9 => Ok(FlatBinlogEvent::Eof),
+                            _ => Err(desync("binlog stream packet")),
+                        };
+                    }
+                    let need = (4 + len) - avail;
+                    if !self.refill(w, silence, need).await? {
+                        return Ok(FlatBinlogEvent::TimedOut);
+                    }
+                    continue;
+                }
+                // Rare >= 16 MiB continuation packet: assemble into `self.carry`.
+                self.carry.clear();
+                loop {
+                    while self.buf.len() - self.pos < 4 {
+                        let need = 4 - (self.buf.len() - self.pos);
+                        if !self.refill(w, silence, need).await? {
+                            return Ok(FlatBinlogEvent::TimedOut);
+                        }
+                    }
+                    let hp = self.pos;
+                    let plen = u32::from_le_bytes([
+                        self.buf[hp],
+                        self.buf[hp + 1],
+                        self.buf[hp + 2],
+                        0,
+                    ]) as usize;
+                    if self.buf[hp + 3] != w.seq {
+                        return Err(desync("packet sequence"));
+                    }
+                    w.seq = w.seq.wrapping_add(1);
+                    if self.carry.len() + plen > cap {
+                        return Err(Error::Transfer(format!(
+                            "mysql binlog: one event is past {} MiB (APITAP_TX_BUF_BYTES)",
+                            cap >> 20
+                        )));
+                    }
+                    self.pos += 4;
+                    let mut rem = plen;
+                    self.carry.reserve(plen);
+                    while rem > 0 {
+                        if self.pos == self.buf.len() {
+                            if !self.refill(w, silence, rem.min(256 << 10)).await? {
+                                return Ok(FlatBinlogEvent::TimedOut);
+                            }
+                        }
+                        let take = rem.min(self.buf.len() - self.pos);
+                        self.carry
+                            .extend_from_slice(&self.buf[self.pos..self.pos + take]);
+                        self.pos += take;
+                        rem -= take;
+                    }
+                    if plen < 0xFF_FFFF {
+                        return match self.carry.first() {
+                            Some(0x00) => Ok(FlatBinlogEvent::Event(&self.carry[1..])),
+                            Some(0xFF) => Err(parse_err(&self.carry[1..])),
+                            Some(0xFE) if self.carry.len() <= 9 => Ok(FlatBinlogEvent::Eof),
+                            _ => Err(desync("binlog stream packet")),
+                        };
+                    }
+                }
+            }
+            let need = 4 - avail;
+            if !self.refill(w, silence, need).await? {
+                return Ok(FlatBinlogEvent::TimedOut);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,6 +1972,7 @@ mod tests {
             binlog_buf: bytes::BytesMut::new(),
             binlog_cap: 0,
             binlog_short_read: false,
+            binlog_catching_up: false,
         }
     }
 

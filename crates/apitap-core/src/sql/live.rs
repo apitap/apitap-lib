@@ -1224,9 +1224,10 @@ async fn catch_up(v: &mut View, s: usize, f: &Feed, from: &str, path: &Path) -> 
                 dest_table: m.ctx.dest_table.clone(),
                 pk_cols: m.ctx.pk_cols.clone(),
                 source_id: m.ctx.source_id.clone(),
+                schema: m.ctx.schema.clone(),
             }];
             let seed = format!("view:{}", v.fp_hex());
-            let drainer = crate::logbased::myrun::drain_windows(&m.url, &m.pool, &ctxs, p0, None, &seed, 30, budget, true, tx, true);
+            let drainer = crate::logbased::myrun::drain_windows(&m.url, &m.pool, &ctxs, p0, None, &seed, 30, budget, true, tx, true, false, None);
             let qualified = m.ctx.qualified.clone();
             let consume = async {
                 let mut cur_ver = p0;

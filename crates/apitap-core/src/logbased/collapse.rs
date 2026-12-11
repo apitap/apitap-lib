@@ -19,7 +19,7 @@
 
 use crate::error::{Error, Result};
 use crate::logbased::window::{Layout, TableWindow};
-use crate::wire::pgoutput::{Cell, Cellv, Tuple};
+use crate::wire::pgoutput::{Cell, Cellv, Tuple, TupleSlab};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,37 +28,98 @@ use std::sync::Arc;
 /// NULLs are illegal in identity keys (Postgres enforces NOT NULL on them).
 pub(crate) type Key = Vec<Vec<u8>>;
 
-/// The map's key: a single-integer identity short-circuits to an i64 — the
-/// canonical production shape — while everything else keeps the owned column
-/// texts. The fast path saves two allocations per change (system review
-/// 2026-10-07 §5.3, L3).
+/// The map's key:
+/// - `I64(i64)`: single-column canonical ASCII integer (or pre-extracted integer
+///   PK from `BinlogRaw`), zero heap allocations.
+/// - `Inline { len, buf }`: single-column key `<= 30` bytes that is not a
+///   canonical ASCII integer (covers ALL binary PG PKs — `INT2`/`INT4`/`INT8`/
+///   `UUID` — and short text keys with zero heap allocations, while keeping
+///   `size_of::<K>() == 32`). Unused tail bytes `buf[len..30]` are always 0.
+/// - `V(Key)`: multi-column keys or single-column keys `> 30` bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum K {
     I64(i64),
+    Inline { len: u8, buf: [u8; 30] },
     V(Key),
 }
 
 impl K {
+    #[inline]
+    fn from_inline(t: &[u8]) -> Self {
+        debug_assert!(t.len() <= 30);
+        let mut buf = [0u8; 30];
+        buf[..t.len()].copy_from_slice(t);
+        K::Inline {
+            len: t.len() as u8,
+            buf,
+        }
+    }
+
     /// The owned column-texts form that residue ops and DeleteSet entries
-    /// need; the i64 path pays one small allocation, and only for a delete
-    /// or a masked tail op.
+    /// need; the i64/inline paths pay one small allocation, and only for a
+    /// delete or a masked tail op.
     fn materialize(self) -> Key {
         match self {
             K::I64(v) => vec![itoa::Buffer::new().format(v).as_bytes().to_vec()],
+            K::Inline { len, buf } => vec![buf[..len as usize].to_vec()],
             K::V(k) => k,
         }
     }
 }
 
-/// The single-int fast path's parser. The fast path is only sound when
-/// materialising the i64 reproduces the source text byte for byte, so
-/// `+7`, `007` and whitespace fall back to the owned form (which is always
-/// correct) — the round trip is guarded, not assumed.
+/// The single-int fast path's parser. Pure-byte canonical ASCII parser:
+/// sound only when materialising the i64 reproduces `t` byte for byte, so
+/// empty, `+7`, `007`, `-0`, whitespace, non-digits (including binary PG
+/// send-format bytes), and overflow fall back immediately.
+#[inline]
 pub(crate) fn parse_i64_key(t: &[u8]) -> Option<i64> {
-    let s = std::str::from_utf8(t).ok()?;
-    let v: i64 = s.parse().ok()?;
-    let mut buf = itoa::Buffer::new();
-    (buf.format(v).as_bytes() == t).then_some(v)
+    let len = t.len();
+    if len == 0 || len > 20 {
+        return None;
+    }
+    let first = t[0];
+    if first == b'0' {
+        return (len == 1).then_some(0);
+    }
+    let (neg, digits) = if first == b'-' {
+        if len == 1 || t[1] == b'0' {
+            return None;
+        }
+        (true, &t[1..])
+    } else {
+        (false, t)
+    };
+    let mut acc: u64 = 0;
+    if digits.len() <= 18 {
+        for &c in digits {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            acc = acc * 10 + d as u64;
+        }
+    } else {
+        for &c in digits {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(d as u64)?;
+        }
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if acc <= i64::MAX as u64 {
+            Some(-(acc as i64))
+        } else {
+            None
+        }
+    } else if acc <= i64::MAX as u64 {
+        Some(acc as i64)
+    } else {
+        None
+    }
 }
 
 /// The keys whose destination rows must go, each once, in no particular
@@ -91,6 +152,37 @@ impl DeleteSet {
         self.keys.is_empty()
     }
 
+    pub(crate) fn from_partitioned(keys: Vec<Key>, no_upsert_len: usize) -> Self {
+        Self {
+            keys,
+            no_upsert_len,
+        }
+    }
+
+    pub(crate) fn no_upsert_len(&self) -> usize {
+        self.no_upsert_len
+    }
+
+    /// Merge disjoint key sets (e.g. from bitwise-sharded PG parallel peek),
+    /// preserving the `0..no_upsert_len` prefix partition invariant.
+    pub(crate) fn merge_disjoint(sets: Vec<DeleteSet>) -> DeleteSet {
+        let total_no: usize = sets.iter().map(|s| s.no_upsert_len).sum();
+        let total_all: usize = sets.iter().map(|s| s.keys.len()).sum();
+        let mut keys = Vec::with_capacity(total_all);
+        let mut tail = Vec::with_capacity(total_all.saturating_sub(total_no));
+        for mut s in sets {
+            let mut rest = s.keys.split_off(s.no_upsert_len);
+            keys.append(&mut s.keys);
+            tail.append(&mut rest);
+        }
+        let no_upsert_len = keys.len();
+        keys.append(&mut tail);
+        DeleteSet {
+            keys,
+            no_upsert_len,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_keys(mut keys: Vec<Key>) -> Self {
         keys.sort();
@@ -117,6 +209,9 @@ impl DeleteSet {
 /// changelog read a row's key through this; the changelog read `[""]` and
 /// took the update for a move (deep review D7).
 pub(crate) fn key_from_old(idx: &[usize], old: &Tuple, row: Tuple) -> Tuple {
+    if !row.has_toast() {
+        return row;
+    }
     if !idx
         .iter()
         .any(|&i| matches!(row.get(i), Some(Cellv::UnchangedToast)))
@@ -155,6 +250,39 @@ pub(crate) struct Collapsed {
     pub events: u64,
 }
 
+impl Collapsed {
+    /// Estimated resident bytes held by this sealed collapsed window (used to
+    /// track in-flight apply memory under a 256 MiB container cage).
+    pub(crate) fn ram_bytes_est(&self) -> usize {
+        let up: usize = self.upserts.iter().map(|t| t.frame.len() + 64).sum();
+        let del = self.deletes.keys.len() * 48;
+        up + del
+    }
+
+    /// Merge disjoint per-shard `Collapsed` windows (from bitwise PK sharding,
+    /// where `residue` is empty and `truncate` is false) into one window.
+    pub(crate) fn merge_disjoint(parts: Vec<Collapsed>) -> Collapsed {
+        let total_up: usize = parts.iter().map(|p| p.upserts.len()).sum();
+        let mut upserts = Vec::with_capacity(total_up);
+        let mut del_sets = Vec::with_capacity(parts.len());
+        let mut events = 0u64;
+        for mut p in parts {
+            debug_assert!(p.residue.is_empty() && !p.truncate);
+            events += p.events;
+            upserts.append(&mut p.upserts);
+            del_sets.push(p.deletes);
+        }
+        Collapsed {
+            deletes: DeleteSet::merge_disjoint(del_sets),
+            upserts,
+            residue: Vec::new(),
+            residue_at: Vec::new(),
+            truncate: false,
+            events,
+        }
+    }
+}
+
 /// One serially-applied trailing operation (see `Collapsed::residue`).
 #[derive(Debug, PartialEq)]
 pub(crate) enum ResidueOp {
@@ -190,8 +318,9 @@ pub(crate) enum ResidueOp {
 /// which empties the map, clears it again.
 #[derive(Debug, Clone, Copy)]
 enum Slot {
-    /// Row pending upsert, at `seq` in insertion order.
-    Upsert { seq: usize, del: bool },
+    /// Row pending upsert, at `seq` in insertion order (`u32` shrinks `Slot`
+    /// from 16 B to 8 B so `(i64, Slot)` is 16 B, 3× smaller than `(K, Slot)`).
+    Upsert { seq: u32, del: bool },
     /// Key pending delete only.
     Delete,
     /// Key lives in the residue tail now — all later events follow it there.
@@ -207,10 +336,204 @@ impl Slot {
     }
 }
 
+/// 4 MiB page size for the non-atomic `RawRowArena`. Oversized single rows
+/// receive their own exact-sized page.
+pub(crate) const ARENA_PAGE_BYTES: usize = 4 << 20;
+/// Sentinel `plan_id` indicating a `PgoRaw` tuple body (`has_toast = false`).
+pub(crate) const ARENA_PLAN_PGO: u16 = u16::MAX;
+
+/// Compact 16-byte descriptor for a raw packed row image (`BinlogRaw` or
+/// `PgoRaw`) inside `RawRowArena`. `cap >= len` allows same-key updates to
+/// overwrite in place with zero heap allocation and zero atomic refcounts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawArenaSlot {
+    pub page: u16,
+    /// `pk_rel_off` for `BinlogRaw`, or `ncols` for `PgoRaw`.
+    pub aux: u16,
+    pub off: u32,
+    pub len: u32,
+    pub cap: u32,
+    pub plan_id: u16,
+}
+
+/// Non-atomic paged byte arena for CDC raw row images (`BinlogRaw` and
+/// `PgoRaw`). Eliminates `BytesMut::split_to` atomics, per-row `Arc::clone`,
+/// and repeated `compact_slabs` full-table copies on update-heavy workloads.
+#[derive(Default)]
+pub(crate) struct RawRowArena {
+    pages: Vec<Vec<u8>>,
+    plans: Vec<Arc<crate::wire::mybinlog::BinlogRawPlan>>,
+    last_plan: Option<(usize, u16)>,
+    alloc_bytes: usize,
+}
+
+impl RawRowArena {
+    #[inline]
+    pub(crate) fn intern_plan(&mut self, plan: &Arc<crate::wire::mybinlog::BinlogRawPlan>) -> u16 {
+        let ptr = Arc::as_ptr(plan) as usize;
+        if let Some((lp, id)) = self.last_plan {
+            if lp == ptr {
+                return id;
+            }
+        }
+        for (i, p) in self.plans.iter().enumerate() {
+            if Arc::ptr_eq(p, plan) {
+                let id = i as u16;
+                self.last_plan = Some((ptr, id));
+                return id;
+            }
+        }
+        let id = self.plans.len();
+        debug_assert!(id < ARENA_PLAN_PGO as usize);
+        self.plans.push(plan.clone());
+        let id = id as u16;
+        self.last_plan = Some((ptr, id));
+        id
+    }
+
+    #[inline]
+    pub(crate) fn alloc_slot(&mut self, bytes: &[u8], aux: u16, plan_id: u16) -> RawArenaSlot {
+        let len = bytes.len();
+        let cap = if len >= ARENA_PAGE_BYTES {
+            len
+        } else {
+            ((len + 31) & !15).min(ARENA_PAGE_BYTES)
+        };
+        let need_new_page = match self.pages.last() {
+            Some(p) => p.len().saturating_add(cap) > p.capacity(),
+            None => true,
+        };
+        if need_new_page {
+            let page_cap = cap.max(ARENA_PAGE_BYTES);
+            self.pages.push(Vec::with_capacity(page_cap));
+        }
+        let page_idx = (self.pages.len() - 1) as u16;
+        let page = self.pages.last_mut().expect("page just ensured");
+        let off = page.len() as u32;
+        page.extend_from_slice(bytes);
+        let pad = cap - len;
+        if pad > 0 {
+            page.resize(page.len() + pad, 0);
+        }
+        self.alloc_bytes += cap;
+        RawArenaSlot {
+            page: page_idx,
+            aux,
+            off,
+            len: len as u32,
+            cap: cap as u32,
+            plan_id,
+        }
+    }
+
+    /// Overwrite `slot` in place when `bytes.len() <= slot.cap`, or allocate a
+    /// fresh slot with headroom when the row grew past its previous capacity.
+    /// Returns `(old_len, new_len)` for `live_raw_bytes` accounting.
+    #[inline]
+    pub(crate) fn overwrite_or_realloc(
+        &mut self,
+        slot: &mut RawArenaSlot,
+        bytes: &[u8],
+        aux: u16,
+        plan_id: u16,
+    ) -> (usize, usize) {
+        let old_len = slot.len as usize;
+        let new_len = bytes.len();
+        if new_len <= slot.cap as usize {
+            let start = slot.off as usize;
+            let page = &mut self.pages[slot.page as usize];
+            page[start..start + new_len].copy_from_slice(bytes);
+            slot.len = new_len as u32;
+            slot.aux = aux;
+            slot.plan_id = plan_id;
+            return (old_len, new_len);
+        }
+        let grow_cap = if new_len >= ARENA_PAGE_BYTES {
+            new_len
+        } else {
+            ((new_len + 63) & !31).min(ARENA_PAGE_BYTES)
+        };
+        let need_new_page = match self.pages.last() {
+            Some(p) => p.len().saturating_add(grow_cap) > p.capacity(),
+            None => true,
+        };
+        if need_new_page {
+            let page_cap = grow_cap.max(ARENA_PAGE_BYTES);
+            self.pages.push(Vec::with_capacity(page_cap));
+        }
+        let page_idx = (self.pages.len() - 1) as u16;
+        let page = self.pages.last_mut().expect("page just ensured");
+        let off = page.len() as u32;
+        page.extend_from_slice(bytes);
+        let pad = grow_cap - new_len;
+        if pad > 0 {
+            page.resize(page.len() + pad, 0);
+        }
+        self.alloc_bytes += grow_cap;
+        *slot = RawArenaSlot {
+            page: page_idx,
+            aux,
+            off,
+            len: new_len as u32,
+            cap: grow_cap as u32,
+            plan_id,
+        };
+        (old_len, new_len)
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self, s: RawArenaSlot) -> &[u8] {
+        let start = s.off as usize;
+        &self.pages[s.page as usize][start..start + s.len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn plan(&self, plan_id: u16) -> &Arc<crate::wire::mybinlog::BinlogRawPlan> {
+        &self.plans[plan_id as usize]
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.alloc_bytes
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pages.clear();
+        self.plans.clear();
+        self.last_plan = None;
+        self.alloc_bytes = 0;
+    }
+
+    fn freeze_pages(self) -> (Vec<bytes::Bytes>, Vec<Arc<crate::wire::mybinlog::BinlogRawPlan>>) {
+        let pages = self.pages.into_iter().map(bytes::Bytes::from).collect();
+        (pages, self.plans)
+    }
+}
+
+enum UpsertImg {
+    Tuple(Tuple),
+    Raw(RawArenaSlot),
+}
+
+impl UpsertImg {
+    #[inline]
+    fn raw_len(&self) -> usize {
+        match self {
+            UpsertImg::Tuple(t) => t.frame.len(),
+            UpsertImg::Raw(s) => s.len as usize,
+        }
+    }
+}
+
 pub(crate) struct Collapser {
     /// The table's columns; its key positions are what a row is keyed by, and
     /// the sealed window carries it to the applies.
     layout: Arc<Layout>,
+    /// Compact 16-byte-per-entry hash map for canonical `i64` single-integer
+    /// primary keys (3× smaller than `HashMap<K, Slot>`, L3-cache resident).
+    /// Disjoint from `map`: `K::I64(pk)` ALWAYS lives in `map_i64`, while
+    /// `K::Inline` and `K::V` ALWAYS live in `map`.
+    map_i64: HashMap<i64, Slot, foldhash::fast::RandomState>,
     /// foldhash: the keys are our own PK bytes from a database we connect
     /// to — hashDoS is not in the threat model, and SipHash was 6.5% of the
     /// capped my→ch drain's samples.
@@ -218,10 +541,23 @@ pub(crate) struct Collapser {
     /// Row images by insertion order. The KEY is not stored here — an earlier
     /// version kept `(Key, Vec<Cell>)` and `finish()` threw the key away,
     /// which cost a clone per upsert for nothing.
-    upserts: Vec<Option<Tuple>>,
+    upserts: Vec<Option<UpsertImg>>,
     residue: Tail,
     truncate: bool,
     events: u64,
+    /// Compact 256 KiB slab arena for surviving `Tuple` slices.
+    slab: TupleSlab,
+    /// Non-atomic 4 MiB paged byte arena for `BinlogRaw` and `PgoRaw` rows
+    /// with in-place same-key overwrites.
+    raw_arena: RawRowArena,
+    /// Exact sum of live byte lengths across currently-live `Some(...)` entries
+    /// in `self.upserts`.
+    live_raw_bytes: usize,
+    /// Total bytes allocated into `self.slab` since the last compaction.
+    slab_alloc_bytes: usize,
+    /// When `Some(2 | 4 | 8)`, `map_i64` keys represent PG binary-mode big-endian
+    /// `INT2`/`INT4`/`INT8` primary keys and materialize back to big-endian bytes.
+    bin_pk_width: Option<u8>,
 }
 
 /// The ordered tail and where each op came from. A field of its own so a push
@@ -246,16 +582,242 @@ impl Tail {
     }
 }
 
+#[inline]
+fn materialize_i64_key(pk: i64, bin_pk_width: Option<u8>) -> Key {
+    match bin_pk_width {
+        Some(2) => vec![(pk as i16).to_be_bytes().to_vec()],
+        Some(4) => vec![(pk as i32).to_be_bytes().to_vec()],
+        Some(8) => vec![pk.to_be_bytes().to_vec()],
+        _ => K::I64(pk).materialize(),
+    }
+}
+
 impl Collapser {
     pub(crate) fn new(layout: Arc<Layout>) -> Self {
         Self {
             layout,
+            map_i64: HashMap::default(),
             map: HashMap::default(),
             upserts: Vec::new(),
             residue: Tail::default(),
             truncate: false,
             events: 0,
+            slab: TupleSlab::default(),
+            raw_arena: RawRowArena::default(),
+            live_raw_bytes: 0,
+            slab_alloc_bytes: 0,
+            bin_pk_width: None,
         }
+    }
+
+    /// Enable the compact `map_i64` fast path for PG binary-mode single-column
+    /// integer primary keys (`INT2=21`, `INT4=23`, `INT8=20`), preserving exact
+    /// big-endian binary key materialization for `DeleteSet` and `ResidueOp`.
+    pub(crate) fn set_binary_int_pk(&mut self, pk_oid: u32) {
+        if self.layout.key_idx().len() == 1 {
+            self.bin_pk_width = match pk_oid {
+                21 => Some(2),
+                23 => Some(4),
+                20 => Some(8),
+                _ => None,
+            };
+        }
+    }
+
+    /// Allocate a compact `BinlogRaw` tuple inside this collapser's 256 KiB slab
+    /// (unpinning `MyWire` network buffers and dead `before_img` bytes).
+    #[inline]
+    pub(crate) fn alloc_binlog_raw(
+        &mut self,
+        row_bytes: &[u8],
+        pk_rel_off: u16,
+        plan: Arc<crate::wire::mybinlog::BinlogRawPlan>,
+    ) -> Tuple {
+        let frame = self.slab.alloc(row_bytes);
+        self.slab_alloc_bytes += row_bytes.len();
+        Tuple::from_binlog_raw(frame, 0, row_bytes.len() as u32, pk_rel_off, plan)
+    }
+
+    /// Allocate a compact `PgoRaw` tuple inside this collapser's 256 KiB slab.
+    #[inline]
+    pub(crate) fn alloc_pgo_raw(
+        &mut self,
+        body_bytes: &[u8],
+        ncols: u16,
+        has_toast: bool,
+    ) -> Tuple {
+        let frame = self.slab.alloc(body_bytes);
+        self.slab_alloc_bytes += body_bytes.len();
+        Tuple::from_pgo_raw(frame, 0, ncols, has_toast)
+    }
+
+    /// Intern a `BinlogRawPlan` once per table/schema into this collapser's
+    /// non-atomic `RawRowArena`, returning its compact `u16` plan handle.
+    #[inline]
+    pub(crate) fn intern_binlog_plan(
+        &mut self,
+        plan: &Arc<crate::wire::mybinlog::BinlogRawPlan>,
+    ) -> u16 {
+        self.raw_arena.intern_plan(plan)
+    }
+
+    /// Direct non-atomic in-place raw upsert (`BinlogRaw` or `PgoRaw`) for a
+    /// single-integer PK, bypassing `Tuple` and `BytesMut::split_to`.
+    #[inline]
+    fn upsert_raw_i64_inner(&mut self, pk: i64, bytes: &[u8], aux: u16, plan_id: u16) {
+        match self.map_i64.entry(pk) {
+            Entry::Occupied(mut e) => match *e.get() {
+                Slot::Residue { .. } => {
+                    let row = self.materialize_raw_cells(bytes, aux, plan_id);
+                    self.residue.push(ResidueOp::Upsert { row });
+                }
+                Slot::Upsert { seq, .. } => match self.upserts[seq as usize].as_mut() {
+                    Some(UpsertImg::Raw(slot)) => {
+                        let (old_len, new_len) =
+                            self.raw_arena.overwrite_or_realloc(slot, bytes, aux, plan_id);
+                        self.live_raw_bytes =
+                            self.live_raw_bytes.saturating_sub(old_len) + new_len;
+                    }
+                    other => {
+                        let old_len = other.as_ref().map_or(0, |img| img.raw_len());
+                        let slot = self.raw_arena.alloc_slot(bytes, aux, plan_id);
+                        self.live_raw_bytes =
+                            self.live_raw_bytes.saturating_sub(old_len) + bytes.len();
+                        self.upserts[seq as usize] = Some(UpsertImg::Raw(slot));
+                    }
+                },
+                Slot::Delete => {
+                    let seq = self.upserts.len() as u32;
+                    let slot = self.raw_arena.alloc_slot(bytes, aux, plan_id);
+                    self.live_raw_bytes += bytes.len();
+                    self.upserts.push(Some(UpsertImg::Raw(slot)));
+                    e.insert(Slot::Upsert { seq, del: true });
+                }
+            },
+            Entry::Vacant(e) => {
+                let seq = self.upserts.len() as u32;
+                let slot = self.raw_arena.alloc_slot(bytes, aux, plan_id);
+                self.live_raw_bytes += bytes.len();
+                self.upserts.push(Some(UpsertImg::Raw(slot)));
+                e.insert(Slot::Upsert { seq, del: false });
+            }
+        }
+        self.maybe_compact_slabs();
+    }
+
+    #[cold]
+    fn materialize_raw_cells(&self, bytes: &[u8], aux: u16, plan_id: u16) -> Vec<Cell> {
+        let frame = bytes::Bytes::copy_from_slice(bytes);
+        let t = if plan_id == ARENA_PLAN_PGO {
+            Tuple::from_pgo_raw(frame, 0, aux, false)
+        } else {
+            let plan = self.raw_arena.plan(plan_id).clone();
+            Tuple::from_binlog_raw(frame, 0, bytes.len() as u32, aux, plan)
+        };
+        t.to_cells()
+    }
+
+    #[inline]
+    pub(crate) fn upsert_binlog_raw_i64(
+        &mut self,
+        pk: i64,
+        row_bytes: &[u8],
+        pk_rel_off: u16,
+        plan_id: u16,
+    ) {
+        self.events += 1;
+        self.upsert_raw_i64_inner(pk, row_bytes, pk_rel_off, plan_id);
+    }
+
+    #[inline]
+    pub(crate) fn rekey_binlog_raw_i64(
+        &mut self,
+        old_pk: i64,
+        new_pk: i64,
+        row_bytes: &[u8],
+        pk_rel_off: u16,
+        plan_id: u16,
+    ) {
+        self.events += 1;
+        self.put_delete_i64(old_pk);
+        self.upsert_raw_i64_inner(new_pk, row_bytes, pk_rel_off, plan_id);
+    }
+
+    #[inline]
+    pub(crate) fn upsert_pgo_raw_i64(&mut self, pk: i64, body_bytes: &[u8], ncols: u16) {
+        self.events += 1;
+        self.upsert_raw_i64_inner(pk, body_bytes, ncols, ARENA_PLAN_PGO);
+    }
+
+    #[inline]
+    pub(crate) fn rekey_pgo_raw_i64(
+        &mut self,
+        old_pk: i64,
+        new_pk: i64,
+        body_bytes: &[u8],
+        ncols: u16,
+    ) {
+        self.events += 1;
+        self.put_delete_i64(old_pk);
+        self.upsert_raw_i64_inner(new_pk, body_bytes, ncols, ARENA_PLAN_PGO);
+    }
+
+    #[inline]
+    pub(crate) fn raw_arena_allocated_bytes(&self) -> usize {
+        self.raw_arena.allocated_bytes()
+    }
+
+    /// Compact all surviving `upserts` into fresh slabs/arena pages so dead
+    /// overwritten or deleted bytes are freed immediately.
+    pub(crate) fn compact_slabs(&mut self) {
+        let mut fresh_slab = TupleSlab::default();
+        let mut fresh_arena = RawRowArena {
+            pages: Vec::new(),
+            plans: self.raw_arena.plans.clone(),
+            last_plan: None,
+            alloc_bytes: 0,
+        };
+        let mut live = 0usize;
+        let mut slab_live = 0usize;
+        for slot in &mut self.upserts {
+            match slot {
+                Some(UpsertImg::Tuple(t)) => {
+                    let n = t.repack_into(&mut fresh_slab);
+                    live += n;
+                    slab_live += n;
+                }
+                Some(UpsertImg::Raw(s)) => {
+                    let bytes = self.raw_arena.slice(*s);
+                    let repacked = fresh_arena.alloc_slot(bytes, s.aux, s.plan_id);
+                    live += repacked.len as usize;
+                    *s = repacked;
+                }
+                None => {}
+            }
+        }
+        self.slab = fresh_slab;
+        self.raw_arena = fresh_arena;
+        self.live_raw_bytes = live;
+        self.slab_alloc_bytes = slab_live;
+    }
+
+    #[inline]
+    fn maybe_compact_slabs(&mut self) {
+        const SLAB_SLACK_CAP: usize = 32 << 20;
+        let total_alloc = self.slab_alloc_bytes + self.raw_arena.allocated_bytes();
+        if total_alloc > self.live_raw_bytes.saturating_add(SLAB_SLACK_CAP) {
+            self.compact_slabs();
+        }
+    }
+
+    /// Estimated live resident bytes held by this collapser (slabs + raw arena
+    /// + hash maps + upsert slot vector). Bounded under arbitrary overwrites.
+    #[inline]
+    pub(crate) fn live_ram_bytes(&self) -> usize {
+        (self.slab_alloc_bytes + self.raw_arena.allocated_bytes()).max(self.live_raw_bytes)
+            + self.map_i64.capacity() * 17
+            + self.map.capacity() * 48
+            + self.upserts.capacity() * std::mem::size_of::<Option<UpsertImg>>()
     }
 
     /// The commit position of the transaction whose ops come next. Both CDC
@@ -265,14 +827,168 @@ impl Collapser {
         self.residue.pos = pos;
     }
 
+    /// Pre-size the general key map and upsert arena on the first non-trivial
+    /// batch of a window to avoid repeated `reserve_rehash` passes.
+    #[inline]
+    pub(crate) fn reserve_hint(&mut self, n: usize) {
+        if self.map.is_empty() && self.map_i64.is_empty() && n >= 64 {
+            let cap = n.min(65_536);
+            self.upserts.reserve(cap);
+            if self.layout.key_idx().len() == 1 {
+                self.map_i64.reserve(cap);
+            } else {
+                self.map.reserve(cap);
+            }
+        }
+    }
+
+    /// Pre-size the compact `i64` key map up to `262_144` entries (~4.2 MiB)
+    /// for single-integer-PK MySQL binlog windows so 200K–300K key tables do
+    /// zero rehashes.
+    #[inline]
+    pub(crate) fn reserve_hint_i64(&mut self, n: usize) {
+        if self.map_i64.is_empty() && n >= 64 {
+            let cap = n.min(262_144);
+            self.map_i64.reserve(cap);
+            self.upserts.reserve(cap);
+        }
+    }
+
+    #[inline]
+    fn slot_of(&self, k: &K) -> Option<Slot> {
+        match k {
+            K::I64(pk) => self.map_i64.get(pk).copied(),
+            other => self.map.get(other).copied(),
+        }
+    }
+
+    #[inline]
+    fn set_slot(&mut self, k: K, s: Slot) {
+        match k {
+            K::I64(pk) => {
+                self.map_i64.insert(pk, s);
+            }
+            other => {
+                self.map.insert(other, s);
+            }
+        }
+    }
+
+    /// Direct non-TOAST single-integer-PK upsert (`Insert` or same-key `Update`)
+    /// bypassing `key_of_row`, `fast_pk_i64`, and `has_toast`.
+    #[inline]
+    fn upsert_i64_inner(&mut self, pk: i64, row: Tuple) {
+        match self.map_i64.entry(pk) {
+            Entry::Occupied(mut e) => match *e.get() {
+                Slot::Residue { .. } => self.residue.push(ResidueOp::Upsert {
+                    row: row.to_cells(),
+                }),
+                Slot::Upsert { seq, .. } => {
+                    let new_len = row.frame.len();
+                    if let Some(old) = self.upserts[seq as usize].replace(UpsertImg::Tuple(row)) {
+                        self.live_raw_bytes = self.live_raw_bytes.saturating_sub(old.raw_len());
+                    }
+                    self.live_raw_bytes += new_len;
+                }
+                Slot::Delete => {
+                    let seq = self.upserts.len() as u32;
+                    self.live_raw_bytes += row.frame.len();
+                    self.upserts.push(Some(UpsertImg::Tuple(row)));
+                    e.insert(Slot::Upsert { seq, del: true });
+                }
+            },
+            Entry::Vacant(e) => {
+                let seq = self.upserts.len() as u32;
+                self.live_raw_bytes += row.frame.len();
+                self.upserts.push(Some(UpsertImg::Tuple(row)));
+                e.insert(Slot::Upsert { seq, del: false });
+            }
+        }
+        self.maybe_compact_slabs();
+    }
+
+    #[inline]
+    fn put_delete_i64(&mut self, pk: i64) {
+        let bin_w = self.bin_pk_width;
+        match self.map_i64.entry(pk) {
+            Entry::Occupied(mut e) => match *e.get() {
+                Slot::Residue { .. } => {
+                    let key = materialize_i64_key(pk, bin_w);
+                    self.residue.push(ResidueOp::Delete { key });
+                }
+                Slot::Upsert { seq, .. } => {
+                    if let Some(old) = self.upserts[seq as usize].take() {
+                        self.live_raw_bytes = self.live_raw_bytes.saturating_sub(old.raw_len());
+                    }
+                    e.insert(Slot::Delete);
+                }
+                Slot::Delete => {}
+            },
+            Entry::Vacant(e) => {
+                e.insert(Slot::Delete);
+            }
+        }
+        self.maybe_compact_slabs();
+    }
+
+    #[inline]
+    pub(crate) fn insert_i64(&mut self, pk: i64, row: Tuple) {
+        self.events += 1;
+        self.upsert_i64_inner(pk, row);
+    }
+
+    #[inline]
+    pub(crate) fn update_same_i64(&mut self, pk: i64, row: Tuple) {
+        self.events += 1;
+        self.upsert_i64_inner(pk, row);
+    }
+
+    #[inline]
+    pub(crate) fn rekey_i64(&mut self, old_pk: i64, new_pk: i64, row: Tuple) {
+        self.events += 1;
+        self.put_delete_i64(old_pk);
+        self.upsert_i64_inner(new_pk, row);
+    }
+
+    #[inline]
+    pub(crate) fn delete_i64(&mut self, pk: i64) {
+        self.events += 1;
+        self.put_delete_i64(pk);
+    }
+
     /// Key of a FULL row tuple (new image) — from the key column indices.
-    /// A single-int identity takes the i64 fast path (L3, §5.3).
+    /// Single-int identities take `K::I64`, and any other single-column key
+    /// `<= 30` bytes (binary PG `INT2`/`INT4`/`INT8`/`UUID`, short text) takes
+    /// `K::Inline` with zero heap allocations.
     fn key_of_row(&self, row: &Tuple) -> Result<K> {
         let idx = self.layout.key_idx();
         if idx.len() == 1 {
+            if let Some(v) = row.fast_pk_i64() {
+                return Ok(K::I64(v));
+            }
             if let Some(Cellv::Text(t)) = row.get(idx[0]) {
-                if let Some(v) = parse_i64_key(t) {
+                if let Some(w) = self.bin_pk_width {
+                    match (w, t.len()) {
+                        (2, 2) => {
+                            return Ok(K::I64(i16::from_be_bytes([t[0], t[1]]) as i64));
+                        }
+                        (4, 4) => {
+                            return Ok(K::I64(
+                                i32::from_be_bytes([t[0], t[1], t[2], t[3]]) as i64
+                            ));
+                        }
+                        (8, 8) => {
+                            return Ok(K::I64(i64::from_be_bytes([
+                                t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+                            ])));
+                        }
+                        _ => {}
+                    }
+                } else if let Some(v) = parse_i64_key(t) {
                     return Ok(K::I64(v));
+                }
+                if t.len() <= 30 {
+                    return Ok(K::from_inline(t));
                 }
             }
         }
@@ -319,6 +1035,10 @@ impl Collapser {
     pub(crate) fn insert(&mut self, row: Tuple) -> Result<()> {
         self.events += 1;
         let key = self.key_of_row(&row)?;
+        if let K::I64(pk) = key {
+            self.upsert_i64_inner(pk, row);
+            return Ok(());
+        }
         // ONE map operation per event. The old shape did a residue pre-check
         // get, then put_upsert's own get, then an insert — three hash+probe
         // walks of a Vec<Vec<u8>> key for every change.
@@ -329,18 +1049,24 @@ impl Collapser {
                 }),
                 Slot::Upsert { seq, .. } => {
                     // Last write wins in place.
-                    self.upserts[seq] = Some(row);
+                    let new_len = row.frame.len();
+                    if let Some(old) = self.upserts[seq as usize].replace(UpsertImg::Tuple(row)) {
+                        self.live_raw_bytes = self.live_raw_bytes.saturating_sub(old.raw_len());
+                    }
+                    self.live_raw_bytes += new_len;
                 }
                 Slot::Delete => {
                     // (delete then re-insert keeps both: delete phase first.)
-                    let seq = self.upserts.len();
-                    self.upserts.push(Some(row));
+                    let seq = self.upserts.len() as u32;
+                    self.live_raw_bytes += row.frame.len();
+                    self.upserts.push(Some(UpsertImg::Tuple(row)));
                     e.insert(Slot::Upsert { seq, del: true });
                 }
             },
             Entry::Vacant(e) => {
-                let seq = self.upserts.len();
-                self.upserts.push(Some(row));
+                let seq = self.upserts.len() as u32;
+                self.live_raw_bytes += row.frame.len();
+                self.upserts.push(Some(UpsertImg::Tuple(row)));
                 e.insert(Slot::Upsert { seq, del: false });
             }
         }
@@ -386,9 +1112,14 @@ impl Collapser {
                     // INSERT reusing that key lands in the ordered tail AFTER
                     // this move rather than in the set phase before it — where
                     // this UPDATE would pick it up and move the wrong row.
+                    let bin_w = self.bin_pk_width;
+                    let mat = |k: K| match k {
+                        K::I64(pk) => materialize_i64_key(pk, bin_w),
+                        other => other.materialize(),
+                    };
                     self.residue.push(ResidueOp::Rekey {
-                        old_key: old_key.clone().materialize(),
-                        new_key: new_key.clone().materialize(),
+                        old_key: mat(old_key.clone()),
+                        new_key: mat(new_key.clone()),
                         row: row.to_cells(),
                     });
                     // A set-phase upsert already queued for the old key stays
@@ -399,10 +1130,10 @@ impl Collapser {
                     // Each key keeps its pending delete: after `delete 9;
                     // insert 9`, a move onto 9 still has to clear 9's
                     // pre-window row before the tail runs.
-                    let d_old = self.map.get(&old_key).is_some_and(Slot::del);
-                    let d_new = self.map.get(&new_key).is_some_and(Slot::del);
-                    self.map.insert(old_key, Slot::Residue { del: d_old });
-                    self.map.insert(new_key, Slot::Residue { del: d_new });
+                    let d_old = self.slot_of(&old_key).is_some_and(|s| s.del());
+                    let d_new = self.slot_of(&new_key).is_some_and(|s| s.del());
+                    self.set_slot(old_key, Slot::Residue { del: d_old });
+                    self.set_slot(new_key, Slot::Residue { del: d_new });
                     return Ok(());
                 }
                 // Identity changed: the old row must die — but WHICH row?
@@ -418,20 +1149,62 @@ impl Collapser {
                 // is the whole row: when it differs from the upsert, the
                 // upsert stays and the pre-window row is the one deleted.
                 let other_row = old_full
-                    && match self.map.get(&old_key) {
-                        Some(Slot::Upsert { seq, .. }) => self.upserts[*seq]
-                            .as_ref()
-                            .is_some_and(|up| !up.views().eq(old.views())),
+                    && match self.slot_of(&old_key) {
+                        Some(Slot::Upsert { seq, .. }) => match self.upserts[seq as usize].as_ref()
+                        {
+                            Some(UpsertImg::Tuple(up)) => !up.views().eq(old.views()),
+                            Some(UpsertImg::Raw(s)) => {
+                                let bytes = self.raw_arena.slice(*s);
+                                let cells = self.materialize_raw_cells(bytes, s.aux, s.plan_id);
+                                cells != old.to_cells()
+                            }
+                            None => false,
+                        },
                         _ => false,
                     };
                 if other_row {
-                    if let Some(Slot::Upsert { seq, .. }) = self.map.get(&old_key).copied() {
-                        self.map.insert(old_key, Slot::Upsert { seq, del: true });
+                    if let Some(Slot::Upsert { seq, .. }) = self.slot_of(&old_key) {
+                        self.set_slot(old_key, Slot::Upsert { seq, del: true });
                     }
                 } else {
                     self.put_delete(old_key);
                 }
             }
+        }
+        if let K::I64(pk) = new_key {
+            if !toast {
+                self.upsert_i64_inner(pk, row);
+                return Ok(());
+            }
+            let bin_w = self.bin_pk_width;
+            match self.map_i64.entry(pk) {
+                Entry::Occupied(mut e) => match *e.get() {
+                    Slot::Residue { .. } => {
+                        let key = materialize_i64_key(pk, bin_w);
+                        self.residue.push(ResidueOp::MaskedUpdate {
+                            key,
+                            row: row.to_cells(),
+                        });
+                    }
+                    slot => {
+                        let key = materialize_i64_key(pk, bin_w);
+                        self.residue.push(ResidueOp::MaskedUpdate {
+                            key,
+                            row: row.to_cells(),
+                        });
+                        e.insert(Slot::Residue { del: slot.del() });
+                    }
+                },
+                Entry::Vacant(e) => {
+                    let key = materialize_i64_key(pk, bin_w);
+                    self.residue.push(ResidueOp::MaskedUpdate {
+                        key,
+                        row: row.to_cells(),
+                    });
+                    e.insert(Slot::Residue { del: false });
+                }
+            }
+            return Ok(());
         }
         match self.map.entry(new_key) {
             Entry::Occupied(mut e) => match *e.get() {
@@ -452,11 +1225,16 @@ impl Collapser {
                     }
                 }
                 Slot::Upsert { seq, .. } if !toast => {
-                    self.upserts[seq] = Some(row);
+                    let new_len = row.frame.len();
+                    if let Some(old) = self.upserts[seq as usize].replace(UpsertImg::Tuple(row)) {
+                        self.live_raw_bytes = self.live_raw_bytes.saturating_sub(old.raw_len());
+                    }
+                    self.live_raw_bytes += new_len;
                 }
                 Slot::Delete if !toast => {
-                    let seq = self.upserts.len();
-                    self.upserts.push(Some(row));
+                    let seq = self.upserts.len() as u32;
+                    self.live_raw_bytes += row.frame.len();
+                    self.upserts.push(Some(UpsertImg::Tuple(row)));
                     e.insert(Slot::Upsert { seq, del: true });
                 }
                 slot => {
@@ -482,8 +1260,9 @@ impl Collapser {
                     });
                     e.insert(Slot::Residue { del: false });
                 } else {
-                    let seq = self.upserts.len();
-                    self.upserts.push(Some(row));
+                    let seq = self.upserts.len() as u32;
+                    self.live_raw_bytes += row.frame.len();
+                    self.upserts.push(Some(UpsertImg::Tuple(row)));
                     e.insert(Slot::Upsert { seq, del: false });
                 }
             }
@@ -502,9 +1281,14 @@ impl Collapser {
         self.events += 1;
         // Everything staged so far is moot — the destination table restarts
         // empty at this point in the sequence.
+        self.map_i64.clear();
         self.map.clear();
         self.upserts.clear();
         self.residue.clear();
+        self.slab = TupleSlab::default();
+        self.raw_arena.clear();
+        self.live_raw_bytes = 0;
+        self.slab_alloc_bytes = 0;
         self.truncate = true;
     }
 
@@ -512,6 +1296,10 @@ impl Collapser {
     /// Entry-shaped like the rest; a residue-slotted key follows the ordered
     /// tail.
     fn put_delete(&mut self, key: K) {
+        if let K::I64(pk) = key {
+            self.put_delete_i64(pk);
+            return;
+        }
         match self.map.entry(key) {
             Entry::Occupied(mut e) => match *e.get() {
                 Slot::Residue { .. } => {
@@ -520,7 +1308,9 @@ impl Collapser {
                 }
                 Slot::Upsert { seq, .. } => {
                     // insert-then-delete nets to delete-only.
-                    self.upserts[seq] = None;
+                    if let Some(old) = self.upserts[seq as usize].take() {
+                        self.live_raw_bytes = self.live_raw_bytes.saturating_sub(old.raw_len());
+                    }
                     e.insert(Slot::Delete);
                 }
                 Slot::Delete => {}
@@ -537,13 +1327,31 @@ impl Collapser {
         TableWindow::seal(table, layout, self.finish())
     }
 
+    /// Consume this collapser and return the collapsed body (used by parallel
+    /// shard merge before sealing the combined `TableWindow<Collapsed>`).
+    pub(crate) fn into_collapsed(self) -> Collapsed {
+        self.finish()
+    }
+
     fn finish(self) -> Collapsed {
-        // One pass over the key map at the window's end: no per-event cost,
+        // One pass over the key maps at the window's end: no per-event cost,
         // and each deleted key moves out instead of being cloned at its delete.
         // Partition deletes without a live upsert into the prefix so insert-only
         // ClickHouse applies them directly without building a HashSet over upserts.
+        let bin_w = self.bin_pk_width;
         let mut no_upsert = Vec::new();
         let mut with_upsert = Vec::new();
+        for (pk, s) in self.map_i64 {
+            match s {
+                Slot::Delete | Slot::Residue { del: true } => {
+                    no_upsert.push(materialize_i64_key(pk, bin_w));
+                }
+                Slot::Upsert { del: true, .. } => {
+                    with_upsert.push(materialize_i64_key(pk, bin_w));
+                }
+                _ => {}
+            }
+        }
         for (k, s) in self.map {
             match s {
                 Slot::Delete | Slot::Residue { del: true } => no_upsert.push(k.materialize()),
@@ -557,9 +1365,32 @@ impl Collapser {
             keys: no_upsert,
             no_upsert_len,
         };
+        let live = self.upserts.iter().filter(|u| u.is_some()).count();
+        let (frozen_pages, plans) = self.raw_arena.freeze_pages();
+        let mut upserts = Vec::with_capacity(live);
+        for u in self.upserts.into_iter().flatten() {
+            match u {
+                UpsertImg::Tuple(t) => upserts.push(t),
+                UpsertImg::Raw(s) => {
+                    let frame = frozen_pages[s.page as usize]
+                        .slice(s.off as usize..(s.off + s.len) as usize);
+                    if s.plan_id == ARENA_PLAN_PGO {
+                        upserts.push(Tuple::from_pgo_raw(frame, 0, s.aux, false));
+                    } else {
+                        upserts.push(Tuple::from_binlog_raw(
+                            frame,
+                            0,
+                            s.len,
+                            s.aux,
+                            plans[s.plan_id as usize].clone(),
+                        ));
+                    }
+                }
+            }
+        }
         Collapsed {
             deletes,
-            upserts: self.upserts.into_iter().flatten().collect(),
+            upserts,
             residue: self.residue.ops,
             residue_at: self.residue.at,
             truncate: self.truncate,
@@ -622,13 +1453,31 @@ fn only_canonical_integer_text_takes_the_u64_path() {
     assert_eq!(parse_i64_key(b"42"), Some(42));
     assert_eq!(parse_i64_key(b"-7"), Some(-7));
     assert_eq!(parse_i64_key(b"0"), Some(0));
+    assert_eq!(parse_i64_key(b"-0"), None);
+    assert_eq!(parse_i64_key(b"-"), None);
+    assert_eq!(parse_i64_key(b""), None);
     assert_eq!(parse_i64_key(b"+7"), None);
     assert_eq!(parse_i64_key(b"007"), None);
+    assert_eq!(parse_i64_key(b"-07"), None);
     assert_eq!(parse_i64_key(b" 42"), None);
     assert_eq!(parse_i64_key(b"junk"), None);
+    assert_eq!(parse_i64_key(b"9223372036854775807"), Some(i64::MAX));
+    assert_eq!(parse_i64_key(b"-9223372036854775808"), Some(i64::MIN));
+    assert_eq!(parse_i64_key(b"9223372036854775808"), None);
+    assert_eq!(parse_i64_key(b"-9223372036854775809"), None);
     assert_eq!(parse_i64_key(b"99999999999999999999"), None);
+    assert_eq!(parse_i64_key(&[0x00, 0x00, 0x00, 0x2A]), None);
+    assert_eq!(parse_i64_key(&[0x80, 0xFF, 0x00, 0x01]), None);
     assert_eq!(K::I64(42).materialize(), vec![b"42".to_vec()]);
     assert_eq!(K::I64(-7).materialize(), vec![b"-7".to_vec()]);
+    // Binary PG int4/int8/uuid keys ride K::Inline with zero heap allocation
+    // and materialize byte-for-byte identically.
+    assert_eq!(std::mem::size_of::<K>(), 32);
+    let bin_pk = [0x00, 0x00, 0x01, 0x00, 0xFF, 0xFE, 0x00, 0x07];
+    let k1 = K::from_inline(&bin_pk);
+    let k2 = K::from_inline(&bin_pk);
+    assert_eq!(k1, k2);
+    assert_eq!(k1.materialize(), vec![bin_pk.to_vec()]);
 }
 
 /// Random windows for the property tests here and in `resolve.rs`: any mix of
@@ -1096,5 +1945,191 @@ mod tests {
     fn null_key_fails_loudly() {
         let mut cl = c();
         assert!(cl.insert(row(&[Cell::Null, t("a")])).is_err());
+    }
+
+    #[test]
+    fn map_i64_compact_slot_and_full_semantics_match_general_map() {
+        assert_eq!(std::mem::size_of::<Slot>(), 8);
+        assert_eq!(std::mem::size_of::<(i64, Slot)>(), 16);
+
+        let mut cl = c();
+        cl.reserve_hint_i64(128);
+        // Same-key upsert + rekey + deferrable swap + delete + masked TOAST on i64 keys.
+        cl.insert_i64(1, row(&[t("1"), t("a")]));
+        cl.update_same_i64(1, row(&[t("1"), t("b")]));
+        cl.rekey_i64(1, 2, row(&[t("2"), t("c")]));
+        // Deferrable old_full swap on i64 key 2 (pre-window row differs from upserted "c").
+        cl.update_image(
+            Some(&row(&[t("2"), t("pre")])),
+            true,
+            row(&[t("3"), t("d")]),
+        )
+        .unwrap();
+        // Masked TOAST transition on i64 key 3 -> sticky Residue.
+        cl.at(77);
+        cl.update(
+            Some(&row(&[t("3"), Cell::Null])),
+            row(&[t("3"), Cell::UnchangedToast]),
+        )
+        .unwrap();
+        cl.delete_i64(3);
+        cl.delete_i64(99);
+        assert!(cl.map.is_empty(), "all canonical i64 keys stay in map_i64");
+
+        let out = cl.finish();
+        assert_eq!(
+            cells_of(&out.upserts),
+            vec![vec![t("2"), t("c")], vec![t("3"), t("d")]]
+        );
+        let mut del_all: Vec<Vec<u8>> = out.deletes.iter().map(|k| k[0].clone()).collect();
+        del_all.sort();
+        assert_eq!(del_all, vec![b"1".to_vec(), b"2".to_vec(), b"99".to_vec()]);
+        let mut del_no_up: Vec<Vec<u8>> = out
+            .deletes
+            .without_live_upserts()
+            .map(|k| k[0].clone())
+            .collect();
+        del_no_up.sort();
+        assert_eq!(del_no_up, vec![b"1".to_vec(), b"99".to_vec()]);
+        assert_eq!(out.residue.len(), 2);
+        assert!(matches!(out.residue[0], ResidueOp::MaskedUpdate { .. }));
+        assert!(matches!(out.residue[1], ResidueOp::Delete { .. }));
+        assert_eq!(out.residue_at, vec![77, 77]);
+
+        // Truncate clears map_i64 cleanly.
+        let mut cl2 = c();
+        cl2.insert_i64(10, row(&[t("10"), t("x")]));
+        cl2.delete_i64(11);
+        cl2.truncate();
+        cl2.insert_i64(12, row(&[t("12"), t("y")]));
+        let out2 = cl2.finish();
+        assert!(out2.truncate);
+        assert!(out2.deletes.is_empty());
+        assert_eq!(cells_of(&out2.upserts), vec![vec![t("12"), t("y")]]);
+    }
+
+    #[test]
+    fn tuple_slab_compacts_under_heavy_overwrites() {
+        let l = Layout::for_test(&["id", "val"], &[23, 25], &["id"]);
+        let mut cl = Collapser::new(l);
+        cl.set_binary_int_pk(23);
+        let mut body = Vec::with_capacity(460);
+        // 300,000 updates over 2,000 wide (~450 B) rows = ~135 MB allocated total,
+        // yet compaction must keep live_ram_bytes() strictly bounded (< 20 MiB).
+        for pass in 0..150u32 {
+            for pk in 1..=2_000i32 {
+                body.clear();
+                body.push(b'b');
+                body.extend_from_slice(&4u32.to_be_bytes());
+                body.extend_from_slice(&pk.to_be_bytes());
+                body.push(b'b');
+                body.extend_from_slice(&440u32.to_be_bytes());
+                body.extend_from_slice(&pass.to_be_bytes());
+                body.resize(body.len() + 436, (pass as u8) ^ (pk as u8));
+                let tup = cl.alloc_pgo_raw(&body, 2, false);
+                cl.update_same_i64(pk as i64, tup);
+            }
+        }
+        assert!(
+            cl.live_ram_bytes() < (20 << 20),
+            "live_ram_bytes={} exceeded 20 MiB",
+            cl.live_ram_bytes()
+        );
+        let out = cl.finish();
+        assert_eq!(out.upserts.len(), 2_000);
+        assert_eq!(out.events, 300_000);
+        // Every surviving row carries pass == 149.
+        for tup in &out.upserts {
+            let Some(Cellv::Text(v)) = tup.get(1) else {
+                panic!("expected text/bin col 1");
+            };
+            assert_eq!(&v[..4], &149u32.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn binary_int_pk_materializes_exact_big_endian_widths() {
+        for (oid, width, pks) in [
+            (21u32, 2usize, vec![-5i64, 0, 1234]),
+            (23u32, 4usize, vec![-100_001i64, 0, 300_000]),
+            (20u32, 8usize, vec![i64::MIN + 1, -42, i64::MAX]),
+        ] {
+            let l = Layout::for_test(&["id", "v"], &[oid, 25], &["id"]);
+            let mut cl = Collapser::new(l);
+            cl.set_binary_int_pk(oid);
+            let make_bin = |pk: i64| -> Vec<u8> {
+                match width {
+                    2 => (pk as i16).to_be_bytes().to_vec(),
+                    4 => (pk as i32).to_be_bytes().to_vec(),
+                    8 => pk.to_be_bytes().to_vec(),
+                    _ => unreachable!(),
+                }
+            };
+            let make_tup = |pk: i64, v: &[u8]| -> Tuple {
+                let mut body = Vec::new();
+                let kb = make_bin(pk);
+                body.push(b'b');
+                body.extend_from_slice(&(kb.len() as u32).to_be_bytes());
+                body.extend_from_slice(&kb);
+                body.push(b'b');
+                body.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                body.extend_from_slice(v);
+                Tuple::from_pgo_raw(bytes::Bytes::from(body), 0, 2, false)
+            };
+            cl.insert(make_tup(pks[0], b"a")).unwrap();
+            cl.update_image(Some(&make_tup(pks[0], b"a")), false, make_tup(pks[1], b"b"))
+                .unwrap();
+            cl.delete(&make_tup(pks[2], b"c")).unwrap();
+            assert!(cl.map.is_empty(), "oid {oid} must route into map_i64");
+            let out = cl.finish();
+            assert_eq!(out.upserts.len(), 1);
+            let mut dels: Vec<Vec<u8>> = out.deletes.without_live_upserts().map(|k| k[0].clone()).collect();
+            dels.sort();
+            let mut want = vec![make_bin(pks[0]), make_bin(pks[2])];
+            want.sort();
+            assert_eq!(dels, want, "oid {oid} big-endian delete keys mismatch");
+        }
+    }
+
+    #[test]
+    fn raw_row_arena_overwrites_in_place_without_growing_pages() {
+        let l = Layout::for_test(&["id", "v"], &[23, 25], &["id"]);
+        let mut cl = Collapser::new(l);
+        cl.set_binary_int_pk(23);
+        let make_body = |pk: i32, tag: u8| -> Vec<u8> {
+            let mut body = Vec::with_capacity(64);
+            body.push(b'b');
+            body.extend_from_slice(&4u32.to_be_bytes());
+            body.extend_from_slice(&pk.to_be_bytes());
+            body.push(b'b');
+            body.extend_from_slice(&40u32.to_be_bytes());
+            body.extend(std::iter::repeat_n(tag, 40));
+            body
+        };
+        for pk in 1..=1_000i32 {
+            let b = make_body(pk, b'a');
+            cl.upsert_pgo_raw_i64(pk as i64, &b, 2);
+        }
+        let alloc_after_inserts = cl.raw_arena_allocated_bytes();
+        assert!(alloc_after_inserts > 0);
+        for pass in 0..20u8 {
+            let ch = b'b' + pass;
+            for pk in 1..=1_000i32 {
+                let b = make_body(pk, ch);
+                cl.upsert_pgo_raw_i64(pk as i64, &b, 2);
+            }
+        }
+        assert_eq!(
+            cl.raw_arena_allocated_bytes(),
+            alloc_after_inserts,
+            "same-size overwrites must stay in place with zero extra arena growth"
+        );
+        let out = cl.finish();
+        assert_eq!(out.events, 21_000);
+        assert_eq!(out.upserts.len(), 1_000);
+        let want_val = vec![b'b' + 19; 40];
+        for row in &out.upserts {
+            assert_eq!(row.view(1), crate::wire::pgoutput::Cellv::Text(&want_val));
+        }
     }
 }

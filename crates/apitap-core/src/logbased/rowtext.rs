@@ -658,10 +658,7 @@ mod tests {
         use crate::wire::pgoutput::CellR;
         use crate::wire::rowbinary::RbType;
         let frame = bytes::Bytes::from_static(&[0x00, 0x00, 0x00, 0x2A, b'h', b'i']);
-        let row = Tuple {
-            frame,
-            cells: vec![CellR::Text(0, 4), CellR::Null, CellR::Text(4, 2)],
-        };
+        let row = Tuple::from_shared(frame, vec![CellR::Text(0, 4), CellR::Null, CellR::Text(4, 2)]);
         let types = [
             (RbType::Swap(4), true),
             (RbType::String, true),

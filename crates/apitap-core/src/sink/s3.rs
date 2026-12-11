@@ -365,6 +365,17 @@ impl S3Conn {
         Self::check(r, "put object").await.map(|_| ())
     }
 
+    /// Single-request PUT using `UNSIGNED-PAYLOAD` (matching multipart part
+    /// uploads) so large CDC Parquet data/delete files avoid paying a full
+    /// client-side SHA-256 pass on the hot path.
+    pub(crate) async fn put_object_unsigned(&self, object: &str, body: Vec<u8>) -> Result<()> {
+        let uri = self.uri_for(object);
+        let r = self
+            .request(reqwest::Method::PUT, &uri, &[], body, UNSIGNED_PAYLOAD, &[])
+            .await?;
+        Self::check(r, "put object").await.map(|_| ())
+    }
+
     /// Whole-object GET (manifest lists are KBs; never used for data files).
     pub(crate) async fn get_object(&self, object: &str) -> Result<Vec<u8>> {
         let uri = self.uri_for(object);

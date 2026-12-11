@@ -2939,6 +2939,75 @@ impl ParquetEncoder {
         Ok(Some((off, false)))
     }
 
+    /// Stage one binary-mode Postgres CDC `Tuple` (`pgoutput` `binary 'true'`,
+    /// send-format bytes) directly into the columnar builders without building
+    /// an intermediate `PGCOPY` buffer. Flushes a row group whenever the
+    /// configured row-group memory/row bound is reached.
+    pub(crate) fn push_pg_tuple(&mut self, row: &crate::wire::pgoutput::Tuple) -> Result<()> {
+        use crate::wire::pgoutput::Cellv;
+        if row.len() != self.cols.len() {
+            return Err(Error::Transfer(format!(
+                "log_based: parquet encoder expected {} columns, got {}",
+                self.cols.len(),
+                row.len()
+            )));
+        }
+        for (i, cell) in row.views().enumerate() {
+            match cell {
+                Cellv::Null => {
+                    if self.key_file.as_ref().is_some_and(|k| k.col == i) {
+                        return Err(Error::Transfer(
+                            "merge key column contains NULL — a merge key must \
+                             identify its row"
+                                .into(),
+                        ));
+                    }
+                    if self.required.get(i).copied().unwrap_or(false) {
+                        return Err(Error::InvalidInput(format!(
+                            "column '{}' is REQUIRED in the destination table and a source row \
+                             holds NULL in it — written anyway, readers would trust a NOT NULL \
+                             that does not hold. Fill the NULLs in a source view (COALESCE), or \
+                             make the column optional in the destination",
+                            self.schema.get_fields()[i].name()
+                        )));
+                    }
+                    if self.defs[i].is_empty() {
+                        self.defs[i].resize(self.nrows, 1);
+                    }
+                    self.defs[i].push(0);
+                    self.group_bytes += 2;
+                    self.wire_rg_bytes += 2;
+                }
+                Cellv::Text(f) => {
+                    let (res_add, wire_add) = self.cols[i].push_pg(f, &self.delivered[i])?;
+                    self.group_bytes += res_add + 2;
+                    self.wire_rg_bytes += wire_add + 2;
+                    if !self.defs[i].is_empty() {
+                        self.defs[i].push(1);
+                    }
+                }
+                Cellv::UnchangedToast => {
+                    return Err(Error::Transfer(
+                        "log_based: unchanged-TOAST cell reached the parquet encoder — bug".into(),
+                    ));
+                }
+            }
+        }
+        let prev_rows = self.nrows;
+        self.nrows += 1;
+        if self.row_groups > 0 && (prev_rows >> 11) != (self.nrows >> 11) {
+            self.check_mid_group_dict_spills();
+        }
+        let wire_cap = self.wire_rg_cap();
+        if self.group_bytes >= self.rg_bytes
+            || self.wire_rg_bytes >= wire_cap
+            || self.nrows >= self.max_rg_rows
+        {
+            self.flush_row_group()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn rows_buffered(&self) -> usize {
         self.nrows
     }

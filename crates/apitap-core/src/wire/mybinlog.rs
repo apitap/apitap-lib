@@ -54,37 +54,41 @@ const EV_MA_GTID_LIST: u8 = 163;
 const EV_MA_START_ENCRYPTION: u8 = 164;
 
 // The MYSQL_TYPE_* codes TABLE_MAP reports.
-const MT_DECIMAL: u8 = 0x00;
-const MT_TINY: u8 = 0x01;
-const MT_SHORT: u8 = 0x02;
-const MT_LONG: u8 = 0x03;
-const MT_FLOAT: u8 = 0x04;
-const MT_DOUBLE: u8 = 0x05;
-const MT_NULL: u8 = 0x06;
-const MT_TIMESTAMP: u8 = 0x07;
-const MT_LONGLONG: u8 = 0x08;
-const MT_INT24: u8 = 0x09;
-const MT_DATE: u8 = 0x0a;
-const MT_TIME: u8 = 0x0b;
-const MT_DATETIME: u8 = 0x0c;
-const MT_YEAR: u8 = 0x0d;
-const MT_NEWDATE: u8 = 0x0e;
-const MT_VARCHAR: u8 = 0x0f;
-const MT_BIT: u8 = 0x10;
-const MT_TIMESTAMP2: u8 = 0x11;
-const MT_DATETIME2: u8 = 0x12;
-const MT_TIME2: u8 = 0x13;
-const MT_JSON: u8 = 0xf5;
-const MT_NEWDECIMAL: u8 = 0xf6;
-const MT_ENUM: u8 = 0xf7;
-const MT_SET: u8 = 0xf8;
-const MT_TINY_BLOB: u8 = 0xf9;
-const MT_MEDIUM_BLOB: u8 = 0xfa;
-const MT_LONG_BLOB: u8 = 0xfb;
-const MT_BLOB: u8 = 0xfc;
-const MT_VAR_STRING: u8 = 0xfd;
-const MT_STRING: u8 = 0xfe;
-const MT_GEOMETRY: u8 = 0xff;
+#[allow(dead_code)]
+pub(crate) const MT_DECIMAL: u8 = 0x00;
+pub(crate) const MT_TINY: u8 = 0x01;
+pub(crate) const MT_SHORT: u8 = 0x02;
+pub(crate) const MT_LONG: u8 = 0x03;
+pub(crate) const MT_FLOAT: u8 = 0x04;
+pub(crate) const MT_DOUBLE: u8 = 0x05;
+pub(crate) const MT_NULL: u8 = 0x06;
+pub(crate) const MT_TIMESTAMP: u8 = 0x07;
+pub(crate) const MT_LONGLONG: u8 = 0x08;
+pub(crate) const MT_INT24: u8 = 0x09;
+pub(crate) const MT_DATE: u8 = 0x0a;
+#[allow(dead_code)]
+pub(crate) const MT_TIME: u8 = 0x0b;
+#[allow(dead_code)]
+pub(crate) const MT_DATETIME: u8 = 0x0c;
+pub(crate) const MT_YEAR: u8 = 0x0d;
+#[allow(dead_code)]
+pub(crate) const MT_NEWDATE: u8 = 0x0e;
+pub(crate) const MT_VARCHAR: u8 = 0x0f;
+pub(crate) const MT_BIT: u8 = 0x10;
+pub(crate) const MT_TIMESTAMP2: u8 = 0x11;
+pub(crate) const MT_DATETIME2: u8 = 0x12;
+pub(crate) const MT_TIME2: u8 = 0x13;
+pub(crate) const MT_JSON: u8 = 0xf5;
+pub(crate) const MT_NEWDECIMAL: u8 = 0xf6;
+pub(crate) const MT_ENUM: u8 = 0xf7;
+pub(crate) const MT_SET: u8 = 0xf8;
+pub(crate) const MT_TINY_BLOB: u8 = 0xf9;
+pub(crate) const MT_MEDIUM_BLOB: u8 = 0xfa;
+pub(crate) const MT_LONG_BLOB: u8 = 0xfb;
+pub(crate) const MT_BLOB: u8 = 0xfc;
+pub(crate) const MT_VAR_STRING: u8 = 0xfd;
+pub(crate) const MT_STRING: u8 = 0xfe;
+pub(crate) const MT_GEOMETRY: u8 = 0xff;
 
 fn bad(what: &str) -> Error {
     Error::Transfer(format!("mysql binlog: {what}"))
@@ -339,7 +343,8 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
 }
 
 /// Bits of a row-image bitmap (LSB-first within each byte).
-fn bit(bm: &[u8], i: usize) -> bool {
+#[inline(always)]
+pub(crate) fn bit(bm: &[u8], i: usize) -> bool {
     bm.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
 }
 
@@ -402,10 +407,9 @@ pub(crate) fn event_real_type(c: &ColDef) -> u8 {
     }
 }
 
-/// One row image decoded directly into a shared `arena`: `present` says which
-/// columns the image carries; absent columns (or non-PK columns skipped when
-/// `keep_cols` is `Some`) become `UnchangedToast`. Zero per-row or per-cell
-/// heap allocations for cell bytes.
+/// One row image decoded directly into a shared `arena` and event-wide
+/// `cell_slab`: returns `(slab_off, ncols)` so one `Arc<Vec<CellR>>` backs the
+/// entire ROWS event with zero per-row heap allocations.
 fn read_row_into(
     r: &mut R<'_>,
     cols: &[ColDef],
@@ -414,38 +418,1007 @@ fn read_row_into(
     ncols: usize,
     keep_cols: Option<&[bool]>,
     arena: &mut Vec<u8>,
-) -> Result<Vec<CellR>> {
+    cell_slab: &mut Vec<CellR>,
+) -> Result<(u32, u16)> {
     let nullbm = r.take((n_present + 7) / 8)?;
-    let mut cells = Vec::with_capacity(ncols);
+    let off = cell_slab.len() as u32;
+    cell_slab.reserve(ncols);
     let mut k = 0usize; // index within the present/null bitmaps
     for (i, c) in cols.iter().enumerate().take(ncols) {
         if !bit(present, i) {
-            cells.push(CellR::UnchangedToast);
+            cell_slab.push(CellR::UnchangedToast);
             continue;
         }
         if bit(nullbm, k) {
-            cells.push(CellR::Null);
+            cell_slab.push(CellR::Null);
         } else if keep_cols.is_some_and(|m| !m.get(i).copied().unwrap_or(true)) {
             skip_cell(r, c)?;
-            cells.push(CellR::UnchangedToast);
+            cell_slab.push(CellR::UnchangedToast);
         } else {
             let start = arena.len() as u32;
             decode_cell_into(r, c, arena)?;
-            cells.push(CellR::Text(start, arena.len() as u32 - start));
+            cell_slab.push(CellR::Text(start, arena.len() as u32 - start));
         }
         k += 1;
     }
-    Ok(cells)
+    Ok((off, ncols as u16))
 }
 
 #[inline]
-fn frac_len(fsp: u8) -> usize {
+pub(crate) fn frac_len(fsp: u8) -> usize {
     match fsp {
         0 => 0,
         1 | 2 => 1,
         3 | 4 => 2,
         _ => 3,
     }
+}
+
+/// Precomputed per-column skip rule for zero-copy scanning of MySQL binlog
+/// packed binary rows (`BinlogRawPlan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColSkip {
+    Fixed(u16),
+    Var1,
+    Var2,
+    Blob1,
+    Blob2,
+    Blob3,
+    Blob4,
+}
+
+/// Specialized single-column integer PK decoder kind for `BinlogRawPlan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PkIntKind {
+    I8,
+    U8,
+    I16,
+    U16,
+    I24,
+    U24,
+    I32,
+    U32,
+    I64,
+    U64Checked,
+}
+
+/// Decoded single-integer-PK binlog row op emitted by `parse_rows_raw_ops`:
+/// avoids allocating `before_img` `Tuple`s, `Bytes` clones, or `Arc` clones
+/// for non-PK-changing `UPDATE`s (`UpdateSame`) and `DELETE`s (`Delete`).
+#[allow(dead_code)]
+pub(crate) enum RawRowOp {
+    Insert(i64, Tuple),
+    UpdateSame(i64, Tuple),
+    Rekey {
+        old_pk: i64,
+        new_pk: i64,
+        new_row: Tuple,
+    },
+    Delete(i64),
+}
+
+/// Zero-atomic decoded single-integer-PK binlog row op emitted by
+/// `parse_rows_raw_idx`: carries `(off, len, pk_rel)` slice indices into the
+/// event body rather than cloning `Bytes` or `Arc<BinlogRawPlan>` per row,
+/// letting the collapser copy only surviving after-images into its `TupleSlab`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawRowIdxOp {
+    Insert {
+        pk: i64,
+        off: u32,
+        len: u32,
+        pk_rel: u16,
+    },
+    UpdateSame {
+        pk: i64,
+        off: u32,
+        len: u32,
+        pk_rel: u16,
+    },
+    Rekey {
+        old_pk: i64,
+        new_pk: i64,
+        off: u32,
+        len: u32,
+        pk_rel: u16,
+    },
+    Delete(i64),
+}
+
+fn fuse_skips(skips: &[ColSkip]) -> Vec<ColSkip> {
+    let mut out: Vec<ColSkip> = Vec::with_capacity(skips.len());
+    for &sk in skips {
+        match (out.last_mut(), sk) {
+            (Some(ColSkip::Fixed(a)), ColSkip::Fixed(b)) => {
+                if let Some(sum) = a.checked_add(b) {
+                    *a = sum;
+                } else {
+                    out.push(sk);
+                }
+            }
+            (_, ColSkip::Fixed(0)) => {}
+            _ => out.push(sk),
+        }
+    }
+    out
+}
+
+/// Precomputed schema plan for zero-copy `TupleCells::BinlogRaw` rows on
+/// single-integer-PK tables: scans packed binary row slices directly inside the
+/// network event `Bytes`, extracts the integer PK without ASCII formatting, and
+/// defers non-PK decoding until `dest_ch` transcodes surviving rows 1:1 into
+/// ClickHouse `RowBinary`.
+#[derive(Debug, Clone)]
+pub(crate) struct BinlogRawPlan {
+    pub cols: Vec<ColDef>,
+    pub skips: Vec<ColSkip>,
+    pub steps_before_pk: Vec<ColSkip>,
+    pub steps_after_pk: Vec<ColSkip>,
+    pub fixed_before_pk: Option<usize>,
+    pub fixed_after_pk: Option<usize>,
+    pub pk_col: usize,
+    pub pk_kind: PkIntKind,
+    pub nullbm_len: usize,
+    pub tail_null_mask: u8,
+}
+
+impl BinlogRawPlan {
+    pub(crate) fn new(cols: &[ColDef], key_idx: &[usize]) -> Option<Self> {
+        if key_idx.len() != 1 || cols.is_empty() || cols.len() > u16::MAX as usize {
+            return None;
+        }
+        let pk_col = key_idx[0];
+        let pk_def = cols.get(pk_col)?;
+        let pk_kind = match (pk_def.kind, pk_def.unsigned) {
+            (MT_TINY, false) => PkIntKind::I8,
+            (MT_TINY, true) => PkIntKind::U8,
+            (MT_SHORT, false) => PkIntKind::I16,
+            (MT_SHORT, true) => PkIntKind::U16,
+            (MT_INT24, false) => PkIntKind::I24,
+            (MT_INT24, true) => PkIntKind::U24,
+            (MT_LONG, false) => PkIntKind::I32,
+            (MT_LONG, true) => PkIntKind::U32,
+            (MT_LONGLONG, false) => PkIntKind::I64,
+            (MT_LONGLONG, true) => PkIntKind::U64Checked,
+            _ => return None,
+        };
+        let mut skips = Vec::with_capacity(cols.len());
+        for c in cols {
+            let sk = match c.kind {
+                MT_TINY | MT_YEAR => ColSkip::Fixed(1),
+                MT_SHORT => ColSkip::Fixed(2),
+                MT_INT24 | MT_DATE => ColSkip::Fixed(3),
+                MT_LONG | MT_FLOAT => ColSkip::Fixed(4),
+                MT_LONGLONG | MT_DOUBLE => ColSkip::Fixed(8),
+                MT_TIMESTAMP2 => ColSkip::Fixed((4 + frac_len(c.meta as u8)) as u16),
+                MT_DATETIME2 => ColSkip::Fixed((5 + frac_len(c.meta as u8)) as u16),
+                MT_TIME2 => ColSkip::Fixed((3 + frac_len(c.meta as u8)) as u16),
+                MT_NEWDECIMAL => {
+                    const DIG_PER: u32 = 9;
+                    const BYTES_FOR: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+                    let precision = (c.meta >> 8) as u32;
+                    let scale = (c.meta & 0xFF) as u32;
+                    if precision == 0 || precision > 65 || scale > 30 || scale > precision {
+                        return None;
+                    }
+                    let int_digits = precision - scale;
+                    let total = ((int_digits / DIG_PER) + (scale / DIG_PER)) as usize * 4
+                        + BYTES_FOR[(int_digits % DIG_PER) as usize]
+                        + BYTES_FOR[(scale % DIG_PER) as usize];
+                    ColSkip::Fixed(total as u16)
+                }
+                MT_VARCHAR | MT_VAR_STRING => {
+                    if c.meta < 256 {
+                        ColSkip::Var1
+                    } else {
+                        ColSkip::Var2
+                    }
+                }
+                MT_BIT => {
+                    let leftover = (c.meta >> 8) as usize;
+                    let n = (c.meta & 0xFF) as usize + usize::from(leftover > 0);
+                    ColSkip::Fixed(n.max(1) as u16)
+                }
+                MT_STRING => {
+                    let (rt, len) = string_meta(c.meta);
+                    match rt {
+                        MT_ENUM => ColSkip::Fixed(if len == 1 { 1 } else { 2 }),
+                        MT_SET => ColSkip::Fixed((len as usize).max(1) as u16),
+                        _ => {
+                            if len < 256 {
+                                ColSkip::Var1
+                            } else {
+                                ColSkip::Var2
+                            }
+                        }
+                    }
+                }
+                MT_ENUM => ColSkip::Fixed(if c.meta & 0xFF == 1 { 1 } else { 2 }),
+                MT_SET => ColSkip::Fixed(((c.meta & 0xFF) as usize).max(1) as u16),
+                MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY | MT_JSON => {
+                    match c.meta {
+                        1 => ColSkip::Blob1,
+                        2 => ColSkip::Blob2,
+                        3 => ColSkip::Blob3,
+                        _ => ColSkip::Blob4,
+                    }
+                }
+                MT_NULL => ColSkip::Fixed(0),
+                _ => return None,
+            };
+            skips.push(sk);
+        }
+        let steps_before_pk = fuse_skips(&skips[..pk_col]);
+        let steps_after_pk = fuse_skips(&skips[pk_col + 1..]);
+        let fixed_of = |steps: &[ColSkip]| match steps {
+            [] => Some(0usize),
+            [ColSkip::Fixed(n)] => Some(*n as usize),
+            _ => None,
+        };
+        let fixed_before_pk = fixed_of(&steps_before_pk);
+        let fixed_after_pk = fixed_of(&steps_after_pk);
+        let rem_bits = cols.len() & 7;
+        let tail_null_mask = if rem_bits == 0 {
+            0xFF
+        } else {
+            (1u8 << rem_bits) - 1
+        };
+        Some(Self {
+            nullbm_len: (cols.len() + 7) / 8,
+            tail_null_mask,
+            cols: cols.to_vec(),
+            skips,
+            steps_before_pk,
+            steps_after_pk,
+            fixed_before_pk,
+            fixed_after_pk,
+            pk_col,
+            pk_kind,
+        })
+    }
+
+    /// True when none of the `0..ncols` bits in `nullbm` are set (masking off
+    /// any unused padding bits in the final byte).
+    #[inline(always)]
+    pub(crate) fn nullbm_all_zero(&self, nullbm: &[u8]) -> bool {
+        let last = self.nullbm_len - 1;
+        for &b in &nullbm[..last] {
+            if b != 0 {
+                return false;
+            }
+        }
+        (nullbm[last] & self.tail_null_mask) == 0
+    }
+
+    /// Decode the single integer PK directly from `row_bytes[pk_rel_off..]` in O(1).
+    #[inline(always)]
+    pub(crate) fn read_pk_i64(&self, row_bytes: &[u8], pk_rel_off: u16) -> i64 {
+        let p = pk_rel_off as usize;
+        match self.pk_kind {
+            PkIntKind::I8 => (row_bytes[p] as i8) as i64,
+            PkIntKind::U8 => row_bytes[p] as i64,
+            PkIntKind::I16 => i16::from_le_bytes([row_bytes[p], row_bytes[p + 1]]) as i64,
+            PkIntKind::U16 => u16::from_le_bytes([row_bytes[p], row_bytes[p + 1]]) as i64,
+            PkIntKind::I24 => {
+                let raw = u32::from_le_bytes([row_bytes[p], row_bytes[p + 1], row_bytes[p + 2], 0]);
+                if raw & 0x80_0000 != 0 {
+                    ((raw | 0xFF00_0000) as i32) as i64
+                } else {
+                    (raw as i32) as i64
+                }
+            }
+            PkIntKind::U24 => {
+                u32::from_le_bytes([row_bytes[p], row_bytes[p + 1], row_bytes[p + 2], 0]) as i64
+            }
+            PkIntKind::I32 => i32::from_le_bytes([
+                row_bytes[p],
+                row_bytes[p + 1],
+                row_bytes[p + 2],
+                row_bytes[p + 3],
+            ]) as i64,
+            PkIntKind::U32 => u32::from_le_bytes([
+                row_bytes[p],
+                row_bytes[p + 1],
+                row_bytes[p + 2],
+                row_bytes[p + 3],
+            ]) as i64,
+            PkIntKind::I64 | PkIntKind::U64Checked => i64::from_le_bytes([
+                row_bytes[p],
+                row_bytes[p + 1],
+                row_bytes[p + 2],
+                row_bytes[p + 3],
+                row_bytes[p + 4],
+                row_bytes[p + 5],
+                row_bytes[p + 6],
+                row_bytes[p + 7],
+            ]),
+        }
+    }
+
+    /// On-demand text materialization of one full packed binary row slice (used
+    /// only on rare spill / TSV fallback paths, never on the RowBinary hot path).
+    pub(crate) fn decode_to_text(&self, row_bytes: &[u8]) -> Result<Tuple> {
+        let ncols = self.cols.len();
+        let all_present = vec![0xFFu8; (ncols + 7) / 8];
+        let mut r = R::new(row_bytes);
+        let mut arena = Vec::with_capacity(row_bytes.len() + 64);
+        let mut cells = Vec::with_capacity(ncols);
+        read_row_into(
+            &mut r,
+            &self.cols,
+            &all_present,
+            ncols,
+            ncols,
+            None,
+            &mut arena,
+            &mut cells,
+        )?;
+        Ok(Tuple::from_rendered(arena, cells))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trunc_row_err() -> Error {
+    bad("truncated binlog event")
+}
+
+#[inline(always)]
+fn advance_step(b: &[u8], p: usize, sk: ColSkip) -> Option<usize> {
+    let len = b.len();
+    match sk {
+        ColSkip::Fixed(n) => {
+            let next = p.checked_add(n as usize)?;
+            (next <= len).then_some(next)
+        }
+        ColSkip::Var1 | ColSkip::Blob1 => {
+            if p >= len {
+                return None;
+            }
+            let next = p + 1 + b[p] as usize;
+            (next <= len).then_some(next)
+        }
+        ColSkip::Var2 | ColSkip::Blob2 => {
+            if p + 2 > len {
+                return None;
+            }
+            let n = u16::from_le_bytes([b[p], b[p + 1]]) as usize;
+            let next = p + 2 + n;
+            (next <= len).then_some(next)
+        }
+        ColSkip::Blob3 => {
+            if p + 3 > len {
+                return None;
+            }
+            let n = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], 0]) as usize;
+            let next = p + 3 + n;
+            (next <= len).then_some(next)
+        }
+        ColSkip::Blob4 => {
+            if p + 4 > len {
+                return None;
+            }
+            let n = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
+            let next = p.checked_add(4)?.checked_add(n)?;
+            (next <= len).then_some(next)
+        }
+    }
+}
+
+#[inline(always)]
+fn read_pk_at(b: &[u8], p: usize, kind: PkIntKind) -> Option<(usize, Option<i64>)> {
+    let len = b.len();
+    match kind {
+        PkIntKind::I8 => {
+            if p + 1 > len {
+                return None;
+            }
+            Some((p + 1, Some((b[p] as i8) as i64)))
+        }
+        PkIntKind::U8 => {
+            if p + 1 > len {
+                return None;
+            }
+            Some((p + 1, Some(b[p] as i64)))
+        }
+        PkIntKind::I16 => {
+            if p + 2 > len {
+                return None;
+            }
+            Some((p + 2, Some(i16::from_le_bytes([b[p], b[p + 1]]) as i64)))
+        }
+        PkIntKind::U16 => {
+            if p + 2 > len {
+                return None;
+            }
+            Some((p + 2, Some(u16::from_le_bytes([b[p], b[p + 1]]) as i64)))
+        }
+        PkIntKind::I24 => {
+            if p + 3 > len {
+                return None;
+            }
+            let raw = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], 0]);
+            let v = if raw & 0x80_0000 != 0 {
+                ((raw | 0xFF00_0000) as i32) as i64
+            } else {
+                (raw as i32) as i64
+            };
+            Some((p + 3, Some(v)))
+        }
+        PkIntKind::U24 => {
+            if p + 3 > len {
+                return None;
+            }
+            Some((p + 3, Some(u32::from_le_bytes([b[p], b[p + 1], b[p + 2], 0]) as i64)))
+        }
+        PkIntKind::I32 => {
+            if p + 4 > len {
+                return None;
+            }
+            Some((
+                p + 4,
+                Some(i32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as i64),
+            ))
+        }
+        PkIntKind::U32 => {
+            if p + 4 > len {
+                return None;
+            }
+            Some((
+                p + 4,
+                Some(u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as i64),
+            ))
+        }
+        PkIntKind::I64 => {
+            if p + 8 > len {
+                return None;
+            }
+            Some((
+                p + 8,
+                Some(i64::from_le_bytes([
+                    b[p],
+                    b[p + 1],
+                    b[p + 2],
+                    b[p + 3],
+                    b[p + 4],
+                    b[p + 5],
+                    b[p + 6],
+                    b[p + 7],
+                ])),
+            ))
+        }
+        PkIntKind::U64Checked => {
+            if p + 8 > len {
+                return None;
+            }
+            let v = u64::from_le_bytes([
+                b[p],
+                b[p + 1],
+                b[p + 2],
+                b[p + 3],
+                b[p + 4],
+                b[p + 5],
+                b[p + 6],
+                b[p + 7],
+            ]);
+            Some((p + 8, (v <= i64::MAX as u64).then_some(v as i64)))
+        }
+    }
+}
+
+/// Scan one full packed binary row image in place, extracting `(pk_rel_off, pk_i64)`
+/// using pure-register `Option<usize>` cursor math and fused fixed-width skip runs
+/// when the row has no NULLs (fast path).
+#[inline]
+fn scan_raw_row_pk(r: &mut R<'_>, plan: &BinlogRawPlan) -> Result<(usize, usize, Option<(u16, i64)>)> {
+    let b = r.b;
+    let start = r.p;
+    let bm_end = start + plan.nullbm_len;
+    if bm_end > b.len() {
+        return Err(trunc_row_err());
+    }
+    let nullbm = &b[start..bm_end];
+    let mut p = bm_end;
+    if plan.nullbm_all_zero(nullbm) {
+        if let (Some(b_skip), Some(a_skip)) = (plan.fixed_before_pk, plan.fixed_after_pk) {
+            p += b_skip;
+            let rel = u16::try_from(p - start).ok();
+            let (after_pk, pk_val) = read_pk_at(b, p, plan.pk_kind).ok_or_else(trunc_row_err)?;
+            let end = after_pk + a_skip;
+            if end > b.len() {
+                return Err(trunc_row_err());
+            }
+            r.p = end;
+            return Ok((start, end - start, rel.zip(pk_val)));
+        }
+        if plan.pk_col == 0 {
+            let rel = plan.nullbm_len as u16;
+            let (after_pk, pk_val) = read_pk_at(b, p, plan.pk_kind).ok_or_else(trunc_row_err)?;
+            p = after_pk;
+            for &sk in &plan.steps_after_pk {
+                p = advance_step(b, p, sk).ok_or_else(trunc_row_err)?;
+            }
+            r.p = p;
+            return Ok((start, p - start, pk_val.map(|v| (rel, v))));
+        }
+        for &sk in &plan.steps_before_pk {
+            p = advance_step(b, p, sk).ok_or_else(trunc_row_err)?;
+        }
+        let rel = u16::try_from(p - start).ok();
+        let (after_pk, pk_val) = read_pk_at(b, p, plan.pk_kind).ok_or_else(trunc_row_err)?;
+        p = after_pk;
+        for &sk in &plan.steps_after_pk {
+            p = advance_step(b, p, sk).ok_or_else(trunc_row_err)?;
+        }
+        r.p = p;
+        return Ok((start, p - start, rel.zip(pk_val)));
+    }
+    let mut pk_out: Option<(u16, i64)> = None;
+    for (i, &sk) in plan.skips.iter().enumerate() {
+        if bit(nullbm, i) {
+            continue;
+        }
+        if i == plan.pk_col {
+            let rel = u16::try_from(p - start).ok();
+            let (after_pk, pk_val) = read_pk_at(b, p, plan.pk_kind).ok_or_else(trunc_row_err)?;
+            p = after_pk;
+            pk_out = rel.zip(pk_val);
+        } else {
+            p = advance_step(b, p, sk).ok_or_else(trunc_row_err)?;
+        }
+    }
+    r.p = p;
+    Ok((start, p - start, pk_out))
+}
+
+/// Count the logical row operations in one binlog `ROWS` event body without
+/// allocating `Tuple`s or `Vec`s. Used to calibrate bytes-per-row for `raw_tx`
+/// transaction-cap accounting on large multi-event transactions.
+pub(crate) fn count_raw_rows(
+    body: &[u8],
+    kind: u8,
+    plan: &BinlogRawPlan,
+) -> Option<(usize, usize)> {
+    let op = row_op(kind).ok()?;
+    let mut r = R::new(body);
+    let _table_id = r.u48le().ok()?;
+    r.take(2).ok()?;
+    if matches!(kind, EV_WRITE_ROWS | EV_UPDATE_ROWS | EV_DELETE_ROWS) {
+        let extra = r.u16le().ok()? as usize;
+        if extra >= 2 {
+            r.take(extra - 2).ok()?;
+        }
+    }
+    let ncols = r.lenenc().ok()? as usize;
+    if ncols != plan.cols.len() {
+        return None;
+    }
+    let bmlen = plan.nullbm_len;
+    let present1 = r.take(bmlen).ok()?;
+    if (0..ncols).any(|i| !bit(present1, i)) {
+        return None;
+    }
+    if op == RowOp::Update {
+        let present2 = r.take(bmlen).ok()?;
+        if (0..ncols).any(|i| !bit(present2, i)) {
+            return None;
+        }
+    }
+    let payload_bytes = r.left();
+    let mut rows = 0usize;
+    while r.left() > 0 {
+        let before = r.left();
+        match op {
+            RowOp::Insert | RowOp::Delete => {
+                scan_raw_row_pk(&mut r, plan).ok()?;
+            }
+            RowOp::Update => {
+                scan_raw_row_pk(&mut r, plan).ok()?;
+                scan_raw_row_pk(&mut r, plan).ok()?;
+            }
+        }
+        if r.left() == before {
+            return None;
+        }
+        rows += 1;
+    }
+    (rows > 0).then_some((rows, payload_bytes))
+}
+
+/// Direct callback sink for single-pass zero-allocation raw binlog `ROWS`
+/// folding (`fold_rows_raw_direct`), eliminating per-event `Vec<RawRowIdxOp>`
+/// heap allocations.
+pub(crate) trait RawRowSink {
+    fn on_insert(&mut self, row_ord: u32, pk: i64, row_bytes: &[u8], pk_rel: u16);
+    fn on_update_same(&mut self, row_ord: u32, pk: i64, row_bytes: &[u8], pk_rel: u16);
+    fn on_rekey(&mut self, row_ord: u32, old_pk: i64, new_pk: i64, row_bytes: &[u8], pk_rel: u16);
+    fn on_delete(&mut self, row_ord: u32, pk: i64);
+}
+
+/// Scan one MySQL binlog `ROWS` event body in place and deliver every row op
+/// directly to `sink` with ZERO heap allocation. Returns `Ok(Some(row_count))`
+/// on success, or `Ok(None)` if the event has a partial present bitmap, NULL
+/// PK, or `UNSIGNED BIGINT > i64::MAX` (before delivering any ambiguous row if
+/// the header rejected it; note if a mid-event row fails `scan_raw_row_pk` with
+/// `None`, callers must fall back cleanly).
+pub(crate) fn fold_rows_raw_direct(
+    body: &[u8],
+    kind: u8,
+    plan: &BinlogRawPlan,
+    sink: &mut impl RawRowSink,
+) -> Result<Option<u32>> {
+    let op = row_op(kind)?;
+    let mut r = R::new(body);
+    let _table_id = r.u48le()?;
+    r.take(2)?; // flags
+    if matches!(kind, EV_WRITE_ROWS | EV_UPDATE_ROWS | EV_DELETE_ROWS) {
+        let extra = r.u16le()? as usize;
+        if extra >= 2 {
+            r.take(extra - 2)?;
+        }
+    }
+    let ncols = r.lenenc()? as usize;
+    if ncols != plan.cols.len() {
+        return Ok(None);
+    }
+    let bmlen = plan.nullbm_len;
+    let present1 = r.take(bmlen)?;
+    if (0..ncols).any(|i| !bit(present1, i)) {
+        return Ok(None);
+    }
+    if op == RowOp::Update {
+        let present2 = r.take(bmlen)?;
+        if (0..ncols).any(|i| !bit(present2, i)) {
+            return Ok(None);
+        }
+    }
+    let mut row_ord = 0u32;
+    while r.left() > 0 {
+        let before = r.left();
+        match op {
+            RowOp::Insert => {
+                let (off, len, Some((pk_rel, pk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                sink.on_insert(row_ord, pk, &body[off..off + len], pk_rel);
+            }
+            RowOp::Delete => {
+                let (_, _, Some((_, pk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                sink.on_delete(row_ord, pk);
+            }
+            RowOp::Update => {
+                let (_, _, Some((_, bpk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                let (aoff, alen, Some((apk_rel, apk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                if bpk == apk {
+                    sink.on_update_same(row_ord, apk, &body[aoff..aoff + alen], apk_rel);
+                } else {
+                    sink.on_rekey(row_ord, bpk, apk, &body[aoff..aoff + alen], apk_rel);
+                }
+            }
+        }
+        if r.left() == before {
+            return Err(bad(
+                "rows event stopped consuming bytes with data still left — a row \
+                 that reads nothing would repeat for ever, so the frame is \
+                 refused as damaged",
+            ));
+        }
+        row_ord += 1;
+    }
+    Ok(Some(row_ord))
+}
+
+/// Zero-atomic raw-binary ROWS event scanner returning index-only `RawRowIdxOp`s
+/// with pre-extracted `i64` PKs and ZERO `Bytes::clone` / `Arc::clone` per row.
+/// Offsets are relative to `body` (`body[off..off+len]` is the exact packed row).
+/// Returns `Ok(None)` if the event has a partial present bitmap, NULL PK, or
+/// `UNSIGNED BIGINT > i64::MAX`.
+pub(crate) fn parse_rows_raw_idx(
+    body: &[u8],
+    kind: u8,
+    plan: &BinlogRawPlan,
+) -> Result<Option<Vec<RawRowIdxOp>>> {
+    let op = row_op(kind)?;
+    let mut r = R::new(body);
+    let _table_id = r.u48le()?;
+    r.take(2)?; // flags
+    if matches!(kind, EV_WRITE_ROWS | EV_UPDATE_ROWS | EV_DELETE_ROWS) {
+        let extra = r.u16le()? as usize;
+        if extra >= 2 {
+            r.take(extra - 2)?;
+        }
+    }
+    let ncols = r.lenenc()? as usize;
+    if ncols != plan.cols.len() {
+        return Ok(None);
+    }
+    let bmlen = plan.nullbm_len;
+    let present1 = r.take(bmlen)?;
+    if (0..ncols).any(|i| !bit(present1, i)) {
+        return Ok(None);
+    }
+    if op == RowOp::Update {
+        let present2 = r.take(bmlen)?;
+        if (0..ncols).any(|i| !bit(present2, i)) {
+            return Ok(None);
+        }
+    }
+    let mut ops = Vec::with_capacity((r.left() / 32).clamp(4, 1024));
+    while r.left() > 0 {
+        let before = r.left();
+        match op {
+            RowOp::Insert => {
+                let (off, len, Some((pk_rel, pk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                ops.push(RawRowIdxOp::Insert {
+                    pk,
+                    off: off as u32,
+                    len: len as u32,
+                    pk_rel,
+                });
+            }
+            RowOp::Delete => {
+                let (_, _, Some((_, pk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                ops.push(RawRowIdxOp::Delete(pk));
+            }
+            RowOp::Update => {
+                let (_, _, Some((_, bpk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                let (aoff, alen, Some((apk_rel, apk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                if bpk == apk {
+                    ops.push(RawRowIdxOp::UpdateSame {
+                        pk: apk,
+                        off: aoff as u32,
+                        len: alen as u32,
+                        pk_rel: apk_rel,
+                    });
+                } else {
+                    ops.push(RawRowIdxOp::Rekey {
+                        old_pk: bpk,
+                        new_pk: apk,
+                        off: aoff as u32,
+                        len: alen as u32,
+                        pk_rel: apk_rel,
+                    });
+                }
+            }
+        }
+        if r.left() == before {
+            return Err(bad(
+                "rows event stopped consuming bytes with data still left — a row \
+                 that reads nothing would repeat for ever, so the frame is \
+                 refused as damaged",
+            ));
+        }
+    }
+    Ok(Some(ops))
+}
+
+/// Zero-copy raw-binary ROWS event scanner returning compact `RawRowOp`s with
+/// pre-extracted `i64` PKs and ZERO `before_img` `Tuple`/`Bytes`/`Arc` clones
+/// on `UpdateSame` and `Delete`. Returns `Ok(None)` if the event has a partial
+/// present bitmap, NULL PK, or `UNSIGNED BIGINT > i64::MAX`.
+#[allow(dead_code)]
+pub(crate) fn parse_rows_raw_ops(
+    raw_ev: &bytes::Bytes,
+    body_off: usize,
+    body_len: usize,
+    kind: u8,
+    plan: &std::sync::Arc<BinlogRawPlan>,
+) -> Result<Option<(Vec<RawRowOp>, usize)>> {
+    let op = row_op(kind)?;
+    let body = &raw_ev[body_off..body_off + body_len];
+    let mut r = R::new(body);
+    let _table_id = r.u48le()?;
+    r.take(2)?; // flags
+    if matches!(kind, EV_WRITE_ROWS | EV_UPDATE_ROWS | EV_DELETE_ROWS) {
+        let extra = r.u16le()? as usize;
+        if extra >= 2 {
+            r.take(extra - 2)?;
+        }
+    }
+    let ncols = r.lenenc()? as usize;
+    if ncols != plan.cols.len() {
+        return Ok(None);
+    }
+    let bmlen = plan.nullbm_len;
+    let present1 = r.take(bmlen)?;
+    if (0..ncols).any(|i| !bit(present1, i)) {
+        return Ok(None);
+    }
+    if op == RowOp::Update {
+        let present2 = r.take(bmlen)?;
+        if (0..ncols).any(|i| !bit(present2, i)) {
+            return Ok(None);
+        }
+    }
+    let rows_start = r.p;
+    let mut ops = Vec::with_capacity((r.left() / 32).clamp(4, 1024));
+    while r.left() > 0 {
+        let before = r.left();
+        match op {
+            RowOp::Insert => {
+                let (off, len, Some((pk_rel, pk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                ops.push(RawRowOp::Insert(
+                    pk,
+                    Tuple::from_binlog_raw(
+                        raw_ev.clone(),
+                        (body_off + off) as u32,
+                        len as u32,
+                        pk_rel,
+                        plan.clone(),
+                    ),
+                ));
+            }
+            RowOp::Delete => {
+                let (_, _, Some((_, pk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                ops.push(RawRowOp::Delete(pk));
+            }
+            RowOp::Update => {
+                let (_, _, Some((_, bpk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                let (aoff, alen, Some((apk_rel, apk))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                let after = Tuple::from_binlog_raw(
+                    raw_ev.clone(),
+                    (body_off + aoff) as u32,
+                    alen as u32,
+                    apk_rel,
+                    plan.clone(),
+                );
+                if bpk == apk {
+                    ops.push(RawRowOp::UpdateSame(apk, after));
+                } else {
+                    ops.push(RawRowOp::Rekey {
+                        old_pk: bpk,
+                        new_pk: apk,
+                        new_row: after,
+                    });
+                }
+            }
+        }
+        if r.left() == before {
+            return Err(bad(
+                "rows event stopped consuming bytes with data still left — a row \
+                 that reads nothing would repeat for ever, so the frame is \
+                 refused as damaged",
+            ));
+        }
+    }
+    let arena_bytes = body_len.saturating_sub(rows_start);
+    Ok(Some((ops, arena_bytes)))
+}
+
+/// Zero-copy raw-binary ROWS event scanner for single-integer-PK tables on
+/// ClickHouse replica mode: returns `Ok(None)` if the event has a partial
+/// present bitmap, NULL PK, or `UNSIGNED BIGINT > i64::MAX`, in which case the
+/// caller falls back seamlessly to `parse_rows_filtered`.
+#[allow(dead_code)]
+pub(crate) fn parse_rows_raw(
+    raw_ev: &bytes::Bytes,
+    body_off: usize,
+    body_len: usize,
+    kind: u8,
+    plan: &std::sync::Arc<BinlogRawPlan>,
+) -> Result<Option<RowsEvent>> {
+    let op = row_op(kind)?;
+    let body = &raw_ev[body_off..body_off + body_len];
+    let mut r = R::new(body);
+    let table_id = r.u48le()?;
+    r.take(2)?; // flags
+    if matches!(kind, EV_WRITE_ROWS | EV_UPDATE_ROWS | EV_DELETE_ROWS) {
+        let extra = r.u16le()? as usize;
+        if extra >= 2 {
+            r.take(extra - 2)?;
+        }
+    }
+    let ncols = r.lenenc()? as usize;
+    if ncols != plan.cols.len() {
+        return Ok(None);
+    }
+    let bmlen = plan.nullbm_len;
+    let present1 = r.take(bmlen)?;
+    if (0..ncols).any(|i| !bit(present1, i)) {
+        return Ok(None);
+    }
+    if op == RowOp::Update {
+        let present2 = r.take(bmlen)?;
+        if (0..ncols).any(|i| !bit(present2, i)) {
+            return Ok(None);
+        }
+    }
+    let rows_start = r.p;
+    let mut rows = Vec::with_capacity((r.left() / 32).clamp(4, 1024));
+    while r.left() > 0 {
+        let before = r.left();
+        match op {
+            RowOp::Insert => {
+                let (off, len, Some((pk, _))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                rows.push((
+                    None,
+                    Some(Tuple::from_binlog_raw(
+                        raw_ev.clone(),
+                        (body_off + off) as u32,
+                        len as u32,
+                        pk,
+                        plan.clone(),
+                    )),
+                ));
+            }
+            RowOp::Delete => {
+                let (off, len, Some((pk, _))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                rows.push((
+                    Some(Tuple::from_binlog_raw(
+                        raw_ev.clone(),
+                        (body_off + off) as u32,
+                        len as u32,
+                        pk,
+                        plan.clone(),
+                    )),
+                    None,
+                ));
+            }
+            RowOp::Update => {
+                let (boff, blen, Some((bpk, _))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                let (aoff, alen, Some((apk, _))) = scan_raw_row_pk(&mut r, plan)? else {
+                    return Ok(None);
+                };
+                rows.push((
+                    Some(Tuple::from_binlog_raw(
+                        raw_ev.clone(),
+                        (body_off + boff) as u32,
+                        blen as u32,
+                        bpk,
+                        plan.clone(),
+                    )),
+                    Some(Tuple::from_binlog_raw(
+                        raw_ev.clone(),
+                        (body_off + aoff) as u32,
+                        alen as u32,
+                        apk,
+                        plan.clone(),
+                    )),
+                ));
+            }
+        }
+        if r.left() == before {
+            return Err(bad(
+                "rows event stopped consuming bytes with data still left — a row \
+                 that reads nothing would repeat for ever, so the frame is \
+                 refused as damaged",
+            ));
+        }
+    }
+    let arena_bytes = body_len.saturating_sub(rows_start);
+    Ok(Some(RowsEvent {
+        table_id,
+        rows,
+        arena_bytes,
+    }))
 }
 
 /// Advance `r` past one non-NULL packed binlog column value without decoding
@@ -913,7 +1886,7 @@ fn render_set_into(
 }
 
 /// STRING metadata: MySQL folds the high length bits into the type byte.
-fn string_meta(meta: u16) -> (u8, u16) {
+pub(crate) fn string_meta(meta: u16) -> (u8, u16) {
     let mut rt = (meta >> 8) as u8;
     let mut len = meta & 0xFF;
     // MySQL's own rule: the high length bits live in the type byte's bits
@@ -1217,20 +2190,30 @@ pub(crate) fn parse_rows_filtered(
         (&[][..], 0)
     };
 
-    // One shared arena for the whole ROWS event; frozen into a single `Bytes`
-    // once all rows are decoded so every Tuple slices into it with zero
-    // per-row frame allocations and zero `shrink_to_fit` reallocs.
+    // One shared arena + one shared CellR slab for the whole ROWS event; frozen
+    // once all rows are decoded so every Tuple slices into them with zero
+    // per-row frame or Vec<CellR> heap allocations.
     let mut arena = Vec::with_capacity(if old_keep_cols.is_some() && op != RowOp::Insert {
         body.len() / 2 + 64
     } else {
         body.len() + 64
     });
-    let mut raw_rows: Vec<(Option<Vec<CellR>>, Option<Vec<CellR>>)> = Vec::new();
+    let mut cell_slab: Vec<CellR> = Vec::with_capacity((body.len() / 16).max(ncols * 4));
+    let mut raw_rows: Vec<(Option<(u32, u16)>, Option<(u32, u16)>)> = Vec::new();
     while r.left() > 0 {
         let before = r.left();
         match op {
             RowOp::Insert => {
-                let t = read_row_into(&mut r, &map.cols, present1, n_present1, ncols, None, &mut arena)?;
+                let t = read_row_into(
+                    &mut r,
+                    &map.cols,
+                    present1,
+                    n_present1,
+                    ncols,
+                    None,
+                    &mut arena,
+                    &mut cell_slab,
+                )?;
                 raw_rows.push((None, Some(t)));
             }
             RowOp::Delete => {
@@ -1242,6 +2225,7 @@ pub(crate) fn parse_rows_filtered(
                     ncols,
                     old_keep_cols,
                     &mut arena,
+                    &mut cell_slab,
                 )?;
                 raw_rows.push((Some(t), None));
             }
@@ -1254,8 +2238,18 @@ pub(crate) fn parse_rows_filtered(
                     ncols,
                     old_keep_cols,
                     &mut arena,
+                    &mut cell_slab,
                 )?;
-                let after = read_row_into(&mut r, &map.cols, present2, n_present2, ncols, None, &mut arena)?;
+                let after = read_row_into(
+                    &mut r,
+                    &map.cols,
+                    present2,
+                    n_present2,
+                    ncols,
+                    None,
+                    &mut arena,
+                    &mut cell_slab,
+                )?;
                 raw_rows.push((Some(before_img), Some(after)));
             }
         }
@@ -1267,14 +2261,15 @@ pub(crate) fn parse_rows_filtered(
             ));
         }
     }
-    let arena_bytes = arena.len();
+    let arena_bytes = arena.len() + cell_slab.len() * std::mem::size_of::<CellR>();
     let shared = bytes::Bytes::from(arena);
+    let slab = std::sync::Arc::new(cell_slab);
     let rows = raw_rows
         .into_iter()
         .map(|(b, a)| {
             (
-                b.map(|c| Tuple::from_shared(shared.clone(), c)),
-                a.map(|c| Tuple::from_shared(shared.clone(), c)),
+                b.map(|(o, l)| Tuple::from_slab(shared.clone(), slab.clone(), o, l)),
+                a.map(|(o, l)| Tuple::from_slab(shared.clone(), slab.clone(), o, l)),
             )
         })
         .collect();
@@ -1466,6 +2461,8 @@ pub(crate) const TYPE_XID: u8 = EV_XID;
 pub(crate) const TYPE_TABLE_MAP: u8 = EV_TABLE_MAP;
 pub(crate) const TYPE_ROTATE: u8 = EV_ROTATE;
 pub(crate) const TYPE_FDE: u8 = EV_FORMAT_DESCRIPTION;
+pub(crate) const TYPE_HEARTBEAT: u8 = EV_HEARTBEAT;
+pub(crate) const TYPE_HEARTBEAT_V2: u8 = EV_HEARTBEAT_V2;
 pub(crate) const TYPE_TX_PAYLOAD: u8 = EV_TRANSACTION_PAYLOAD;
 
 #[cfg(test)]
@@ -2219,5 +3216,121 @@ mod tests {
         b.extend_from_slice(b"binlog.000009");
         let (pos, name) = parse_rotate(&b).unwrap();
         assert_eq!((pos, name.as_str()), (4, "binlog.000009"));
+    }
+
+    #[test]
+    fn parse_rows_raw_ops_fused_skips_and_null_fallback() {
+        let col = |kind, meta, unsigned| ColDef {
+            kind,
+            meta,
+            nullable: true,
+            unsigned,
+            binary: false,
+            labels: None,
+        };
+        let cols = vec![
+            col(MT_LONGLONG, 0, false), // 0: pk (8B)
+            col(MT_LONG, 0, false),     // 1: fixed 4B
+            col(MT_DOUBLE, 0, false),   // 2: fixed 8B (fuses with col 1 -> Fixed(12)!)
+            col(MT_VARCHAR, 100, false),// 3: Var1
+        ];
+        let plan = std::sync::Arc::new(BinlogRawPlan::new(&cols, &[0]).unwrap());
+        assert!(plan.steps_before_pk.is_empty());
+        assert_eq!(plan.steps_after_pk, vec![ColSkip::Fixed(12), ColSkip::Var1]);
+        assert_eq!(plan.tail_null_mask, 0x0F);
+
+        let build_ev = |kind: u8, payload: &[u8]| -> bytes::Bytes {
+            let mut ev = vec![0u8; HEADER_LEN];
+            ev[4] = kind;
+            ev.extend_from_slice(&1u64.to_le_bytes()[..6]); // table_id
+            ev.extend_from_slice(&0u16.to_le_bytes()); // flags
+            ev.extend_from_slice(&2u16.to_le_bytes()); // extra len
+            ev.push(4); // ncols
+            ev.push(0x0F); // present1
+            if kind == EV_UPDATE_ROWS {
+                ev.push(0x0F); // present2
+            }
+            ev.extend_from_slice(payload);
+            bytes::Bytes::from(ev)
+        };
+
+        // UPDATE with two rows: row 1 same PK (10->10, non-null + garbage high bits 0xF0 in nullbm!),
+        // row 2 rekey (20->25, col 3 NULL -> nullbm = 0x08).
+        let mut p = Vec::new();
+        // row 1 before (id=10, all present, high padding bits 0xF0 set)
+        p.push(0xF0);
+        p.extend_from_slice(&10i64.to_le_bytes());
+        p.extend_from_slice(&1i32.to_le_bytes());
+        p.extend_from_slice(&1.5f64.to_le_bytes());
+        p.push(2);
+        p.extend_from_slice(b"ab");
+        // row 1 after (id=10)
+        p.push(0x00);
+        p.extend_from_slice(&10i64.to_le_bytes());
+        p.extend_from_slice(&2i32.to_le_bytes());
+        p.extend_from_slice(&2.5f64.to_le_bytes());
+        p.push(3);
+        p.extend_from_slice(b"xyz");
+        // row 2 before (id=20, col 3 NULL)
+        p.push(0x08);
+        p.extend_from_slice(&20i64.to_le_bytes());
+        p.extend_from_slice(&3i32.to_le_bytes());
+        p.extend_from_slice(&3.5f64.to_le_bytes());
+        // row 2 after (id=25, col 3 NULL)
+        p.push(0x08);
+        p.extend_from_slice(&25i64.to_le_bytes());
+        p.extend_from_slice(&4i32.to_le_bytes());
+        p.extend_from_slice(&4.5f64.to_le_bytes());
+
+        let ev = build_ev(EV_UPDATE_ROWS, &p);
+        let (ops, _) = parse_rows_raw_ops(&ev, HEADER_LEN, ev.len() - HEADER_LEN, EV_UPDATE_ROWS, &plan)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(&ops[0], RawRowOp::UpdateSame(10, t) if t.fast_pk_i64() == Some(10)));
+        assert!(matches!(&ops[1], RawRowOp::Rekey { old_pk: 20, new_pk: 25, new_row } if new_row.fast_pk_i64() == Some(25)));
+
+        // DELETE row (id=99)
+        let mut dp = vec![0x00u8];
+        dp.extend_from_slice(&99i64.to_le_bytes());
+        dp.extend_from_slice(&0i32.to_le_bytes());
+        dp.extend_from_slice(&0.0f64.to_le_bytes());
+        dp.push(0);
+        let dev = build_ev(EV_DELETE_ROWS, &dp);
+        let (dops, _) = parse_rows_raw_ops(&dev, HEADER_LEN, dev.len() - HEADER_LEN, EV_DELETE_ROWS, &plan)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(dops.as_slice(), [RawRowOp::Delete(99)]));
+
+        // Verify zero-atomic `parse_rows_raw_idx` produces identical PKs & exact body slices.
+        let body = &ev[HEADER_LEN..];
+        let idx_ops = parse_rows_raw_idx(body, EV_UPDATE_ROWS, &plan)
+            .unwrap()
+            .unwrap();
+        assert_eq!(idx_ops.len(), 2);
+        match idx_ops[0] {
+            RawRowIdxOp::UpdateSame { pk, off, len, pk_rel } => {
+                assert_eq!(pk, 10);
+                let slice = &body[off as usize..(off + len) as usize];
+                assert_eq!(plan.read_pk_i64(slice, pk_rel), 10);
+                let decoded = plan.decode_to_text(slice).unwrap();
+                assert_eq!(decoded.get(3), Some(crate::wire::pgoutput::Cellv::Text(b"xyz")));
+            }
+            other => panic!("expected UpdateSame, got {other:?}"),
+        }
+        match idx_ops[1] {
+            RawRowIdxOp::Rekey { old_pk, new_pk, off, len, pk_rel } => {
+                assert_eq!((old_pk, new_pk), (20, 25));
+                let slice = &body[off as usize..(off + len) as usize];
+                assert_eq!(plan.read_pk_i64(slice, pk_rel), 25);
+                let decoded = plan.decode_to_text(slice).unwrap();
+                assert_eq!(decoded.get(3), Some(crate::wire::pgoutput::Cellv::Null));
+            }
+            other => panic!("expected Rekey, got {other:?}"),
+        }
+        let didx = parse_rows_raw_idx(&dev[HEADER_LEN..], EV_DELETE_ROWS, &plan)
+            .unwrap()
+            .unwrap();
+        assert_eq!(didx, vec![RawRowIdxOp::Delete(99)]);
     }
 }
