@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "apitap": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/skills/apitap/scripts/apitap_mcp.py"],
+      "env": {
+        "APITAP_MCP_ALLOW_TRANSFER": "0"
+      }
+    }
+  }
+}

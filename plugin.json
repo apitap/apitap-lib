@@ -1,0 +1,9 @@
+{
+  "name": "apitap",
+  "author": {
+    "name": "apitap",
+    "url": "https://apitap.dev"
+  },
+  "homepage": "https://apitap.dev/docs/llm-tooling",
+  "repository": "https://github.com/apitap/apitap-lib"
+}

@@ -1,0 +1,12 @@
+{
+  "name": "apitap",
+  "version": "0.69.3",
+  "description": "Official apitap skill and MCP server for wire-speed data transfer, batch CDC, and cross-DB SQL in 256 MB.",
+  "author": {
+    "name": "apitap",
+    "url": "https://apitap.dev"
+  },
+  "homepage": "https://apitap.dev/docs/llm-tooling",
+  "repository": "https://github.com/apitap/apitap-lib",
+  "license": "MIT"
+}

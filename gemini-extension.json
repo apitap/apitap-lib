@@ -1,0 +1,15 @@
+{
+  "name": "apitap",
+  "version": "0.69.3",
+  "description": "Move whole tables, incremental deltas, and log_based CDC streams across Postgres, MySQL, ClickHouse, BigQuery, S3, and Apache Iceberg in 256 MB, plus cross-DB SQL.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "apitap": {
+      "command": "python3",
+      "args": ["${extensionPath}/skills/apitap/scripts/apitap_mcp.py"],
+      "env": {
+        "APITAP_MCP_ALLOW_TRANSFER": "0"
+      }
+    }
+  }
+}

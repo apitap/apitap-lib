@@ -1,0 +1,87 @@
+# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.69.3`)
+
+## 1. All Supported Connection URLs
+
+Always percent-encode credentials before embedding in URLs:
+```python
+from urllib.parse import quote
+pw = quote(raw_password, safe="")  # encodes '/', '@', ':', '?', '#'
+```
+
+### Sources (6)
+- **PostgreSQL**: `postgres://user:pass@host:5432/dbname` (or `postgresql://`)
+  - Query params: `sslmode=disable|prefer|require|verify-full`, `sslrootcert=/path/ca.pem`. (`verify-ca` is refused by name.)
+- **MySQL / MariaDB**: `mysql://user:pass@host:3306/dbname`
+  - **TLS rule (0.55.1+)**: Loopback (`localhost`, `127.0.0.1`, `::1`) defaults to cleartext; **any non-loopback host defaults to `ssl-mode=verify_identity`**.
+  - Query params: `ssl-mode=disabled|preferred|required|verify_identity`. (`verify_ca` is refused on sources.)
+- **ClickHouse** (into ClickHouse destination): `clickhouse://user:pass@host:8123/dbname` or `clickhouse+https://user:pass@host:8443/dbname` (HTTP/HTTPS port, not TCP 9000).
+- **Google Sheets**: `gsheets://<spreadsheet_id>?credentials=/path/service-account.json`
+  - Each tab is a table (all-text, `mode="replace"` only). Pass `schema="*"` to copy every tab.
+- **GitHub Repo CSVs**: `github://<owner>/<repo>[/subdir]?ref=main`
+  - Each `.csv` file is a table (all-text, `mode="replace"` only). Uses `GITHUB_TOKEN` env var if set. Pass `schema="*"` to copy all CSVs.
+- **GitHub REST API**: `github+api://<owner>/<repo>`
+  - Typed tables (`issues`, `pulls`, `commits`, `releases`, `stargazers`, `forks`, `contributors`, `branches`, `tags`, `milestones`, `events`, `workflows`, `workflow_runs`). Supports `replace`, `append`, `merge`.
+
+### Destinations (7)
+- **PostgreSQL**: `postgres://user:pass@host:5432/dbname`
+  - Modes: `replace`, `append`, `merge`, `log_based`.
+  - `durable=False` loads into an `UNLOGGED` table (~30–50% faster destination writes; remains `UNLOGGED` until `ALTER TABLE ... SET LOGGED`).
+- **MySQL**: `mysql://user:pass@host:3306/dbname?ssl-mode=required`
+  - Modes: `replace`, `append`, `log_based`.
+  - Server requirement: `local_infile=ON` (`SET PERSIST local_infile=1` on MySQL 8.4, otherwise `LOAD DATA LOCAL INFILE` cannot proceed). `ssl-mode=preferred` is refused on MySQL destinations (choose `disabled`, `required`, `verify_ca`, or `verify_identity`).
+- **ClickHouse**: `clickhouse://user:pass@host:8123/dbname` or `clickhouse+https://user:pass@host:8443/dbname`
+  - Modes: `replace`, `append`, `log_based` (plus `changelog=True` for append-only `_apitap_op` audit history + `<table>__current` view).
+  - DDL kwargs: `engine="MergeTree"` (or `"ReplacingMergeTree(updated_at)"`, `"ReplicatedMergeTree"`), `order_by="tenant_id, id"` (or `{table: clause}` dict), `on_cluster="cluster_name"` (required for path-less `Replicated*` engines), `partition_by="created_at"`.
+  - Behind Nginx/Cloudflare with body size limits (`413 Payload Too Large`): set `os.environ["APITAP_CH_MAX_BODY"] = "4M"`.
+- **BigQuery**: `bigquery://<project>/<dataset>?credentials=/path/service-account.json`
+  - Falls back to `GOOGLE_APPLICATION_CREDENTIALS` / ADC.
+  - Modes: `replace`, `append`, `log_based` (plus `changelog=True`, `partition_by="created_at"`).
+  - Note: Bulk modes (`replace`, `append`) use free load jobs (work on BigQuery sandbox without billing). `mode="log_based"` uses DML (`MERGE`, or `INSERT ... SELECT` with `changelog=True`) and requires a billed GCP project.
+- **Google Cloud Storage**: `gcs://<bucket>[/prefix]?format=parquet&credentials=/path/service-account.json`
+  - `format=parquet` or `format=csv` (`.csv.gz`). `mode="replace"` only.
+- **S3-Compatible Object Storage (AWS S3, MinIO, Cloudflare R2, OVH, Hetzner, Scaleway)**:
+  - `s3://<bucket>[/prefix]?format=parquet&endpoint=http://127.0.0.1:9000&region=us-east-1&access_key_id=...&secret_access_key=...`
+  - Falls back to `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`. SigV4 signed in Rust (no `boto3`). `mode="replace"` only (publishes generational `part-<gen>-NNNNN.parquet`).
+- **Apache Iceberg (Any REST Catalog: Lakekeeper, Polaris, Nessie, Glue REST, R2 Data Catalog, S3 Tables)**:
+  - `iceberg://<catalog-host:port>/<namespace>?warehouse=<wh>&endpoint=<s3-endpoint>&region=us-east-1&access_key_id=...&secret_access_key=...&token=<bearer>&base=<prefix>&tls=0|1&int_encoding=plain|delta`
+  - Modes: `replace` (overwrite snapshot), `append` (append snapshot), `merge` (equality-delete row-delta snapshot; single-column int/text/uuid PK), `log_based` (CDC snapshot commits).
+  - Watermarks commit inside Iceberg snapshot properties (`apitap.watermark.<source>`). Leave `int_encoding=plain` (default) if Spark with Iceberg < 1.10 reads the table; `int_encoding=delta` is opt-in for DuckDB/PyIceberg/PyArrow/Iceberg >= 1.10.
+
+---
+
+## 2. Batch CDC (`mode="log_based"`) Server Checklists
+
+### PostgreSQL Source
+- `wal_level = logical`, adequate `max_replication_slots` and `max_wal_senders`, and `max_slot_wal_keep_size` set to protect disk if a cron/Airflow schedule is paused.
+- Role needs `REPLICATION` + `SELECT` on tables + privilege to `CREATE PUBLICATION` (table ownership or DB `CREATE`).
+- Tables must have a `PRIMARY KEY` (`REPLICA IDENTITY NOTHING` is refused with exact `ALTER TABLE` instructions). Partitioned tables require PG 13+ (pass the parent table name).
+- Multi-table list `tables=["a", "b", "c"]` shares **1 replication slot** and lands at one consistent LSN per window. Pass `slots="auto"` (or `slots=4`) on high-throughput multi-table groups to split across N slots drained concurrently.
+- To retire a pipeline permanently: `SELECT pg_drop_replication_slot('apitap_...');` on Postgres and remove its row from `_apitap_state` on the destination.
+
+### MySQL / MariaDB Source
+- `log_bin = ON`, `binlog_format = ROW`, `binlog_row_image = FULL` (compressed binlogs and `MINIMAL`/`NOBLOB` images are refused up front).
+- On a read replica source: `log_slave_updates = ON`.
+- User grants: `SELECT, REPLICATION SLAVE, REPLICATION CLIENT`.
+- Tables need a `PRIMARY KEY`. Note: MySQL binary `JSON` columns are refused in `log_based` (use `replace` or `append`); MariaDB `JSON` (`LONGTEXT`) works in `log_based`.
+
+### Field-Tested CDC & Destination Edge Cases
+- **ClickHouse port**: Always HTTP `:8123` (`clickhouse://`) or HTTPS `:8443`/`:443` (`clickhouse+https://`), **never** TCP `:9000`.
+- **Iceberg REST catalog TLS**: Named Docker hosts like `iceberg://icecat:8181/ns` default to HTTPS; pass `&tls=0` for plaintext HTTP catalogs.
+- **Generated columns in `log_based`**: Refused on Postgres (`pgoutput` omits them); supported on MySQL (`binlog_row_image=FULL` carries both `VIRTUAL` and `STORED`).
+- **`ADD COLUMN` in `log_based`**: Auto-evolves destination on Postgres; on MySQL refuses schema drift while preserving watermark until `ALTER TABLE ... ADD COLUMN` is applied on destination.
+- **MySQL destination `mode="replace"` guard**: Refuses before copying if existing MySQL destination table has `AUTO_INCREMENT` or `DEFAULT CURRENT_TIMESTAMP` (drop destination table first or use `mode="append"`).
+- **Canonical ClickHouse CDC**: Either `mode="log_based", engine="ReplacingMergeTree(updated_at)", order_by="id", slots="auto"` (verify exact parity with `SELECT ... FROM tbl FINAL`) or `mode="log_based", changelog=True` (zero mutations, query `<table>__current`).
+- **Iceberg interop & equality-delete verification**: Do not mix DuckDB Iceberg CTAS (`int32`) with `apitap` (`int64`) on the same table without dropping first. Do not verify Iceberg v2 equality-delete tables (`merge`/`log_based`) with DuckDB 1.4.x `iceberg_scan` (upstream DuckDB under-read bug) or `pyiceberg`; use Iceberg >= 1.10 (Spark/Trino) or raw data minus equality-delete Parquet counts.
+
+---
+
+## 3. Operational Environment Variables
+
+- `APITAP_PROGRESS`: `json` (structured 1-line JSON logs including `retained_bytes` WAL gauge), `on`, or `0`/`off`.
+- `APITAP_PROGRESS_INTERVAL`: seconds between progress lines (`2` on TTY, `30` non-TTY).
+- `APITAP_MEM_BUDGET`: override memory budget in shared containers (e.g. `256M`, `512M`).
+- `APITAP_CH_MAX_BODY`: cap ClickHouse HTTP POST body size behind reverse proxies (e.g. `512K`, `4M`).
+- `APITAP_SLOT_WAL_WARN`: retained WAL warning threshold (default `4G`).
+- `APITAP_LEASE_TTL_SECS`: table lease TTL for SIGKILLed CDC drains (default `300`, range `30..3600`).
+- `APITAP_GRACEFUL_STOP`: `1` (default: first `SIGTERM` lands current CDC window + watermark and exits cleanly) or `0`.
+- **Never set `APITAP_DEBUG` in production/benchmarks** (even `APITAP_DEBUG=""` enables debug logging).
