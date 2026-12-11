@@ -11,8 +11,7 @@ see the [README](../README.md#architecture-adding-a-database).
 pip install apitap
 ```
 
-Wheels currently ship for Linux x86-64 (Python ≥ 3.9, one abi3 wheel for all
-versions). No Rust toolchain needed.
+Wheels ship for **Linux x86-64** (PGO-built and gated), **Linux aarch64**, and **macOS arm64** (Python ≥ 3.9, one `abi3` wheel per platform, plus an sdist). No Rust toolchain needed.
 
 ## Quickstart
 
@@ -1682,7 +1681,7 @@ Three honest caveats:
 
 ## Current limitations
 
-- Wheels: Linux x86-64 today (aarch64 and macOS planned).
+- Wheels: `manylinux_x86_64` (PGO-built and gated), `manylinux_aarch64`, and macOS `arm64` (`abi3`, Python ≥ 3.9), plus sdist (Alpine/`musl` builds from sdist with a Rust toolchain).
 - BigQuery: `mode="merge"` not supported yet; not wired as a destination for the
   Google Sheets source.
 - Google Sheets: source only, `mode="replace"` only (no usable cursor in a sheet).

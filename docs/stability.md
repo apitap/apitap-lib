@@ -44,7 +44,7 @@ never silently.
 Pin exactly while we are pre-1.0:
 
 ```
-apitap==0.68.0
+apitap==0.69.3
 ```
 
 Not `>=`. The surface above is committed, but the release cadence is fast enough
@@ -63,9 +63,7 @@ pin is also what makes a rollback one line.
    the upgrade legs and pauses drains for the eviction legs. A human still starts
    it. Until CI enforces that, the version number depends on someone
    remembering.
-2. **Wheels for the platforms people actually evaluate on.** aarch64 and macOS,
-   plus an sdist. Shipping only `manylinux_x86_64` while selling "cheap small
-   boxes" is a contradiction, given ARM *is* the cheap box.
+2. **Wheels for the platforms people actually evaluate on.** *Shipped in 0.67.1 (`manylinux_aarch64`, macOS `arm64`, and sdist built and unit-tested in CI; running the full e2e release gate on ARM remains open).*
 3. **Failure modes proven, not just claimed.** *Largely done, and the page is
    the receipt:* atomic swap, the 0-row guard, the watermark committed with the
    data, the retention refusals and the concurrency refusal are each demonstrated

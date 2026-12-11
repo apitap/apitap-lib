@@ -11,6 +11,8 @@ no matter how big the table is.
 pip install apitap
 ```
 
+Ships `abi3` wheels for **Linux `x86_64`** (PGO-built and gated), **Linux `aarch64`**, and **macOS `arm64`** (Python ≥ 3.9, zero mandatory Python dependencies), plus an sdist.
+
 ```python
 import apitap
 
@@ -78,6 +80,8 @@ Each pair negotiates the fastest wire format both sides speak — for example:
 |---|---|
 | `postgres://` → `postgres://` | raw binary `COPY` passthrough — no row decode at all |
 | `postgres://` → `clickhouse://` | binary COPY transcoded in-flight to `RowBinary` |
+| `mysql://` → `clickhouse://` | binary wire protocol transcoded straight into `RowBinary` (`5.53 s` / `1.81M rows/s` on 10M × 15 OLTP cols at `75 MB` RAM inside `0.5 vCPU / 256 MB` in `0.69.1`) |
+| `postgres://`/`mysql://` → `iceberg://`/`s3://` | direct wire-to-Parquet staging into columnar ZSTD Parquet + REST snapshot commit — inside **`0.5 vCPU / 256 MB`** (`0.69.2`): **`9.94 s`** (`1.01M rows/s`, `119 MB` peak) on 10M × 15 capped-cardinality Postgres → Iceberg, **`11.06 s`** (`904K rows/s`, `159 MB` peak) on skewed wide Postgres → Iceberg, and **`18.85–19.94 s`** (`592K–626K rows/s`, `144 MB` peak) on 11.8M × 15 wide MySQL → Iceberg (where `dlt + pyiceberg` is OOM-killed at 256 MB) |
 | `postgres://` → `mysql://` | binary COPY rendered in-flight as `LOAD DATA` text |
 | `mysql://` → `postgres://` | wire decode → binary COPY (exact decimals to `DECIMAL(65,30)`) |
 | `clickhouse://` → `clickhouse://` | `RowBinary` relayed untouched — 10M rows server-to-server in 8.4 s, or 20.6 s in a 256 MB container |
@@ -130,8 +134,11 @@ its connectorx backend was OOM-killed on all four routes at the same 4 GB cap.
 ² dlt has no native MySQL destination; via its documented `sqlalchemy` path it is
 28–52× slower (measured at 1M).
 
-**The tool alone capped at 0.5 vCPU / 256 MB, ten tables in one call** (apitap
-0.57.0 from PyPI, three interleaved rounds, every landed table checksum-matched):
+**The tool alone capped at 0.5 vCPU / 256 MB** (`--cpus=0.5 --memory=256m`, every landed table checksum-matched):
+- **Postgres → Apache Iceberg (`0.69.2` / `0.69.3`):** 10M × 15-col rows in **`9.94 s`** (`1.01M rows/s`, `119 MB` peak) capped-cardinality and **`11.06 s`** (`904K rows/s`, `159 MB` peak) skewed wide (`4.6–5.1×` faster than `0.69.1`; `dlt + pyiceberg` is OOM-killed at 256 MB even on 1M rows); `append` +1M delta in **`8.0–8.3 s`**, `merge` 1M upsert delta in **`8.8–10.3 s`**, and `log_based` CDC `500K` wide 15-col changes in **`3.71 s`** (`134.9K changes/s`, `109.2 MB` peak).
+- **MySQL → Apache Iceberg (`0.69.2`):** 11.8M × 15-col wide rows in **`18.85–19.94 s`** (`592K–626K rows/s`, `144 MB` peak; `26.68 s` TLS).
+- **MySQL & Postgres → ClickHouse (`0.69.1` – `0.69.3`):** 10M × 15 OLTP rows MySQL → ClickHouse in **`5.53 s`** (`1.81M rows/s`, `75 MB` peak); `log_based` CDC `1,000,000` wide 15-col changes in **`0.82 s`** (`1.22M changes/s`, `61.6 MB` peak) from MySQL and **`1.66 s`** (`602K changes/s`, `61.2 MB` peak) from Postgres (`PeerDB v0.37.18` `203.0 s`, `ClickHouse/walshadow v0.2.1` OOM at 256 MB).
+- **Multi-table capped runs (`0.57.0` from PyPI, ten tables in one call, three interleaved rounds):**
 Postgres → ClickHouse 10M rows in **18.4 s** at a 119 MB peak where walshadow
 0.1.2 is OOM-killed in every leg; MySQL → ClickHouse in **36.1 s** at 99 MB where
 ingestr 1.1.61 is OOM-killed in every leg; a **30-table CDC group** bootstraps
@@ -343,6 +350,17 @@ troubleshooting:
 - [ ] `query=` for `read()` (arbitrary SQL, not just tables)
 - [ ] Snowflake destination
 - [x] aarch64 + macOS arm64 wheels, plus an sdist (0.67.1)
+
+## Claude Code, Gemini CLI, AGY & MCP
+
+Authoring pipelines with an AI coding agent? Install the official zero-secret MCP server (`env:VAR_NAME` credential isolation, offline call/SQL validator, live schema probe) and Agent Skill:
+
+```bash
+claude mcp add --scope user apitap -- uvx apitap-mcp
+npx skills add apitap/apitap-lib
+```
+
+Or feed [`https://apitap.dev/llms.txt`](https://apitap.dev/llms.txt) ([full manual](https://apitap.dev/llms-full.txt)) to any LLM. Guide: [`apitap.dev/docs/llm-tooling`](https://apitap.dev/docs/llm-tooling) · Source: [`github.com/apitap/apitap-mcp`](https://github.com/apitap/apitap-mcp).
 
 ## License
 

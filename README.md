@@ -69,6 +69,7 @@ apitap.sql("""SELECT o_orderpriority, SUM(l_extendedprice * (1 - l_discount)) AS
 | **DataFrames** | `apitap.read()` → polars, pyarrow, duckdb, pandas via the Arrow C stream protocol, zero-copy, no pyarrow dependency |
 | **Runtime** | CPython ≥ 3.9, `abi3` wheels: `manylinux_x86_64` (the PGO build every gate leg and number here ran on), `manylinux_aarch64` and macOS `arm64` (built and unit-tested in CI, not PGO, not gated), plus sdist; the engine is Rust — nothing in the data path is Python |
 | **Memory** | Bounded by *pipes × buffers*, planned from the container's cgroup limits — never by table size; a 256 MB container moves 100 GB |
+| **AI agents & MCP** | Official MCP server (`uvx apitap-mcp`, [`io.github.apitap/apitap-mcp`](https://github.com/apitap/apitap-mcp)), Agent Skill (`npx skills add apitap/apitap-lib`) for Claude Code, Gemini CLI, Google Antigravity (`agy`) & Cursor, plus [`apitap.dev/llms.txt`](https://apitap.dev/llms.txt) |
 | **Version & license** | `0.69.3` (pin `apitap==0.69.3` while pre-1.0) · MIT |
 
 > **What's new in `0.69.0` – `0.69.3`**

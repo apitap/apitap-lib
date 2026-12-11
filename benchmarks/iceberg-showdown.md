@@ -11,7 +11,20 @@ Rig: OVH VPS (16 vCPU / 61 GB), MinIO + `apache/iceberg-rest-fixture` REST
 catalog in docker, source `postgres:16-alpine` with the ingestr benchmark
 schema (15 columns incl. JSONB). Raw: [iceberg-showdown-raw.log](iceberg-showdown-raw.log).
 
-## Results
+## Update (`0.69.0` – `0.69.3`): `0.5 vCPU / 256 MB` Capped Tier
+
+Following the `0.69.0`–`0.69.3` direct wire-to-Parquet speed rounds (`PgParquetFramer` / `MyParquetFramer` staging binary wire frames directly into columnar ZSTD Parquet encoders), `iceberg://` runs at full 10M+ row scale inside the **`0.5 vCPU / 256 MB`** container cage (`--cpus=0.5 --memory=256m --memory-swap=256m`), every run verified exact against source:
+
+| workload (`0.5 vCPU / 256 MB` container) | apitap (`0.69.2` / `0.69.3`) | peak RAM | rivals in `256 MB` |
+|---|---|---|---|
+| **Postgres → Iceberg `replace`**, `10M × 15` capped-cardinality (`0.69.2`) | **`9.94 s` (`1.01M rows/s`)** | `119 MB` | `dlt + pyiceberg` OOM-killed (`exit 137`) even at `1M` rows (`chunk_size` 250–2000); `ingestr` has no Iceberg dest |
+| **Postgres → Iceberg `replace`**, `10M × 15` skewed wide (`0.69.2`) | **`11.06 s` (`904K rows/s`)** | `159 MB` | `4.6×` faster than `0.69.1` (`48.3–49.7 s`), `17.6×` faster than `0.68.0` (`194.6 s`) |
+| **MySQL → Iceberg `replace`**, `11.8M × 15` wide (`0.69.2`) | **`18.85–19.94 s` (`592K–626K rows/s`)** (`26.68 s` TLS) | `144 MB` | `3.5×` faster than `0.69.1` (`66.97 s`) |
+| **Postgres → Iceberg `append`**, `+1M × 15` delta (`0.69.0+`) | **`8.0–8.3 s`** | `≤ 190 MB` | commits append snapshot + watermark property atomically |
+| **Postgres → Iceberg `merge`**, `1M × 15` upsert delta (`0.69.0+`) | **`8.8–10.3 s`** (idle re-run = `0` rows, `0` snapshots) | `≤ 190 MB` | streamed equality-delete row-delta snapshot |
+| **Postgres → Iceberg `log_based` CDC**, `500K × 15` wide changes (`0.69.3`) | **`3.71 s` (`134.9K changes/s`)** | `109.2 MB` | `3.94×` faster than `0.69.2` |
+
+## Original Birth-Certificate Race (`16 vCPU / 4 GB`)
 
 | phase | apitap (`iceberg://`) | dlt 1.29.1 (filesystem + `table_format="iceberg"`) | pyiceberg 0.11.1 DIY (connectorx → arrow → REST) | ingestr v1.1.15 |
 |---|---|---|---|---|
