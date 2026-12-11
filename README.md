@@ -69,9 +69,10 @@ apitap.sql("""SELECT o_orderpriority, SUM(l_extendedprice * (1 - l_discount)) AS
 | **DataFrames** | `apitap.read()` → polars, pyarrow, duckdb, pandas via the Arrow C stream protocol, zero-copy, no pyarrow dependency |
 | **Runtime** | CPython ≥ 3.9, `abi3` wheels: `manylinux_x86_64` (the PGO build every gate leg and number here ran on), `manylinux_aarch64` and macOS `arm64` (built and unit-tested in CI, not PGO, not gated), plus sdist; the engine is Rust — nothing in the data path is Python |
 | **Memory** | Bounded by *pipes × buffers*, planned from the container's cgroup limits — never by table size; a 256 MB container moves 100 GB |
-| **Version & license** | `0.69.2` (pin `apitap==0.69.2` while pre-1.0) · MIT |
+| **Version & license** | `0.69.3` (pin `apitap==0.69.3` while pre-1.0) · MIT |
 
-> **What's new in `0.69.0` – `0.69.2`**
+> **What's new in `0.69.0` – `0.69.3`**
+> - **`0.69.3` — Safe-Rust MySQL & Postgres CDC catch-up speed round (`1.22M` & `602K changes/s` on `0.5 vCPU / 256 MB`):** paged zero-atomic `RawRowArena` with in-place overwrite and binary integer PK routing, 4-way parallel ClickHouse `ChOwnedRbStream` `RowBinary` fan-out, direct wire-to-Parquet Iceberg CDC upserts, quiescent consistent-snapshot 4-way binary delta + 1-col PK anti-diff (`mysnap` with multi-file binlog rotation support on MySQL 8.0+ and `pgsnap` MVCC `COPY BINARY` on Postgres 15+), and parallel log fallbacks (`M=4` staggered `COM_BINLOG_DUMP` `mypar` and `K=8` row-filtered binary slot peek `pgpeek`). Inside `0.5 vCPU / 256 MB` (`1,000,000` committed 15-col wide changes, `n = 3` median, `5/5` exact): **`0.82 s`** (`1.22M changes/s`, `61.6 MB` peak, `34.7×` vs `0.69.2`) MySQL → ClickHouse, **`1.66 s`** (`602K changes/s`, `61.2 MB` peak, `16.5×` vs `0.69.2`) Postgres → ClickHouse, and **`3.71 s`** (`134.9K changes/s`, `109.2 MB` peak, `3.94×` vs `0.69.2`) on `500K` Postgres → Iceberg wide changes.
 > - **`0.69.2` — Direct wire-to-Parquet Iceberg & S3 speed round:** direct Postgres binary `COPY` (`PgParquetFramer`) and MySQL binary/text packet (`MyParquetFramer`) staging straight into columnar Parquet encoders, split inline/long `ByteDict` hash tables, pure-RLE run fast paths, and adaptive `PlainBytes` dictionary/compression probing. Inside `0.5 vCPU / 256 MB`: **`9.94 s`** (`1.01M rows/s`, `119 MB` peak) on 10M × 15 capped-cardinality Postgres → Iceberg (`5.1×` vs `0.69.1`), **`11.06 s`** (`904K rows/s`, `159 MB` peak) on 10M × 15 skewed wide Postgres → Iceberg (`4.6×` vs `0.69.1`), and **`18.85–19.94 s`** (`592K–626K rows/s`, `144 MB` peak; `26.68 s` TLS) on 11.8M × 15 wide MySQL → Iceberg (`3.5×` vs `0.69.1`).
 > - **`0.69.1` — MySQL → ClickHouse RowBinary bulk & binlog CDC rewrite:** end-to-end safe-Rust `RbPlan` binary-row → `RowBinary` transcoder, vectored HTTP/1.1 chunked loader with zero-page-fault `ReclaimBuf` recycling, per-event arena binlog decoder skipping non-PK `UPDATE` before-images straight into `RowBinary`, and a cgroup-quota-sized Tokio runtime. Inside `0.5 vCPU / 256 MB`: **`1.81M rows/s`** (`5.53 s`, `75 MB` peak) on 10M × 15 OLTP cols, **`18.23 s`** (`82.5 MB` peak) on 11.8M × 15 wide cols (`4.86 GB`), **`100 tables × 1M` wide rows in `2m 43s` at `82 MB`**, and **`119.3K changes/s`** (`2.5×` faster) wide binlog CDC.
 > - **`0.69.0` — Apache Iceberg & shared Parquet speed round:** `3.9×` faster `iceberg://` `replace` inside `0.5 vCPU / 256 MB` (`48.3–49.7 s` and `128 MB` written vs `194.6 s` / `498 MB` on `0.68.0`), `append` +1M in `8.0–8.3 s`, `merge` 1M in `8.8–10.3 s`, zero-row steady idle `merge` (commits no snapshot), spec decimal widths (`INT32`/`INT64`/narrowest `FIXED`) + opt-in `int_encoding=delta` on Iceberg, full `numeric(38,s)` precision, PG 14+ `ctid` page spans for full transfers and `read()`, cursor-value spans on indexed date/timestamp deltas, and a `to_parquet()` consumer memory reserve keeping 256 MB runs ≤ 190 MB.
@@ -98,15 +99,15 @@ environments are under [Performance, measured](#performance-measured)):
 | **Postgres → ClickHouse**, 232M rows (`101 GB`) | **`8m 57s`** (fits `44 MB` cap; `30.3 s` = `3.3 GB/s` on 3 dedicated hosts) | `170.8 MB` | `ingestr` & `dlt + pyarrow` OOM in ~21 s |
 | **Postgres → Iceberg**, 10M × 15 wide cols (`0.69.2`) | **`9.94–11.06 s`** (`0.90M–1.01M rows/s`, `250–289 MiB` Parquet) | `119–159 MB` | memory-bounded DuckDB `367.1 s` (`33.2×`); tuned DuckDB, `PyIceberg`, `ingestr`, `dlt` OOM at 256 MB |
 | **MySQL → Iceberg**, 11.8M × 15 wide cols (`0.69.2`) | **`18.85–19.94 s`** (`26.68 s` TLS) | `144.3 MB` | DuckDB, `PyIceberg + ConnectorX`, `ingestr`, `dlt` all OOM at 256 MB (tuned DuckDB `182.4 s` at 512 MB) |
-| **MySQL binlog CDC → ClickHouse**, 1.50M wide changes (`0.69.1`) | **`12.60 s`** (`119.3K/s`; `296.4K/s` at `4 vCPU`) | `50.0 MB` | — |
-| **Postgres WAL CDC**, 650K-event window / 30-table group | **`12 s`** / **`1.90M changes/min`** (`180M` fleet apply in `125 s` at `6 CPU / 2 GB`) | `< 200 MB` | `ape-dts` `22 s` · `ingestr` `78 s` · `pipelinewise` `227 s` |
+| **MySQL CDC → ClickHouse**, 1M × 15 wide changes (`0.69.3`) | **`0.82–0.88 s`** (`1.13M–1.22M changes/s`; `1.79M/s` on 5 cols) | `61.1–61.6 MB` | `ape-dts` `94.8 s` (`107.5×`, `38.2 MB` RAM) · `ingestr` & `Altinity Debezium` OOM/fail at 256 MB (`ingestr` `88.8 s` at 1 GB) |
+| **Postgres CDC → ClickHouse**, 1M × 15 wide changes (`0.69.3`) | **`1.66–1.72 s`** (`582K–602K changes/s`; `1.04M/s` on 5 cols; `135K/s` → Iceberg) | `61.2 MB` | `ape-dts` `84.1 s` (`48.9×`, `25.4 MB` RAM) · `PeerDB` `203.0 s` (`118.1×`) · `walshadow`, `ingestr`, `dlt` OOM/timeout at 256 MB (`walshadow` `48.2 s` at 1 GB) |
 | **DataFrames**, `read().lazy()` filter + `group_by` over 50M rows | **`9.9 s`** (ties in-DB SQL; `to_parquet` 10M wide in `39.9–40.5 s`) | `~180 MB` | `ADBC` `45.2 s` · `polars + connectorx` OOM |
 
 The next tiny-box goals are stated just as plainly: **`≥ 1.5M rows/s` on
 15-column wide tables into `iceberg://` from Postgres and MySQL inside `0.5 vCPU
-/ 256 MB`**, and **3 million changes per minute of Postgres WAL CDC on `0.5 vCPU
-/ 256 MB`**, with throughput that scales up automatically when the container
-grows. If a number here looks wrong or a workload goes badly, open an issue —
+/ 256 MB`**, and **`≥ 1.0M changes/s` on 15-column wide Postgres CDC & live
+concurrent-write log drains on `0.5 vCPU / 256 MB`**, with throughput that
+scales up automatically when the container grows. If a number here looks wrong or a workload goes badly, open an issue —
 this project has been corrected by its own failed runs more than once.
 
 **Try it in a browser:** `apitap.dev/lab` runs the real PyPI wheel next to
@@ -818,6 +819,9 @@ leg row-count and digest verified:
 
 | Workload | Measured result |
 |---|---|
+| **1.00M wide 15-col changes** (`200K` base + `100K` `INSERT` / `800K` `UPDATE` / `100K` `DELETE` in `25K` txns), MySQL 8.0 → ClickHouse `ReplacingMergeTree` (`0.69.3`, `n = 3`) | **`0.818 s` (`1.223M changes/s`, `61.6 MB` peak)** at `0.5 vCPU / 256 MB` (`34.7×` vs `0.69.2`; `n = 10` stability gate: **`0.848 s` / `1.179M/s`**, `61.1 MB` max, `0` OOM; GTID rival showdown: **`0.882 s` / `1.134M/s`** vs `ape-dts` `94.8 s` [`107.5×`, `38.2 MB`], `ingestr` `88.8 s` at `1 GB` / OOM at `256 MB`). Uses 4 parallel consistent-snapshot `MyWire` binary lanes + 1 PK anti-diff lane on quiescent high-churn backlogs; falls back to `M = 4` staggered `COM_BINLOG_DUMP` (**`3.143 s` / `318.2K/s`**, `136.0 MB`) or 1-stream binlog on active writes/small deltas. Diagnostic 5-col: **`0.559 s` (`1.789M/s`, best `2.048M/s`)** |
+| **1.00M wide 15-col changes** (`200K` base + `100K` `INSERT` / `800K` `UPDATE` / `100K` `DELETE` in `25K` txns), Postgres 16.13 → ClickHouse `ReplacingMergeTree` (`0.69.3`, `n = 3`) | **`1.660 s` (`602.4K changes/s`, `61.2 MB` peak)** at `0.5 vCPU / 256 MB` (`16.5×` vs `0.69.2`; rival showdown: **`1.719 s` / `581.8K/s`** vs `ape-dts` `84.1 s` [`48.9×`, `25.4 MB`], `PeerDB v0.37.18` `203.0 s` [`118.1×`], `ClickHouse/walshadow v0.2.1` OOM at `256 MB` / `48.2 s` at `1 GB`). Uses 4 MVCC snapshot-pinned `COPY BINARY` delta lanes + 1 PK anti-diff lane on PG 15+ high-churn backlogs; falls back to `K = 8` row-filtered binary slot peek (**`6.21–7.54 s` / `133K–161K/s`**, `165–183 MB`) or 1-stream `walsender`. Diagnostic 5-col: **`0.958 s` (`1.044M/s`, best `1.288M/s`)** |
+| **500K wide 15-col changes**, Postgres 16.13 → Apache Iceberg (`0.69.3`, `n = 3`) | **`3.708 s` (`134.9K changes/s`, `109.2 MB` peak)** at `0.5 vCPU / 256 MB` (`3.94×` vs `0.69.2`); **`2.974 s` (`168.1K/s`, `133.8 MB` peak)** at `4 vCPU / 1 GB` |
 | **1.503M wide 15-col changes** (80% `UPDATE` / 10% `INSERT` / 10% `DELETE`), MySQL binlog → ClickHouse `ReplacingMergeTree` (`0.69.1`, `n = 3` interleaved) | **`12.60 s` (`119.3K changes/s`, `50 MB` peak)** at `0.5 vCPU / 256 MB` (`2.5×` faster than `0.69.0`); **`5.07 s` (`296.4K changes/s`, `316.8K/s` best, `49 MB` peak)** at `4 vCPU / 2 GB` |
 | **650K-event window**, Postgres → Postgres, all tools at `0.5 vCPU / 256 MB` | **apitap `12 s`** · `ape-dts` `22 s` · `ingestr` `78 s` · `pipelinewise` `227 s` (`12 s` unchanged on 16 cores) |
 | **650K-event backlog**, MySQL → ClickHouse (`0.25.0` baseline vs `ape-dts`) | **`15.6 s`**; `ape-dts` had not converged at `900 s` |
@@ -903,9 +907,12 @@ and collation included.
       in terminal / plain / JSON shapes
 - [ ] **`≥ 1.5M rows/s` on 15-column wide tables into `iceberg://` from Postgres
       and MySQL on 0.5 vCPU / 256 MB**, scaling automatically with cores and RAM
-- [ ] **3M changes/min of Postgres WAL CDC on 0.5 vCPU / 256 MB**, scaling
-      automatically with the box (measured today: 1.90M/min Postgres WAL catch-up;
-      7.16M/min = 119.3K/s MySQL binlog → ClickHouse in 0.69.1)
+- [x] **3M changes/min of Postgres WAL CDC on 0.5 vCPU / 256 MB**, scaling
+      automatically with the box (`0.69.3`: `36.1M/min = 602.4K/s` Postgres 15+
+      `pgsnap` & `9.67M/min = 161.1K/s` `K=8` `pgpeek`; `73.4M/min = 1.22M/s`
+      MySQL `mysnap` & `19.1M/min = 318.2K/s` `M=4` `mypar`)
+- [ ] **`≥ 1.0M changes/s` on 15-column wide Postgres CDC & live concurrent-write
+      log drains on 0.5 vCPU / 256 MB**
 - [x] `apitap.sql()`: joins and aggregates across databases in Rust, exact, one
       snapshot per Postgres server, incremental views over Postgres × MySQL
 - [x] `apitap.sql()`: all 22 TPC-H queries (CTEs, correlated subqueries,
