@@ -143,7 +143,12 @@ where
     let workers = apitap_core::runtime_workers_override().or_else(|| match cpu_quota_cores() {
         Some(c) if c >= 1.75 => Some((c.round() as usize).saturating_mul(2).max(2)),
         Some(c) if c >= 1.0 => Some(2),
-        _ => None,
+        Some(_) => None,
+        None => std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get())
+            .filter(|&n| n >= 2)
+            .map(|n| n.clamp(2, 16)),
     });
     match workers {
         Some(1) | None => tokio::runtime::Builder::new_current_thread()

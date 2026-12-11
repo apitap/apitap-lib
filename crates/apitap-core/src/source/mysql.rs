@@ -22,7 +22,7 @@ use sqlx::Row;
 
 /// How to decode a MySQL column and encode it as RowBinary.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MyRb {
+pub(crate) enum MyRb {
     I8,
     I16,
     I32,
@@ -49,6 +49,75 @@ enum MyRb {
     Str,
     /// binary/varbinary/*blob/bit → String (raw bytes).
     Bytes,
+}
+
+/// Exact 1-to-1 MySQL binary-protocol column -> ClickHouse physical column
+/// `(MyRb, ch_nullable)` mapping for snapshot-accelerated CDC into ClickHouse.
+/// Returns `None` on any binary/blob/bit/json/time column or width/scale
+/// mismatch so the caller falls back cleanly to binlog draining.
+pub(crate) fn cdc_my_rb_for(
+    udt: &str,
+    unsigned: bool,
+    is_binary: bool,
+    precision: Option<i32>,
+    scale: Option<i32>,
+    ch_type: &str,
+) -> Option<(MyRb, bool)> {
+    if is_binary {
+        return None;
+    }
+    let (inner, ch_nullable) = match ch_type
+        .strip_prefix("Nullable(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        Some(i) => (i.trim(), true),
+        None => (ch_type.trim(), false),
+    };
+    let ty = match (udt, unsigned, inner) {
+        ("tinyint", false, "Int8" | "Bool") => MyRb::I8,
+        ("tinyint", true, "UInt8" | "Bool") => MyRb::U8,
+        ("smallint", false, "Int16") => MyRb::I16,
+        ("smallint", true, "UInt16") | ("year", _, "UInt16") => MyRb::U16,
+        ("mediumint" | "int", false, "Int32") => MyRb::I32,
+        ("mediumint" | "int", true, "UInt32") => MyRb::U32,
+        ("bigint", false, "Int64") => MyRb::I64,
+        ("bigint", true, "UInt64") => MyRb::U64,
+        ("float", _, "Float32") => MyRb::F32,
+        ("double", _, "Float64") => MyRb::F64,
+        ("decimal", false, s) if s.starts_with("Decimal(") => {
+            let (p, sc) = (precision?, scale?);
+            if !(1..=38).contains(&p) || sc < 0 {
+                return None;
+            }
+            let inner_dec = s.strip_prefix("Decimal(")?.strip_suffix(')')?;
+            let (ps, scs) = inner_dec.split_once(',')?;
+            let p_ch: i32 = ps.trim().parse().ok()?;
+            let sc_ch: i32 = scs.trim().parse().ok()?;
+            if p_ch != p || sc_ch != sc {
+                return None;
+            }
+            MyRb::Dec {
+                width: if p <= 9 {
+                    4
+                } else if p <= 18 {
+                    8
+                } else {
+                    16
+                },
+                scale: sc as u32,
+            }
+        }
+        ("date", _, "Date32") => MyRb::Date,
+        ("datetime", _, "DateTime64(6)") => MyRb::DateTime,
+        ("timestamp", _, s) if s.starts_with("DateTime64(6") => MyRb::TsUtc,
+        (
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set",
+            _,
+            "String",
+        ) => MyRb::Str,
+        _ => return None,
+    };
+    Some((ty, ch_nullable))
 }
 
 /// How to encode one MySQL column as a Postgres binary-COPY field.
@@ -898,15 +967,15 @@ enum RbOp {
 }
 
 #[derive(Clone)]
-struct RbPlan {
-    cols: Vec<(MyRb, bool)>,
+pub(crate) struct RbPlan {
+    pub(crate) cols: Vec<(MyRb, bool)>,
     ops: Vec<RbOp>,
-    bm_len: usize,
-    max_row_expansion: usize,
+    pub(crate) bm_len: usize,
+    pub(crate) max_row_expansion: usize,
 }
 
 impl RbPlan {
-    fn compile(cols: Vec<(MyRb, bool)>) -> Self {
+    pub(crate) fn compile(cols: Vec<(MyRb, bool)>) -> Self {
         let fixed_width = |ty: MyRb| -> Option<usize> {
             match ty {
                 MyRb::I8 | MyRb::U8 => Some(1),
@@ -1093,7 +1162,7 @@ fn take_dec_slice<'a>(p: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
 /// a stack L1 buffer `dst` (guaranteed `dst.len() >= p.len() + max_row_expansion`),
 /// eliminating all per-column `Vec` capacity checks.
 #[inline(always)]
-fn encode_row_fast_no_nulls(p: &[u8], plan: &RbPlan, dst: &mut [u8]) -> Result<usize> {
+pub(crate) fn encode_row_fast_no_nulls(p: &[u8], plan: &RbPlan, dst: &mut [u8]) -> Result<usize> {
     let mut pos = 1 + plan.bm_len;
     let mut w = 0usize;
     for &op in &plan.ops {
@@ -1208,7 +1277,7 @@ fn encode_row_fast_no_nulls(p: &[u8], plan: &RbPlan, dst: &mut [u8]) -> Result<u
 
 /// General fallback for rows with any NULL bitmap bit set or rows larger than
 /// the stack fast-path buffer (`> 1024 B`).
-fn encode_raw_rowbinary_general(p: &[u8], plan: &[(MyRb, bool)], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn encode_raw_rowbinary_general(p: &[u8], plan: &[(MyRb, bool)], out: &mut Vec<u8>) -> Result<()> {
     #[inline]
     fn take<'a>(p: &'a [u8], pos: usize, n: usize) -> Result<&'a [u8]> {
         pos.checked_add(n)
@@ -5286,5 +5355,52 @@ mod tests {
         let y24 = 2024u16.to_le_bytes();
         assert!(decode_my_date_cached(&[4, y24[0], y24[1], 0, 5], &mut cache).is_err());
         assert!(decode_my_date_cached(&[4, y24[0], y24[1], 5, 0], &mut cache).is_err());
+    }
+
+    #[test]
+    fn cdc_my_rb_for_validates_exact_ch_types_and_rejects_mismatches() {
+        assert_eq!(
+            cdc_my_rb_for("int", false, false, None, None, "Int32"),
+            Some((MyRb::I32, false))
+        );
+        assert_eq!(
+            cdc_my_rb_for("bigint", false, false, None, None, "Nullable(Int64)"),
+            Some((MyRb::I64, true))
+        );
+        assert_eq!(
+            cdc_my_rb_for(
+                "decimal",
+                false,
+                false,
+                Some(18),
+                Some(4),
+                "Nullable(Decimal(18, 4))"
+            ),
+            Some((MyRb::Dec { width: 8, scale: 4 }, true))
+        );
+        // Scale mismatch, width mismatch, json, and binary/blob MUST be rejected.
+        assert_eq!(
+            cdc_my_rb_for(
+                "decimal",
+                false,
+                false,
+                Some(18),
+                Some(4),
+                "Nullable(Decimal(18, 2))"
+            ),
+            None
+        );
+        assert_eq!(
+            cdc_my_rb_for("int", false, false, None, None, "Int64"),
+            None
+        );
+        assert_eq!(
+            cdc_my_rb_for("json", false, false, None, None, "String"),
+            None
+        );
+        assert_eq!(
+            cdc_my_rb_for("blob", false, true, None, None, "String"),
+            None
+        );
     }
 }

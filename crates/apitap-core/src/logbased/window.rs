@@ -254,6 +254,10 @@ impl<B: WindowBody> TableWindow<B> {
         &self.layout
     }
 
+    pub(crate) fn layout_arc(&self) -> Arc<Layout> {
+        self.layout.clone()
+    }
+
     pub(crate) fn body(&self) -> &B {
         &self.body
     }
@@ -358,6 +362,15 @@ impl DrainOutcome {
     /// No table had traffic.
     pub(crate) fn is_empty(&self) -> bool {
         self.tables() == 0
+    }
+
+    /// Estimated resident bytes held by this sealed window (used for in-flight
+    /// apply backpressure under tight memory cages).
+    pub(crate) fn ram_bytes_est(&self) -> usize {
+        match &self.bodies {
+            Bodies::Replica(m) => m.values().map(|w| w.body.ram_bytes_est()).sum(),
+            Bodies::Changelog(m) => m.values().map(|w| w.body.events.len() * 128).sum(),
+        }
     }
 }
 

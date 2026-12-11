@@ -203,10 +203,7 @@ impl SpillReader {
                 k => return Err(self.corrupt(&format!("cell kind {k}"))),
             }
         }
-        Ok(Tuple {
-            frame: bytes::Bytes::from(frame),
-            cells,
-        })
+        Ok(Tuple::from_rendered(frame, cells))
     }
 }
 
@@ -217,9 +214,16 @@ impl Drop for SpillReader {
 }
 
 fn put_tuple(rec: &mut Vec<u8>, t: &Tuple) {
+    let materialized;
+    let t = if t.binlog_raw().is_some() {
+        materialized = t.to_text_tuple().expect("validated binlog raw row");
+        &materialized
+    } else {
+        t
+    };
     rec.extend_from_slice(&(t.len() as u32).to_le_bytes());
-    for i in 0..t.len() {
-        match t.view(i) {
+    for v in t.views() {
+        match v {
             Cellv::Null => rec.push(0),
             Cellv::UnchangedToast => rec.push(2),
             Cellv::Text(b) => {
@@ -248,10 +252,7 @@ mod tests {
                 }
             }
         }
-        Tuple {
-            frame: bytes::Bytes::from(frame),
-            cells: cs,
-        }
+        Tuple::from_rendered(frame, cs)
     }
 
     fn same(a: &Tuple, b: &Tuple) -> bool {

@@ -217,6 +217,9 @@ pub(crate) struct Transcoder {
     rows: u64,
     /// The largest field this process buffers (see `max_field_bytes`).
     max_field: usize,
+    /// Optional 9-byte CDC ReplacingMergeTree suffix (`ver: u64 LE` + `deleted: u8`)
+    /// appended after every complete transcoded tuple.
+    row_suffix: Option<[u8; 9]>,
 }
 
 /// The largest COPY field the pg -> ClickHouse transcoder carries: half the
@@ -247,6 +250,20 @@ impl Transcoder {
             finished: false,
             rows: 0,
             max_field: max_field_bytes(),
+            row_suffix: None,
+        }
+    }
+
+    /// Streaming transcoder that appends the 9-byte ClickHouse
+    /// `ReplacingMergeTree(_apitap_ver, _apitap_deleted)` suffix after every
+    /// complete row.
+    pub(crate) fn with_ver_suffix(cols: Vec<(RbType, bool)>, ver: u64, deleted: bool) -> Self {
+        let mut sfx = [0u8; 9];
+        sfx[..8].copy_from_slice(&ver.to_le_bytes());
+        sfx[8] = u8::from(deleted);
+        Self {
+            row_suffix: Some(sfx),
+            ..Self::new(cols)
         }
     }
 
@@ -302,6 +319,9 @@ impl Transcoder {
                     Some((consumed, finished)) => {
                         self.pos += consumed;
                         if !finished {
+                            if let Some(sfx) = &self.row_suffix {
+                                out.extend_from_slice(sfx);
+                            }
                             self.rows += 1;
                         }
                         self.finished = finished;
@@ -331,6 +351,9 @@ impl Transcoder {
                 Some((consumed, finished)) => {
                     off += consumed;
                     if !finished {
+                        if let Some(sfx) = &self.row_suffix {
+                            out.extend_from_slice(sfx);
+                        }
                         self.rows += 1;
                     }
                     self.finished = finished;
@@ -888,5 +911,68 @@ mod tests {
         assert_eq!(rb_type_for_cdc(17, RbType::String, "String"), None); // bytea
         assert_eq!(rb_type_for_cdc(1009, RbType::String, "String"), None); // text[]
         assert_eq!(rb_type_for_cdc(1083, RbType::String, "String"), None); // time
+    }
+
+    #[test]
+    fn transcoder_with_ver_suffix_appends_exact_9_byte_cdc_suffix_across_1_byte_splits() {
+        let ver: u64 = 0x0102_0304_0506_0708;
+        let cols = vec![(RbType::Swap(8), false), (RbType::String, true)];
+
+        // Build a 3-row PG COPY BINARY stream: (10, Some("hi")), (20, None), (-5, Some("world")).
+        let mut pg = Vec::new();
+        pg.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+        pg.extend_from_slice(&0i32.to_be_bytes());
+        pg.extend_from_slice(&0i32.to_be_bytes());
+        let rows: [(i64, Option<&[u8]>); 3] = [
+            (10, Some(b"hi")),
+            (20, None),
+            (-5, Some(b"world")),
+        ];
+        for (id, s) in rows {
+            pg.extend_from_slice(&2i16.to_be_bytes());
+            pg.extend_from_slice(&8i32.to_be_bytes());
+            pg.extend_from_slice(&id.to_be_bytes());
+            match s {
+                Some(b) => {
+                    pg.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                    pg.extend_from_slice(b);
+                }
+                None => pg.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        pg.extend_from_slice(&(-1i16).to_be_bytes());
+
+        let mut expected = Vec::new();
+        for (id, s) in rows {
+            expected.extend_from_slice(&id.to_le_bytes());
+            match s {
+                Some(b) => {
+                    expected.push(0);
+                    expected.push(b.len() as u8);
+                    expected.extend_from_slice(b);
+                }
+                None => expected.push(1),
+            }
+            expected.extend_from_slice(&ver.to_le_bytes());
+            expected.push(0);
+        }
+
+        // Feed 1 byte at a time to exercise buffered carry + split tuple boundaries.
+        let mut tc = Transcoder::with_ver_suffix(cols.clone(), ver, false);
+        let mut out = Vec::new();
+        for chunk in pg.chunks(1) {
+            tc.push(chunk, &mut out).unwrap();
+        }
+        assert!(tc.finished());
+        assert_eq!(tc.take_rows(), 3);
+        assert_eq!(out, expected);
+
+        // Also feed whole stream at once to exercise fast-path loop.
+        let mut tc_fast = Transcoder::with_ver_suffix(cols, ver, false);
+        let mut out_fast = Vec::new();
+        tc_fast.push(&pg, &mut out_fast).unwrap();
+        assert!(tc_fast.finished());
+        assert_eq!(tc_fast.take_rows(), 3);
+        assert_eq!(out_fast, expected);
     }
 }

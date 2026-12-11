@@ -2711,28 +2711,14 @@ impl CdcBound {
             truncate,
             end_lsn,
         } = w;
-        let (data_file, added_rows, added_bytes) = match data {
-            Some((bytes, rows)) => {
-                let key = format!("{}data/{run_id}-cdc.parquet", self.key_prefix);
-                let path = format!("{}/data/{run_id}-cdc.parquet", self.location);
-                let size = bytes.len() as u64;
-                self.s3.put_object(&key, bytes).await?;
-                uploaded.push(key);
-                let df = DataFileBuilder::default()
-                    .content(DataContentType::Data)
-                    .file_path(path)
-                    .file_format(DataFileFormat::Parquet)
-                    .partition(partition_value(self.meta.default_partition_spec()))
-                    .record_count(rows)
-                    .file_size_in_bytes(size)
-                    .build()
-                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
-                (Some(df), rows, size)
-            }
-            None => (None, 0, 0),
-        };
+        let data_prep = data.map(|(bytes, rows)| {
+            let key = format!("{}data/{run_id}-cdc.parquet", self.key_prefix);
+            let path = format!("{}/data/{run_id}-cdc.parquet", self.location);
+            let size = bytes.len() as u64;
+            (key, path, bytes, rows, size)
+        });
         let n_del = delete_ints.len() + delete_texts.len();
-        let delete_file = if n_del > 0 {
+        let del_prep = if n_del > 0 {
             let fid = self.field_ids[pk_idx];
             let bytes = write_delete_parquet(
                 &self.names[pk_idx],
@@ -2744,21 +2730,78 @@ impl CdcBound {
             let key = format!("{}data/{run_id}-deletes.parquet", self.key_prefix);
             let path = format!("{}/data/{run_id}-deletes.parquet", self.location);
             let size = bytes.len() as u64;
-            self.s3.put_object(&key, bytes).await?;
-            uploaded.push(key);
-            let df = DataFileBuilder::default()
-                .content(DataContentType::EqualityDeletes)
-                .file_path(path)
-                .file_format(DataFileFormat::Parquet)
-                .partition(partition_value(self.meta.default_partition_spec()))
-                .record_count(n_del as u64)
-                .file_size_in_bytes(size)
-                .equality_ids(Some(vec![fid]))
-                .build()
-                .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
-            Some(df)
+            Some((key, path, bytes, n_del as u64, size, fid))
         } else {
             None
+        };
+
+        // Record both keys before uploading so a partial failure during
+        // concurrent PUT still sweeps both objects (`s3.delete` ignores 404).
+        if let Some((key, ..)) = &data_prep {
+            uploaded.push(key.clone());
+        }
+        if let Some((key, ..)) = &del_prep {
+            uploaded.push(key.clone());
+        }
+
+        let (data_file, added_rows, added_bytes, delete_file) = match (data_prep, del_prep) {
+            (
+                Some((dkey, dpath, dbytes, drows, dsize)),
+                Some((lkey, lpath, lbytes, lrows, lsize, fid)),
+            ) => {
+                tokio::try_join!(
+                    self.s3.put_object_unsigned(&dkey, dbytes),
+                    self.s3.put_object_unsigned(&lkey, lbytes),
+                )?;
+                let df = DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path(dpath)
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(partition_value(self.meta.default_partition_spec()))
+                    .record_count(drows)
+                    .file_size_in_bytes(dsize)
+                    .build()
+                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
+                let lf = DataFileBuilder::default()
+                    .content(DataContentType::EqualityDeletes)
+                    .file_path(lpath)
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(partition_value(self.meta.default_partition_spec()))
+                    .record_count(lrows)
+                    .file_size_in_bytes(lsize)
+                    .equality_ids(Some(vec![fid]))
+                    .build()
+                    .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
+                (Some(df), drows, dsize, Some(lf))
+            }
+            (Some((dkey, dpath, dbytes, drows, dsize)), None) => {
+                self.s3.put_object_unsigned(&dkey, dbytes).await?;
+                let df = DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path(dpath)
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(partition_value(self.meta.default_partition_spec()))
+                    .record_count(drows)
+                    .file_size_in_bytes(dsize)
+                    .build()
+                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
+                (Some(df), drows, dsize, None)
+            }
+            (None, Some((lkey, lpath, lbytes, lrows, lsize, fid))) => {
+                self.s3.put_object_unsigned(&lkey, lbytes).await?;
+                let lf = DataFileBuilder::default()
+                    .content(DataContentType::EqualityDeletes)
+                    .file_path(lpath)
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(partition_value(self.meta.default_partition_spec()))
+                    .record_count(lrows)
+                    .file_size_in_bytes(lsize)
+                    .equality_ids(Some(vec![fid]))
+                    .build()
+                    .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
+                (None, 0, 0, Some(lf))
+            }
+            (None, None) => (None, 0, 0, None),
         };
 
         let schema = self.meta.current_schema().clone();

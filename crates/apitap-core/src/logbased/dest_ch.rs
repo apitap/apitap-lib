@@ -887,7 +887,14 @@ async fn apply_unit(
             }
         }
         for row in &c.upserts {
-            let refs = row_key_refs(row, pk_idx);
+            let owned;
+            let row_ref = if row.binlog_raw().is_some() {
+                owned = row.to_text_tuple()?;
+                &owned
+            } else {
+                row
+            };
+            let refs = row_key_refs(row_ref, pk_idx);
             if binary {
                 render_ch_key_binary(&refs, &pk_oids, &mut buf)?;
             } else {
@@ -907,15 +914,15 @@ async fn apply_unit(
 
     if insert_only {
         let ver = id.ver();
-        if !c.upserts.is_empty() {
-            let upserts: Vec<&crate::wire::pgoutput::Tuple> = c
-                .upserts
+        let upserts: Vec<&crate::wire::pgoutput::Tuple> = if !c.upserts.is_empty() {
+            c.upserts
                 .iter()
                 .filter(|row| {
                     if !batched {
                         return true;
                     }
-                    let k: Vec<Vec<u8>> = row_key_refs(row, pk_idx).iter().map(|x| x.to_vec()).collect();
+                    let k: Vec<Vec<u8>> =
+                        row_key_refs(row, pk_idx).iter().map(|x| x.to_vec()).collect();
                     if rkeys.contains(&k) {
                         tail_start.insert(k, Some(row.to_cells()));
                         false
@@ -923,47 +930,16 @@ async fn apply_unit(
                         true
                     }
                 })
-                .collect();
-            if !upserts.is_empty() {
-                let cap = (upserts.len().saturating_mul(256)).clamp(4096, 4 << 20);
-                let mut buf = Vec::with_capacity(cap);
-                if let Some(rt) = &rb_types {
-                    for row in &upserts {
-                        render_ch_row_rb(row, rt, &mut buf)?;
-                        insert_only_suffix_rb(&mut buf, ver, false);
-                    }
-                    u.insert_owned_rb(dest_table, &insert_only_cols(wal_cols), buf)
-                        .await?;
-                } else {
-                    let text_rb_body = match &text_rb_types {
-                        Some(trt) => render_rows_text_rb_batch(&upserts, trt, Some((ver, false)), cap)?,
-                        None => None,
-                    };
-                    if let Some(rb_buf) = text_rb_body {
-                        u.insert_owned_rb(dest_table, &insert_only_cols(wal_cols), rb_buf)
-                            .await?;
-                    } else {
-                        buf.clear();
-                        for row in &upserts {
-                            if binary {
-                                render_ch_row_binary_as_text(row, oids, &mut buf)?;
-                            } else {
-                                render_ch_row(row, oids, &mut buf)?;
-                            }
-                            insert_only_suffix(&mut buf, ver, false);
-                        }
-                        u.insert_owned(dest_table, &insert_only_cols(wal_cols), buf)
-                            .await?;
-                    }
-                }
-            }
-        }
-        if !c.deletes.is_empty() {
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let deletes: Vec<&Vec<Vec<u8>>> = if !c.deletes.is_empty() {
             // Keys with a LIVE upsert in this window are already excluded by
             // `DeleteSet::without_live_upserts()` (partitioned in Collapser::finish),
             // preserving the P0-2 invariant without rebuilding a HashSet over upserts.
-            let deletes: Vec<&Vec<Vec<u8>>> = c
-                .deletes
+            c.deletes
                 .without_live_upserts()
                 .filter(|k| {
                     if batched && rkeys.contains(*k) {
@@ -973,76 +949,245 @@ async fn apply_unit(
                         true
                     }
                 })
-                .collect();
-            if !deletes.is_empty() {
-                let cap = (deletes.len().saturating_mul(32)).clamp(1024, 1 << 20);
-                let mut buf = Vec::with_capacity(cap);
-                if let Some(prt) = &pk_rb_types {
-                    for key in deletes.iter() {
-                        let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
-                        render_ch_key_rb(&refs, prt, &mut buf)?;
-                        insert_only_suffix_rb(&mut buf, ver, true);
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Pre-render tombstones into RowBinary when possible so they can upload
+        // concurrently alongside the 4-way RowBinary upsert streams (both carry
+        // the exact same window `_apitap_ver` and are strictly PK-disjoint).
+        let mut del_rb_buf: Option<Vec<u8>> = None;
+        if !deletes.is_empty() {
+            let cap = (deletes.len().saturating_mul(32)).clamp(1024, 2 << 20);
+            let mut buf = Vec::with_capacity(cap);
+            if let Some(prt) = &pk_rb_types {
+                for key in &deletes {
+                    let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
+                    render_ch_key_rb(&refs, prt, &mut buf)?;
+                    insert_only_suffix_rb(&mut buf, ver, true);
+                }
+                del_rb_buf = Some(buf);
+            } else if let Some(ptrt) = &pk_text_rb_types {
+                let mut dc = TextDateCache::default();
+                let mut rb_ok = true;
+                for key in &deletes {
+                    if !render_ch_key_text_rb(key, ptrt, &mut buf, &mut dc)? {
+                        rb_ok = false;
+                        break;
                     }
-                    u.insert_owned_rb(dest_table, &insert_only_cols(pk_cols), buf)
+                    insert_only_suffix_rb(&mut buf, ver, true);
+                }
+                if rb_ok {
+                    del_rb_buf = Some(buf);
+                }
+            }
+        }
+
+        let mut del_sent = false;
+        if !upserts.is_empty() {
+            let cols = insert_only_cols(wal_cols);
+            if upserts.len() >= RB_STREAM_MIN_ROWS {
+                let del_prep = if let Some(buf) = del_rb_buf.take() {
+                    let del_cols = insert_only_cols(pk_cols);
+                    let (dsql, dst) = u.prepare_owned_rb(dest_table, &del_cols).await?;
+                    Some((dsql, dst, buf))
+                } else {
+                    None
+                };
+                if let Some(rt) = &rb_types {
+                    let (usql, ust) = u.prepare_owned_rb(dest_table, &cols).await?;
+                    let up_fut = stream_pg_rb_upserts_prepared(
+                        u,
+                        &usql,
+                        &ust,
+                        &upserts,
+                        rt,
+                        Some((ver, false)),
+                    );
+                    if let Some((dsql, dst, dbuf)) = del_prep {
+                        let dst_ref: Vec<(&str, &str)> =
+                            dst.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                        let del_fut = u.insert_prepared_rb(&dsql, &dst_ref, dbuf);
+                        tokio::try_join!(up_fut, del_fut)?;
+                        del_sent = true;
+                    } else {
+                        up_fut.await?;
+                    }
+                } else {
+                    let streamed_rb = if let Some(trt) = &text_rb_types {
+                        let (usql, ust) = u.prepare_owned_rb(dest_table, &cols).await?;
+                        let up_fut = stream_text_rb_upserts_prepared(
+                            u,
+                            &usql,
+                            &ust,
+                            &upserts,
+                            trt,
+                            Some((ver, false)),
+                        );
+                        if let Some((dsql, dst, dbuf)) = del_prep {
+                            let dst_ref: Vec<(&str, &str)> =
+                                dst.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                            let del_fut = u.insert_prepared_rb(&dsql, &dst_ref, dbuf);
+                            let (ok, ()) = tokio::try_join!(up_fut, del_fut)?;
+                            del_sent = true;
+                            ok
+                        } else {
+                            up_fut.await?
+                        }
+                    } else {
+                        if let Some((_, _, dbuf)) = del_prep {
+                            del_rb_buf = Some(dbuf);
+                        }
+                        false
+                    };
+                    if !streamed_rb {
+                        let cap = (upserts.len().saturating_mul(256)).clamp(4096, 16 << 20);
+                        let mut buf = Vec::with_capacity(cap);
+                        for row in &upserts {
+                            if binary {
+                                render_ch_row_binary_as_text(row, oids, &mut buf)?;
+                            } else if row.binlog_raw().is_some() {
+                                let owned = row.to_text_tuple()?;
+                                render_ch_row(&owned, oids, &mut buf)?;
+                            } else {
+                                render_ch_row(row, oids, &mut buf)?;
+                            }
+                            insert_only_suffix(&mut buf, ver, false);
+                        }
+                        u.insert_owned(dest_table, &cols, buf).await?;
+                    }
+                }
+            } else {
+                let cap = if upserts.first().is_some_and(|r| r.binlog_raw().is_some()) {
+                    upserts
+                        .iter()
+                        .map(|r| r.binlog_raw().map_or(256, |(b, _)| b.len() + 24))
+                        .sum::<usize>()
+                        .max(4096)
+                } else {
+                    (upserts.len().saturating_mul(256)).clamp(4096, 16 << 20)
+                };
+                if let Some(rt) = &rb_types {
+                    let chunks =
+                        render_rows_pg_rb_chunks(&upserts, rt, Some((ver, false)), cap)?;
+                    u.insert_owned_rb_chunks(dest_table, &cols, chunks, true)
                         .await?;
                 } else {
-                    let mut rb_ok = false;
-                    if let Some(ptrt) = &pk_text_rb_types {
-                        let mut dc = TextDateCache::default();
-                        rb_ok = true;
-                        for key in deletes.iter() {
-                            if !render_ch_key_text_rb(key, ptrt, &mut buf, &mut dc)? {
-                                rb_ok = false;
-                                break;
-                            }
-                            insert_only_suffix_rb(&mut buf, ver, true);
-                        }
-                    }
-                    if rb_ok {
-                        u.insert_owned_rb(dest_table, &insert_only_cols(pk_cols), buf)
+                    let text_rb_chunks = match &text_rb_types {
+                        Some(trt) => render_rows_text_rb_chunks(
+                            &upserts,
+                            trt,
+                            Some((ver, false)),
+                            cap,
+                        )?,
+                        None => None,
+                    };
+                    if let Some(chunks) = text_rb_chunks {
+                        u.insert_owned_rb_chunks(dest_table, &cols, chunks, true)
                             .await?;
                     } else {
-                        buf.clear();
-                        for key in deletes.iter() {
-                            let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
+                        let mut buf = Vec::with_capacity(cap);
+                        for row in &upserts {
                             if binary {
-                                render_ch_key_binary(&refs, &pk_oids, &mut buf)?;
+                                render_ch_row_binary_as_text(row, oids, &mut buf)?;
+                            } else if row.binlog_raw().is_some() {
+                                let owned = row.to_text_tuple()?;
+                                render_ch_row(&owned, oids, &mut buf)?;
                             } else {
-                                render_ch_key(&refs, &pk_oids, &mut buf)?;
+                                render_ch_row(row, oids, &mut buf)?;
                             }
-                            insert_only_suffix(&mut buf, ver, true);
+                            insert_only_suffix(&mut buf, ver, false);
                         }
-                        u.insert_owned(dest_table, &insert_only_cols(pk_cols), buf)
-                            .await?;
+                        u.insert_owned(dest_table, &cols, buf).await?;
                     }
                 }
             }
         }
-    } else if !c.upserts.is_empty() {
-        let cap = (c.upserts.len().saturating_mul(256)).clamp(4096, 4 << 20);
-        let mut buf = Vec::with_capacity(cap);
-        if let Some(rt) = &rb_types {
-            for row in &c.upserts {
-                render_ch_row_rb(row, rt, &mut buf)?;
-            }
-            u.insert_owned_rb(dest_table, wal_cols, buf).await?;
-        } else {
-            let text_rb_body = match &text_rb_types {
-                Some(trt) => render_rows_text_rb_batch(&c.upserts, trt, None, cap)?,
-                None => None,
-            };
-            if let Some(rb_buf) = text_rb_body {
-                u.insert_owned_rb(dest_table, wal_cols, rb_buf).await?;
+        if !deletes.is_empty() && !del_sent {
+            if let Some(buf) = del_rb_buf {
+                u.insert_owned_rb(dest_table, &insert_only_cols(pk_cols), buf)
+                    .await?;
             } else {
-                buf.clear();
-                for row in &c.upserts {
+                let cap = (deletes.len().saturating_mul(32)).clamp(1024, 1 << 20);
+                let mut buf = Vec::with_capacity(cap);
+                for key in deletes.iter() {
+                    let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
                     if binary {
-                        render_ch_row_binary_as_text(row, oids, &mut buf)?;
+                        render_ch_key_binary(&refs, &pk_oids, &mut buf)?;
                     } else {
-                        render_ch_row(row, oids, &mut buf)?;
+                        render_ch_key(&refs, &pk_oids, &mut buf)?;
                     }
+                    insert_only_suffix(&mut buf, ver, true);
                 }
-                u.insert_owned(dest_table, wal_cols, buf).await?;
+                u.insert_owned(dest_table, &insert_only_cols(pk_cols), buf)
+                    .await?;
+            }
+        }
+    } else if !c.upserts.is_empty() {
+        if c.upserts.len() >= RB_STREAM_MIN_ROWS {
+            if let Some(rt) = &rb_types {
+                stream_pg_rb_upserts(u, dest_table, wal_cols, &c.upserts, rt, None).await?;
+            } else {
+                let streamed_rb = match &text_rb_types {
+                    Some(trt) => {
+                        stream_text_rb_upserts(u, dest_table, wal_cols, &c.upserts, trt, None)
+                            .await?
+                    }
+                    None => false,
+                };
+                if !streamed_rb {
+                    let cap = (c.upserts.len().saturating_mul(256)).clamp(4096, 16 << 20);
+                    let mut buf = Vec::with_capacity(cap);
+                    for row in &c.upserts {
+                        if binary {
+                            render_ch_row_binary_as_text(row, oids, &mut buf)?;
+                        } else if row.binlog_raw().is_some() {
+                            let owned = row.to_text_tuple()?;
+                            render_ch_row(&owned, oids, &mut buf)?;
+                        } else {
+                            render_ch_row(row, oids, &mut buf)?;
+                        }
+                    }
+                    u.insert_owned(dest_table, wal_cols, buf).await?;
+                }
+            }
+        } else {
+            let cap = if c.upserts.first().is_some_and(|r| r.binlog_raw().is_some()) {
+                c.upserts
+                    .iter()
+                    .map(|r| r.binlog_raw().map_or(256, |(b, _)| b.len() + 24))
+                    .sum::<usize>()
+                    .max(4096)
+            } else {
+                (c.upserts.len().saturating_mul(256)).clamp(4096, 16 << 20)
+            };
+            if let Some(rt) = &rb_types {
+                let chunks = render_rows_pg_rb_chunks(&c.upserts, rt, None, cap)?;
+                u.insert_owned_rb_chunks(dest_table, wal_cols, chunks, false)
+                    .await?;
+            } else {
+                let text_rb_chunks = match &text_rb_types {
+                    Some(trt) => render_rows_text_rb_chunks(&c.upserts, trt, None, cap)?,
+                    None => None,
+                };
+                if let Some(chunks) = text_rb_chunks {
+                    u.insert_owned_rb_chunks(dest_table, wal_cols, chunks, false)
+                        .await?;
+                } else {
+                    let mut buf = Vec::with_capacity(cap);
+                    for row in &c.upserts {
+                        if binary {
+                            render_ch_row_binary_as_text(row, oids, &mut buf)?;
+                        } else if row.binlog_raw().is_some() {
+                            let owned = row.to_text_tuple()?;
+                            render_ch_row(&owned, oids, &mut buf)?;
+                        } else {
+                            render_ch_row(row, oids, &mut buf)?;
+                        }
+                    }
+                    u.insert_owned(dest_table, wal_cols, buf).await?;
+                }
             }
         }
     }
@@ -1747,7 +1892,7 @@ fn sorting_cols(sorting_key: &str) -> Vec<String> {
 
 /// The column list an insert-only row is written with: the source columns
 /// plus the bookkeeping pair, in that order (design §14, slice 3).
-fn insert_only_cols(cols: &[String]) -> Vec<String> {
+pub(crate) fn insert_only_cols(cols: &[String]) -> Vec<String> {
     let mut c = cols.to_vec();
     c.push("_apitap_ver".to_string());
     c.push("_apitap_deleted".to_string());
@@ -1793,7 +1938,7 @@ fn insert_only_suffix(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
 
 /// The tombstone suffix in RowBinary: `_apitap_ver` UInt64 little-endian,
 /// then `_apitap_deleted` UInt8 — the physical types the DDL gives them.
-fn insert_only_suffix_rb(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
+pub(crate) fn insert_only_suffix_rb(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
     buf.extend_from_slice(&ver.to_le_bytes());
     buf.push(u8::from(deleted));
 }
@@ -1801,7 +1946,7 @@ fn insert_only_suffix_rb(buf: &mut Vec<u8>, ver: u64, deleted: bool) {
 /// Physical ClickHouse RowBinary column encoder for MySQL text-rendered CDC
 /// cells (`mybinlog.rs` canonical ASCII → RowBinary).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextRb {
+pub(crate) enum TextRb {
     Bool,
     I8,
     I16,
@@ -1822,7 +1967,7 @@ enum TextRb {
 }
 
 #[derive(Default, Clone, Copy)]
-struct TextDateCache {
+pub(crate) struct TextDateCache {
     y: i32,
     m: u32,
     d: u32,
@@ -1882,13 +2027,48 @@ fn text_rb_from_ch(ch: &str) -> Option<(TextRb, bool)> {
     Some((ty, nullable))
 }
 
-fn text_rb_types_for(
+pub(crate) fn text_rb_types_for(
     cols: &[String],
     types: &std::collections::HashMap<String, String>,
 ) -> Option<Vec<(TextRb, bool)>> {
     cols.iter()
         .map(|c| text_rb_from_ch(types.get(c)?.as_str()))
         .collect()
+}
+
+/// Encode a single signed integer PK directly into its ClickHouse RowBinary
+/// representation (`Int8`/`Int16`/`Int32`/`Int64`/`UInt*`, with optional
+/// `Nullable` flag byte). Returns `false` if the target type is not a supported
+/// integer or the value is out of range.
+#[inline]
+pub(crate) fn encode_i64_pk_rb(pk: i64, ty: TextRb, nullable: bool, out: &mut Vec<u8>) -> bool {
+    if nullable {
+        out.push(0);
+    }
+    match ty {
+        TextRb::I8 => i8::try_from(pk).map(|v| out.push(v as u8)).is_ok(),
+        TextRb::I16 => i16::try_from(pk)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_ok(),
+        TextRb::I32 => i32::try_from(pk)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_ok(),
+        TextRb::I64 => {
+            out.extend_from_slice(&pk.to_le_bytes());
+            true
+        }
+        TextRb::U8 => u8::try_from(pk).map(|v| out.push(v)).is_ok(),
+        TextRb::U16 => u16::try_from(pk)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_ok(),
+        TextRb::U32 => u32::try_from(pk)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_ok(),
+        TextRb::U64 => u64::try_from(pk)
+            .map(|v| out.extend_from_slice(&v.to_le_bytes()))
+            .is_ok(),
+        _ => false,
+    }
 }
 
 #[inline]
@@ -2244,44 +2424,1400 @@ fn encode_text_rb_cell(
     }
 }
 
-/// Encode one text-rendered Tuple into ClickHouse RowBinary. Returns `Ok(false)`
-/// if any cell has an exotic spelling that should fall back to TabSeparated.
-/// Render a batch of MySQL text-mode CDC tuples into ClickHouse `RowBinary`,
-/// scaling across up to 4 threads via `std::thread::scope` when running in a
-/// multi-core container (`>= 2` cores) on a large window (`>= 16_384` rows).
-fn render_rows_text_rb_batch<T>(
+#[inline(always)]
+fn push_leb128(len: usize, out: &mut Vec<u8>) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let mut v = len as u64;
+        loop {
+            let b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+}
+
+#[inline(always)]
+fn write_signed_int_rb(v: i64, ty: TextRb, out: &mut Vec<u8>) -> bool {
+    match ty {
+        TextRb::Bool => match v {
+            0 => {
+                out.push(0);
+                true
+            }
+            1 => {
+                out.push(1);
+                true
+            }
+            _ => false,
+        },
+        TextRb::I8 => i8::try_from(v).map(|x| out.push(x as u8)).is_ok(),
+        TextRb::I16 => i16::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::I32 => i32::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::I64 => {
+            out.extend_from_slice(&v.to_le_bytes());
+            true
+        }
+        TextRb::U8 => u8::try_from(v).map(|x| out.push(x)).is_ok(),
+        TextRb::U16 => u16::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::U32 => u32::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::U64 => u64::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn write_unsigned_int_rb(v: u64, ty: TextRb, out: &mut Vec<u8>) -> bool {
+    match ty {
+        TextRb::Bool => match v {
+            0 => {
+                out.push(0);
+                true
+            }
+            1 => {
+                out.push(1);
+                true
+            }
+            _ => false,
+        },
+        TextRb::I8 => i8::try_from(v).map(|x| out.push(x as u8)).is_ok(),
+        TextRb::I16 => i16::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::I32 => i32::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::I64 => i64::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::U8 => u8::try_from(v).map(|x| out.push(x)).is_ok(),
+        TextRb::U16 => u16::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::U32 => u32::try_from(v)
+            .map(|x| out.extend_from_slice(&x.to_le_bytes()))
+            .is_ok(),
+        TextRb::U64 => {
+            out.extend_from_slice(&v.to_le_bytes());
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn decode_binlog_frac(raw: &[u8], fsp: u8) -> u32 {
+    match fsp {
+        0 => 0,
+        1 | 2 => raw[0] as u32 * 10_000,
+        3 | 4 => u16::from_be_bytes([raw[0], raw[1]]) as u32 * 100,
+        _ => ((raw[0] as u32) << 16 | (raw[1] as u32) << 8 | raw[2] as u32) & 0xFF_FFFF,
+    }
+}
+
+#[inline]
+fn decode_binlog_decimal_i128(
+    raw: &[u8],
+    precision: u32,
+    scale: u32,
+    target_scale: u32,
+) -> Option<i128> {
+    const DIG_PER: u32 = 9;
+    const BYTES_FOR: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+    const POW10: [i128; 10] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+    ];
+    let int_digits = precision.checked_sub(scale)?;
+    let int_full = (int_digits / DIG_PER) as usize;
+    let int_rest = (int_digits % DIG_PER) as usize;
+    let frac_full = (scale / DIG_PER) as usize;
+    let frac_rest = (scale % DIG_PER) as usize;
+    let total = (int_full + frac_full) * 4 + BYTES_FOR[int_rest] + BYTES_FOR[frac_rest];
+    if raw.len() != total || total == 0 || total > 32 {
+        return None;
+    }
+    let mut b = [0u8; 32];
+    b[..total].copy_from_slice(raw);
+    let neg = b[0] & 0x80 == 0;
+    b[0] ^= 0x80;
+    if neg {
+        for x in &mut b[..total] {
+            *x = !*x;
+        }
+    }
+    let mut p = 0usize;
+    let mut acc: i128 = 0;
+    if int_rest > 0 {
+        let n = BYTES_FOR[int_rest];
+        let mut v = 0u32;
+        for &byte in &b[p..p + n] {
+            v = (v << 8) | byte as u32;
+        }
+        p += n;
+        acc = v as i128;
+    }
+    for _ in 0..int_full {
+        let v = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        p += 4;
+        acc = acc.checked_mul(1_000_000_000)?.checked_add(v as i128)?;
+    }
+    for _ in 0..frac_full {
+        let v = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        p += 4;
+        acc = acc.checked_mul(1_000_000_000)?.checked_add(v as i128)?;
+    }
+    if frac_rest > 0 {
+        let n = BYTES_FOR[frac_rest];
+        let mut v = 0u32;
+        for &byte in &b[p..p + n] {
+            v = (v << 8) | byte as u32;
+        }
+        acc = acc.checked_mul(POW10[frac_rest])?.checked_add(v as i128)?;
+    }
+    if target_scale > scale {
+        let diff = target_scale - scale;
+        let mul = 10i128.checked_pow(diff)?;
+        acc = acc.checked_mul(mul)?;
+    } else if target_scale < scale {
+        let diff = scale - target_scale;
+        let div = 10i128.checked_pow(diff)?;
+        if acc % div != 0 {
+            return None;
+        }
+        acc /= div;
+    }
+    if neg {
+        acc.checked_neg()
+    } else {
+        Some(acc)
+    }
+}
+
+#[inline]
+fn decode_binlog_decimal_i64(
+    raw: &[u8],
+    precision: u32,
+    scale: u32,
+    target_scale: u32,
+) -> Option<i64> {
+    if precision > 18 || target_scale > 18 {
+        return decode_binlog_decimal_i128(raw, precision, scale, target_scale)
+            .and_then(|v| i64::try_from(v).ok());
+    }
+    const DIG_PER: u32 = 9;
+    const BYTES_FOR: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+    const POW10: [u64; 10] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+    ];
+    let int_digits = precision.checked_sub(scale)?;
+    let int_full = (int_digits / DIG_PER) as usize;
+    let int_rest = (int_digits % DIG_PER) as usize;
+    let frac_full = (scale / DIG_PER) as usize;
+    let frac_rest = (scale % DIG_PER) as usize;
+    let total = (int_full + frac_full) * 4 + BYTES_FOR[int_rest] + BYTES_FOR[frac_rest];
+    if raw.len() != total || total == 0 || total > 16 {
+        return None;
+    }
+    let mut b = [0u8; 16];
+    b[..total].copy_from_slice(raw);
+    let neg = b[0] & 0x80 == 0;
+    b[0] ^= 0x80;
+    if neg {
+        for x in &mut b[..total] {
+            *x = !*x;
+        }
+    }
+    let mut p = 0usize;
+    let mut acc: u64 = 0;
+    if int_rest > 0 {
+        let n = BYTES_FOR[int_rest];
+        let mut v = 0u32;
+        for &byte in &b[p..p + n] {
+            v = (v << 8) | byte as u32;
+        }
+        p += n;
+        acc = v as u64;
+    }
+    for _ in 0..int_full {
+        let v = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        p += 4;
+        acc = acc * 1_000_000_000 + v as u64;
+    }
+    for _ in 0..frac_full {
+        let v = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+        p += 4;
+        acc = acc * 1_000_000_000 + v as u64;
+    }
+    if frac_rest > 0 {
+        let n = BYTES_FOR[frac_rest];
+        let mut v = 0u32;
+        for &byte in &b[p..p + n] {
+            v = (v << 8) | byte as u32;
+        }
+        acc = acc * POW10[frac_rest] + v as u64;
+    }
+    if target_scale > scale {
+        let diff = target_scale - scale;
+        let mul = 10u64.checked_pow(diff)?;
+        acc = acc.checked_mul(mul)?;
+    } else if target_scale < scale {
+        let diff = scale - target_scale;
+        let div = 10u64.checked_pow(diff)?;
+        if acc % div != 0 {
+            return None;
+        }
+        acc /= div;
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if acc <= i64::MAX as u64 {
+            Some(-(acc as i64))
+        } else {
+            None
+        }
+    } else if acc <= i64::MAX as u64 {
+        Some(acc as i64)
+    } else {
+        None
+    }
+}
+
+/// Precomputed layout constants for `precision <= 18 && target_scale <= 18`
+/// MySQL `NEWDECIMAL` columns so `render_binlog_raw_ops_row` decodes them in
+/// registers with zero per-row division, `checked_pow`, or stack array copies.
+#[derive(Clone, Copy)]
+pub(crate) struct FastDecLayout {
+    nbytes: u8,
+    int_rest_bytes: u8,
+    int_full: u8,
+    frac_full: u8,
+    frac_rest_bytes: u8,
+    frac_rest_pow10: u64,
+    scale_mul: u64,
+    scale_div: u64,
+}
+
+impl FastDecLayout {
+    fn new(precision: u32, scale: u32, target_scale: u32, nbytes: u8) -> Option<Self> {
+        if precision > 18 || target_scale > 18 || scale > precision {
+            return None;
+        }
+        const DIG_PER: u32 = 9;
+        const BYTES_FOR: [u8; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+        const POW10: [u64; 10] = [
+            1,
+            10,
+            100,
+            1_000,
+            10_000,
+            100_000,
+            1_000_000,
+            10_000_000,
+            100_000_000,
+            1_000_000_000,
+        ];
+        let int_digits = precision - scale;
+        let int_full = (int_digits / DIG_PER) as u8;
+        let int_rest = (int_digits % DIG_PER) as usize;
+        let frac_full = (scale / DIG_PER) as u8;
+        let frac_rest = (scale % DIG_PER) as usize;
+        let total = (int_full as usize + frac_full as usize) * 4
+            + BYTES_FOR[int_rest] as usize
+            + BYTES_FOR[frac_rest] as usize;
+        if total == 0 || total != nbytes as usize || total > 16 {
+            return None;
+        }
+        let scale_mul = if target_scale > scale {
+            10u64.checked_pow(target_scale - scale)?
+        } else {
+            1
+        };
+        let scale_div = if target_scale < scale {
+            10u64.checked_pow(scale - target_scale)?
+        } else {
+            1
+        };
+        Some(Self {
+            nbytes,
+            int_rest_bytes: BYTES_FOR[int_rest],
+            int_full,
+            frac_full,
+            frac_rest_bytes: BYTES_FOR[frac_rest],
+            frac_rest_pow10: POW10[frac_rest],
+            scale_mul,
+            scale_div,
+        })
+    }
+}
+
+#[inline(always)]
+fn decode_binlog_decimal_fast(raw: &[u8], d: &FastDecLayout) -> Option<i64> {
+    let neg = raw[0] & 0x80 == 0;
+    let mask = if neg { 0xFFu8 } else { 0x00u8 };
+    let byte_at = |idx: usize| -> u8 {
+        if idx == 0 {
+            raw[0] ^ if neg { 0x7F } else { 0x80 }
+        } else {
+            raw[idx] ^ mask
+        }
+    };
+    let mut p = 0usize;
+    let mut acc: u64 = 0;
+    if d.int_rest_bytes > 0 {
+        let mut v = 0u32;
+        for _ in 0..d.int_rest_bytes {
+            v = (v << 8) | byte_at(p) as u32;
+            p += 1;
+        }
+        acc = v as u64;
+    }
+    for _ in 0..d.int_full {
+        let v = u32::from_be_bytes([
+            byte_at(p),
+            byte_at(p + 1),
+            byte_at(p + 2),
+            byte_at(p + 3),
+        ]);
+        p += 4;
+        acc = acc * 1_000_000_000 + v as u64;
+    }
+    for _ in 0..d.frac_full {
+        let v = u32::from_be_bytes([
+            byte_at(p),
+            byte_at(p + 1),
+            byte_at(p + 2),
+            byte_at(p + 3),
+        ]);
+        p += 4;
+        acc = acc * 1_000_000_000 + v as u64;
+    }
+    if d.frac_rest_bytes > 0 {
+        let mut v = 0u32;
+        for _ in 0..d.frac_rest_bytes {
+            v = (v << 8) | byte_at(p) as u32;
+            p += 1;
+        }
+        acc = acc * d.frac_rest_pow10 + v as u64;
+    }
+    if d.scale_mul > 1 {
+        acc = acc.checked_mul(d.scale_mul)?;
+    } else if d.scale_div > 1 {
+        if acc % d.scale_div != 0 {
+            return None;
+        }
+        acc /= d.scale_div;
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if acc <= i64::MAX as u64 {
+            Some(-(acc as i64))
+        } else {
+            None
+        }
+    } else if acc <= i64::MAX as u64 {
+        Some(acc as i64)
+    } else {
+        None
+    }
+}
+
+/// Precomputed per-column opcode for zero-overhead `BinlogRaw -> RowBinary`
+/// transcoding across an entire window batch (built once per batch).
+#[derive(Clone, Copy)]
+pub(crate) enum BinlogRbOp {
+    CopyFixed(u8), // 1, 2, 4, or 8 bytes direct LE copy when source & CH types match exactly!
+    TinyInt { unsigned: bool, ty: TextRb },
+    ShortInt { unsigned: bool, ty: TextRb },
+    Int24 { unsigned: bool, ty: TextRb },
+    LongInt { unsigned: bool, ty: TextRb },
+    LongLongInt { unsigned: bool, ty: TextRb },
+    Float32ToF32,
+    Float32ToF64,
+    Float64ToF64,
+    Float64ToF32,
+    Date32,
+    Ts2Us(u8),
+    Dt2Us(u8),
+    Dec32Fast(FastDecLayout),
+    Dec64Fast(FastDecLayout),
+    Dec32 { precision: u8, scale: u8, target_scale: u8, nbytes: u8 },
+    Dec64 { precision: u8, scale: u8, target_scale: u8, nbytes: u8 },
+    Dec128 { precision: u8, scale: u8, target_scale: u8, nbytes: u8 },
+    Var1Str,
+    Var2Str,
+    BlobStr(u8),
+}
+
+pub(crate) fn compile_binlog_rb_ops(
+    plan: &crate::wire::mybinlog::BinlogRawPlan,
+    types: &[(TextRb, bool)],
+) -> Option<Vec<(BinlogRbOp, bool)>> {
+    use crate::wire::mybinlog as bl;
+    if plan.cols.len() != types.len() {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(plan.cols.len());
+    for (i, (c, &(ty, nullable))) in plan.cols.iter().zip(types.iter()).enumerate() {
+        let op = match c.kind {
+            bl::MT_TINY => match (c.unsigned, ty) {
+                (false, TextRb::I8) | (true, TextRb::U8) => BinlogRbOp::CopyFixed(1),
+                _ => BinlogRbOp::TinyInt {
+                    unsigned: c.unsigned,
+                    ty,
+                },
+            },
+            bl::MT_SHORT => match (c.unsigned, ty) {
+                (false, TextRb::I16) | (true, TextRb::U16) => BinlogRbOp::CopyFixed(2),
+                _ => BinlogRbOp::ShortInt {
+                    unsigned: c.unsigned,
+                    ty,
+                },
+            },
+            bl::MT_INT24 => BinlogRbOp::Int24 {
+                unsigned: c.unsigned,
+                ty,
+            },
+            bl::MT_LONG => match (c.unsigned, ty) {
+                (false, TextRb::I32) | (true, TextRb::U32) => BinlogRbOp::CopyFixed(4),
+                _ => BinlogRbOp::LongInt {
+                    unsigned: c.unsigned,
+                    ty,
+                },
+            },
+            bl::MT_LONGLONG => match (c.unsigned, ty) {
+                (false, TextRb::I64) | (true, TextRb::U64) => BinlogRbOp::CopyFixed(8),
+                _ => BinlogRbOp::LongLongInt {
+                    unsigned: c.unsigned,
+                    ty,
+                },
+            },
+            bl::MT_FLOAT => match ty {
+                TextRb::F32 => BinlogRbOp::Float32ToF32,
+                TextRb::F64 => BinlogRbOp::Float32ToF64,
+                _ => return None,
+            },
+            bl::MT_DOUBLE => match ty {
+                TextRb::F64 => BinlogRbOp::Float64ToF64,
+                TextRb::F32 => BinlogRbOp::Float64ToF32,
+                _ => return None,
+            },
+            bl::MT_DATE if matches!(ty, TextRb::Date32) => BinlogRbOp::Date32,
+            bl::MT_TIMESTAMP2 if matches!(ty, TextRb::DateTime64Us) => {
+                BinlogRbOp::Ts2Us(c.meta as u8)
+            }
+            bl::MT_DATETIME2 if matches!(ty, TextRb::DateTime64Us) => {
+                BinlogRbOp::Dt2Us(c.meta as u8)
+            }
+            bl::MT_NEWDECIMAL => {
+                let precision = (c.meta >> 8) as u8;
+                let scale = (c.meta & 0xFF) as u8;
+                let bl::ColSkip::Fixed(nbytes) = plan.skips[i] else {
+                    return None;
+                };
+                match ty {
+                    TextRb::Dec32(sc) => {
+                        if let Some(fl) =
+                            FastDecLayout::new(precision as u32, scale as u32, sc as u32, nbytes as u8)
+                        {
+                            BinlogRbOp::Dec32Fast(fl)
+                        } else {
+                            BinlogRbOp::Dec32 {
+                                precision,
+                                scale,
+                                target_scale: sc as u8,
+                                nbytes: nbytes as u8,
+                            }
+                        }
+                    }
+                    TextRb::Dec64(sc) => {
+                        if let Some(fl) =
+                            FastDecLayout::new(precision as u32, scale as u32, sc as u32, nbytes as u8)
+                        {
+                            BinlogRbOp::Dec64Fast(fl)
+                        } else {
+                            BinlogRbOp::Dec64 {
+                                precision,
+                                scale,
+                                target_scale: sc as u8,
+                                nbytes: nbytes as u8,
+                            }
+                        }
+                    }
+                    TextRb::Dec128(sc) => BinlogRbOp::Dec128 {
+                        precision,
+                        scale,
+                        target_scale: sc as u8,
+                        nbytes: nbytes as u8,
+                    },
+                    _ => return None,
+                }
+            }
+            bl::MT_VARCHAR | bl::MT_VAR_STRING if matches!(ty, TextRb::String) => {
+                if c.meta < 256 {
+                    BinlogRbOp::Var1Str
+                } else {
+                    BinlogRbOp::Var2Str
+                }
+            }
+            bl::MT_STRING if matches!(ty, TextRb::String) => {
+                let (rt, len) = bl::string_meta(c.meta);
+                if rt == bl::MT_ENUM || rt == bl::MT_SET || c.binary {
+                    return None;
+                }
+                if len < 256 {
+                    BinlogRbOp::Var1Str
+                } else {
+                    BinlogRbOp::Var2Str
+                }
+            }
+            bl::MT_BLOB
+            | bl::MT_TINY_BLOB
+            | bl::MT_MEDIUM_BLOB
+            | bl::MT_LONG_BLOB
+            | bl::MT_JSON
+                if matches!(ty, TextRb::String) =>
+            {
+                BinlogRbOp::BlobStr(c.meta as u8)
+            }
+            _ => return None,
+        };
+        ops.push((op, nullable));
+    }
+    Some(ops)
+}
+
+#[inline]
+pub(crate) fn render_binlog_raw_ops_row(
+    raw: &[u8],
+    plan: &crate::wire::mybinlog::BinlogRawPlan,
+    ops: &[(BinlogRbOp, bool)],
+    out: &mut Vec<u8>,
+    dc: &mut TextDateCache,
+) -> bool {
+    use crate::wire::mybinlog as bl;
+    let nullbm_len = plan.nullbm_len;
+    if raw.len() < nullbm_len {
+        return false;
+    }
+    let need = raw.len() + ops.len() * 16 + 16;
+    if out.capacity() - out.len() < need {
+        out.reserve(need);
+    }
+    let nullbm = &raw[..nullbm_len];
+    let no_nulls = plan.nullbm_all_zero(nullbm);
+    let mut p = nullbm_len;
+    for (i, &(op, nullable)) in ops.iter().enumerate() {
+        if !no_nulls && bl::bit(nullbm, i) {
+            if !nullable {
+                return false;
+            }
+            out.push(1);
+            continue;
+        }
+        match op {
+            BinlogRbOp::CopyFixed(n) => {
+                let n = n as usize;
+                if nullable {
+                    match n {
+                        1 => out.extend_from_slice(&[0, raw[p]]),
+                        2 => out.extend_from_slice(&[0, raw[p], raw[p + 1]]),
+                        4 => out.extend_from_slice(&[
+                            0,
+                            raw[p],
+                            raw[p + 1],
+                            raw[p + 2],
+                            raw[p + 3],
+                        ]),
+                        8 => out.extend_from_slice(&[
+                            0,
+                            raw[p],
+                            raw[p + 1],
+                            raw[p + 2],
+                            raw[p + 3],
+                            raw[p + 4],
+                            raw[p + 5],
+                            raw[p + 6],
+                            raw[p + 7],
+                        ]),
+                        _ => {
+                            out.push(0);
+                            out.extend_from_slice(&raw[p..p + n]);
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(&raw[p..p + n]);
+                }
+                p += n;
+                continue;
+            }
+            BinlogRbOp::Var1Str => {
+                let b0 = raw[p];
+                let n = b0 as usize;
+                if nullable {
+                    out.push(0);
+                }
+                if b0 < 0x80 {
+                    // For n < 128, MySQL's 1-byte Var1 length prefix IS identical
+                    // to ClickHouse RowBinary's 1-byte LEB128 length prefix!
+                    out.extend_from_slice(&raw[p..p + 1 + n]);
+                    p += 1 + n;
+                } else {
+                    p += 1;
+                    push_leb128(n, out);
+                    out.extend_from_slice(&raw[p..p + n]);
+                    p += n;
+                }
+                continue;
+            }
+            _ => {
+                if nullable {
+                    out.push(0);
+                }
+            }
+        }
+        match op {
+            BinlogRbOp::CopyFixed(_) | BinlogRbOp::Var1Str => unreachable!(),
+            BinlogRbOp::TinyInt { unsigned, ty } => {
+                let v = raw[p];
+                p += 1;
+                let ok = if unsigned {
+                    write_unsigned_int_rb(v as u64, ty, out)
+                } else {
+                    write_signed_int_rb((v as i8) as i64, ty, out)
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            BinlogRbOp::ShortInt { unsigned, ty } => {
+                let v = u16::from_le_bytes([raw[p], raw[p + 1]]);
+                p += 2;
+                let ok = if unsigned {
+                    write_unsigned_int_rb(v as u64, ty, out)
+                } else {
+                    write_signed_int_rb((v as i16) as i64, ty, out)
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            BinlogRbOp::Int24 { unsigned, ty } => {
+                let v = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], 0]);
+                p += 3;
+                let ok = if unsigned {
+                    write_unsigned_int_rb(v as u64, ty, out)
+                } else {
+                    let sv = if v & 0x80_0000 != 0 {
+                        (v | 0xFF00_0000) as i32
+                    } else {
+                        v as i32
+                    };
+                    write_signed_int_rb(sv as i64, ty, out)
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            BinlogRbOp::LongInt { unsigned, ty } => {
+                let v = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
+                p += 4;
+                let ok = if unsigned {
+                    write_unsigned_int_rb(v as u64, ty, out)
+                } else {
+                    write_signed_int_rb((v as i32) as i64, ty, out)
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            BinlogRbOp::LongLongInt { unsigned, ty } => {
+                let v = u64::from_le_bytes([
+                    raw[p],
+                    raw[p + 1],
+                    raw[p + 2],
+                    raw[p + 3],
+                    raw[p + 4],
+                    raw[p + 5],
+                    raw[p + 6],
+                    raw[p + 7],
+                ]);
+                p += 8;
+                let ok = if unsigned {
+                    write_unsigned_int_rb(v, ty, out)
+                } else {
+                    write_signed_int_rb(v as i64, ty, out)
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            BinlogRbOp::Float32ToF32 => {
+                let v = f32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
+                if !v.is_finite() {
+                    return false;
+                }
+                out.extend_from_slice(&raw[p..p + 4]);
+                p += 4;
+            }
+            BinlogRbOp::Float32ToF64 => {
+                let v = f32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
+                p += 4;
+                if !v.is_finite() {
+                    return false;
+                }
+                out.extend_from_slice(&(v as f64).to_le_bytes());
+            }
+            BinlogRbOp::Float64ToF64 => {
+                let v = f64::from_le_bytes([
+                    raw[p],
+                    raw[p + 1],
+                    raw[p + 2],
+                    raw[p + 3],
+                    raw[p + 4],
+                    raw[p + 5],
+                    raw[p + 6],
+                    raw[p + 7],
+                ]);
+                if !v.is_finite() {
+                    return false;
+                }
+                out.extend_from_slice(&raw[p..p + 8]);
+                p += 8;
+            }
+            BinlogRbOp::Float64ToF32 => {
+                let v = f64::from_le_bytes([
+                    raw[p],
+                    raw[p + 1],
+                    raw[p + 2],
+                    raw[p + 3],
+                    raw[p + 4],
+                    raw[p + 5],
+                    raw[p + 6],
+                    raw[p + 7],
+                ]);
+                p += 8;
+                if !v.is_finite() {
+                    return false;
+                }
+                out.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+            BinlogRbOp::Date32 => {
+                let v = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], 0]);
+                p += 3;
+                let (y, m, d) = ((v >> 9) as i32, (v >> 5) & 0xF, v & 0x1F);
+                if !(1900..=2299).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                    return false;
+                }
+                let days = text_days_from_civil(y, m, d, dc) as i32;
+                out.extend_from_slice(&days.to_le_bytes());
+            }
+            BinlogRbOp::Ts2Us(fsp) => {
+                let secs = u32::from_be_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]) as i64;
+                p += 4;
+                let fl = bl::frac_len(fsp);
+                let frac = decode_binlog_frac(&raw[p..p + fl], fsp);
+                p += fl;
+                if secs == 0 && frac == 0 {
+                    return false;
+                }
+                let us = secs * 1_000_000 + frac as i64;
+                out.extend_from_slice(&us.to_le_bytes());
+            }
+            BinlogRbOp::Dt2Us(fsp) => {
+                let packed = ((raw[p] as u64) << 32)
+                    | ((raw[p + 1] as u64) << 24)
+                    | ((raw[p + 2] as u64) << 16)
+                    | ((raw[p + 3] as u64) << 8)
+                    | raw[p + 4] as u64;
+                p += 5;
+                let fl = bl::frac_len(fsp);
+                let frac = decode_binlog_frac(&raw[p..p + fl], fsp);
+                p += fl;
+                let v = packed & ((1u64 << 39) - 1);
+                let ym = (v >> 22) & 0x1_FFFF;
+                let (y, mo) = ((ym / 13) as i32, (ym % 13) as u32);
+                let d = ((v >> 17) & 0x1F) as u32;
+                let h = ((v >> 12) & 0x1F) as u32;
+                let mi = ((v >> 6) & 0x3F) as u32;
+                let sec = (v & 0x3F) as u32;
+                if !(1900..=2299).contains(&y)
+                    || !(1..=12).contains(&mo)
+                    || !(1..=31).contains(&d)
+                    || h >= 24
+                    || mi >= 60
+                    || sec >= 60
+                {
+                    return false;
+                }
+                let days = text_days_from_civil(y, mo, d, dc);
+                let secs = h as i64 * 3600 + mi as i64 * 60 + sec as i64;
+                let us = (days * 86_400 + secs) * 1_000_000 + frac as i64;
+                out.extend_from_slice(&us.to_le_bytes());
+            }
+            BinlogRbOp::Dec32Fast(fl) => {
+                let nb = fl.nbytes as usize;
+                let Some(v) = decode_binlog_decimal_fast(&raw[p..p + nb], &fl)
+                    .and_then(|x| i32::try_from(x).ok())
+                else {
+                    return false;
+                };
+                p += nb;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            BinlogRbOp::Dec64Fast(fl) => {
+                let nb = fl.nbytes as usize;
+                let Some(v) = decode_binlog_decimal_fast(&raw[p..p + nb], &fl) else {
+                    return false;
+                };
+                p += nb;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            BinlogRbOp::Dec32 {
+                precision,
+                scale,
+                target_scale,
+                nbytes,
+            } => {
+                let nb = nbytes as usize;
+                let Some(v) = decode_binlog_decimal_i64(
+                    &raw[p..p + nb],
+                    precision as u32,
+                    scale as u32,
+                    target_scale as u32,
+                )
+                .and_then(|x| i32::try_from(x).ok()) else {
+                    return false;
+                };
+                p += nb;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            BinlogRbOp::Dec64 {
+                precision,
+                scale,
+                target_scale,
+                nbytes,
+            } => {
+                let nb = nbytes as usize;
+                let Some(v) = decode_binlog_decimal_i64(
+                    &raw[p..p + nb],
+                    precision as u32,
+                    scale as u32,
+                    target_scale as u32,
+                ) else {
+                    return false;
+                };
+                p += nb;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            BinlogRbOp::Dec128 {
+                precision,
+                scale,
+                target_scale,
+                nbytes,
+            } => {
+                let nb = nbytes as usize;
+                let Some(v) = decode_binlog_decimal_i128(
+                    &raw[p..p + nb],
+                    precision as u32,
+                    scale as u32,
+                    target_scale as u32,
+                ) else {
+                    return false;
+                };
+                p += nb;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            BinlogRbOp::Var2Str => {
+                let n = u16::from_le_bytes([raw[p], raw[p + 1]]) as usize;
+                p += 2;
+                push_leb128(n, out);
+                out.extend_from_slice(&raw[p..p + n]);
+                p += n;
+            }
+            BinlogRbOp::BlobStr(meta) => {
+                let n = match meta {
+                    1 => {
+                        let l = raw[p] as usize;
+                        p += 1;
+                        l
+                    }
+                    2 => {
+                        let l = u16::from_le_bytes([raw[p], raw[p + 1]]) as usize;
+                        p += 2;
+                        l
+                    }
+                    3 => {
+                        let l = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], 0]) as usize;
+                        p += 3;
+                        l
+                    }
+                    _ => {
+                        let l =
+                            u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]])
+                                as usize;
+                        p += 4;
+                        l
+                    }
+                };
+                push_leb128(n, out);
+                out.extend_from_slice(&raw[p..p + n]);
+                p += n;
+            }
+        }
+    }
+    true
+}
+
+/// Transcode one zero-copy MySQL packed binary row slice (`TupleCells::BinlogRaw`)
+/// straight into ClickHouse `RowBinary` with ZERO ASCII intermediate formatting
+/// or parsing. Returns `Ok(false)` on any exotic value/type so the caller falls
+/// back cleanly to text/TSV.
+fn render_binlog_raw_row_rb(
+    raw: &[u8],
+    plan: &crate::wire::mybinlog::BinlogRawPlan,
+    types: &[(TextRb, bool)],
+    out: &mut Vec<u8>,
+    dc: &mut TextDateCache,
+) -> Result<bool> {
+    if plan.cols.len() != types.len() {
+        return Err(Error::Transfer(format!(
+            "log_based: row has {} columns but the destination table declared {}",
+            plan.cols.len(),
+            types.len()
+        )));
+    }
+    let Some(ops) = compile_binlog_rb_ops(plan, types) else {
+        return Ok(false);
+    };
+    Ok(render_binlog_raw_ops_row(raw, plan, &ops, out, dc))
+}
+
+/// Minimum upsert count to switch from single-buffer upload to streaming
+/// `2 MiB` chunked HTTP/1.1 upload (eliminates `~87 MiB` peak render buffer on
+/// 1-window `250K`-row catch-up while overlapping client transcode with
+/// ClickHouse server parsing).
+const RB_STREAM_MIN_ROWS: usize = 4_096;
+const RB_STREAM_CHUNK_BYTES: usize = 2 << 20;
+const RB_PAR_STREAM_MIN_ROWS: usize = 16_384;
+const RB_PAR_STREAM_LANES: usize = 4;
+const RB_PAR_STREAM_CHUNK_BYTES: usize = 512 << 10;
+
+/// Stream PG binary-mode CDC upserts into ClickHouse. On `insert_only`
+/// (`ver_suffix.is_some()`) with `>= 16,384` rows, fans out across 4 concurrent
+/// `ChOwnedRbStream` loaders (`512 KiB` recycled buffer each = `2 MiB` total)
+/// so ClickHouse parses, sorts, and compresses 4 disjoint parts in parallel.
+async fn stream_pg_rb_upserts_prepared<T>(
+    u: &ChUnit<'_>,
+    sql: &str,
+    st: &[(&'static str, String)],
+    rows: &[T],
+    rt: &[(crate::wire::rowbinary::RbType, bool)],
+    ver_suffix: Option<(u64, bool)>,
+) -> Result<()>
+where
+    T: std::borrow::Borrow<crate::wire::pgoutput::Tuple>,
+{
+    let st_ref: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if ver_suffix.is_some() && rows.len() >= RB_PAR_STREAM_MIN_ROWS {
+        let lanes = RB_PAR_STREAM_LANES.min(rows.len());
+        let chunk_sz = rows.len().div_ceil(lanes);
+        let futs = rows.chunks(chunk_sz).map(|slice| {
+            let st_ref = &st_ref;
+            async move {
+                let mut stream = u.open_prepared_rb_stream(sql, st_ref).await?;
+                let mut buf = Vec::with_capacity(RB_PAR_STREAM_CHUNK_BYTES + (64 << 10));
+                for row in slice {
+                    if let Err(e) = render_ch_row_rb(row.borrow(), rt, &mut buf) {
+                        stream.abort();
+                        return Err(e);
+                    }
+                    if let Some((ver, del)) = ver_suffix {
+                        insert_only_suffix_rb(&mut buf, ver, del);
+                    }
+                    if buf.len() >= RB_PAR_STREAM_CHUNK_BYTES {
+                        stream.send_slice(&buf).await?;
+                        buf.clear();
+                    }
+                }
+                if !buf.is_empty() {
+                    stream.send_slice(&buf).await?;
+                }
+                stream.finish().await
+            }
+        });
+        futures::future::try_join_all(futs).await?;
+        return Ok(());
+    }
+    let mut stream = u.open_prepared_rb_stream(sql, &st_ref).await?;
+    let mut buf = Vec::with_capacity(RB_STREAM_CHUNK_BYTES + (64 << 10));
+    for row in rows {
+        if let Err(e) = render_ch_row_rb(row.borrow(), rt, &mut buf) {
+            stream.abort();
+            return Err(e);
+        }
+        if let Some((ver, del)) = ver_suffix {
+            insert_only_suffix_rb(&mut buf, ver, del);
+        }
+        if buf.len() >= RB_STREAM_CHUNK_BYTES {
+            stream.send_slice(&buf).await?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        stream.send_slice(&buf).await?;
+    }
+    stream.finish().await
+}
+
+/// Stream PG binary-mode CDC upserts into ClickHouse in recycled `2 MiB`
+/// `RowBinary` chunks (or 4×`512 KiB` parallel streams on `insert_only`).
+async fn stream_pg_rb_upserts<T>(
+    u: &mut ChUnit<'_>,
+    dest_table: &str,
+    cols: &[String],
+    rows: &[T],
+    rt: &[(crate::wire::rowbinary::RbType, bool)],
+    ver_suffix: Option<(u64, bool)>,
+) -> Result<()>
+where
+    T: std::borrow::Borrow<crate::wire::pgoutput::Tuple>,
+{
+    let (sql, st) = u.prepare_owned_rb(dest_table, cols).await?;
+    stream_pg_rb_upserts_prepared(u, &sql, &st, rows, rt, ver_suffix).await
+}
+
+/// Stream MySQL CDC upserts (`BinlogRaw` zero-copy OR text) into ClickHouse.
+/// On `insert_only` (`ver_suffix.is_some()`) with `>= 16,384` rows, fans out
+/// across 4 concurrent `ChOwnedRbStream` loaders (`512 KiB` recycled buffer
+/// each = `2 MiB` total). Commits (`finish()`) ONLY after all 4 streams have
+/// rendered 100% of rows cleanly without fallback (`ok == true`), so any
+/// mid-batch fallback aborts all 4 uncommitted HTTP requests atomically.
+async fn stream_text_rb_upserts_prepared<T>(
+    u: &ChUnit<'_>,
+    sql: &str,
+    st: &[(&'static str, String)],
+    rows: &[T],
+    trt: &[(TextRb, bool)],
+    ver_suffix: Option<(u64, bool)>,
+) -> Result<bool>
+where
+    T: std::borrow::Borrow<crate::wire::pgoutput::Tuple>,
+{
+    let precompiled: Option<(usize, Vec<(BinlogRbOp, bool)>)> = rows
+        .first()
+        .and_then(|r| r.borrow().binlog_raw())
+        .and_then(|(_, plan)| {
+            compile_binlog_rb_ops(plan, trt).map(|ops| {
+                (
+                    plan as *const crate::wire::mybinlog::BinlogRawPlan as usize,
+                    ops,
+                )
+            })
+        });
+    let st_ref: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if ver_suffix.is_some() && rows.len() >= RB_PAR_STREAM_MIN_ROWS {
+        let lanes = RB_PAR_STREAM_LANES.min(rows.len());
+        let chunk_sz = rows.len().div_ceil(lanes);
+        let pre_ref = precompiled.as_ref();
+        // Phase 1: open and stream all 4 lanes concurrently without committing
+        // (`finish()`) yet, so a fallback in ANY lane aborts ALL 4 atomically.
+        let futs = rows.chunks(chunk_sz).map(|slice| {
+            let st_ref = &st_ref;
+            async move {
+                let mut stream = u.open_prepared_rb_stream(sql, st_ref).await?;
+                let mut buf = Vec::with_capacity(RB_PAR_STREAM_CHUNK_BYTES + (64 << 10));
+                let mut dc = TextDateCache::default();
+                for row in slice {
+                    let r = row.borrow();
+                    let ok = if let Some((raw, plan)) = r.binlog_raw() {
+                        if let Some((ptr_addr, ops)) = pre_ref {
+                            if (plan as *const crate::wire::mybinlog::BinlogRawPlan as usize)
+                                == *ptr_addr
+                            {
+                                render_binlog_raw_ops_row(raw, plan, ops, &mut buf, &mut dc)
+                            } else {
+                                match render_binlog_raw_row_rb(raw, plan, trt, &mut buf, &mut dc) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        stream.abort();
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        } else {
+                            match render_binlog_raw_row_rb(raw, plan, trt, &mut buf, &mut dc) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    stream.abort();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    } else {
+                        match render_ch_row_text_rb(r, trt, &mut buf, &mut dc) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                stream.abort();
+                                return Err(e);
+                            }
+                        }
+                    };
+                    if !ok {
+                        stream.abort();
+                        return Ok(None);
+                    }
+                    if let Some((ver, del)) = ver_suffix {
+                        insert_only_suffix_rb(&mut buf, ver, del);
+                    }
+                    if buf.len() >= RB_PAR_STREAM_CHUNK_BYTES {
+                        stream.send_slice(&buf).await?;
+                        buf.clear();
+                    }
+                }
+                if !buf.is_empty() {
+                    stream.send_slice(&buf).await?;
+                }
+                Ok(Some(stream))
+            }
+        });
+        let ready = futures::future::try_join_all(futs).await?;
+        if ready.iter().any(Option::is_none) {
+            for s in ready.into_iter().flatten() {
+                s.abort();
+            }
+            return Ok(false);
+        }
+        // Phase 2: commit all 4 streams concurrently.
+        futures::future::try_join_all(ready.into_iter().flatten().map(|s| s.finish())).await?;
+        return Ok(true);
+    }
+    let mut stream = u.open_prepared_rb_stream(sql, &st_ref).await?;
+    let mut buf = Vec::with_capacity(RB_STREAM_CHUNK_BYTES + (64 << 10));
+    let mut dc = TextDateCache::default();
+    for row in rows {
+        let r = row.borrow();
+        let ok = if let Some((raw, plan)) = r.binlog_raw() {
+            if let Some((ptr_addr, ref ops)) = precompiled {
+                if (plan as *const crate::wire::mybinlog::BinlogRawPlan as usize) == ptr_addr {
+                    render_binlog_raw_ops_row(raw, plan, ops, &mut buf, &mut dc)
+                } else {
+                    match render_binlog_raw_row_rb(raw, plan, trt, &mut buf, &mut dc) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            stream.abort();
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                match render_binlog_raw_row_rb(raw, plan, trt, &mut buf, &mut dc) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        stream.abort();
+                        return Err(e);
+                    }
+                }
+            }
+        } else {
+            match render_ch_row_text_rb(r, trt, &mut buf, &mut dc) {
+                Ok(v) => v,
+                Err(e) => {
+                    stream.abort();
+                    return Err(e);
+                }
+            }
+        };
+        if !ok {
+            stream.abort();
+            return Ok(false);
+        }
+        if let Some((ver, del)) = ver_suffix {
+            insert_only_suffix_rb(&mut buf, ver, del);
+        }
+        if buf.len() >= RB_STREAM_CHUNK_BYTES {
+            stream.send_slice(&buf).await?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        stream.send_slice(&buf).await?;
+    }
+    stream.finish().await?;
+    Ok(true)
+}
+
+async fn stream_text_rb_upserts<T>(
+    u: &mut ChUnit<'_>,
+    dest_table: &str,
+    cols: &[String],
+    rows: &[T],
+    trt: &[(TextRb, bool)],
+    ver_suffix: Option<(u64, bool)>,
+) -> Result<bool>
+where
+    T: std::borrow::Borrow<crate::wire::pgoutput::Tuple>,
+{
+    let (sql, st) = u.prepare_owned_rb(dest_table, cols).await?;
+    stream_text_rb_upserts_prepared(u, &sql, &st, rows, trt, ver_suffix).await
+}
+
+#[inline]
+fn rb_render_workers(n_rows: usize) -> usize {
+    if n_rows < 16_384 {
+        return 1;
+    }
+    let cores = crate::pipeline::cpu_limit_cores()
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64));
+    if cores < 1.5 {
+        1
+    } else {
+        (cores.floor() as usize).clamp(2, 4).min(n_rows)
+    }
+}
+
+/// Render PG binary-mode CDC tuples into one or more ClickHouse `RowBinary`
+/// chunks (parallelized across up to 4 threads on multi-core containers with
+/// zero chunk-concatenation copy).
+fn render_rows_pg_rb_chunks<T>(
+    rows: &[T],
+    rt: &[(crate::wire::rowbinary::RbType, bool)],
+    ver_suffix: Option<(u64, bool)>,
+    cap_hint: usize,
+) -> Result<Vec<Vec<u8>>>
+where
+    T: std::borrow::Borrow<crate::wire::pgoutput::Tuple> + Sync,
+{
+    let n_workers = rb_render_workers(rows.len());
+    if n_workers <= 1 {
+        let mut out = Vec::with_capacity(cap_hint);
+        for row in rows {
+            render_ch_row_rb(row.borrow(), rt, &mut out)?;
+            if let Some((ver, del)) = ver_suffix {
+                insert_only_suffix_rb(&mut out, ver, del);
+            }
+        }
+        return Ok(vec![out]);
+    }
+    let chunk_sz = rows.len().div_ceil(n_workers);
+    let parts: Vec<Result<Vec<u8>>> = std::thread::scope(|s| {
+        let handles: Vec<std::thread::ScopedJoinHandle<'_, Result<Vec<u8>>>> = rows
+            .chunks(chunk_sz)
+            .map(|slice| {
+                let per_cap = (cap_hint / n_workers).max(4096);
+                s.spawn(move || -> Result<Vec<u8>> {
+                    let mut sub = Vec::with_capacity(per_cap);
+                    for row in slice {
+                        render_ch_row_rb(row.borrow(), rt, &mut sub)?;
+                        if let Some((ver, del)) = ver_suffix {
+                            insert_only_suffix_rb(&mut sub, ver, del);
+                        }
+                    }
+                    Ok(sub)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("pg rowbinary render worker"))
+            .collect()
+    });
+    let mut chunks = Vec::with_capacity(parts.len());
+    for p in parts {
+        chunks.push(p?);
+    }
+    Ok(chunks)
+}
+
+/// Render a batch of MySQL CDC tuples (`BinlogRaw` zero-copy binary OR text)
+/// into one or more ClickHouse `RowBinary` chunks without allocating or copying
+/// into a combined buffer.
+fn render_rows_text_rb_chunks<T>(
     rows: &[T],
     trt: &[(TextRb, bool)],
     ver_suffix: Option<(u64, bool)>,
     cap_hint: usize,
-) -> Result<Option<Vec<u8>>>
+) -> Result<Option<Vec<Vec<u8>>>>
 where
     T: std::borrow::Borrow<crate::wire::pgoutput::Tuple> + Sync,
 {
-    let n_workers = if rows.len() >= 16_384 {
-        let cores = crate::pipeline::cpu_limit_cores()
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64));
-        if cores < 1.5 {
-            1
-        } else {
-            (cores.floor() as usize).clamp(2, 4).min(rows.len())
-        }
-    } else {
-        1
-    };
+    // Precompile the flat `[BinlogRbOp]` opcode table ONCE per batch when rows
+    // share the same `BinlogRawPlan` (the 99.99% case on MySQL -> ClickHouse).
+    let precompiled: Option<(usize, Vec<(BinlogRbOp, bool)>)> = rows
+        .first()
+        .and_then(|r| r.borrow().binlog_raw())
+        .and_then(|(_, plan)| {
+            compile_binlog_rb_ops(plan, trt).map(|ops| {
+                (
+                    plan as *const crate::wire::mybinlog::BinlogRawPlan as usize,
+                    ops,
+                )
+            })
+        });
+
+    let n_workers = rb_render_workers(rows.len());
     if n_workers <= 1 {
         let mut out = Vec::with_capacity(cap_hint);
         let mut dc = TextDateCache::default();
         for row in rows {
-            if !render_ch_row_text_rb(row.borrow(), trt, &mut out, &mut dc)? {
+            let r = row.borrow();
+            let ok = if let Some((raw, plan)) = r.binlog_raw() {
+                if let Some((ptr_addr, ref ops)) = precompiled {
+                    if (plan as *const crate::wire::mybinlog::BinlogRawPlan as usize) == ptr_addr {
+                        render_binlog_raw_ops_row(raw, plan, ops, &mut out, &mut dc)
+                    } else {
+                        render_binlog_raw_row_rb(raw, plan, trt, &mut out, &mut dc)?
+                    }
+                } else {
+                    render_binlog_raw_row_rb(raw, plan, trt, &mut out, &mut dc)?
+                }
+            } else {
+                render_ch_row_text_rb(r, trt, &mut out, &mut dc)?
+            };
+            if !ok {
                 return Ok(None);
             }
             if let Some((ver, del)) = ver_suffix {
                 insert_only_suffix_rb(&mut out, ver, del);
             }
         }
-        return Ok(Some(out));
+        return Ok(Some(vec![out]));
     }
+    let pre_ref = precompiled.as_ref();
     let chunk_sz = rows.len().div_ceil(n_workers);
     let parts: Vec<Result<Option<Vec<u8>>>> = std::thread::scope(|s| {
         let handles: Vec<std::thread::ScopedJoinHandle<'_, Result<Option<Vec<u8>>>>> = rows
@@ -2292,7 +3828,29 @@ where
                     let mut sub = Vec::with_capacity(per_cap);
                     let mut dc = TextDateCache::default();
                     for row in slice {
-                        if !render_ch_row_text_rb(row.borrow(), trt, &mut sub, &mut dc)? {
+                        let r = row.borrow();
+                        let ok = if let Some((raw, plan)) = r.binlog_raw() {
+                            if let Some((ptr_addr, ops)) = pre_ref {
+                                if (plan as *const crate::wire::mybinlog::BinlogRawPlan as usize)
+                                    == *ptr_addr
+                                {
+                                    render_binlog_raw_ops_row(
+                                        raw,
+                                        plan,
+                                        ops,
+                                        &mut sub,
+                                        &mut dc,
+                                    )
+                                } else {
+                                    render_binlog_raw_row_rb(raw, plan, trt, &mut sub, &mut dc)?
+                                }
+                            } else {
+                                render_binlog_raw_row_rb(raw, plan, trt, &mut sub, &mut dc)?
+                            }
+                        } else {
+                            render_ch_row_text_rb(r, trt, &mut sub, &mut dc)?
+                        };
+                        if !ok {
                             return Ok(None);
                         }
                         if let Some((ver, del)) = ver_suffix {
@@ -2309,21 +3867,13 @@ where
             .collect()
     });
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(parts.len());
-    let mut total = 0usize;
     for p in parts {
         match p? {
-            Some(v) => {
-                total += v.len();
-                chunks.push(v);
-            }
+            Some(v) => chunks.push(v),
             None => return Ok(None),
         }
     }
-    let mut combined = Vec::with_capacity(total);
-    for v in chunks {
-        combined.extend_from_slice(&v);
-    }
-    Ok(Some(combined))
+    Ok(Some(chunks))
 }
 
 fn render_ch_row_text_rb(
@@ -2390,7 +3940,7 @@ fn render_ch_key_text_rb(
 /// (RbType, nullable) per column from the destination table's DESCRIBE map;
 /// `None` (→ the whole table stays TSV) when any column's type is outside
 /// `rb_type_from_ch`'s covered set.
-fn rb_types_for(
+pub(crate) fn rb_types_for(
     cols: &[String],
     types: &std::collections::HashMap<String, String>,
     oids: &[u32],
@@ -3411,6 +4961,64 @@ mod store {
                 .await
         }
 
+        /// A binary read the server refuses to let write (`readonly=2`).
+        pub(crate) async fn read_raw_bytes(&self, sql: &str) -> Result<Vec<u8>> {
+            self.s.note("read");
+            self.s.ch.read_bytes(sql).await
+        }
+
+        /// Prepare a fenced `RowBinary` insert statement once so multiple
+        /// concurrent streams (`open_prepared_rb_stream` / `insert_prepared_rb`)
+        /// can upload disjoint chunks in parallel under the same pin.
+        pub(crate) async fn prepare_owned_rb(
+            &mut self,
+            table: &str,
+            cols: &[String],
+        ) -> Result<(String, Vec<(&'static str, String)>)> {
+            self.s.note("insert");
+            self.keep(false).await?;
+            let s = structure(cols, &*self.s.types(table).await?)?;
+            let sql = insert_owned_rb_sql(table, cols, &s, &self.pred());
+            let st = owned_settings();
+            self.owed = true;
+            Ok((sql, st))
+        }
+
+        pub(crate) async fn open_prepared_rb_stream(
+            &self,
+            sql: &str,
+            st: &[(&str, &str)],
+        ) -> Result<crate::sink::clickhouse::ChOwnedRbStream> {
+            self.s.ch.open_owned_rb_streamer(sql, st).await
+        }
+
+        pub(crate) async fn insert_prepared_rb(
+            &self,
+            sql: &str,
+            st: &[(&str, &str)],
+            body: Vec<u8>,
+        ) -> Result<()> {
+            self.s.ch.insert_bytes_with(sql, body, st).await
+        }
+
+        /// Open a streaming `RowBinary` upload for large CDC windows so chunks
+        /// flush over chunked HTTP/1.1 from a single recycled `2 MiB` buffer.
+        #[allow(dead_code)]
+        pub(crate) async fn open_owned_rb_stream(
+            &mut self,
+            table: &str,
+            cols: &[String],
+        ) -> Result<crate::sink::clickhouse::ChOwnedRbStream> {
+            self.s.note("insert");
+            self.keep(false).await?;
+            let s = structure(cols, &*self.s.types(table).await?)?;
+            let sql = insert_owned_rb_sql(table, cols, &s, &self.pred());
+            let st = owned_settings();
+            let st_ref: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.owed = true;
+            self.s.ch.open_owned_rb_streamer(&sql, &st_ref).await
+        }
+
         /// The RowBinary twin of `insert_owned` (P4): `body` is RowBinary
         /// bytes per the same `input()` structure.
         pub(crate) async fn insert_owned_rb(
@@ -3430,6 +5038,48 @@ mod store {
                 .ch
                 .insert_bytes_with(&sql, body, &st)
                 .await
+        }
+
+        /// Upload one or more disjoint `RowBinary` chunks for the same window.
+        /// On `insert_only` (`ReplacingMergeTree`), chunks carry the identical
+        /// window `_apitap_ver` and ownership predicate so they upload
+        /// concurrently without copying into one combined buffer.
+        pub(crate) async fn insert_owned_rb_chunks(
+            &mut self,
+            table: &str,
+            cols: &[String],
+            chunks: Vec<Vec<u8>>,
+            concurrent_ok: bool,
+        ) -> Result<()> {
+            if chunks.is_empty() {
+                return Ok(());
+            }
+            if chunks.len() == 1 {
+                return self
+                    .insert_owned_rb(table, cols, chunks.into_iter().next().unwrap())
+                    .await;
+            }
+            self.s.note("insert");
+            self.keep(false).await?;
+            let s = structure(cols, &*self.s.types(table).await?)?;
+            let sql = insert_owned_rb_sql(table, cols, &s, &self.pred());
+            let st = owned_settings();
+            let st_ref: Vec<(&str, &str)> = st.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            self.owed = true;
+            if concurrent_ok {
+                let futs = chunks
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|body| self.s.ch.insert_bytes_with(&sql, body, &st_ref));
+                futures::future::try_join_all(futs).await?;
+            } else {
+                for body in chunks {
+                    if !body.is_empty() {
+                        self.s.ch.insert_bytes_with(&sql, body, &st_ref).await?;
+                    }
+                }
+            }
+            Ok(())
         }
 
         /// The destination table's column → ClickHouse type map (DESCRIBE,
@@ -3811,6 +5461,7 @@ mod store {
         ) -> Result<()> {
             self.s.note("rebuild");
             let tmp = artifact_ident_tok(table, Artifact::ChangelogTmp, ROOMY, &self.token);
+            self.s.first_time(&format!("\u{1}cltmp\u{1}{tmp}"));
             let (tq, ft) = (ch_ident(&tmp), ch_ident(table));
             // drop_own on both: a stale {tmp} from a failed rebuild holds
             // the RETIRED table, whole, and the post-swap drop drops this
@@ -3914,6 +5565,14 @@ mod store {
 
         fn guard(&self, dest_table: &str) -> (Box<dyn GuardStore + '_>, String) {
             (Box::new(self.ch_guard()), dest_table.to_string())
+        }
+
+        fn own_scratch_clean(&self, dest_table: &str, token: &str) -> bool {
+            let kt = artifact_ident_tok(dest_table, Artifact::CdcDelete, ROOMY, token);
+            let tmp = artifact_ident_tok(dest_table, Artifact::ChangelogTmp, ROOMY, token);
+            let ens = self.ensured.lock().unwrap();
+            !ens.contains(&format!("\u{1}kt\u{1}{kt}"))
+                && !ens.contains(&format!("\u{1}cltmp\u{1}{tmp}"))
         }
 
         /// No transaction to open: the unit is its keys and its pinned
@@ -5277,5 +6936,115 @@ mod chunk_by_bytes_tests {
             .iter()
             .all(|r| r.len() * 40 <= 160 << 10 && r.len() <= 1000));
         assert!(r.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    #[test]
+    fn binlog_raw_rowbinary_matches_text_rowbinary() {
+        use super::{render_binlog_raw_row_rb, render_ch_row_text_rb, TextDateCache, TextRb};
+        use crate::wire::mybinlog as bl;
+        let col = |kind, meta, unsigned| bl::ColDef {
+            kind,
+            meta,
+            nullable: true,
+            unsigned,
+            binary: false,
+            labels: None,
+        };
+        let cols = vec![
+            col(bl::MT_LONGLONG, 0, false),   // 0: id (i64)
+            col(bl::MT_LONG, 0, true),        // 1: u32
+            col(bl::MT_SHORT, 0, false),      // 2: i16
+            col(bl::MT_TINY, 0, false),       // 3: bool/i8
+            col(bl::MT_DOUBLE, 0, false),     // 4: f64
+            col(bl::MT_NEWDECIMAL, (12 << 8) | 2, false), // 5: positive decimal(12,2)
+            col(bl::MT_NEWDECIMAL, (12 << 8) | 2, false), // 6: negative decimal(12,2)
+            col(bl::MT_DATE, 0, false),       // 7: date
+            col(bl::MT_TIMESTAMP2, 6, false), // 8: timestamp(6)
+            col(bl::MT_DATETIME2, 6, false),  // 9: datetime(6)
+            col(bl::MT_VARCHAR, 200, false),  // 10: varchar (<256)
+            col(bl::MT_VARCHAR, 500, false),  // 11: varchar (>=256) -> NULL
+            col(bl::MT_BLOB, 2, false),       // 12: text/blob
+        ];
+        let plan = bl::BinlogRawPlan::new(&cols, &[0]).expect("plan");
+        // Build one packed binary row image: col 11 is NULL (bit 11 -> byte 1 bit 3 = 0x08).
+        let mut raw = vec![0x00u8, 0x08u8];
+        raw.extend_from_slice(&42_000_000_123i64.to_le_bytes()); // col 0
+        raw.extend_from_slice(&3_000_000_000u32.to_le_bytes()); // col 1
+        raw.extend_from_slice(&(-1234i16).to_le_bytes()); // col 2
+        raw.push(1u8); // col 3
+        raw.extend_from_slice(&(-123.456f64).to_le_bytes()); // col 4
+        // col 5: +1234567890.12 in NEWDECIMAL(12,2): int_digits=10 (1 rest + 1 full), frac_digits=2 (1 rest)
+        // int_rest=1 (1B): 1, int_full=1 (4B): 234_567_890, frac_rest=2 (1B): 12; flip sign bit on byte 0
+        let mut dpos = vec![1u8];
+        dpos.extend_from_slice(&234_567_890u32.to_be_bytes());
+        dpos.push(12u8);
+        dpos[0] ^= 0x80;
+        raw.extend_from_slice(&dpos);
+        // col 6: -987654321.05 in NEWDECIMAL(12,2): int_rest=0, int_full=987_654_321, frac_rest=5; invert + flip sign bit
+        let mut dneg = vec![0u8];
+        dneg.extend_from_slice(&987_654_321u32.to_be_bytes());
+        dneg.push(5u8);
+        for x in &mut dneg {
+            *x = !*x;
+        }
+        dneg[0] ^= 0x80;
+        raw.extend_from_slice(&dneg);
+        // col 7: 2026-12-10 -> (2026 << 9) | (12 << 5) | 10
+        let dt = (2026u32 << 9) | (12u32 << 5) | 10u32;
+        raw.extend_from_slice(&dt.to_le_bytes()[..3]);
+        // col 8: TIMESTAMP2(6): 1_765_000_000 secs, 123_456 micros
+        raw.extend_from_slice(&1_765_000_000u32.to_be_bytes());
+        raw.extend_from_slice(&[0x01, 0xE2, 0x40]);
+        // col 9: DATETIME2(6): 2026-12-10 14:35:09.654321
+        let ym = 2026u64 * 13 + 12;
+        let packed = (1u64 << 39) | (ym << 22) | (10 << 17) | (14 << 12) | (35 << 6) | 9;
+        let pb = packed.to_be_bytes();
+        raw.extend_from_slice(&pb[3..8]);
+        raw.extend_from_slice(&[0x09, 0xFB, 0xF1]);
+        // col 10: "hello-binlog" (len < 256)
+        raw.push(12u8);
+        raw.extend_from_slice(b"hello-binlog");
+        // col 11: NULL (no bytes)
+        // col 12: BLOB(2) "payload"
+        raw.extend_from_slice(&7u16.to_le_bytes());
+        raw.extend_from_slice(b"payload");
+
+        let trt = [
+            (TextRb::I64, false),
+            (TextRb::U32, true),
+            (TextRb::I16, true),
+            (TextRb::Bool, true),
+            (TextRb::F64, true),
+            (TextRb::Dec64(2), true),
+            (TextRb::Dec64(2), true),
+            (TextRb::Date32, true),
+            (TextRb::DateTime64Us, true),
+            (TextRb::DateTime64Us, true),
+            (TextRb::String, true),
+            (TextRb::String, true),
+            (TextRb::String, true),
+        ];
+        let mut out_raw = Vec::new();
+        let mut dc1 = TextDateCache::default();
+        assert!(render_binlog_raw_row_rb(&raw, &plan, &trt, &mut out_raw, &mut dc1).unwrap());
+
+        let text_tuple = plan.decode_to_text(&raw).unwrap();
+        let mut out_text = Vec::new();
+        let mut dc2 = TextDateCache::default();
+        assert!(render_ch_row_text_rb(&text_tuple, &trt, &mut out_text, &mut dc2).unwrap());
+
+        assert_eq!(out_raw, out_text, "direct BinlogRaw->RowBinary must match text->RowBinary byte for byte");
+        assert_eq!(
+            super::decode_binlog_decimal_i64(&dpos, 12, 2, 2),
+            super::decode_binlog_decimal_i128(&dpos, 12, 2, 2).map(|v| v as i64)
+        );
+        assert_eq!(
+            super::decode_binlog_decimal_i64(&dneg, 12, 2, 2),
+            super::decode_binlog_decimal_i128(&dneg, 12, 2, 2).map(|v| v as i64)
+        );
+        assert_eq!(
+            super::decode_binlog_decimal_i64(&dpos, 12, 2, 4),
+            Some(123_456_789_012_00i64)
+        );
     }
 }

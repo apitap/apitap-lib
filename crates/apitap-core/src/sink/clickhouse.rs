@@ -363,36 +363,41 @@ impl crate::guard::GuardStore for ChGuard {
         // pattern goes through `ch_str`, which doubles the backslashes for the
         // string literal — ClickHouse unescapes the literal first, and LIKE then
         // sees `\_` exactly as intended.
+        if kinds.is_empty() {
+            return Ok(Vec::new());
+        }
         let esc = |v: &str| {
             v.replace('\\', "\\\\")
                 .replace('_', "\\_")
                 .replace('%', "\\%")
         };
-        let mut out = Vec::new();
-        for &a in kinds {
-            let (head, suffix) = crate::naming::artifact_match(bare, a, crate::naming::ROOMY);
-            let pattern = format!("{}%{}", esc(&head), esc(suffix));
-            // On a cluster this reads whichever node the balancer answered from,
-            // which is enough: every marker is created ON CLUSTER. TabSeparatedRaw,
-            // like the other catalog reads in this file: a name that came back
-            // escaped would neither match nor drop cleanly.
-            let found = self
-                .ch
-                .exec(&format!(
-                    "SELECT name FROM system.tables \
-                     WHERE database = currentDatabase() AND name LIKE '{}' \
-                     FORMAT TabSeparatedRaw",
-                    ch_str(&pattern)
-                ))
-                .await?;
-            out.extend(
-                found
-                    .lines()
-                    .map(|l| l.trim_end_matches('\r'))
-                    .filter(|l| !l.is_empty())
-                    .map(crate::guard::Listed::same),
-            );
-        }
+        let preds: Vec<String> = kinds
+            .iter()
+            .map(|&a| {
+                let (head, suffix) = crate::naming::artifact_match(bare, a, crate::naming::ROOMY);
+                let pattern = format!("{}%{}", esc(&head), esc(suffix));
+                format!("name LIKE '{}'", ch_str(&pattern))
+            })
+            .collect();
+        // On a cluster this reads whichever node the balancer answered from,
+        // which is enough: every marker is created ON CLUSTER. TabSeparatedRaw,
+        // like the other catalog reads in this file: a name that came back
+        // escaped would neither match nor drop cleanly.
+        let found = self
+            .ch
+            .exec(&format!(
+                "SELECT name FROM system.tables \
+                 WHERE database = currentDatabase() AND ({}) \
+                 FORMAT TabSeparatedRaw",
+                preds.join(" OR ")
+            ))
+            .await?;
+        let out = found
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.is_empty())
+            .map(crate::guard::Listed::same)
+            .collect();
         Ok(out)
     }
 
@@ -679,6 +684,58 @@ impl ChConn {
         self.exec_with(sql, &[("readonly", "2")]).await
     }
 
+    /// Binary read (`FORMAT RowBinary`, `readonly=2`), returning raw bytes
+    /// without UTF-8 validation.
+    pub(crate) async fn read_bytes(&self, sql: &str) -> Result<Vec<u8>> {
+        const BACKOFF_MS: [u64; 3] = [500, 2000, 4500];
+        let mut attempt = 0usize;
+        loop {
+            let sent = self
+                .client
+                .post(&self.base)
+                .basic_auth(&self.user, Some(&self.password))
+                .query(&self.params("")[..4])
+                .query(&Self::PINNED)
+                .query(&[("readonly", "2")])
+                .body(sql.to_string())
+                .send()
+                .await;
+            if matches!(&sent, Err(e) if e.is_connect()) && attempt < BACKOFF_MS.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            let resp =
+                sent.map_err(|e| Error::Connect(format!("clickhouse: {}", crate::http::why(e))))?;
+            let status = resp.status();
+            let raw = resp.bytes().await;
+            let is_proxy_5xx = matches!(status.as_u16(), 502 | 503 | 504)
+                && raw
+                    .as_ref()
+                    .is_ok_and(|b| !String::from_utf8_lossy(b).contains("DB::Exception"));
+            if is_proxy_5xx && attempt < BACKOFF_MS.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            let bytes = raw.map_err(|e| {
+                Error::Transfer(format!(
+                    "clickhouse {status}: the response body could not be read: {}",
+                    crate::http::why(e)
+                ))
+            })?;
+            if !status.is_success() {
+                let txt = String::from_utf8_lossy(&bytes);
+                return Err(Error::Transfer(format!(
+                    "clickhouse {status}: {}{}",
+                    txt.trim(),
+                    readonly_hint(&txt)
+                )));
+            }
+            return Ok(bytes.to_vec());
+        }
+    }
+
     async fn exec_inner(
         &self,
         query: &str,
@@ -854,6 +911,43 @@ impl ChConn {
         }
         self.insert_stream_summary(query, reqwest::Body::from(body), settings)
             .await
+    }
+
+    /// Open a streaming HTTP/1.1 chunked insert for CDC windows so large
+    /// `RowBinary` payloads upload in recycled `2 MiB` chunks directly via
+    /// `ChRawConn::writev` without materializing a single multi-tens-of-MiB
+    /// render buffer in RAM.
+    pub(crate) async fn open_owned_rb_streamer(
+        &self,
+        query: &str,
+        settings: &[(&str, &str)],
+    ) -> Result<ChOwnedRbStream> {
+        if max_body_bytes() == 0 {
+            if let Some(target) = self.raw_http_target() {
+                return Ok(ChOwnedRbStream::Raw(
+                    ChRawLoader::open_with_settings(self, &target, query, settings).await?,
+                ));
+            }
+        }
+        let (tx, rx) = futures::channel::mpsc::channel::<Msg<bytes::Bytes>>(2);
+        let ch = self.clone();
+        let q = query.to_string();
+        let st_owned: Vec<(String, String)> = settings
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let join = tokio::spawn(async move {
+            let st_ref: Vec<(&str, &str)> = st_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let body = reqwest::Body::wrap_stream(FinishMarked::new(rx));
+            ch.insert_stream_with(&q, body, &st_ref).await
+        });
+        Ok(ChOwnedRbStream::Http {
+            tx,
+            join: pipe::JoinOnce::new(join),
+        })
     }
 
     /// Plain-HTTP direct-socket target (`connect_host`, `port`, `Host` header),
@@ -3315,7 +3409,17 @@ pub(crate) struct ChRawLoader {
 
 impl ChRawLoader {
     async fn open(ch: &ChConn, target: &RawHttpTarget, insert_sql: &str) -> Result<Self> {
-        let pending_head = ch.build_raw_insert_head(&target.host_header, insert_sql, &[], None)?;
+        Self::open_with_settings(ch, target, insert_sql, &[]).await
+    }
+
+    async fn open_with_settings(
+        ch: &ChConn,
+        target: &RawHttpTarget,
+        insert_sql: &str,
+        settings: &[(&str, &str)],
+    ) -> Result<Self> {
+        let pending_head =
+            ch.build_raw_insert_head(&target.host_header, insert_sql, settings, None)?;
         let conn = ChRawConn::connect(target).await?;
         Ok(Self {
             conn,
@@ -3373,6 +3477,75 @@ impl ChRawLoader {
         // HTTP stream mid-body so ClickHouse discards uncommitted data.
         drop(self.conn);
         cause
+    }
+}
+
+/// Streaming `RowBinary` insert handle for CDC windows (`ChConn::open_owned_rb_streamer`).
+/// Plain HTTP uses `ChRawLoader` (`writev` directly from a caller-recycled slice);
+/// HTTPS/proxy/capped-body falls back to a chunked `reqwest` stream. Dropping or
+/// calling `abort()` without `finish()` terminates the stream mid-body so
+/// ClickHouse discards uncommitted data.
+pub(crate) enum ChOwnedRbStream {
+    Raw(ChRawLoader),
+    Http {
+        tx: futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
+        join: pipe::JoinOnce<Result<()>>,
+    },
+}
+
+impl ChOwnedRbStream {
+    pub(crate) async fn send_slice(&mut self, buf: &[u8]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match self {
+            ChOwnedRbStream::Raw(r) => r.send_slice(buf).await,
+            ChOwnedRbStream::Http { tx, join } => {
+                use futures::SinkExt as _;
+                if tx.send(Msg::Buf(bytes::Bytes::copy_from_slice(buf))).await.is_err() {
+                    return match join.join().await {
+                        Some(Ok(Err(e))) => Err(e),
+                        Some(Ok(Ok(()))) | None => Err(Error::Transfer(
+                            "clickhouse stream closed early before body finished".into(),
+                        )),
+                        Some(Err(e)) => {
+                            Err(Error::Transfer(format!("clickhouse stream task: {e}")))
+                        }
+                    };
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) async fn finish(self) -> Result<()> {
+        match self {
+            ChOwnedRbStream::Raw(r) => r.finish().await.map(|_| ()),
+            ChOwnedRbStream::Http { mut tx, mut join } => {
+                use futures::SinkExt as _;
+                let _ = tx.send(Msg::Finish).await;
+                drop(tx);
+                match join.join().await {
+                    Some(Ok(r)) => r,
+                    Some(Err(e)) => Err(Error::Transfer(format!("clickhouse stream task: {e}"))),
+                    None => Err(Error::Transfer(
+                        "clickhouse stream task already joined".into(),
+                    )),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn abort(self) {
+        match self {
+            ChOwnedRbStream::Raw(r) => drop(r.conn),
+            ChOwnedRbStream::Http { tx, join } => {
+                // Dropping `tx` without `Msg::Finish` causes `FinishMarked` to
+                // error the body stream so ClickHouse discards uncommitted data.
+                drop(tx);
+                drop(join);
+            }
+        }
     }
 }
 

@@ -236,6 +236,13 @@ impl Fence for Dest {
         }
     }
 
+    fn own_scratch_clean(&self, dest_table: &str, token: &str) -> bool {
+        match self {
+            Dest::Ch(d) => d.store().own_scratch_clean(dest_table, token),
+            _ => false,
+        }
+    }
+
     async fn open_unit<'a>(&'a self, keys: &[String], token: &str) -> Result<Unit<'a>> {
         Ok(match self {
             Dest::Pg(d) => Unit::Pg(d.store().open_unit(keys, token).await?),
@@ -477,8 +484,17 @@ impl Dest {
                         "log_based: iceberg needs a Postgres source in this release".into(),
                     )
                 })?;
-                d.apply(u, dest_table, qualified, w, &o.id, source_id, &Source(src))
-                    .await
+                d.apply(
+                    u,
+                    dest_table,
+                    qualified,
+                    w,
+                    o.binary,
+                    &o.id,
+                    source_id,
+                    &Source(src),
+                )
+                .await
             }
             _ => Err(mismatch()),
         }
@@ -519,7 +535,7 @@ impl Dest {
     fn cdc_window_bytes(&self) -> usize {
         match self {
             Dest::Bq(_) => cdc_full_window_budget(),
-            Dest::Ch(_) => cdc_ch_window_budget(),
+            Dest::Ch(_) | Dest::Ice(_) => cdc_ch_window_budget(),
             _ => cdc_window_budget(),
         }
     }
@@ -527,13 +543,11 @@ impl Dest {
     fn my_cdc_window_bytes(&self) -> usize {
         match self {
             Dest::Bq(_) => cdc_full_window_budget(),
-            // MySQL CDC uses one shared event arena per ROWS event (~1.4x raw
-            // bytes vs PG's ~3x per-tuple allocation, measured 55 MB peak at
-            // 14.5 MiB inside a 256 MB cage). Larger ClickHouse windows halve
-            // MergeTree part churn and collapse repeated hot-key UPDATEs in RAM.
-            Dest::Ch(_) => {
-                env_window_override().unwrap_or_else(|| window_budget().clamp(1 << 20, 160 << 20))
-            }
+            // Keep the M-61 `/ 2` split for two overlapped drain/apply windows
+            // up to 64 MiB so repeated updates to the same PKs collapse in
+            // memory before flushing to ClickHouse (keeps 0.5c/256m at 14.5 MiB).
+            Dest::Ch(_) => env_window_override()
+                .unwrap_or_else(|| (window_budget() / 2).clamp(1 << 20, 64 << 20)),
             _ => cdc_window_budget(),
         }
     }
@@ -654,19 +668,19 @@ fn bq_apply_lanes() -> usize {
 }
 
 /// One member of the slot group.
-struct TableCtx {
+pub(super) struct TableCtx {
     /// The table argument as the caller gave it (drives the bootstrap's
     /// recursive `transfer`).
-    table_arg: String,
+    pub(super) table_arg: String,
     /// Resolved "schema.table" on the source (matches pgoutput's Relation).
-    qualified: String,
-    dest_table: String,
-    pk_cols: Vec<String>,
+    pub(super) qualified: String,
+    pub(super) dest_table: String,
+    pub(super) pk_cols: Vec<String>,
     /// Per-table state key — the same identity a single-table run would use,
     /// so state stays discoverable regardless of grouping.
-    source_id: String,
+    pub(super) source_id: String,
     /// The table's `pg_class` oid when the run began (N7).
-    relid: u32,
+    pub(super) relid: u32,
 }
 
 /// Bytes of row data one drain window may buffer before it must apply.
@@ -1215,6 +1229,16 @@ async fn run_group(
         let publication = format!("{slot_owned}_pub");
         let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
         ensure_publication(&src, &publication, &qualified_all, &drained, gencols).await?;
+        crate::logbased::pgpeek::ensure_shard_publications(
+            &src,
+            &publication,
+            &ctxs,
+            &dest,
+            opts.changelog,
+            budget_denom,
+            gencols,
+        )
+        .await;
         let slot = &slot_owned;
         if !have.is_empty() && have.len() != ctxs.len() {
             let missing: Vec<&str> = ctxs
@@ -1353,18 +1377,40 @@ async fn run_group_mysql(
 ) -> Result<Vec<(u64, usize)>> {
     use crate::logbased::myrun;
 
-    let dest = std::sync::Arc::new(Dest::connect(dst_url).await?);
-    if matches!(*dest, Dest::Ice(_)) {
-        return Err(Error::InvalidInput(
-            "log_based: mysql → iceberg needs a Postgres source — postgres, \
-             clickhouse, mysql and bigquery destinations work from MySQL today"
-                .into(),
-        ));
-    }
-    let pool = myrun::control_pool(src_url).await?;
+    let (dest, pool) = if dst_url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("iceberg")
+    {
+        let dest = std::sync::Arc::new(Dest::connect(dst_url).await?);
+        if matches!(*dest, Dest::Ice(_)) {
+            return Err(Error::InvalidInput(
+                "log_based: mysql → iceberg needs a Postgres source — postgres, \
+                 clickhouse, mysql and bigquery destinations work from MySQL today"
+                    .into(),
+            ));
+        }
+        let pool = myrun::control_pool(src_url).await?;
+        (dest, pool)
+    } else {
+        let (dest_raw, pool) =
+            tokio::try_join!(Dest::connect(dst_url), myrun::control_pool(src_url))?;
+        let dest = std::sync::Arc::new(dest_raw);
+        if matches!(*dest, Dest::Ice(_)) {
+            return Err(Error::InvalidInput(
+                "log_based: mysql → iceberg needs a Postgres source — postgres, \
+                 clickhouse, mysql and bigquery destinations work from MySQL today"
+                    .into(),
+            ));
+        }
+        (dest, pool)
+    };
     let default_db = url_database(src_url);
     let single = tables.len() == 1;
-    let ctxs = myrun::resolve(&pool, &default_db, tables, single, opts).await?;
+    let (ctxs, server) = tokio::try_join!(
+        myrun::resolve(&pool, &default_db, tables, single, opts),
+        mysource::server_identity(&pool),
+    )?;
 
     // Which server do the stored coordinates belong to?
     //
@@ -1395,7 +1441,6 @@ async fn run_group_mysql(
     // MySQL -> Postgres lane on a bare name (deep review 3's gate leg).
     let members: Vec<String> = ctxs.iter().map(|c| c.dest_table.clone()).collect();
     dest.resolve_names(&members).await?;
-    let server = mysource::server_identity(&pool).await?;
     let mut adopt: Vec<(String, String)> = Vec::new();
     for c in &ctxs {
         let marker_id = format!("server-identity:{}", c.source_id);
@@ -1511,8 +1556,22 @@ async fn run_group_mysql(
                     dest.validate_changelog_ddl(&c.dest_table, pb, ob).await?;
                 }
             }
+            let mysnap_mark =
+                if !opts.changelog && ctxs.len() == 1 && matches!(dest.as_ref(), Dest::Ch(_)) {
+                    crate::logbased::mysnap::capture_bootstrap_marker(
+                        &pool,
+                        &ctxs[0].qualified,
+                        &ctxs[0].dest_table,
+                        &ctxs[0].source_id,
+                        mark,
+                    )
+                    .await
+                } else {
+                    None
+                };
             for (c, (rows, _)) in ctxs.iter().zip(&out) {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                let extra = mysnap_mark.clone();
                 let finished = async {
                     let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
                     let m = dest
@@ -1528,7 +1587,12 @@ async fn run_group_mysql(
                             ob,
                         )
                         .await?;
-                    tenure.close(h, vec![m]).await
+                    let mut wmarks = Vec::with_capacity(2);
+                    wmarks.push(m);
+                    if let Some(ex) = extra {
+                        wmarks.push(ex);
+                    }
+                    tenure.close(h, wmarks).await
                 }
                 .await;
                 if let Err(e) = finished {
@@ -1577,6 +1641,37 @@ async fn run_group_mysql(
         // before reaching here. See `crate::shutdown` and the note in `drain_group`.
         let _stop = crate::shutdown::Guard::install();
 
+        if let Some(res) = crate::logbased::mysnap::try_mysql_snapshot_catchup(
+            src_url,
+            &pool,
+            &tenure,
+            &ctxs,
+            wm,
+            cap,
+            opts.changelog,
+        )
+        .await?
+        {
+            stamp(&tenure, &adopt, server).await?;
+            return Ok::<Vec<(u64, usize)>, Error>(res);
+        }
+
+        if let Some(res) = crate::logbased::mypar::try_parallel_mysql_catchup(
+            src_url,
+            &pool,
+            &tenure,
+            &ctxs,
+            wm,
+            cap,
+            &seed,
+            opts.changelog,
+        )
+        .await?
+        {
+            stamp(&tenure, &adopt, server).await?;
+            return Ok::<Vec<(u64, usize)>, Error>(res);
+        }
+
         // G1.2: the SAME overlapped shape as the Postgres lane — the binlog
         // drain keeps decoding window N+1 while a spawned apply task lands
         // window N (one unit per member; `apply_windows` batches the group
@@ -1595,6 +1690,13 @@ async fn run_group_mysql(
             .collect();
         let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
         let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
+        let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
+        let inflight = raw_binlog.then(|| {
+            (
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+        });
         let apply = AbortOnDrop::spawn(apply_windows(
             tenure.clone(),
             None,
@@ -1602,6 +1704,7 @@ async fn run_group_mysql(
             floors,
             win_rx,
             applied_tx,
+            inflight.clone(),
         ));
         let drained = run_overlapped(
             async {
@@ -1617,6 +1720,8 @@ async fn run_group_mysql(
                     opts.changelog,
                     win_tx,
                     false,
+                    raw_binlog,
+                    inflight,
                 )
                 .await
                 .map(|_| ())
@@ -1672,7 +1777,7 @@ fn member_cap(min: u64, floors: &[u64]) -> Option<u64> {
 /// Whether every column of every tracked table has a type `pgbindec` can
 /// render from binary pgoutput. Any catalog error answers false — text is
 /// always correct, binary only faster.
-async fn binary_renderable(src: &PgPool, ctxs: &[TableCtx]) -> bool {
+pub(super) async fn binary_renderable(src: &PgPool, ctxs: &[TableCtx]) -> bool {
     let (schemas, names): (Vec<String>, Vec<String>) = ctxs
         .iter()
         .filter_map(|c| c.qualified.split_once('.'))
@@ -1970,6 +2075,19 @@ async fn bootstrap_group(
             }
         }
     }
+    let pgsnap_marks = if !opts.changelog && ctxs.len() == 1 && matches!(dest, Dest::Ch(_)) {
+        crate::logbased::pgsnap::capture_bootstrap_marker(
+            src_url,
+            &snapshot,
+            ctxs[0].relid,
+            &ctxs[0].dest_table,
+            &ctxs[0].source_id,
+            lsn,
+        )
+        .await
+    } else {
+        None
+    };
     ws.stop_replication().await.ok();
 
     // Finish (cluster large targets, write the watermark) — also job-bound on
@@ -1994,23 +2112,31 @@ async fn bootstrap_group(
     // the watermark written only by the unit's close. BigQuery's closes queue
     // on the tenure's commit gate (every one updates the run's fence row).
     let fins: Vec<Result<()>> =
-        futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| async move {
-            let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
-            let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
-            let m = dest
-                .bootstrap_finish(
-                    &mut h.unit,
-                    &c.dest_table,
-                    &c.source_id,
-                    &c.pk_cols,
-                    lsn,
-                    *rows,
-                    opts.changelog,
-                    pb,
-                    ob,
-                )
-                .await?;
-            tenure.close(h, vec![m]).await
+        futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
+            let extra = pgsnap_marks.clone();
+            async move {
+                let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
+                let m = dest
+                    .bootstrap_finish(
+                        &mut h.unit,
+                        &c.dest_table,
+                        &c.source_id,
+                        &c.pk_cols,
+                        lsn,
+                        *rows,
+                        opts.changelog,
+                        pb,
+                        ob,
+                    )
+                    .await?;
+                let mut marks = Vec::with_capacity(3);
+                marks.push(m);
+                if let Some(ex) = extra {
+                    marks.extend(ex);
+                }
+                tenure.close(h, marks).await
+            }
         }))
         .buffered(concurrency)
         .collect()
@@ -2119,7 +2245,7 @@ async fn drain_group(
             "log_based: slot {slot} is already active — another drain is running"
         )));
     }
-    if let Some(c) = confirmed {
+    let confirmed_lsn = if let Some(c) = confirmed {
         let c = lsn_from_string(&c)?;
         if wm < c {
             return Err(Error::Transfer(format!(
@@ -2128,7 +2254,10 @@ async fn drain_group(
                  or restored from backup. Clear the state row to re-bootstrap"
             )));
         }
-    }
+        Some(c)
+    } else {
+        None
+    };
 
     let stop_line: (String,) = sqlx::query_as(&format!("SELECT {WAL_END}::text"))
         .fetch_one(src)
@@ -2142,6 +2271,47 @@ async fn drain_group(
     // members are level after it; the next run drains normally.
     let cap = member_cap(wm, &floors);
     let stop_line = cap.map_or(stop_line, |c| c.min(stop_line));
+
+    if let Some(res) = crate::logbased::pgsnap::try_snapshot_delta_drain(
+        src_url,
+        src,
+        &tenure,
+        slot,
+        publication,
+        ctxs,
+        wm,
+        confirmed_lsn,
+        stop_line,
+        changelog,
+        budget_denom,
+        text_only,
+        cap.is_some(),
+    )
+    .await?
+    {
+        return Ok(res);
+    }
+
+    if let Some(res) = crate::logbased::pgpeek::try_parallel_peek_drain(
+        src_url,
+        src,
+        &tenure,
+        slot,
+        publication,
+        ctxs,
+        wm,
+        confirmed_lsn,
+        stop_line,
+        &floors,
+        changelog,
+        budget_denom,
+        text_only,
+        cap.is_some(),
+    )
+    .await?
+    {
+        return Ok(res);
+    }
 
     let mut key_cols = HashMap::new();
     let mut relids = HashMap::new();
@@ -2168,15 +2338,18 @@ async fn drain_group(
     let want_binary = match crate::wire::walsender::pg_binary_setting() {
         Some(forced) => forced,
         None if text_only => false,
-        None => matches!(tenure.dest(), Dest::Ch(_)) && binary_renderable(src, ctxs).await,
+        None => {
+            matches!(tenure.dest(), Dest::Ch(_) | Dest::Ice(_))
+                && binary_renderable(src, ctxs).await
+        }
     };
     ws.start_replication(slot, wm, publication, want_binary)
         .await?;
-    // P4: the CH lane renders RowBinary bodies straight from send-format
-    // cells when the session actually negotiated `binary 'true'`. Other
-    // lanes and changelog bodies keep the text path (their renderers and
-    // readers are text-native).
-    let keep_binary = !changelog && matches!(tenure.dest(), Dest::Ch(_)) && ws.stream_binary();
+    // P4: the CH and Iceberg lanes consume send-format cells directly when
+    // the session actually negotiated `binary 'true'`. Other lanes and
+    // changelog bodies keep the text path (their renderers are text-native).
+    let keep_binary =
+        !changelog && matches!(tenure.dest(), Dest::Ch(_) | Dest::Ice(_)) && ws.stream_binary();
 
     // Overlapped windows (ape-dts's daemon trick, batch-shaped): the drain
     // loop keeps the walsender and decodes window N+1 WHILE a spawned apply
@@ -2203,6 +2376,7 @@ async fn drain_group(
         floors,
         win_rx,
         applied_tx,
+        None,
     ));
     let follow = follow_secs()
         .filter(|_| cap.is_none())
@@ -2472,6 +2646,23 @@ async fn close_prefix_window(
     Ok(())
 }
 
+/// RAII tracker that subtracts a sealed window's estimated resident bytes from
+/// `inflight_apply_bytes` and wakes the drain task once the window has been
+/// applied and dropped.
+struct InflightApplyGuard {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+    bytes: usize,
+}
+
+impl Drop for InflightApplyGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+}
+
 async fn apply_windows(
     tenure: Arc<Tenure<Dest>>,
     src: Option<PgPool>,
@@ -2483,6 +2674,10 @@ async fn apply_windows(
     floors: Vec<u64>,
     mut win_rx: tokio::sync::mpsc::Receiver<DrainOutcome>,
     applied_tx: tokio::sync::watch::Sender<u64>,
+    inflight_track: Option<(
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+    )>,
 ) -> Result<Vec<u64>> {
     let t = &*tenure;
     let dest = t.dest();
@@ -2492,7 +2687,17 @@ async fn apply_windows(
     // pg drain saw a frozen counter and could not tell stuck from slow.
     let mut warned_parallel = false;
     let mut reported_rows = 0u64;
+    let make_guard = |o: &DrainOutcome| {
+        inflight_track
+            .as_ref()
+            .map(|(counter, notify)| InflightApplyGuard {
+                counter: counter.clone(),
+                notify: notify.clone(),
+                bytes: o.ram_bytes_est(),
+            })
+    };
     while let Some(o) = win_rx.recv().await {
+        let guard = make_guard(&o);
         let t_apply = std::time::Instant::now();
         let lanes = dest.apply_lanes();
         // `APITAP_PARALLEL_APPLY=1` is only sound on a PROVEN insert-only
@@ -2642,6 +2847,7 @@ async fn apply_windows(
                 members: &[crate::logbased::dest_bq::Member],
                 floors: &[u64],
                 o: DrainOutcome,
+                _guard: Option<InflightApplyGuard>,
                 id: u64,
             ) -> Result<(u64, Vec<(u64, Option<Watermark>, u64)>, u64)> {
                 let mut per = Vec::with_capacity(members.len());
@@ -2649,6 +2855,7 @@ async fn apply_windows(
                 for (i, (dt, q, sid)) in members.iter().enumerate() {
                     per.push(apply_member_pending(t, dt, q, sid, &o, src, floors[i]).await?);
                 }
+                drop(o);
                 Ok((id, per, end))
             }
             let depth = window_depth().max(2);
@@ -2663,7 +2870,7 @@ async fn apply_windows(
             // loop started its own `win_rx.recv()` and never applied it, so
             // window 1 was lost while the watermarks advanced past it
             // (review P0-7, W1).
-            let mut seed = Some(o);
+            let mut seed = Some((o, guard));
             // Only the ENTRY window was checked before this arm; every later
             // one is checked here (MASTER review M-9). A window carrying
             // residue (TOAST-masked rows, rekeys) or a TRUNCATE is a
@@ -2697,14 +2904,15 @@ async fn apply_windows(
                 }};
             }
             loop {
-                if let Some(o) = seed.take() {
+                if let Some((o, g)) = seed.take() {
                     let id = seq;
                     seq += 1;
-                    inflight.push(apply_window(t, src.as_ref(), &members, &floors, o, id));
+                    inflight.push(apply_window(t, src.as_ref(), &members, &floors, o, g, id));
                 }
                 tokio::select! {
                     win = win_rx.recv(), if inflight.len() < depth && !barrier => {
                         let Some(o) = win else { break };
+                        let g = make_guard(&o);
                         if !o.bodies.parallel_safe() {
                             while let Some(res) = inflight.next().await {
                                 settle!(res);
@@ -2713,7 +2921,7 @@ async fn apply_windows(
                         }
                         let id = seq;
                         seq += 1;
-                        inflight.push(apply_window(t, src.as_ref(), &members, &floors, o, id));
+                        inflight.push(apply_window(t, src.as_ref(), &members, &floors, o, g, id));
                     }
                     Some(res) = inflight.next(), if !inflight.is_empty() => {
                         settle!(res);
@@ -2768,6 +2976,8 @@ async fn apply_windows(
         }
         // Receiver may be gone on a drain-side abort — nothing to do.
         let _ = applied_tx.send(o.id.end());
+        drop(o);
+        drop(guard);
         let total: u64 = rows_per.iter().sum();
         crate::progress::add_rows(total - reported_rows);
         reported_rows = total;
@@ -2829,7 +3039,7 @@ where
 /// tell the destination whether that unit committed (`Dest::settle`), on
 /// every path, so a changelog's replay memo never holds a marker whose unit
 /// failed.
-async fn apply_member(
+pub(super) async fn apply_member(
     t: &Tenure<Dest>,
     dest_table: &str,
     qualified: &str,

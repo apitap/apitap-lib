@@ -65,6 +65,16 @@ fn env_tx() -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
+/// `APITAP_TX_BUF_BYTES` as set (zero and junk: unset).
+pub(crate) fn env_tx_override() -> Option<usize> {
+    env_tx()
+}
+
+/// Current anonymous resident bytes (`RssAnon`) on Linux, or `None` elsewhere.
+pub(crate) fn anon_now_bytes() -> Option<u64> {
+    anon_now()
+}
+
 /// The static cap, for the binlog reader's one-event bound: the knob, else
 /// 7/8 of the cage (an event that size cannot be held with anything else),
 /// else [`TX_BUF_LIMIT`].
@@ -474,7 +484,7 @@ fn tx_push(
 /// Bytes cells began pinning frames.) At module scope so the session's
 /// streamed-transaction accounting measures the same thing the window's does.
 fn cells_bytes(row: &Tuple) -> usize {
-    row.frame.len() + row.cells.len() * 12 + 48
+    row.frame.len() + row.meta_bytes()
 }
 
 /// A malloc chunk's header and rounding, charged once per allocation.
@@ -483,7 +493,7 @@ const ALLOC: usize = 16;
 /// Resident bytes a buffered tuple adds: its cells' allocation, and its
 /// frame unless an earlier tuple of the same message already pins it.
 pub(crate) fn tuple_resident(t: &Tuple, frame_seen: Option<&Tuple>) -> usize {
-    let cells = t.cells.capacity() * std::mem::size_of::<pgoutput::CellR>() + ALLOC;
+    let cells = t.cells_charge_bytes();
     let shared = frame_seen.is_some_and(|o| o.frame.as_ptr() == t.frame.as_ptr() && o.frame.len() == t.frame.len());
     cells + if shared { 0 } else { t.frame.len() + ALLOC }
 }
@@ -532,8 +542,11 @@ pub(crate) fn op_charge(op: &StreamOp, lane: Lane<'_>) -> usize {
 fn key_heap(t: &Tuple, key: &[usize]) -> usize {
     use pgoutput::Cellv;
     if let [i] = key {
+        if t.fast_pk_i64().is_some() {
+            return 0;
+        }
         if let Some(Cellv::Text(v)) = t.get(*i) {
-            if crate::logbased::collapse::parse_i64_key(v).is_some() {
+            if v.len() <= 30 || crate::logbased::collapse::parse_i64_key(v).is_some() {
                 return 0;
             }
         }
@@ -593,10 +606,10 @@ pub(crate) fn row_charge_seen(
         // resolution reads them there): at most the old frame, a Vec a cell.
         let moved = match (moves, old, row) {
             (true, Some(o), Some(r)) => {
-                let masked = r.cells.iter().any(|c| matches!(c, pgoutput::CellR::UnchangedToast));
+                let masked = r.has_toast();
                 2 * ALLOC
                     + std::mem::size_of::<crate::logbased::changelog::CKey>()
-                    + if masked { o.frame.len() + o.cells.len() * (std::mem::size_of::<Vec<u8>>() + ALLOC) } else { 0 }
+                    + if masked { o.frame.len() + o.len() * (std::mem::size_of::<Vec<u8>>() + ALLOC) } else { 0 }
             }
             _ => 0,
         };
@@ -761,9 +774,11 @@ pub(crate) async fn drain(
     let mut carried_to_stop = false;
     if let Some((ops, e)) = sess.carry.take() {
         buf_bytes += ops.iter().map(|(_, o)| op_bytes(o)).sum::<usize>();
-        let t_ph = std::time::Instant::now();
+        let t_ph = dbg_stream.then(std::time::Instant::now);
         flush_ops(ops, sess, &mut collapsers, &mut changelogs, changelog, e)?;
-        t_flush += t_ph.elapsed();
+        if let Some(t) = t_ph {
+            t_flush += t.elapsed();
+        }
         end_lsn = e;
         carried_to_stop = e >= stop_line;
     }
@@ -772,7 +787,10 @@ pub(crate) async fn drain(
         if carried_to_stop {
             break;
         }
-        if std::time::Instant::now() > deadline || crate::shutdown::requested() {
+        if tx_buf.is_empty()
+            && in_stream.is_none()
+            && (std::time::Instant::now() > deadline || crate::shutdown::requested())
+        {
             // Wall-clock stop, or a SIGTERM. Both leave the drain at the same
             // place: whatever transaction is mid-flight is discarded, and
             // `end_lsn` still points at the last COMPLETE commit — so the
@@ -798,9 +816,7 @@ pub(crate) async fn drain(
             // committing it and advancing the watermark and slot past the
             // lost head. Mid-flight, the deadline and SIGTERM defer to the
             // commit; the loop top re-checks with tx_buf empty.
-            if tx_buf.is_empty() && in_stream.is_none() {
-                break;
-            }
+            break;
         }
         // The scanner owns the read half and bounds its own refills with the
         // silence budget — one timer per ~1 MiB refill, not per event (L1b).
@@ -809,9 +825,11 @@ pub(crate) async fn drain(
         // it is 0); a server that answers none of them is dead (half-open
         // socket, NAT rebind) and the scanner errors at the last committed
         // watermark (system review 2026-10-07, G0.5).
-        let t_ph = std::time::Instant::now();
+        let t_ph = dbg_stream.then(std::time::Instant::now);
         let ev = ws.next_event().await?;
-        t_recv += t_ph.elapsed();
+        if let Some(t) = t_ph {
+            t_recv += t.elapsed();
+        }
         match ev {
             None => break,
             Some(WalEvent::Keepalive {
@@ -882,10 +900,12 @@ pub(crate) async fn drain(
                 }
             }
             Some(WalEvent::XLogData { payload, .. }) => {
-                let t_ph = std::time::Instant::now();
+                let t_ph = dbg_stream.then(std::time::Instant::now);
                 let (msg, change_xid) =
                     pgoutput::decode(&payload, in_stream.is_some(), &sess.rel_oids, keep_binary)?;
-                t_dec += t_ph.elapsed();
+                if let Some(t) = t_ph {
+                    t_dec += t.elapsed();
+                }
                 // Inside a stream block every change names its own
                 // (sub)transaction; outside one there is nothing to name.
                 let sub = change_xid.or(in_stream);
@@ -913,7 +933,7 @@ pub(crate) async fn drain(
                             hit_budget = true;
                             break;
                         }
-                        let t_ph = std::time::Instant::now();
+                        let t_ph = dbg_stream.then(std::time::Instant::now);
                         flush_ops(
                             tx_buf.drain(..),
                             sess,
@@ -922,7 +942,9 @@ pub(crate) async fn drain(
                             changelog,
                             e,
                         )?;
-                        t_flush += t_ph.elapsed();
+                        if let Some(t) = t_ph {
+                            t_flush += t.elapsed();
+                        }
                         tx_bytes = 0;
                         tx_win = 0;
                         end_lsn = e;
@@ -963,9 +985,11 @@ pub(crate) async fn drain(
                             break;
                         }
                         buf_bytes += n;
-                        let t_ph = std::time::Instant::now();
+                        let t_ph = dbg_stream.then(std::time::Instant::now);
                         flush_ops(ops, sess, &mut collapsers, &mut changelogs, changelog, e)?;
-                        t_flush += t_ph.elapsed();
+                        if let Some(t) = t_ph {
+                            t_flush += t.elapsed();
+                        }
                         end_lsn = e;
                         if e >= stop_line {
                             break;
@@ -1263,7 +1287,9 @@ fn flush_ops(
     changelog: bool,
     pos: u64,
 ) -> Result<()> {
-    for (slot, op) in ops {
+    let it = ops.into_iter();
+    let hint = it.size_hint().0;
+    for (slot, op) in it {
         let i = usize::from(slot);
         let table = &sess.slots[i].table;
         // changelog=true captures every operation verbatim; the collapser is
@@ -1290,7 +1316,9 @@ fn flush_ops(
             collapsers.resize_with(i + 1, || None);
         }
         if collapsers[i].is_none() {
-            collapsers[i] = Some(Collapser::new(layout_of(&sess.layouts, table)?));
+            let mut c = Collapser::new(layout_of(&sess.layouts, table)?);
+            c.reserve_hint(hint);
+            collapsers[i] = Some(c);
         }
         let c = collapsers[i].as_mut().expect("collapser just ensured");
         c.at(pos);
@@ -1466,7 +1494,7 @@ mod tests {
     #[test]
     fn the_charge_counts_a_shared_frame_once_and_the_body() {
         let frame = bytes::Bytes::from(vec![b'x'; 1000]);
-        let tup = |o: u32| Tuple { frame: frame.clone(), cells: vec![pgoutput::CellR::Text(o, 10); 16] };
+        let tup = |o: u32| Tuple::from_shared(frame.clone(), vec![pgoutput::CellR::Text(o, 10); 16]);
         let op = StreamOp::Update(Some(tup(0)), tup(500), true);
         let none = Lane { changelog: false, keep_old: false, key: None };
         let plain = op_charge(&op, none);
@@ -1518,22 +1546,22 @@ mod tests {
         let f = |n: usize| bytes::Bytes::from(vec![b'x'; n]);
         let li = f(480);
         let m = StreamOp::Update(
-            Some(Tuple { frame: li.clone(), cells: cells(16, &[8, 6, 4, 1, 5, 8, 4, 4, 1, 1, 10, 10, 10, 25, 10, 27]) }),
-            Tuple { frame: li, cells: cells(16, &[8]) },
+            Some(Tuple::from_shared(li.clone(), cells(16, &[8, 6, 4, 1, 5, 8, 4, 4, 1, 1, 10, 10, 10, 25, 10, 27]))),
+            Tuple::from_shared(li, cells(16, &[8])),
             true,
         );
         let view = op_charge(&m, Lane { changelog: true, keep_old: true, key: None });
         assert!((1450..=1885).contains(&view), "view row {view}");
-        let c = StreamOp::Update(None, Tuple { frame: f(150), cells: cells(5, &[6, 7, 9, 65, 10]) }, false);
+        let c = StreamOp::Update(None, Tuple::from_shared(f(150), cells(5, &[6, 7, 9, 65, 10])), false);
         let cl = op_charge(&c, Lane { changelog: true, keep_old: false, key: None });
         assert!((470..=611).contains(&cl), "changelog row {cl}");
         let k = [0usize];
         let mut fr = b"123456".to_vec();
         fr.resize(150, b'x');
-        let row = Tuple {
-            frame: bytes::Bytes::from(fr),
-            cells: [(0, 6), (6, 7), (13, 9), (22, 65), (87, 10)].iter().map(|&(o, l)| pgoutput::CellR::Text(o, l)).collect(),
-        };
+        let row = Tuple::from_shared(
+            bytes::Bytes::from(fr),
+            [(0, 6), (6, 7), (13, 9), (22, 65), (87, 10)].iter().map(|&(o, l)| pgoutput::CellR::Text(o, l)).collect(),
+        );
         let c = StreamOp::Update(None, row, false);
         let rep = op_charge(&c, Lane { changelog: false, keep_old: false, key: Some(&k) });
         eprintln!(
