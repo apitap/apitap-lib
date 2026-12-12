@@ -670,6 +670,49 @@ pub(crate) fn rows(url: &str, table: &str) -> Option<f64> {
     get(url, table).ok().map(|t| t.rows as f64)
 }
 
+/// Exact `[min, max]` key range of an integer column on an in-memory stage
+/// table (`Chunks::Mem` only — returns `None` for disk-spilled stages or
+/// non-integer columns so nothing reads disk twice).
+pub(super) fn key_range(url: &str, table: &str, col: &str) -> Option<super::Kr> {
+    let t = get(url, table).ok()?;
+    let Chunks::Mem(b) = &t.chunks else { return None };
+    let ci = t.schema.iter().position(|f| f.name.eq_ignore_ascii_case(col))?;
+    let (mut lo, mut hi, mut any) = (i64::MAX, i64::MIN, false);
+    match &b.cols[ci] {
+        FinishedCol::I16 { validity, data } => {
+            for (r, &v) in data.iter().enumerate() {
+                if validity.as_ref().is_none_or(|bm| (bm[r >> 3] & (1 << (r & 7))) != 0) {
+                    let x = i64::from(v);
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    any = true;
+                }
+            }
+        }
+        FinishedCol::I32 { validity, data } => {
+            for (r, &v) in data.iter().enumerate() {
+                if validity.as_ref().is_none_or(|bm| (bm[r >> 3] & (1 << (r & 7))) != 0) {
+                    let x = i64::from(v);
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    any = true;
+                }
+            }
+        }
+        FinishedCol::I64 { validity, data } => {
+            for (r, &v) in data.iter().enumerate() {
+                if validity.as_ref().is_none_or(|bm| (bm[r >> 3] & (1 << (r & 7))) != 0) {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                    any = true;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(if any { super::Kr::Known(lo, hi) } else { super::Kr::Empty })
+}
+
 /// The table's rows, projected to `opts.columns` (all when `None`), as one
 /// batch already here.
 pub(crate) fn start(url: &str, table: &str, opts: &ReadOptions) -> Result<ReadHandle> {

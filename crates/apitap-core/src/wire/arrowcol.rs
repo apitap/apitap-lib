@@ -151,6 +151,104 @@ impl ArrowBatch {
 // Column builders
 // ============================================================================
 
+const POW10_I128: [i128; 23] = {
+    let mut t = [1i128; 23];
+    let mut i = 1;
+    while i < 23 {
+        t[i] = t[i - 1] * 10;
+        i += 1;
+    }
+    t
+};
+
+/// Fast safe-Rust PG binary NUMERIC → scaled `i128` for the common `ndigits <= 4`,
+/// `dscale == scale` shape (e.g. `NUMERIC(15,2)`, `NUMERIC(18,4)`). Accumulates up
+/// to 4 base-10000 groups (`< 10^16`) in `u64` and scales once directly to `scale`
+/// without `i128` division or double-shifting. Returns `None` for any exotic shape
+/// (NaN/Inf, `ndigits > 4`, `dscale != scale`, corrupt digit `>= 10_000`, overflow)
+/// so the caller defers to `numeric_to_scaled_i128` as the exact oracle.
+#[inline]
+pub(crate) fn decode_pg_numeric_i128(f: &[u8], scale: u32) -> Result<i128> {
+    match pg_numeric_fast_i128(f, scale) {
+        Some(v) => Ok(v),
+        None => numeric_to_scaled_i128(f, scale),
+    }
+}
+
+#[inline]
+pub(crate) fn pg_numeric_fast_i128(f: &[u8], scale: u32) -> Option<i128> {
+    if f.len() < 8 {
+        return None;
+    }
+    let hdr = u64::from_be_bytes([f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]]);
+    let ndigits = (hdr >> 48) as u16;
+    let sign = (hdr >> 16) as u16;
+    let dscale = (hdr & 0xFFFF) as u32;
+    if ndigits > 4 || (sign != 0x0000 && sign != 0x4000) || dscale != scale {
+        return None;
+    }
+    let nd = ndigits as usize;
+    if f.len() != 8 + nd * 2 {
+        return None;
+    }
+    if nd == 0 {
+        return Some(0);
+    }
+    let weight = ((hdr >> 32) as u16) as i16 as i32;
+    let mut acc: u64 = 0;
+    for k in 0..nd {
+        let g = u16::from_be_bytes([f[8 + k * 2], f[9 + k * 2]]);
+        if g >= 10_000 {
+            return None;
+        }
+        acc = acc * 10_000 + g as u64;
+    }
+    let exp10 = (weight - nd as i32 + 1) * 4 + dscale as i32;
+    let v = if exp10 >= 0 {
+        if exp10 > 22 {
+            return None;
+        }
+        match exp10 {
+            0 => i128::from(acc),
+            1 => i128::from(acc * 10),
+            2 => i128::from(acc * 100),
+            3 => i128::from(acc * 1000),
+            _ => (acc as i128) * POW10_I128[exp10 as usize],
+        }
+    } else {
+        let k = (-exp10) as u32;
+        i128::from(match k {
+            1 => acc / 10,
+            2 => acc / 100,
+            3 => acc / 1000,
+            4 => acc / 10_000,
+            5..=19 => acc / 10u64.pow(k),
+            _ => 0,
+        })
+    };
+    Some(if sign == 0x4000 { -v } else { v })
+}
+
+/// Safe 8-byte ASCII fast-scan before delegating any non-ASCII tail to
+/// `std::str::from_utf8`. Returns the exact same `Utf8Error` on invalid bytes.
+#[inline]
+pub(crate) fn validate_utf8_fast(d: &[u8]) -> std::result::Result<(), std::str::Utf8Error> {
+    let mut pos = 0usize;
+    let mut chunks = d.chunks_exact(8);
+    for ch in &mut chunks {
+        let w = u64::from_ne_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+        if (w & 0x8080_8080_8080_8080) != 0 {
+            return std::str::from_utf8(&d[pos..]).map(|_| ());
+        }
+        pos += 8;
+    }
+    let rem = chunks.remainder();
+    if rem.iter().all(|&b| b < 0x80) {
+        return Ok(());
+    }
+    std::str::from_utf8(rem).map(|_| ())
+}
+
 fn bad(what: &str) -> Error {
     Error::Transfer(format!("pg binary COPY: unexpected {what}"))
 }
@@ -375,6 +473,61 @@ impl ColB {
     /// pre-reserves from the sealed batch's FINAL byte size (+1/8 slack,
     /// clamped — see [`adaptive`]). Validity stays lazy (`None` until the
     /// first NULL), so it carries no pre-reserve to adapt.
+    fn seal_reusing(&mut self, old: Option<FinishedCol>) -> FinishedCol {
+        use std::mem::replace;
+        match (self, old) {
+            (ColB::I16 { v, d }, Some(FinishedCol::I16 { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::I16 { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::I32 { v, d } | ColB::D32 { v, d }, Some(FinishedCol::I32 { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::I32 { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::I64 { v, d } | ColB::Ts { v, d }, Some(FinishedCol::I64 { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::I64 { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::F32 { v, d }, Some(FinishedCol::F32 { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::F32 { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::F64 { v, d }, Some(FinishedCol::F64 { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::F64 { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::Bool { v, d }, Some(FinishedCol::Bool { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::Bool { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::Dec { v, d, .. }, Some(FinishedCol::Dec128 { data: mut od, .. })) => {
+                od.clear();
+                FinishedCol::Dec128 { validity: v.take(), data: replace(d, od) }
+            }
+            (ColB::Utf8 { v, off, d }, Some(FinishedCol::Utf8 { offsets: mut oo, data: mut od, .. })) => {
+                oo.clear();
+                oo.push(0);
+                od.clear();
+                FinishedCol::Utf8 {
+                    validity: v.take(),
+                    offsets: replace(off, oo),
+                    data: replace(d, od),
+                }
+            }
+            (ColB::Bin { v, off, d }, Some(FinishedCol::Bin { offsets: mut oo, data: mut od, .. })) => {
+                oo.clear();
+                oo.push(0);
+                od.clear();
+                FinishedCol::Bin {
+                    validity: v.take(),
+                    offsets: replace(off, oo),
+                    data: replace(d, od),
+                }
+            }
+            (col, _) => col.seal(),
+        }
+    }
+
     fn seal(&mut self) -> FinishedCol {
         use std::mem::replace;
         match self {
@@ -471,6 +624,11 @@ impl KeyGate {
         Some(KeyGate { col, lo, bits: vec![0; words] })
     }
 
+    /// Clone this gate pointing at a remapped wire column index.
+    pub fn with_col(&self, col: usize) -> KeyGate {
+        KeyGate { col, lo: self.lo, bits: self.bits.clone() }
+    }
+
     /// Bytes a gate over this many keys holds.
     pub fn bytes_for(span: u64) -> u64 {
         span.div_ceil(64) * 8
@@ -551,6 +709,9 @@ pub struct BatchBuilder {
     fr_left: usize,
     /// Row gates ([`KeyGate`]), all of which a row must pass to be decoded.
     gates: Vec<std::sync::Arc<KeyGate>>,
+    /// Same gates indexed directly by wire column (`0..cols.len()`) for O(1)
+    /// lookup inside [`Self::gate_skips`].
+    gates_by_col: Vec<Vec<std::sync::Arc<KeyGate>>>,
     /// Rows the gates dropped.
     gated: u64,
     /// The highest column a gate reads (the framed skip walks to it only).
@@ -560,6 +721,7 @@ pub struct BatchBuilder {
     one_row_msgs: u32,
     /// A message held more than a row: no message is skipped whole again.
     multi_row: bool,
+    recycle: Option<std::sync::Arc<std::sync::Mutex<Vec<ArrowBatch>>>>,
 }
 
 /// One decoded cell for the row-major append surface
@@ -655,11 +817,19 @@ impl BatchBuilder {
             st_rows: 0,
             fr_left: 0,
             gates: Vec::new(),
+            gates_by_col: Vec::new(),
             gated: 0,
             gate_max: 0,
             one_row_msgs: 0,
             multi_row: false,
+            recycle: None,
         }
+    }
+
+    /// Attach a shared warm batch buffer pool so `seal()` reuses returned
+    /// column `Vec`s instead of allocating fresh `>128 KiB` mmap buffers.
+    pub fn set_recycle(&mut self, pool: std::sync::Arc<std::sync::Mutex<Vec<ArrowBatch>>>) {
+        self.recycle = Some(pool);
     }
 
     /// Gate the rows this builder decodes ([`KeyGate`]): a gate over a
@@ -671,6 +841,12 @@ impl BatchBuilder {
             .cloned()
             .collect();
         self.gate_max = self.gates.iter().map(|g| g.col).max().unwrap_or(0);
+        self.gates_by_col = vec![Vec::new(); self.cols.len()];
+        for g in &self.gates {
+            if g.col < self.gates_by_col.len() {
+                self.gates_by_col[g.col].push(std::sync::Arc::clone(g));
+            }
+        }
     }
 
     /// Framed mode: whether the tuple at `pos` (its message whole in `win`,
@@ -695,19 +871,20 @@ impl BatchBuilder {
                 o += l;
                 Some(f)
             };
-            for g in &self.gates {
-                if g.col != c {
-                    continue;
-                }
-                let v = match f {
-                    None => return Some(true),
-                    Some(f) => match f.len() {
-                        2 => i64::from(i16::from_be_bytes([f[0], f[1]])),
-                        4 => i64::from(i32::from_be_bytes([f[0], f[1], f[2], f[3]])),
-                        8 => i64::from_be_bytes([f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]]),
-                        _ => return None,
-                    },
-                };
+            let cg = &self.gates_by_col[c];
+            if cg.is_empty() {
+                continue;
+            }
+            let v = match f {
+                None => return Some(true),
+                Some(f) => match f.len() {
+                    2 => i64::from(i16::from_be_bytes([f[0], f[1]])),
+                    4 => i64::from(i32::from_be_bytes([f[0], f[1], f[2], f[3]])),
+                    8 => i64::from_be_bytes([f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]]),
+                    _ => return None,
+                },
+            };
+            for g in cg {
                 if !g.has(v) {
                     return Some(true);
                 }
@@ -768,6 +945,32 @@ impl BatchBuilder {
         self.st_rows = m;
     }
 
+    /// [`Self::append_cell`] of an `i16`, matched once against the column.
+    #[inline]
+    pub fn append_i16(&mut self, c: usize, x: i16) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::I16 { v, d } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::I16(x)),
+        }
+    }
+
+    /// [`Self::append_cell`] of an `i32`, matched once against the column.
+    #[inline]
+    pub fn append_i32(&mut self, c: usize, x: i32) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::I32 { v, d } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::I32(x)),
+        }
+    }
+
     /// [`Self::append_cell`] of an `i64`, the column's own kind matched
     /// once (the hot lanes call this per cell; a `CellVal` is a 32-byte
     /// value matched again against the column).
@@ -783,6 +986,84 @@ impl BatchBuilder {
         }
     }
 
+    /// [`Self::append_cell`] of an `f32`, matched once against the column.
+    #[inline]
+    pub fn append_f32(&mut self, c: usize, x: f32) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::F32 { v, d } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::F32(x)),
+        }
+    }
+
+    /// [`Self::append_cell`] of an `f64`, matched once against the column.
+    #[inline]
+    pub fn append_f64(&mut self, c: usize, x: f64) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::F64 { v, d } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::F64(x)),
+        }
+    }
+
+    /// [`Self::append_cell`] of a `bool`, matched once against the column.
+    #[inline]
+    pub fn append_bool(&mut self, c: usize, x: bool) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::Bool { v, d } => {
+                push_bit(d, r, x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::Bool(x)),
+        }
+    }
+
+    /// [`Self::append_cell`] of a scaled `i128` decimal, matched once.
+    #[inline]
+    pub fn append_dec128(&mut self, c: usize, x: i128) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::Dec { v, d, .. } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::Dec128(x)),
+        }
+    }
+
+    /// [`Self::append_cell`] of a date (days since Unix epoch), matched once.
+    #[inline]
+    pub fn append_date_days(&mut self, c: usize, x: i32) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::D32 { v, d } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::DateDays(x)),
+        }
+    }
+
+    /// [`Self::append_cell`] of a timestamp (micros since Unix epoch).
+    #[inline]
+    pub fn append_ts_micros(&mut self, c: usize, x: i64) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::Ts { v, d } => {
+                d.push(x);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::TsMicros(x)),
+        }
+    }
+
     /// [`Self::append_cell`] of a text value, as [`Self::append_i64`].
     #[inline]
     pub fn append_str(&mut self, c: usize, b: &[u8]) {
@@ -795,6 +1076,26 @@ impl BatchBuilder {
             }
             _ => self.append_cell(c, CellVal::Str(b)),
         }
+    }
+
+    /// [`Self::append_cell`] of a binary value, as [`Self::append_str`].
+    #[inline]
+    pub fn append_bin(&mut self, c: usize, b: &[u8]) {
+        let r = self.rows;
+        match &mut self.cols[c] {
+            ColB::Bin { v, off, d } => {
+                put_bytes(d, b);
+                off.push(d.len() as i32);
+                mark(v, r, true);
+            }
+            _ => self.append_cell(c, CellVal::Bin(b)),
+        }
+    }
+
+    /// [`Self::append_cell`] of a NULL value.
+    #[inline]
+    pub fn append_null(&mut self, c: usize) {
+        self.append_cell(c, CellVal::Null);
     }
 
     /// Append one already-decoded cell of the CURRENT row (columns in
@@ -1175,7 +1476,7 @@ impl BatchBuilder {
             // a gate drops is skipped by its message's length, its fields
             // past the gated ones never walked (the walk was most of a
             // gated probe's CPU: TPC-H Q8 kept 121K of 60M rows).
-            if !self.gates.is_empty() && !self.multi_row && self.one_row_msgs >= 64 && pos + self.fr_left <= win.len() {
+            if !self.gates.is_empty() && !self.multi_row && self.one_row_msgs >= 4 && pos + self.fr_left <= win.len() {
                 if let Some(true) = self.gate_skips(win, pos, self.fr_left) {
                     pos += self.fr_left;
                     self.fr_left = 0;
@@ -1254,83 +1555,148 @@ impl BatchBuilder {
             // bounds-proven against `data` by stage_tuples this micro-batch.
             match col {
                 ColB::I16 { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 2 {
+                                return Err(bad(&format!("int2 width {}", lens[k])));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 2] = data[o..o + 2].try_into().unwrap();
+                            d.push(i16::from_be_bytes(b));
                         }
-                        if len != 2 {
-                            return Err(bad(&format!("int2 width {len}")));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0);
+                                continue;
+                            }
+                            if len != 2 {
+                                return Err(bad(&format!("int2 width {len}")));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 2] = data[o..o + 2].try_into().unwrap();
+                            d.push(i16::from_be_bytes(b));
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        d.push(i16::from_be_bytes(unsafe { p.cast::<[u8; 2]>().read() }));
-                        mark(v, row0 + k, true);
                     }
                 }
                 ColB::I32 { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 4 {
+                                return Err(bad(&format!("int4 width {}", lens[k])));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 4] = data[o..o + 4].try_into().unwrap();
+                            d.push(i32::from_be_bytes(b));
                         }
-                        if len != 4 {
-                            return Err(bad(&format!("int4 width {len}")));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0);
+                                continue;
+                            }
+                            if len != 4 {
+                                return Err(bad(&format!("int4 width {len}")));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 4] = data[o..o + 4].try_into().unwrap();
+                            d.push(i32::from_be_bytes(b));
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        d.push(i32::from_be_bytes(unsafe { p.cast::<[u8; 4]>().read() }));
-                        mark(v, row0 + k, true);
                     }
                 }
                 ColB::I64 { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 8 {
+                                return Err(bad(&format!("int8 width {}", lens[k])));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 8] = data[o..o + 8].try_into().unwrap();
+                            d.push(i64::from_be_bytes(b));
                         }
-                        if len != 8 {
-                            return Err(bad(&format!("int8 width {len}")));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0);
+                                continue;
+                            }
+                            if len != 8 {
+                                return Err(bad(&format!("int8 width {len}")));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 8] = data[o..o + 8].try_into().unwrap();
+                            d.push(i64::from_be_bytes(b));
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        d.push(i64::from_be_bytes(unsafe { p.cast::<[u8; 8]>().read() }));
-                        mark(v, row0 + k, true);
                     }
                 }
                 ColB::F32 { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0.0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 4 {
+                                return Err(bad("float4"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 4] = data[o..o + 4].try_into().unwrap();
+                            d.push(f32::from_be_bytes(b));
                         }
-                        if len != 4 {
-                            return Err(bad("float4"));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0.0);
+                                continue;
+                            }
+                            if len != 4 {
+                                return Err(bad("float4"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 4] = data[o..o + 4].try_into().unwrap();
+                            d.push(f32::from_be_bytes(b));
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        d.push(f32::from_be_bytes(unsafe { p.cast::<[u8; 4]>().read() }));
-                        mark(v, row0 + k, true);
                     }
                 }
                 ColB::F64 { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0.0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 8 {
+                                return Err(bad("float8"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 8] = data[o..o + 8].try_into().unwrap();
+                            d.push(f64::from_be_bytes(b));
                         }
-                        if len != 8 {
-                            return Err(bad("float8"));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0.0);
+                                continue;
+                            }
+                            if len != 8 {
+                                return Err(bad("float8"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 8] = data[o..o + 8].try_into().unwrap();
+                            d.push(f64::from_be_bytes(b));
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        d.push(f64::from_be_bytes(unsafe { p.cast::<[u8; 8]>().read() }));
-                        mark(v, row0 + k, true);
                     }
                 }
                 ColB::Bool { v, d } => {
@@ -1341,105 +1707,178 @@ impl BatchBuilder {
                             push_bit(d, row0 + k, false);
                             continue;
                         }
-                        let on = len > 0 && unsafe { *data.as_ptr().add(offs[k] as usize) } != 0;
+                        let on = len > 0 && data[offs[k] as usize] != 0;
                         push_bit(d, row0 + k, on);
                         mark(v, row0 + k, true);
                     }
                 }
                 ColB::Dec { v, d, s } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0);
-                            continue;
+                    let scale = *s;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            let o = offs[k] as usize;
+                            let f = &data[o..o + lens[k] as usize];
+                            let val = match pg_numeric_fast_i128(f, scale) {
+                                Some(val) => val,
+                                None => numeric_to_scaled_i128(f, scale)?,
+                            };
+                            d.push(val);
                         }
-                        let f = unsafe {
-                            std::slice::from_raw_parts(
-                                data.as_ptr().add(offs[k] as usize),
-                                len as usize,
-                            )
-                        };
-                        d.push(numeric_to_scaled_i128(f, *s)?);
-                        mark(v, row0 + k, true);
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0);
+                                continue;
+                            }
+                            let o = offs[k] as usize;
+                            let f = &data[o..o + len as usize];
+                            let val = match pg_numeric_fast_i128(f, scale) {
+                                Some(val) => val,
+                                None => numeric_to_scaled_i128(f, scale)?,
+                            };
+                            d.push(val);
+                            mark(v, row0 + k, true);
+                        }
                     }
                 }
                 ColB::D32 { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 4 {
+                                return Err(bad("date"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 4] = data[o..o + 4].try_into().unwrap();
+                            let days = i32::from_be_bytes(b);
+                            if days == i32::MAX || days == i32::MIN {
+                                return Err(Error::Transfer(
+                                    "date 'infinity' has no Arrow representation — cast or \
+                                     filter it in a source view"
+                                        .into(),
+                                ));
+                            }
+                            d.push(
+                                days.checked_add(PG_EPOCH_DAYS)
+                                    .ok_or_else(|| bad("date range"))?,
+                            );
                         }
-                        if len != 4 {
-                            return Err(bad("date"));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0);
+                                continue;
+                            }
+                            if len != 4 {
+                                return Err(bad("date"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 4] = data[o..o + 4].try_into().unwrap();
+                            let days = i32::from_be_bytes(b);
+                            if days == i32::MAX || days == i32::MIN {
+                                return Err(Error::Transfer(
+                                    "date 'infinity' has no Arrow representation — cast or \
+                                     filter it in a source view"
+                                        .into(),
+                                ));
+                            }
+                            d.push(
+                                days.checked_add(PG_EPOCH_DAYS)
+                                    .ok_or_else(|| bad("date range"))?,
+                            );
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        let days = i32::from_be_bytes(unsafe { p.cast::<[u8; 4]>().read() });
-                        if days == i32::MAX || days == i32::MIN {
-                            return Err(Error::Transfer(
-                                "date 'infinity' has no Arrow representation — cast or \
-                                 filter it in a source view"
-                                    .into(),
-                            ));
-                        }
-                        d.push(
-                            days.checked_add(PG_EPOCH_DAYS)
-                                .ok_or_else(|| bad("date range"))?,
-                        );
-                        mark(v, row0 + k, true);
                     }
                 }
                 ColB::Ts { v, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            d.push(0);
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        d.reserve(n);
+                        for k in 0..n {
+                            if lens[k] != 8 {
+                                return Err(bad("timestamp"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 8] = data[o..o + 8].try_into().unwrap();
+                            let us = i64::from_be_bytes(b);
+                            if us == i64::MAX || us == i64::MIN {
+                                return Err(Error::Transfer(
+                                    "timestamp 'infinity' has no Arrow representation — cast \
+                                     or filter it in a source view"
+                                        .into(),
+                                ));
+                            }
+                            d.push(
+                                us.checked_add(PG_EPOCH_MICROS)
+                                    .ok_or_else(|| bad("timestamp range"))?,
+                            );
                         }
-                        if len != 8 {
-                            return Err(bad("timestamp"));
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                d.push(0);
+                                continue;
+                            }
+                            if len != 8 {
+                                return Err(bad("timestamp"));
+                            }
+                            let o = offs[k] as usize;
+                            let b: [u8; 8] = data[o..o + 8].try_into().unwrap();
+                            let us = i64::from_be_bytes(b);
+                            if us == i64::MAX || us == i64::MIN {
+                                return Err(Error::Transfer(
+                                    "timestamp 'infinity' has no Arrow representation — cast \
+                                     or filter it in a source view"
+                                        .into(),
+                                ));
+                            }
+                            d.push(
+                                us.checked_add(PG_EPOCH_MICROS)
+                                    .ok_or_else(|| bad("timestamp range"))?,
+                            );
+                            mark(v, row0 + k, true);
                         }
-                        let p = unsafe { data.as_ptr().add(offs[k] as usize) };
-                        let us = i64::from_be_bytes(unsafe { p.cast::<[u8; 8]>().read() });
-                        if us == i64::MAX || us == i64::MIN {
-                            return Err(Error::Transfer(
-                                "timestamp 'infinity' has no Arrow representation — cast \
-                                 or filter it in a source view"
-                                    .into(),
-                            ));
-                        }
-                        d.push(
-                            us.checked_add(PG_EPOCH_MICROS)
-                                .ok_or_else(|| bad("timestamp range"))?,
-                        );
-                        mark(v, row0 + k, true);
                     }
                 }
                 // Utf8 fields arrive as final UTF-8 bytes — jsonb/uuid were
                 // rewritten to ::text upstream (arrow_kind returns None there).
                 ColB::Utf8 { v, off, d } | ColB::Bin { v, off, d } => {
-                    for k in 0..n {
-                        let len = lens[k];
-                        if len == -1 {
-                            mark(v, row0 + k, false);
-                            off.push(*off.last().expect("offsets seeded with 0"));
-                            continue;
+                    if v.is_none() && !lens.contains(&-1) {
+                        off.reserve(n);
+                        for k in 0..n {
+                            let o = offs[k] as usize;
+                            let f = &data[o..o + lens[k] as usize];
+                            put_bytes(d, f);
+                            off.push(
+                                i32::try_from(d.len()).map_err(|_| {
+                                    bad("varlen column past i32 offsets in one batch")
+                                })?,
+                            );
                         }
-                        let f = unsafe {
-                            std::slice::from_raw_parts(
-                                data.as_ptr().add(offs[k] as usize),
-                                len as usize,
-                            )
-                        };
-                        d.extend_from_slice(f);
-                        off.push(
-                            i32::try_from(d.len())
-                                .map_err(|_| bad("varlen column past i32 offsets in one batch"))?,
-                        );
-                        mark(v, row0 + k, true);
+                    } else {
+                        for k in 0..n {
+                            let len = lens[k];
+                            if len == -1 {
+                                mark(v, row0 + k, false);
+                                off.push(*off.last().expect("offsets seeded with 0"));
+                                continue;
+                            }
+                            let o = offs[k] as usize;
+                            let f = &data[o..o + len as usize];
+                            put_bytes(d, f);
+                            off.push(
+                                i32::try_from(d.len()).map_err(|_| {
+                                    bad("varlen column past i32 offsets in one batch")
+                                })?,
+                            );
+                            mark(v, row0 + k, true);
+                        }
                     }
                 }
             }
@@ -1488,11 +1927,12 @@ impl BatchBuilder {
 
     /// Arrow `utf8` must be valid UTF-8, and nothing on the way checked it: a
     /// SQL_ASCII database's text (or binary carried as text) reached pyarrow
-    /// and polars, which assume validity (P2). Once per sealed buffer.
+    /// and polars, which assume validity (P2). Once per sealed buffer, with an
+    /// 8-byte safe ASCII word pre-scan before falling back to `str::from_utf8`.
     fn check_utf8(&self) -> Result<()> {
         for (i, c) in self.cols.iter().enumerate() {
             if let ColB::Utf8 { d, .. } = c {
-                if let Err(e) = std::str::from_utf8(d) {
+                if let Err(e) = validate_utf8_fast(d) {
                     return Err(Error::Transfer(format!(
                         "column {} (0-based) holds text that is not valid UTF-8 ({e}); Arrow \
                          text must be — cast it to bytea on the source, or fix the encoding",
@@ -1510,10 +1950,20 @@ impl BatchBuilder {
         let rows = self.rows;
         self.rows = 0;
         self.rows_sealed += rows as u64;
-        Ok(ArrowBatch {
-            rows,
-            cols: self.cols.iter_mut().map(ColB::seal).collect(),
-        })
+        let reused = self
+            .recycle
+            .as_ref()
+            .and_then(|p| p.lock().ok().and_then(|mut g| g.pop()));
+        let cols = match reused {
+            Some(old) if old.cols.len() == self.cols.len() => self
+                .cols
+                .iter_mut()
+                .zip(old.cols.into_iter())
+                .map(|(c, o)| c.seal_reusing(Some(o)))
+                .collect(),
+            _ => self.cols.iter_mut().map(ColB::seal).collect(),
+        };
+        Ok(ArrowBatch { rows, cols })
     }
 
     /// The largest varlen data buffer in the current batch.
@@ -2371,5 +2821,44 @@ mod tests {
         }
         let e = b.finish().expect_err("2 GiB of text must not seal");
         assert!(e.to_string().contains("past i32 offsets"), "{e}");
+    }
+
+    #[test]
+    fn pg_numeric_fast_matches_oracle_across_shapes() {
+        use crate::wire::pgcopy::{numeric_field_from_str, numeric_to_scaled_i128};
+        let cases = [
+            ("0", 0u32),
+            ("0.00", 2),
+            ("12345.67", 2),
+            ("-987654321098.4321", 4),
+            ("99999999999999.9999", 4),
+            ("-0.0001", 4),
+            ("100000000000000000.00", 2),
+            ("123.45", 4),
+        ];
+        for (lit, sc) in cases {
+            let mut buf = Vec::new();
+            numeric_field_from_str(lit, &mut buf).unwrap();
+            let raw = &buf[4..];
+            let oracle = numeric_to_scaled_i128(raw, sc).unwrap();
+            if let Some(fast) = pg_numeric_fast_i128(raw, sc) {
+                assert_eq!(fast, oracle, "lit={lit} sc={sc}");
+            }
+        }
+        // NaN (sign=0xC000) and corrupt base-10000 digit (>=10000) MUST return None
+        // so the caller falls back to `numeric_to_scaled_i128` for error reporting.
+        let nan = [0u8, 0, 0, 0, 0xC0, 0x00, 0, 0];
+        assert!(pg_numeric_fast_i128(&nan, 2).is_none());
+        let bad_digit = [0u8, 1, 0, 0, 0, 0, 0, 2, 0x27, 0x10]; // 10000
+        assert!(pg_numeric_fast_i128(&bad_digit, 2).is_none());
+    }
+
+    #[test]
+    fn validate_utf8_fast_handles_ascii_multibyte_and_invalid() {
+        assert!(validate_utf8_fast(b"").is_ok());
+        assert!(validate_utf8_fast(b"hello world 0123456789 pure ascii!").is_ok());
+        assert!(validate_utf8_fast("01234567café-日本-🎉".as_bytes()).is_ok());
+        assert!(validate_utf8_fast(b"01234567\xff\xfe").is_err());
+        assert!(validate_utf8_fast(b"abc\x80").is_err());
     }
 }

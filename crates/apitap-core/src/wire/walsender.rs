@@ -520,46 +520,10 @@ async fn tls_upgrade(
     if answer[0] != b'S' {
         return Ok(Err(stream));
     }
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::Transfer(format!("postgres tls: {e}")))?;
-    let cfg = if verify {
-        let mut roots = rustls::RootCertStore::empty();
-        match root_cert {
-            // libpq's meaning: naming a root REPLACES the trust store rather
-            // than adding to it. A private CA is the whole point of the
-            // option, and quietly keeping the public anchors alongside it
-            // would verify against a wider set than the user asked for.
-            Some(path) => {
-                let pem = std::fs::read_to_string(path)
-                    .map_err(|e| Error::InvalidInput(format!("sslrootcert {path}: {e}")))?;
-                let certs = pem_certs(&pem);
-                if certs.is_empty() {
-                    return Err(Error::InvalidInput(format!(
-                        "sslrootcert {path} contains no CERTIFICATE block — an empty \
-                         trust store would verify nothing, so this is refused rather \
-                         than accepted"
-                    )));
-                }
-                for c in certs {
-                    roots
-                        .add(c)
-                        .map_err(|e| Error::InvalidInput(format!("sslrootcert {path}: {e}")))?;
-                }
-            }
-            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    } else {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify(provider)))
-            .with_no_client_auth()
-    };
+    let cfg = cached_pg_tls_config(verify, root_cert)?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| Error::Transfer(format!("postgres tls servername: {e}")))?;
-    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+    let tls = tokio_rustls::TlsConnector::from(cfg)
         .connect(name, stream)
         .await
         .map_err(|e| {
@@ -587,6 +551,61 @@ async fn tls_upgrade(
 
 /// Accept-anything verifier for `sslmode=require`, which is libpq's own
 /// meaning: encrypt, do not verify. Never used for `verify-full`.
+fn cached_pg_tls_config(
+    verify: bool,
+    root_cert: Option<&str>,
+) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(bool, Option<String>), Arc<rustls::ClientConfig>>>> =
+        OnceLock::new();
+    let key = (verify, root_cert.map(str::to_string));
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(cfg) = guard.get(&key) {
+            return Ok(Arc::clone(cfg));
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Transfer(format!("postgres tls: {e}")))?;
+    let cfg = if verify {
+        let mut roots = rustls::RootCertStore::empty();
+        match root_cert {
+            Some(path) => {
+                let pem = std::fs::read_to_string(path)
+                    .map_err(|e| Error::InvalidInput(format!("sslrootcert {path}: {e}")))?;
+                let certs = pem_certs(&pem);
+                if certs.is_empty() {
+                    return Err(Error::InvalidInput(format!(
+                        "sslrootcert {path} contains no CERTIFICATE block — an empty \
+                         trust store would verify nothing, so this is refused rather \
+                         than accepted"
+                    )));
+                }
+                for c in certs {
+                    roots
+                        .add(c)
+                        .map_err(|e| Error::InvalidInput(format!("sslrootcert {path}: {e}")))?;
+                }
+            }
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth()
+    };
+    let arc = Arc::new(cfg);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
 #[derive(Debug)]
 struct NoVerify(std::sync::Arc<rustls::crypto::CryptoProvider>);
 
@@ -983,6 +1002,72 @@ impl Walsender {
             Err(_) => Err(Error::Transfer(format!(
                 "walsender connect: no startup answer in {secs} s (APITAP_PG_CONNECT_TIMEOUT_SECS)"
             ))),
+        }
+    }
+
+    fn read_idle_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<(std::time::Instant, Self)>>> {
+        static POOL: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Vec<(std::time::Instant, Walsender)>>>,
+        > = std::sync::OnceLock::new();
+        POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn clean_read_pool_key(url: &str) -> String {
+        match url.split_once("__apitap_snapshot=") {
+            Some((head, tail)) => {
+                let (_, rest) = tail.split_once('&').map_or((tail, ""), |(a, b)| (a, b));
+                let mut clean = head.trim_end_matches(['?', '&']).to_string();
+                if !rest.is_empty() {
+                    clean.push(if clean.contains('?') { '&' } else { '?' });
+                    clean.push_str(rest);
+                }
+                clean
+            }
+            None => url.to_string(),
+        }
+    }
+
+    /// Checkout a warm idle read-plane `Walsender` for `url` (TTL 30 s, max 12/URL),
+    /// or dial a fresh one (with best-effort `SET jit = off` to avoid 200 ms PG 17
+    /// LLVM JIT compilation on large `COPY (SELECT ...)` scans).
+    pub(crate) async fn connect_read_pooled(url: &str) -> Result<(Self, bool)> {
+        let clean = Self::clean_read_pool_key(url);
+        if let Ok(mut guard) = Self::read_idle_pool().lock() {
+            if let Some(list) = guard.get_mut(&clean) {
+                let now = std::time::Instant::now();
+                while let Some((ts, ws)) = list.pop() {
+                    if now.duration_since(ts).as_secs() < 30 {
+                        return Ok((ws, true));
+                    }
+                }
+            }
+        }
+        let mut ws = Self::connect_read(&clean).await?;
+        let _ = ws.simple_query("SET jit = off").await;
+        Ok((ws, false))
+    }
+
+    /// Return a cleanly-finished read-plane `Walsender` to the warm pool.
+    pub(crate) fn return_read_pooled(self, url: &str) {
+        if !self.co_window().is_empty() {
+            return;
+        }
+        let clean = Self::clean_read_pool_key(url);
+        if let Ok(mut guard) = Self::read_idle_pool().lock() {
+            let list = guard.entry(clean).or_default();
+            let now = std::time::Instant::now();
+            list.retain(|(ts, _)| now.duration_since(*ts).as_secs() < 30);
+            if list.len() < 12 {
+                list.push((now, self));
+            }
+        }
+    }
+
+    /// Drop any warm idle read-plane sockets for `url` (used under tight role caps).
+    pub(crate) fn evict_read_pooled(url: &str) {
+        let clean = Self::clean_read_pool_key(url);
+        if let Ok(mut guard) = Self::read_idle_pool().lock() {
+            guard.remove(&clean);
         }
     }
 

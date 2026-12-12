@@ -879,6 +879,218 @@ impl Stager {
         }
         let outer_t = self.from_tables(sel).await?;
         let rest: Vec<String> = conj.iter().filter(|c| !matches!(c, Expr::Exists { .. })).map(|c| c.to_string()).collect();
+        let is_outer_col = |e: &Expr| -> bool {
+            match e {
+                Expr::Identifier(i) => outer_t.iter().any(|t| t.2.contains(&i.value.to_ascii_lowercase())),
+                Expr::CompoundIdentifier(p) if p.len() >= 2 => outer_t.iter().any(|t| t.1.contains(&p[p.len() - 2].value.to_ascii_lowercase())),
+                _ => false,
+            }
+        };
+
+        // Single-pass pre-grouped outer candidate stage for multi-table COUNT(*)
+        // grouped queries with correlated `[NOT] EXISTS` (e.g. TPC-H Q21):
+        // computes the outer multi-table join ONCE into `__s.st_cand` instead of
+        // running the full join once for magic keys and a second time for final
+        // aggregation.
+        let n_from = sel.from.len() + sel.from.iter().map(|f| f.joins.len()).sum::<usize>();
+        let cand_eligible = n_from >= 2
+            && sel.distinct.is_none()
+            && sel.having.is_none()
+            && matches!(&sel.group_by, GroupByExpr::Expressions(gs, mods) if !gs.is_empty() && mods.is_empty() && gs.iter().all(is_outer_col));
+        if cand_eligible {
+            let GroupByExpr::Expressions(gexprs, _) = &sel.group_by else { unreachable!() };
+            let is_count_star = |e: &Expr| -> bool {
+                match e {
+                    Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("count") => {
+                        matches!(&f.args, sqlparser::ast::FunctionArguments::List(l) if l.duplicate_treatment.is_none() && matches!(l.args.as_slice(), [sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Wildcard)]))
+                    }
+                    _ => false,
+                }
+            };
+            let proj_ok = !sel.projection.is_empty()
+                && sel.projection.iter().all(|it| match it {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        is_count_star(e) || (is_outer_col(e) && gexprs.iter().any(|g| g.to_string().eq_ignore_ascii_case(&e.to_string())))
+                    }
+                    _ => false,
+                });
+            if proj_ok {
+                let mut outer_cols: Vec<Expr> = Vec::new();
+                fn add_outer_col(outer_cols: &mut Vec<Expr>, e: &Expr) -> usize {
+                    let key = e.to_string().to_ascii_lowercase();
+                    if let Some(i) = outer_cols.iter().position(|x| x.to_string().to_ascii_lowercase() == key) {
+                        i
+                    } else {
+                        outer_cols.push(e.clone());
+                        outer_cols.len() - 1
+                    }
+                }
+                for g in gexprs {
+                    add_outer_col(&mut outer_cols, g);
+                }
+                let mut parsed_exists: Vec<(Query, bool, Option<(Expr, usize)>, Vec<(String, usize)>)> = Vec::new();
+                let mut all_exists_ok = true;
+                let mut any_cmp_exists = false;
+                for c in &conj {
+                    let Expr::Exists { subquery, negated } = c else { continue };
+                    let SetExpr::Select(sub) = subquery.body.as_ref() else {
+                        all_exists_ok = false;
+                        break;
+                    };
+                    let inner = self.from_tables(sub).await?;
+                    let is_inner = |e: &Expr| -> Option<bool> {
+                        match e {
+                            Expr::Identifier(i) => {
+                                let n = i.value.to_ascii_lowercase();
+                                Some(inner.iter().any(|t| t.2.contains(&n)))
+                            }
+                            Expr::CompoundIdentifier(p) if p.len() >= 2 => {
+                                let t = p[p.len() - 2].value.to_ascii_lowercase();
+                                Some(inner.iter().any(|x| x.1.contains(&t)))
+                            }
+                            _ => None,
+                        }
+                    };
+                    let mut ic = Vec::new();
+                    if let Some(sw) = &sub.selection {
+                        conjuncts(sw, &mut ic);
+                    }
+                    let (mut key, mut cmp) = (None, false);
+                    let mut repls: Vec<(String, usize)> = Vec::new();
+                    for x in &ic {
+                        if let Expr::BinaryOp { left, op, right } = x {
+                            let pair = match (is_inner(left), is_inner(right)) {
+                                (Some(true), Some(false)) => Some(((**left).clone(), (**right).clone())),
+                                (Some(false), Some(true)) => Some(((**right).clone(), (**left).clone())),
+                                _ => None,
+                            };
+                            if let Some((ie, oe)) = pair {
+                                if !is_outer_col(&oe) {
+                                    all_exists_ok = false;
+                                    break;
+                                }
+                                let oi = add_outer_col(&mut outer_cols, &oe);
+                                repls.push((oe.to_string().to_ascii_lowercase(), oi));
+                                match op {
+                                    BinaryOperator::Eq if key.is_none() => key = Some((ie, oi)),
+                                    _ => cmp = true,
+                                }
+                            }
+                        }
+                    }
+                    if !all_exists_ok {
+                        break;
+                    }
+                    if key.is_some() && cmp {
+                        any_cmp_exists = true;
+                    }
+                    parsed_exists.push(((**subquery).clone(), *negated, if cmp { key } else { None }, repls));
+                }
+                if all_exists_ok && any_cmp_exists {
+                    let from = sel.from.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", ");
+                    let wh = if rest.is_empty() { String::new() } else { format!(" WHERE {}", rest.join(" AND ")) };
+                    let sel_cols = outer_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| format!("{e} AS __c{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let grp_cols = outer_cols.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ");
+                    let q = parse_query(&format!("SELECT {sel_cols}, COUNT(*) AS __cnt FROM {from}{wh} GROUP BY {grp_cols}"))?;
+                    let r = self.answer_out(q).await?;
+                    let st_cand = self.put("cand", r)?;
+
+                    let mut new_exists: Vec<Expr> = Vec::with_capacity(parsed_exists.len());
+                    for (mut sq, negated, narrow_key, repls) in parsed_exists {
+                        if let SetExpr::Select(s2) = sq.body.as_mut() {
+                            if let Some(sw) = s2.selection.as_mut() {
+                                top_exprs_mut(sw, &mut |x| {
+                                    if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                                        let k = x.to_string().to_ascii_lowercase();
+                                        if let Some(&(_, oi)) = repls.iter().find(|(rk, _)| *rk == k) {
+                                            *x = Expr::Identifier(Ident::new(format!("__c{oi}")));
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some((ik, ok_idx)) = narrow_key {
+                                let narrow = parse_expr(&format!("{ik} IN (SELECT __c{ok_idx} FROM {STAGE_SRC}.{st_cand})"))?;
+                                s2.selection = Some(match s2.selection.take() {
+                                    Some(w) => Expr::BinaryOp { left: Box::new(w), op: BinaryOperator::And, right: Box::new(narrow) },
+                                    None => narrow,
+                                });
+                            }
+                        }
+                        new_exists.push(Expr::Exists { subquery: Box::new(sq), negated });
+                    }
+
+                    let new_proj: Vec<SelectItem> = sel
+                        .projection
+                        .iter()
+                        .map(|it| match it {
+                            SelectItem::UnnamedExpr(e) => {
+                                if is_count_star(e) {
+                                    Ok(SelectItem::UnnamedExpr(parse_expr("SUM(__cnt)")?))
+                                } else {
+                                    let oi = add_outer_col(&mut outer_cols, e);
+                                    let out_name = match e {
+                                        Expr::Identifier(i) => i.value.clone(),
+                                        Expr::CompoundIdentifier(p) => p.last().map(|x| x.value.clone()).unwrap_or_else(|| e.to_string()),
+                                        _ => e.to_string(),
+                                    };
+                                    Ok(SelectItem::ExprWithAlias {
+                                        expr: Expr::Identifier(Ident::new(format!("__c{oi}"))),
+                                        alias: Ident::new(out_name),
+                                    })
+                                }
+                            }
+                            SelectItem::ExprWithAlias { expr: e, alias } => {
+                                if is_count_star(e) {
+                                    Ok(SelectItem::ExprWithAlias {
+                                        expr: parse_expr("SUM(__cnt)")?,
+                                        alias: alias.clone(),
+                                    })
+                                } else {
+                                    let oi = add_outer_col(&mut outer_cols, e);
+                                    Ok(SelectItem::ExprWithAlias {
+                                        expr: Expr::Identifier(Ident::new(format!("__c{oi}"))),
+                                        alias: alias.clone(),
+                                    })
+                                }
+                            }
+                            other => Ok(other.clone()),
+                        })
+                        .collect::<Result<_>>()?;
+                    let new_grp: Vec<Expr> = gexprs
+                        .iter()
+                        .map(|g| Expr::Identifier(Ident::new(format!("__c{}", add_outer_col(&mut outer_cols, g)))))
+                        .collect();
+                    sel.from = vec![sqlparser::ast::TableWithJoins {
+                        relation: TableFactor::Table {
+                            name: ObjectName(vec![
+                                ObjectNamePart::Identifier(Ident::new(STAGE_SRC)),
+                                ObjectNamePart::Identifier(Ident::new(st_cand)),
+                            ]),
+                            alias: None,
+                            args: None,
+                            with_hints: Vec::new(),
+                            version: None,
+                            with_ordinality: false,
+                            partitions: Vec::new(),
+                            json_path: None,
+                            sample: None,
+                            index_hints: Vec::new(),
+                        },
+                        joins: Vec::new(),
+                    }];
+                    sel.selection = Some(and_of(new_exists));
+                    sel.projection = new_proj;
+                    sel.group_by = GroupByExpr::Expressions(new_grp, Vec::new());
+                    return Ok(());
+                }
+            }
+        }
+
         let mut magic: HashMap<String, String> = HashMap::new();
         let mut out = Vec::new();
         for c in conj {
@@ -928,12 +1140,7 @@ impl Stager {
                 continue;
             };
             // The outer key's own table must be among the outer FROM.
-            let known = match &ok {
-                Expr::Identifier(i) => outer_t.iter().any(|t| t.2.contains(&i.value.to_ascii_lowercase())),
-                Expr::CompoundIdentifier(p) if p.len() >= 2 => outer_t.iter().any(|t| t.1.contains(&p[p.len() - 2].value.to_ascii_lowercase())),
-                _ => false,
-            };
-            if !known {
+            if !is_outer_col(&ok) {
                 out.push(c);
                 continue;
             }
@@ -1309,6 +1516,31 @@ impl Stager {
         let mut inner = sel.clone();
         inner.from[0].joins[0].join_operator = JoinOperator::Join(JoinConstraint::On(on.clone()));
         inner.projection = exprs.iter().zip(&names).map(|(e, n)| SelectItem::ExprWithAlias { expr: e.clone(), alias: Ident::new(n.clone()) }).collect();
+        // Native 1-pass preserved-build LEFT OUTER JOIN fast path: when no output
+        // uses `COUNT(*)` (`Fill::Rows`), every unmatched left group simply keeps
+        // its empty `Acc::None` accumulator (emitted as 0 for COUNT(rhs_col) and
+        // NULL for SUM/AVG/MIN/MAX(rhs_col)), eliminating Stage 1B's NOT EXISTS
+        // second scan and disk merge (TPC-H Q13: 3x fewer MySQL orders scans).
+        if !fills.iter().any(|f| matches!(f, Fill::Rows)) {
+            let mut q = Query {
+                body: Box::new(SetExpr::Select(Box::new(inner))),
+                order_by: order_by.clone(),
+                limit: limit.clone(),
+                ..empty_query()
+            };
+            if let Some(o) = q.order_by.as_mut() {
+                if let sqlparser::ast::OrderByKind::Expressions(es) = &mut o.kind {
+                    for ob in es {
+                        let t = ob.expr.to_string();
+                        if let Some(i) = exprs.iter().position(|e| e.to_string() == t) {
+                            ob.expr = Expr::Identifier(Ident::new(names[i].clone()));
+                        }
+                    }
+                }
+            }
+            let r = super::PRESERVE_BUILD_GROUPS.scope((), self.answer_out(q)).await?;
+            return Ok(Some(r));
+        }
         let a = self.answer_out(Query { body: Box::new(SetExpr::Select(Box::new(inner))), ..empty_query() }).await?;
         // The unmatched rows of P, grouped.
         let mut sub_where = vec![format!("{nk} = {pk}")];

@@ -939,12 +939,51 @@ async fn load_dim(st: &Star, d: usize, maps: &[Option<Arc<DimMap>>], pipes: Opti
     let mut pay = Vec::new();
     let dim = &st.dims[d];
     let kname = dim.side.schema[dim.side.read[dim.key]].name.clone();
+    // Collect loaded filters and child dimensions upfront so composite keys
+    // (`dim.key2`, e.g. `partsupp.ps_suppkey`) can reuse an already-known
+    // child/filter key span instead of running an unindexed full table scan.
+    let mut of: Vec<(usize, &DimMap)> = dim.filters.iter().map(|&(c, e)| (c, maps[e].as_deref().expect("filters first"))).collect();
+    of.extend(dim.kids.iter().filter(|&&k| st.dims[k].key2.is_none()).map(|&k| (st.dims[k].fk, maps[k].as_deref().expect("children first"))));
     let kr = key_range(&dim.side, &kname).await?;
     let mut m = match dim.key2 {
         None => DimMap::new(&dim.side.name, &kname, kr),
         Some((k2, _)) => {
             let k2name = dim.side.schema[dim.side.read[k2]].name.clone();
-            let kr2 = key_range(&dim.side, &k2name).await?;
+            let mut k2_bound: Option<Kr> = None;
+            for &(c, dm) in &of {
+                if c == k2 {
+                    if dm.key_count() == 0 {
+                        k2_bound = Some(Kr::Empty);
+                        break;
+                    }
+                    if let Some((a, b)) = dm.key_span() {
+                        k2_bound = Some(match k2_bound {
+                            Some(Kr::Known(x, y)) => {
+                                let (nx, ny) = (x.max(a), y.min(b));
+                                if nx <= ny { Kr::Known(nx, ny) } else { Kr::Empty }
+                            }
+                            _ => Kr::Known(a, b),
+                        });
+                    }
+                }
+            }
+            if !matches!(k2_bound, Some(Kr::Empty)) {
+                if let Some(sb) = super::semi::narrowing_bounds(&dim.side, k2) {
+                    k2_bound = Some(match (k2_bound, sb) {
+                        (_, Kr::Empty) => Kr::Empty,
+                        (Some(Kr::Known(x, y)), Kr::Known(a, b)) => {
+                            let (nx, ny) = (x.max(a), y.min(b));
+                            if nx <= ny { Kr::Known(nx, ny) } else { Kr::Empty }
+                        }
+                        (None, Kr::Known(a, b)) => Kr::Known(a, b),
+                        (cur, _) => cur.unwrap_or(Kr::Unknown),
+                    });
+                }
+            }
+            let kr2 = match k2_bound {
+                Some(b @ (Kr::Known(..) | Kr::Empty)) => b,
+                _ => key_range(&dim.side, &k2name).await?,
+            };
             let m = DimMap::new2(&dim.side.name, &format!("({kname}, {k2name})"), kr, kr2);
             if m.combo.is_none() {
                 return Err(unsupported(format!("{}: a two-column key whose second column has no range", dim.side.name)));
@@ -953,11 +992,41 @@ async fn load_dim(st: &Star, d: usize, maps: &[Option<Arc<DimMap>>], pipes: Opti
         }
     };
     let tys = side_tys(&dim.side);
-    // Its rows must be in the maps of its filters and its children: those
-    // gate the read (a row they drop would be dropped below).
-    let mut of: Vec<(usize, &DimMap)> = dim.filters.iter().map(|&(c, e)| (c, maps[e].as_deref().expect("filters first"))).collect();
-    of.extend(dim.kids.iter().filter(|&&k| st.dims[k].key2.is_none()).map(|&k| (st.dims[k].fk, maps[k].as_deref().expect("children first"))));
-    let gates = dim_gates(&dim.side, &of);
+    let mut gates = dim_gates(&dim.side, &of);
+    gates.extend(super::semi::narrowing_gates(&dim.side));
+    // Tighten key bounds on `dim.key` from parent/filter DimMaps and positive Semis.
+    let mut bound: Option<(i64, i64)> = None;
+    let mut narrow_to = |lo: i64, hi: i64| {
+        bound = Some(match bound {
+            Some((a, b)) => (a.max(lo), b.min(hi)),
+            None => (lo, hi),
+        });
+    };
+    for &(c, dm) in &of {
+        if c == dim.key {
+            if dm.key_count() == 0 {
+                m.seal()?;
+                return Ok(m);
+            }
+            if let Some((a, b)) = dm.key_span() {
+                narrow_to(a, b);
+            }
+        }
+    }
+    match super::semi::narrowing_bounds(&dim.side, dim.key) {
+        Some(Kr::Empty) => {
+            m.seal()?;
+            return Ok(m);
+        }
+        Some(Kr::Known(a, b)) => narrow_to(a, b),
+        _ => {}
+    }
+    if let Some((a, b)) = bound {
+        if a > b {
+            m.seal()?;
+            return Ok(m);
+        }
+    }
     if dbg() && !gates.is_empty() {
         eprintln!("[sql] dimension {}: {} gate(s), {} KiB", dim.side.name, gates.len(), gates.iter().map(|g| g.bytes()).sum::<u64>() >> 10);
     }
@@ -973,7 +1042,38 @@ async fn load_dim(st: &Star, d: usize, maps: &[Option<Arc<DimMap>>], pipes: Opti
     } else {
         pipes
     };
-    let mut h = open_gated(&dim.side, None, pipes, None, gates).await?;
+    let mut extra = match (bound, dim.side.dialect) {
+        (Some((a, b)), Dialect::Pg | Dialect::My) => {
+            let tighter = match kr {
+                Kr::Known(klo, khi) => a > klo || b < khi,
+                _ => true,
+            };
+            if tighter {
+                Some(format!("{} BETWEEN {a} AND {b}", quote(dim.side.dialect, &kname)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let hint = match (bound, dim.side.dialect, &extra) {
+        (Some((a, b)), Dialect::My, Some(_)) => Some((kname.clone(), a, b)),
+        _ => None,
+    };
+    let mut sp_clauses = super::semi::sparse_in_clauses(&dim.side);
+    sp_clauses.extend(dim_sparse_in_clauses(&dim.side, &of));
+    let mut pipes = pipes;
+    if !sp_clauses.is_empty() {
+        let joined = sp_clauses.join(" AND ");
+        extra = Some(match extra {
+            Some(ex) => format!("({ex}) AND ({joined})"),
+            None => joined,
+        });
+        if dim.side.dialect == Dialect::My {
+            pipes = Some(1);
+        }
+    }
+    let mut h = open_gated_hint(&dim.side, extra, pipes, None, gates, hint).await?;
     let mut rows = 0u64;
     // The dimensions loaded before this one stay held beside it; this one is
     // still refused only past the whole budget alone (0.67.2's rule), so the
@@ -1046,6 +1146,7 @@ async fn load_dim(st: &Star, d: usize, maps: &[Option<Arc<DimMap>>], pipes: Opti
             m.set(k, id)?;
             rows += 1;
         }
+        h.recycle(b);
         // A dimension past the build budget is refused here, not after it
         // has taken the memory the build and the probe need (the maps are
         // held through every pass; `ids` is priced as payloads again).
@@ -1135,8 +1236,28 @@ fn row(fields: &[usize], kids: &[usize], local: &[(usize, usize, Cmp)], st: &Sta
         full.extend_from_slice(got[j]);
     }
     if !local.is_empty() {
-        let f = group_fields(full);
-        if local.iter().any(|&(x, y, c)| !check(f[x], f[y], c)) {
+        let mut f = [(0u8, &[][..]); 16];
+        let mut n = 0usize;
+        let mut pos = 0usize;
+        while pos < full.len() && n < 16 {
+            let tag = full[pos];
+            pos += 1;
+            if tag == 0 {
+                f[n] = (0, &full[pos..pos]);
+            } else {
+                let len = u32::from_le_bytes(full[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+                pos += 4;
+                f[n] = (tag, &full[pos..pos + len]);
+                pos += len;
+            }
+            n += 1;
+        }
+        if pos < full.len() {
+            let fv = group_fields(full);
+            if local.iter().any(|&(x, y, c)| !check(fv[x], fv[y], c)) {
+                return Ok(false);
+            }
+        } else if local.iter().any(|&(x, y, c)| !check(f[x], f[y], c)) {
             return Ok(false);
         }
     }
@@ -1171,8 +1292,28 @@ fn row_slow(fields: &[usize], kids: &[usize], local: &[(usize, usize, Cmp)], st:
         }
     }
     if !local.is_empty() {
-        let f = group_fields(full);
-        if local.iter().any(|&(x, y, c)| !check(f[x], f[y], c)) {
+        let mut f = [(0u8, &[][..]); 16];
+        let mut n = 0usize;
+        let mut pos = 0usize;
+        while pos < full.len() && n < 16 {
+            let tag = full[pos];
+            pos += 1;
+            if tag == 0 {
+                f[n] = (0, &full[pos..pos]);
+            } else {
+                let len = u32::from_le_bytes(full[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+                pos += 4;
+                f[n] = (tag, &full[pos..pos + len]);
+                pos += len;
+            }
+            n += 1;
+        }
+        if pos < full.len() {
+            let fv = group_fields(full);
+            if local.iter().any(|&(x, y, c)| !check(fv[x], fv[y], c)) {
+                return Ok(false);
+            }
+        } else if local.iter().any(|&(x, y, c)| !check(f[x], f[y], c)) {
             return Ok(false);
         }
     }
@@ -1189,10 +1330,123 @@ pub(super) fn build_key(st: &Star, maps: &[DimMap], b: &ArrowBatch, r: usize, kb
     if st.keep.iter().all(|&k| k) {
         kb.extend_from_slice(full);
     } else {
-        for (i, (t, v)) in group_fields(full).into_iter().enumerate() {
+        let mut i = 0usize;
+        let mut pos = 0usize;
+        while pos < full.len() {
+            let tag = full[pos];
+            pos += 1;
+            let v = if tag == 0 {
+                &full[pos..pos]
+            } else {
+                let len = u32::from_le_bytes(full[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+                pos += 4;
+                let sl = &full[pos..pos + len];
+                pos += len;
+                sl
+            };
             if st.keep[i] {
-                put_field(kb, t, v);
+                put_field(kb, tag, v);
             }
+            i += 1;
+        }
+    }
+    Ok(true)
+}
+
+/// Batch-level bound FK columns for a star plan's probe-side dimensions,
+/// eliminating per-row `FinishedCol` enum dispatch across 6M+ fact rows.
+pub(super) struct ProbeDimCols<'a> {
+    keys: Vec<(KeyCol<'a>, Option<KeyCol<'a>>)>,
+    order: Vec<usize>,
+}
+
+impl<'a> ProbeDimCols<'a> {
+    pub(super) fn new(st: &Star, maps: &[DimMap], b: &'a ArrowBatch) -> Self {
+        let mut keys = Vec::with_capacity(st.pkids.len());
+        let mut order = Vec::with_capacity(st.pkids.len());
+        for &kid in &st.pkids {
+            let kd = &st.dims[kid];
+            let k1 = KeyCol::new(&b.cols[kd.fk]);
+            let k2 = kd.key2.map(|(_, f2)| KeyCol::new(&b.cols[f2]));
+            keys.push((k1, k2));
+        }
+        // Direct dimensions first, searched ones second (same order as `row`).
+        for direct in [true, false] {
+            for (j, &kid) in st.pkids.iter().enumerate() {
+                if maps[kid].direct() == direct {
+                    order.push(j);
+                }
+            }
+        }
+        Self { keys, order }
+    }
+}
+
+/// The probe row's fields (`pv`) using pre-bound [`ProbeDimCols`]: `false`
+/// when it joins no dimension row or fails a check within its part.
+pub(super) fn probe_row_bound<'a>(
+    st: &Star,
+    maps: &[DimMap],
+    b: &ArrowBatch,
+    cols: &ProbeDimCols<'a>,
+    r: usize,
+    pv: &mut Vec<u8>,
+) -> Result<bool> {
+    const K: usize = 8;
+    if st.pkids.len() > K {
+        return row_slow(&st.pfields, &st.pkids, &st.local_p, st, maps, b, r, pv);
+    }
+    let mut got: [&[u8]; K] = [&[]; K];
+    for &j in &cols.order {
+        let kid = st.pkids[j];
+        let (ref k1, ref k2) = cols.keys[j];
+        let Some(fk) = k1.get(r)? else { return Ok(false) };
+        let fk = match k2 {
+            None => fk,
+            Some(c2) => match c2.get(r)?.and_then(|v| maps[kid].pair(fk, v)) {
+                Some(c) => c,
+                None => return Ok(false),
+            },
+        };
+        match maps[kid].get(fk) {
+            Some(x) => got[j] = x,
+            None => return Ok(false),
+        }
+    }
+    pv.clear();
+    for &f in &st.pfields {
+        encode_group(&b.cols[f], r, pv);
+    }
+    for (j, &kid) in st.pkids.iter().enumerate() {
+        if st.dims[kid].key_first {
+            encode_group(&b.cols[st.dims[kid].fk], r, pv);
+        }
+        pv.extend_from_slice(got[j]);
+    }
+    if !st.local_p.is_empty() {
+        let mut f = [(0u8, &[][..]); 16];
+        let mut n = 0usize;
+        let mut pos = 0usize;
+        while pos < pv.len() && n < 16 {
+            let tag = pv[pos];
+            pos += 1;
+            if tag == 0 {
+                f[n] = (0, &pv[pos..pos]);
+            } else {
+                let len = u32::from_le_bytes(pv[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+                pos += 4;
+                f[n] = (tag, &pv[pos..pos + len]);
+                pos += len;
+            }
+            n += 1;
+        }
+        if pos < pv.len() {
+            let fv = group_fields(pv);
+            if st.local_p.iter().any(|&(x, y, c)| !check(fv[x], fv[y], c)) {
+                return Ok(false);
+            }
+        } else if st.local_p.iter().any(|&(x, y, c)| !check(f[x], f[y], c)) {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -1249,6 +1503,10 @@ pub(super) async fn read_late(st: &Star, groups: Groups, accs: Vec<Acc>, na: usi
                 want.insert(i64::from_le_bytes(b.try_into().map_err(|_| bad("a key field"))?), Vec::new());
             }
         }
+        if want.is_empty() {
+            got.push(want);
+            continue;
+        }
         let tys = side_tys(&l.side);
         // The keys wanted gate the read: the other rows' columns (TPC-H
         // Q10's names, addresses and comments of 9.9M customers, for 20)
@@ -1257,7 +1515,20 @@ pub(super) async fn read_late(st: &Star, groups: Groups, accs: Vec<Acc>, na: usi
             (Some(&lo), Some(&hi)) => gate_of(&l.side, 0, lo, hi, want.len() as u64, |g| want.keys().for_each(|&k| g.set(k))).into_iter().collect(),
             _ => Vec::new(),
         };
-        let mut h = open_gated(&l.side, None, None, None, gates).await?;
+        let late_extra = (!l.side.whole && matches!(l.side.dialect, Dialect::Pg | Dialect::My))
+            .then(|| {
+                let &c = l.side.read.first()?;
+                if l.side.virt.iter().any(|v| v.0 == c)
+                    || l.side.lookups.iter().any(|v| v.0 == c)
+                    || !matches!(l.side.schema[c].kind, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64)
+                {
+                    return None;
+                }
+                super::semi::format_sparse_in(l.side.dialect, &l.side.schema[c].name, want.keys().copied().collect())
+            })
+            .flatten();
+        let late_pipes = (late_extra.is_some() && l.side.dialect == Dialect::My).then_some(1);
+        let mut h = open_gated(&l.side, late_extra, late_pipes, None, gates).await?;
         let mut one = Vec::new();
         while let Some(b) = h.recv().await? {
             for r in 0..b.rows {
@@ -1275,6 +1546,7 @@ pub(super) async fn read_late(st: &Star, groups: Groups, accs: Vec<Acc>, na: usi
                     }
                 }
             }
+            h.recycle(b);
         }
         got.push(want);
     }

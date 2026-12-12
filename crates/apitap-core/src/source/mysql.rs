@@ -1772,6 +1772,49 @@ impl MySqlSource {
         &self.pool
     }
 
+    fn shared_pools() -> &'static std::sync::Mutex<std::collections::HashMap<String, MySqlPool>> {
+        static POOLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, MySqlPool>>> =
+            std::sync::OnceLock::new();
+        POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Reuse a process-wide lazy `MySqlPool` (`max_connections = 8`) keyed by
+    /// the snapshot-stripped URL so planning, key-range, and read probes do not
+    /// repeat TCP/TLS handshakes on every call.
+    pub(crate) async fn connect_shared(url: &str) -> Result<Self> {
+        let (clean, snap) = split_snapshot(url);
+        crate::wire::mywire::check_ssl_mode(&clean)?;
+        let sec = crate::dialect::mysql::secure_url(&clean);
+        if let Some(pool) = Self::shared_pools()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&sec).filter(|p| !p.is_closed()).cloned())
+        {
+            return Ok(Self {
+                pool,
+                url: std::sync::Arc::from(clean.as_str()),
+                snap,
+                idle_wires: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            });
+        }
+        let s = Self::connect(url, 8).await?;
+        if let Ok(mut g) = Self::shared_pools().lock() {
+            g.insert(sec, s.pool.clone());
+        }
+        Ok(s)
+    }
+
+    /// Evict and close any shared pool + idle raw sockets for `url`.
+    pub(crate) async fn evict_shared(url: &str) {
+        let (clean, _) = split_snapshot(url);
+        let sec = crate::dialect::mysql::secure_url(&clean);
+        let old = Self::shared_pools().lock().ok().and_then(|mut g| g.remove(&sec));
+        if let Some(p) = old {
+            p.close().await;
+        }
+        MyWire::evict_pooled(&clean);
+    }
+
     pub(crate) async fn connect(url: &str, max_conns: usize) -> Result<Self> {
         // Before the pool: sqlx would accept `ssl-mode=verify_ca`, the raw
         // plane cannot express it, and the read path uses both.
@@ -2114,6 +2157,18 @@ impl Source for MySqlSource {
         want: usize,
         delta: Option<&Delta>,
     ) -> Result<Vec<String>> {
+        self.span_stmts_hint(table, plan, lane, want, delta, None).await
+    }
+
+    async fn span_stmts_hint(
+        &self,
+        table: &str,
+        plan: &TablePlan,
+        lane: &Lane,
+        want: usize,
+        delta: Option<&Delta>,
+        hint: Option<&(String, i64, i64)>,
+    ) -> Result<Vec<String>> {
         let src_t = my_ident_path(table);
         let select_list = lane
             .cols
@@ -2121,19 +2176,13 @@ impl Source for MySqlSource {
             .map(|c| c.select.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        // Incremental predicate — pushed into every statement, min/max probe included.
         let dprobe = delta
             .map(|d| format!(" AND {} {} {}", my_ident(&d.col), d.op, d.literal))
             .unwrap_or_default();
-        // Pushed-down query predicate (lazy filter) — span statements only:
-        // in the min/max probe it kills the index shortcut and costs a
-        // single-threaded full scan up front (measured +10s on 10M rows).
         let mut dpred = dprobe.clone();
         if let Some(w) = &lane.push_where {
             dpred.push_str(&format!(" AND ({w})"));
         }
-        // Integer cursors range-split; timestamp cursors (valid for incremental
-        // watermarks) fall through to a single filtered stream.
         let int_cursor = plan.cursor.as_deref().and_then(|c| {
             plan.cursor_plan()
                 .filter(|pc| {
@@ -2148,51 +2197,46 @@ impl Source for MySqlSource {
         if want > 1 {
             if let Some(col) = &int_cursor {
                 let qcol = my_ident(col);
-                // CAST AS CHAR: sqlx refuses to decode MIN/MAX of an
-                // UNSIGNED column into Option<i64> ("SQL type INT UNSIGNED
-                // is not compatible"), which made every read() of a Laravel
-                // `increments` table fail — even with no parallel argument
-                // (review round 2 P1-5, reproduced). Text covers every
-                // unsigned width; a bound beyond i64 leaves the statements
-                // empty so the single full read below still runs.
-                let minmax_sql = if dprobe.is_empty() {
-                    format!(
-                        "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
-                         FROM {src_t}"
-                    )
+                let hinted = hint
+                    .filter(|(hc, lo, hi)| hc.eq_ignore_ascii_case(col) && lo <= hi)
+                    .map(|(_, lo, hi)| (*lo, *hi));
+                let bounds_opt = if let Some(b) = hinted {
+                    Some(b)
                 } else {
-                    format!(
-                        "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
-                         FROM {src_t} WHERE true{dprobe}"
-                    )
-                };
-                let (lo, hi): (Option<String>, Option<String>) = sqlx::query_as(&minmax_sql)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| Error::InvalidInput(format!("min/max of cursor {col}: {e}")))?;
-                match (lo.as_deref(), hi.as_deref()) {
-                    (Some(l), Some(h)) => {
-                        if let Some((lo, hi)) = cursor_bounds(Some(l), Some(h)) {
-                            let ranges = spans(lo, hi, want);
-                            let last = ranges.len() - 1;
-                            let nullable = plan.source_cursor_nullable();
-                            for (k, (rlo, rhi)) in ranges.into_iter().enumerate() {
-                                let range =
-                                    span_range(&qcol, k == 0, k == last, rlo, rhi, nullable);
-                                stmts.push(format!(
-                                    "SELECT {select_list} FROM {src_t} WHERE {range}{dpred}"
-                                ));
+                    let minmax_sql = if dprobe.is_empty() {
+                        format!(
+                            "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
+                             FROM {src_t}"
+                        )
+                    } else {
+                        format!(
+                            "SELECT CAST(MIN({qcol}) AS CHAR), CAST(MAX({qcol}) AS CHAR) \
+                             FROM {src_t} WHERE true{dprobe}"
+                        )
+                    };
+                    let (lo, hi): (Option<String>, Option<String>) = sqlx::query_as(&minmax_sql)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| Error::InvalidInput(format!("min/max of cursor {col}: {e}")))?;
+                    match (lo.as_deref(), hi.as_deref()) {
+                        (Some(l), Some(h)) => cursor_bounds(Some(l), Some(h)),
+                        _ => {
+                            if delta.is_some() || lane.push_where.is_some() {
+                                stmts.push(format!("SELECT {select_list} FROM {src_t} WHERE false"));
                             }
+                            None
                         }
-                        // else: a bound beyond i64 — the single full read
-                        // below covers it.
                     }
-                    // MIN/MAX NULL: zero surviving rows — read nothing
-                    // instead of a full scan that returns nothing.
-                    _ => {
-                        if delta.is_some() || lane.push_where.is_some() {
-                            stmts.push(format!("SELECT {select_list} FROM {src_t} WHERE false"));
-                        }
+                };
+                if let Some((lo, hi)) = bounds_opt {
+                    let ranges = spans(lo, hi, want);
+                    let last = ranges.len() - 1;
+                    let nullable = plan.source_cursor_nullable();
+                    for (k, (rlo, rhi)) in ranges.into_iter().enumerate() {
+                        let range = span_range(&qcol, k == 0, k == last, rlo, rhi, nullable);
+                        stmts.push(format!(
+                            "SELECT {select_list} FROM {src_t} WHERE {range}{dpred}"
+                        ));
                     }
                 }
             }
@@ -3092,6 +3136,8 @@ impl MySqlSource {
         batch_bytes: usize,
         tx: crate::read::BatchTx,
         workers: usize,
+        gates: Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>,
+        recycle: Option<std::sync::Arc<std::sync::Mutex<Vec<crate::wire::arrowcol::ArrowBatch>>>>,
     ) -> Result<u64> {
         let encs: std::sync::Arc<Vec<MyAr>> = std::sync::Arc::new(
             plan.cols
@@ -3099,27 +3145,41 @@ impl MySqlSource {
                 .map(|c| my_ar(c).map(|(e, _)| e))
                 .collect::<Result<_>>()?,
         );
-        // Raw plane canary: one throwaway handshake decides the lane for
-        // the whole read. Anything it can't do (TLS demanded, cold sha2
-        // auth cache, exotic plugin) rides sqlx — never a hard failure.
-        // APITAP_MY_RAW=0 forces the sqlx lane for A/B.
+        // Raw plane canary: check process-wide cache first; on cold URL, dial
+        // once and push the live authenticated socket into the warm MyWire pool
+        // instead of throwing it away with QUIT.
         let mut raw = self.snap.is_some() || !std::env::var("APITAP_MY_RAW").is_ok_and(|v| v == "0");
         if raw && self.snap.is_none() {
-            match MyWire::connect(&self.url).await {
-                Ok(w) => w.quit().await,
-                Err(e) => {
-                    if std::env::var_os("APITAP_DEBUG").is_some() {
-                        eprintln!("[my raw] canary failed, sqlx lane: {e}");
+            static CANARY_OK: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                std::sync::OnceLock::new();
+            let cache = CANARY_OK.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let known = cache.lock().ok().is_some_and(|g| g.contains(self.url.as_ref()));
+            if !known {
+                match MyWire::connect(&self.url).await {
+                    Ok(w) => {
+                        w.return_pooled(&self.url);
+                        if let Ok(mut g) = cache.lock() {
+                            g.insert(self.url.to_string());
+                        }
                     }
-                    raw = false;
+                    Err(e) => {
+                        if std::env::var_os("APITAP_DEBUG").is_some() {
+                            eprintln!("[my raw] canary failed, sqlx lane: {e}");
+                        }
+                        raw = false;
+                    }
                 }
             }
         }
         // The read's sockets planned once, before any opens (W1 review R8).
         let sockets = crate::rcvbuf::Sockets::plan(workers);
+        let gates = std::sync::Arc::new(gates);
         let bodies: Vec<ArrowBody> = (0..workers)
             .map(|_| {
-                let bb = BatchBuilder::new(kinds.clone(), batch_bytes);
+                let mut bb = BatchBuilder::new(kinds.clone(), batch_bytes);
+                if let Some(pool) = &recycle {
+                    bb.set_recycle(std::sync::Arc::clone(pool));
+                }
                 if raw {
                     ArrowBody::Raw {
                         url: self.url.clone(),
@@ -3128,6 +3188,7 @@ impl MySqlSource {
                         bb,
                         tx: tx.clone(),
                         sockets: sockets.clone(),
+                        gates: gates.clone(),
                     }
                 } else {
                     ArrowBody::Row {
@@ -3163,6 +3224,7 @@ enum ArrowBody {
         /// The read's sockets: each one's receive buffer is sized for its
         /// share of the round trip and of the room ([`crate::rcvbuf`]).
         sockets: crate::rcvbuf::Sockets,
+        gates: std::sync::Arc<Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>>,
     },
 }
 
@@ -3172,8 +3234,8 @@ impl crate::pipe::SpanBody for ArrowBody {
             ArrowBody::Row { pool, encs, bb, tx } => {
                 arrow_row_worker(pool, spans, encs, bb, tx).await
             }
-            ArrowBody::Raw { url, snap, encs, bb, tx, sockets } => {
-                raw_arrow_worker(url, snap, spans, encs, bb, tx, sockets).await
+            ArrowBody::Raw { url, snap, encs, bb, tx, sockets, gates } => {
+                raw_arrow_worker(url, snap, spans, encs, bb, tx, sockets, gates).await
             }
         }
     }
@@ -4306,25 +4368,411 @@ fn decode_raw_mysql_parquet_row(
     pq.finish_direct_row()
 }
 
-/// Walk one raw row payload straight into the Arrow builder — the read
-/// lane's binding of [`walk_raw_cells`].
-fn walk_raw_row(p: &[u8], encs: &[MyAr], bb: &mut BatchBuilder) -> Result<()> {
-    walk_raw_cells(p, encs, |i, c| match c {
-        None => {
-            bb.append_cell(i, CellVal::Null);
-            Ok(())
-        }
-        // The common kinds straight into their columns; the rest through
-        // the general cell.
-        Some(b) => {
-            match encs[i] {
-                MyAr::I64 => bb.append_i64(i, i64::from_le_bytes(le::<8>(b)?)),
-                MyAr::Str => bb.append_str(i, b),
-                enc => bb.append_cell(i, ar_cell(b, enc)?),
+/// Walk one raw binary-protocol MySQL row payload straight into the Arrow
+/// [`BatchBuilder`] with zero `CellVal` boxing, an all-non-null fast branch,
+/// 1-byte `< 0xFB` lenenc inline checks, `dec_i64_fast`, and cached date/datetime
+/// decoding.
+#[inline]
+fn walk_raw_row_cached(
+    p: &[u8],
+    encs: &[MyAr],
+    bb: &mut BatchBuilder,
+    caches: &mut [MyColCache],
+) -> Result<()> {
+    #[inline(always)]
+    fn take<'a>(p: &'a [u8], pos: usize, n: usize) -> Result<&'a [u8]> {
+        pos.checked_add(n)
+            .and_then(|end| p.get(pos..end))
+            .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))
+    }
+    #[inline(always)]
+    fn take_lenenc<'a>(p: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+        let (l, h) = match p.get(*pos) {
+            Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+            _ => {
+                let (lv, hv) = mywire::lenenc(&p[*pos..])?;
+                let lv = usize::try_from(lv)
+                    .map_err(|_| Error::Transfer("mysql wire: truncated row".into()))?;
+                (lv, hv)
             }
-            Ok(())
+        };
+        let b = take(p, *pos + h, l)?;
+        *pos += h + l;
+        Ok(b)
+    }
+    let n = encs.len();
+    let bm_len = (n + 7 + 2) / 8;
+    let bm = take(p, 1, bm_len)?;
+    let mut pos = 1 + bm_len;
+    let mut has_null = (bm[0] & !0x03) != 0;
+    if !has_null && bm_len > 1 {
+        for &b in &bm[1..] {
+            if b != 0 {
+                has_null = true;
+                break;
+            }
         }
-    })
+    }
+    let use_cache = caches.len() == n;
+    if !has_null {
+        for (i, &enc) in encs.iter().enumerate() {
+            match enc {
+                MyAr::I8 => {
+                    let b = take(p, pos, 1)?;
+                    pos += 1;
+                    bb.append_i16(i, (b[0] as i8) as i16);
+                }
+                MyAr::U8 => {
+                    let b = take(p, pos, 1)?;
+                    pos += 1;
+                    bb.append_i16(i, b[0] as i16);
+                }
+                MyAr::I16 => {
+                    let b = take(p, pos, 2)?;
+                    pos += 2;
+                    bb.append_i16(i, i16::from_le_bytes([b[0], b[1]]));
+                }
+                MyAr::Year => {
+                    let b = take(p, pos, 2)?;
+                    pos += 2;
+                    bb.append_i16(i, u16::from_le_bytes([b[0], b[1]]) as i16);
+                }
+                MyAr::U16 => {
+                    let b = take(p, pos, 2)?;
+                    pos += 2;
+                    bb.append_i32(i, u16::from_le_bytes([b[0], b[1]]) as i32);
+                }
+                MyAr::I32 => {
+                    let b = take(p, pos, 4)?;
+                    pos += 4;
+                    bb.append_i32(i, i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                }
+                MyAr::U32 => {
+                    let b = take(p, pos, 4)?;
+                    pos += 4;
+                    bb.append_i64(i, u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64);
+                }
+                MyAr::I64 => {
+                    let b = take(p, pos, 8)?;
+                    pos += 8;
+                    let a: [u8; 8] = b.try_into().unwrap();
+                    bb.append_i64(i, i64::from_le_bytes(a));
+                }
+                MyAr::U64Dec => {
+                    let b = take(p, pos, 8)?;
+                    pos += 8;
+                    let a: [u8; 8] = b.try_into().unwrap();
+                    bb.append_dec128(i, u64::from_le_bytes(a) as i128);
+                }
+                MyAr::F32 => {
+                    let b = take(p, pos, 4)?;
+                    pos += 4;
+                    bb.append_f32(i, f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                }
+                MyAr::F64 => {
+                    let b = take(p, pos, 8)?;
+                    pos += 8;
+                    let a: [u8; 8] = b.try_into().unwrap();
+                    bb.append_f64(i, f64::from_le_bytes(a));
+                }
+                MyAr::Dec { scale } => {
+                    let b = take_lenenc(p, &mut pos)?;
+                    let v = if b.len() <= 20 && scale <= 18 {
+                        match dec_i64_fast(b, scale) {
+                            Ok(v) => v as i128,
+                            Err(_) => dec_bytes_to_scaled_i128(b, scale)?,
+                        }
+                    } else {
+                        dec_bytes_to_scaled_i128(b, scale)?
+                    };
+                    bb.append_dec128(i, v);
+                }
+                MyAr::Date => {
+                    let l = *p
+                        .get(pos)
+                        .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))?
+                        as usize;
+                    let b = take(p, pos, 1 + l)?;
+                    pos += 1 + l;
+                    let days = if use_cache {
+                        decode_my_date_cached(b, &mut caches[i])?
+                    } else {
+                        bin_date_days_fast(b)?
+                    };
+                    bb.append_date_days(i, days);
+                }
+                MyAr::DateTime => {
+                    let l = *p
+                        .get(pos)
+                        .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))?
+                        as usize;
+                    let b = take(p, pos, 1 + l)?;
+                    pos += 1 + l;
+                    let us = if use_cache {
+                        decode_my_datetime_cached(b, &mut caches[i])?
+                    } else {
+                        bin_datetime_micros_fast(b)?
+                    };
+                    bb.append_ts_micros(i, us);
+                }
+                MyAr::Str => {
+                    let b = take_lenenc(p, &mut pos)?;
+                    bb.append_str(i, b);
+                }
+                MyAr::Bin => {
+                    let b = take_lenenc(p, &mut pos)?;
+                    bb.append_bin(i, b);
+                }
+            }
+        }
+        return Ok(());
+    }
+    for (i, &enc) in encs.iter().enumerate() {
+        let bit = i + 2;
+        if bm[bit >> 3] & (1 << (bit & 7)) != 0 {
+            bb.append_null(i);
+            continue;
+        }
+        match enc {
+            MyAr::I8 => {
+                let b = take(p, pos, 1)?;
+                pos += 1;
+                bb.append_i16(i, (b[0] as i8) as i16);
+            }
+            MyAr::U8 => {
+                let b = take(p, pos, 1)?;
+                pos += 1;
+                bb.append_i16(i, b[0] as i16);
+            }
+            MyAr::I16 => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                bb.append_i16(i, i16::from_le_bytes([b[0], b[1]]));
+            }
+            MyAr::Year => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                bb.append_i16(i, u16::from_le_bytes([b[0], b[1]]) as i16);
+            }
+            MyAr::U16 => {
+                let b = take(p, pos, 2)?;
+                pos += 2;
+                bb.append_i32(i, u16::from_le_bytes([b[0], b[1]]) as i32);
+            }
+            MyAr::I32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                bb.append_i32(i, i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
+            MyAr::U32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                bb.append_i64(i, u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64);
+            }
+            MyAr::I64 => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                let a: [u8; 8] = b.try_into().unwrap();
+                bb.append_i64(i, i64::from_le_bytes(a));
+            }
+            MyAr::U64Dec => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                let a: [u8; 8] = b.try_into().unwrap();
+                bb.append_dec128(i, u64::from_le_bytes(a) as i128);
+            }
+            MyAr::F32 => {
+                let b = take(p, pos, 4)?;
+                pos += 4;
+                bb.append_f32(i, f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
+            MyAr::F64 => {
+                let b = take(p, pos, 8)?;
+                pos += 8;
+                let a: [u8; 8] = b.try_into().unwrap();
+                bb.append_f64(i, f64::from_le_bytes(a));
+            }
+            MyAr::Dec { scale } => {
+                let b = take_lenenc(p, &mut pos)?;
+                let v = if b.len() <= 20 && scale <= 18 {
+                    match dec_i64_fast(b, scale) {
+                        Ok(v) => v as i128,
+                        Err(_) => dec_bytes_to_scaled_i128(b, scale)?,
+                    }
+                } else {
+                    dec_bytes_to_scaled_i128(b, scale)?
+                };
+                bb.append_dec128(i, v);
+            }
+            MyAr::Date => {
+                let l = *p
+                    .get(pos)
+                    .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))?
+                    as usize;
+                let b = take(p, pos, 1 + l)?;
+                pos += 1 + l;
+                let days = if use_cache {
+                    decode_my_date_cached(b, &mut caches[i])?
+                } else {
+                    bin_date_days_fast(b)?
+                };
+                bb.append_date_days(i, days);
+            }
+            MyAr::DateTime => {
+                let l = *p
+                    .get(pos)
+                    .ok_or_else(|| Error::Transfer("mysql wire: truncated row".into()))?
+                    as usize;
+                let b = take(p, pos, 1 + l)?;
+                pos += 1 + l;
+                let us = if use_cache {
+                    decode_my_datetime_cached(b, &mut caches[i])?
+                } else {
+                    bin_datetime_micros_fast(b)?
+                };
+                bb.append_ts_micros(i, us);
+            }
+            MyAr::Str => {
+                let b = take_lenenc(p, &mut pos)?;
+                bb.append_str(i, b);
+            }
+            MyAr::Bin => {
+                let b = take_lenenc(p, &mut pos)?;
+                bb.append_bin(i, b);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walk one raw row payload straight into the Arrow builder — the read
+/// lane's binding without per-column temporal caches.
+fn walk_raw_row(p: &[u8], encs: &[MyAr], bb: &mut BatchBuilder) -> Result<()> {
+    walk_raw_row_cached(p, encs, bb, &mut [])
+}
+
+/// Wire-level pre-filter for MySQL binary rows with one or more `KeyGate`s on
+/// any leading integer columns (`0..=gate_max`): walks only up to `gate_max`
+/// directly in the raw `[0x00, null_bitmap, fields...]` packet and skips
+/// decoding all remaining columns (CHAR/VARCHAR/DECIMAL/DATE) on any miss.
+#[inline]
+fn my_wire_gates_pass(
+    p: &[u8],
+    encs: &[MyAr],
+    nbm: usize,
+    gates_by_col: &[Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>],
+    gate_max: usize,
+) -> Option<bool> {
+    if p.first().copied() != Some(0x00) || p.len() < 1 + nbm {
+        return None;
+    }
+    let last = gate_max.min(encs.len().saturating_sub(1));
+    let mut off = 1 + nbm;
+    for (c, enc) in encs.iter().enumerate().take(last + 1) {
+        let cg = &gates_by_col[c];
+        let bit = c + 2;
+        let is_null = (*p.get(1 + (bit >> 3))? & (1u8 << (bit & 7))) != 0;
+        if is_null {
+            if !cg.is_empty() {
+                return Some(false);
+            }
+            continue;
+        }
+        if cg.is_empty() {
+            match enc {
+                MyAr::I8 | MyAr::U8 => {
+                    off += 1;
+                    if off > p.len() {
+                        return None;
+                    }
+                }
+                MyAr::I16 | MyAr::U16 | MyAr::Year => {
+                    off += 2;
+                    if off > p.len() {
+                        return None;
+                    }
+                }
+                MyAr::I32 | MyAr::U32 | MyAr::F32 => {
+                    off += 4;
+                    if off > p.len() {
+                        return None;
+                    }
+                }
+                MyAr::I64 | MyAr::U64Dec | MyAr::F64 => {
+                    off += 8;
+                    if off > p.len() {
+                        return None;
+                    }
+                }
+                MyAr::Date | MyAr::DateTime => {
+                    let l = *p.get(off)? as usize;
+                    off += 1 + l;
+                    if off > p.len() {
+                        return None;
+                    }
+                }
+                MyAr::Dec { .. } | MyAr::Str | MyAr::Bin => {
+                    let (l, h) = match p.get(off) {
+                        Some(&b0) if b0 < 0xFB => (b0 as usize, 1usize),
+                        Some(_) => {
+                            let (lv, hv) = mywire::lenenc(&p[off..]).ok()?;
+                            (usize::try_from(lv).ok()?, hv)
+                        }
+                        None => return None,
+                    };
+                    off = off.checked_add(h)?.checked_add(l)?;
+                    if off > p.len() {
+                        return None;
+                    }
+                }
+            }
+            continue;
+        }
+        let val_i64: i64 = match enc {
+            MyAr::I8 => {
+                let v = i64::from(*p.get(off)? as i8);
+                off += 1;
+                v
+            }
+            MyAr::U8 => {
+                let v = i64::from(*p.get(off)?);
+                off += 1;
+                v
+            }
+            MyAr::I16 => {
+                let v = i64::from(i16::from_le_bytes(p.get(off..off + 2)?.try_into().ok()?));
+                off += 2;
+                v
+            }
+            MyAr::U16 | MyAr::Year => {
+                let v = i64::from(u16::from_le_bytes(p.get(off..off + 2)?.try_into().ok()?));
+                off += 2;
+                v
+            }
+            MyAr::I32 => {
+                let v = i64::from(i32::from_le_bytes(p.get(off..off + 4)?.try_into().ok()?));
+                off += 4;
+                v
+            }
+            MyAr::U32 => {
+                let v = i64::from(u32::from_le_bytes(p.get(off..off + 4)?.try_into().ok()?));
+                off += 4;
+                v
+            }
+            MyAr::I64 => {
+                let v = i64::from_le_bytes(p.get(off..off + 8)?.try_into().ok()?);
+                off += 8;
+                v
+            }
+            _ => return None,
+        };
+        for g in cg {
+            if !g.has(val_i64) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// One raw-plane worker: own TCP connection, prepared span SELECTs, rows
@@ -4337,24 +4785,50 @@ async fn raw_arrow_worker(
     mut bb: BatchBuilder,
     tx: crate::read::BatchTx,
     sockets: crate::rcvbuf::Sockets,
+    gates: std::sync::Arc<Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>>,
 ) -> Result<u64> {
     let dbg = row_timers();
     let (mut t_dec, mut t_send) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     let cancelled = || Error::Transfer("read cancelled by consumer".into());
-    let mut w = match &snap {
-        Some(t) => take_snapshot_conn(t)?,
-        None => MyWire::connect(&url).await?,
+    let (mut w, mut from_pool) = match &snap {
+        Some(t) => (take_snapshot_conn(t)?, false),
+        None => MyWire::connect_pooled(&url).await?,
     };
     // An explicit receive buffer by the law (autotuning grew each socket to
     // tcp_rmem's 6 MiB behind a 0.5-core reader), held in the account while
     // the worker lives.
-    let _rcv = if w.raw_fd() >= 0 {
-        crate::rcvbuf::apply(w.raw_fd(), sockets, crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
+    let mut _rcv = if w.raw_fd() >= 0 {
+        crate::rcvbuf::apply(w.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
     } else {
         crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
     };
+    let mut caches = vec![MyColCache::default(); encs.len()];
+    let nbm = (encs.len() + 9) / 8;
+    let gate_max = gates.iter().map(|g| g.col).max().unwrap_or(0);
+    let mut gates_by_col: Vec<Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>> = vec![Vec::new(); encs.len()];
+    for g in gates.iter() {
+        if g.col < gates_by_col.len() {
+            gates_by_col[g.col].push(std::sync::Arc::clone(g));
+        }
+    }
+    let mut first_span = true;
     while let Some(sql) = spans.next()? {
-        let (sid, ncols) = w.prepare(&sql).await?;
+        let (sid, ncols) = match w.prepare(&sql).await {
+            Ok(v) => v,
+            Err(_) if first_span && from_pool && snap.is_none() => {
+                // Pooled idle socket went stale; redial fresh once seamlessly.
+                w = MyWire::connect(&url).await?;
+                from_pool = false;
+                _rcv = if w.raw_fd() >= 0 {
+                    crate::rcvbuf::apply(w.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
+                } else {
+                    crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
+                };
+                w.prepare(&sql).await?
+            }
+            Err(e) => return Err(e),
+        };
+        first_span = false;
         if ncols != encs.len() {
             return Err(Error::Transfer(format!(
                 "mysql wire: span returned {ncols} columns, planned {}",
@@ -4369,7 +4843,12 @@ async fn raw_arrow_worker(
             let tf = dbg.then(std::time::Instant::now);
             let more = w
                 .rows_buffered(|p| {
-                    walk_raw_row(p, &encs, &mut bb)?;
+                    if !gates.is_empty()
+                        && my_wire_gates_pass(p, &encs, nbm, &gates_by_col, gate_max) == Some(false)
+                    {
+                        return Ok(());
+                    }
+                    walk_raw_row_cached(p, &encs, &mut bb, &mut caches)?;
                     bb.row_done();
                     Ok(())
                 })
@@ -4389,6 +4868,11 @@ async fn raw_arrow_worker(
             }
         }
         w.stmt_close(sid).await?;
+    }
+    if snap.is_none() {
+        w.return_pooled(&url);
+    } else if w.exec("COMMIT").await.is_ok() {
+        w.return_pooled(&url);
     }
     if let Some(batch) = bb.finish()? {
         tx.send(Ok(batch)).await.map_err(|_| cancelled())?;
@@ -5402,5 +5886,121 @@ mod tests {
             cdc_my_rb_for("blob", false, true, None, None, "String"),
             None
         );
+    }
+
+    #[test]
+    fn walk_raw_row_cached_matches_ar_cell_with_and_without_nulls() {
+        let encs = vec![
+            MyAr::I8,
+            MyAr::U8,
+            MyAr::I16,
+            MyAr::U16,
+            MyAr::I32,
+            MyAr::U32,
+            MyAr::I64,
+            MyAr::U64Dec,
+            MyAr::F32,
+            MyAr::F64,
+            MyAr::Dec { scale: 4 },
+            MyAr::Date,
+            MyAr::DateTime,
+            MyAr::Year,
+            MyAr::Str,
+            MyAr::Bin,
+        ];
+        let kinds = vec![
+            ArrowKind::Int16,
+            ArrowKind::Int16,
+            ArrowKind::Int16,
+            ArrowKind::Int32,
+            ArrowKind::Int32,
+            ArrowKind::Int64,
+            ArrowKind::Int64,
+            ArrowKind::Decimal { p: 20, s: 0 },
+            ArrowKind::Float32,
+            ArrowKind::Float64,
+            ArrowKind::Decimal { p: 18, s: 4 },
+            ArrowKind::Date32,
+            ArrowKind::TimestampNaive,
+            ArrowKind::Int16,
+            ArrowKind::Utf8,
+            ArrowKind::Binary,
+        ];
+        // Build a non-NULL binary row + a row with NULLs at col 0, 10, 14.
+        let mut row_full = vec![0x00u8, 0, 0, 0]; // header + 3-byte null bitmap ((16+9)/8 = 3)
+        row_full.push((-7i8) as u8);
+        row_full.push(200u8);
+        row_full.extend_from_slice(&(-1234i16).to_le_bytes());
+        row_full.extend_from_slice(&50000u16.to_le_bytes());
+        row_full.extend_from_slice(&(-999_999i32).to_le_bytes());
+        row_full.extend_from_slice(&3_000_000_000u32.to_le_bytes());
+        row_full.extend_from_slice(&(-123_456_789_012i64).to_le_bytes());
+        row_full.extend_from_slice(&12_345_678_901_234u64.to_le_bytes());
+        row_full.extend_from_slice(&1.5f32.to_le_bytes());
+        row_full.extend_from_slice(&(-2.25f64).to_le_bytes());
+        let dec = b"-12345.6789";
+        row_full.push(dec.len() as u8);
+        row_full.extend_from_slice(dec);
+        // Date 2026-12-11
+        row_full.extend_from_slice(&[4, 0xEA, 0x07, 12, 11]);
+        // DateTime 2026-12-11 08:09:10.123456
+        row_full.push(11);
+        row_full.extend_from_slice(&2026u16.to_le_bytes());
+        row_full.extend_from_slice(&[12, 11, 8, 9, 10]);
+        row_full.extend_from_slice(&123456u32.to_le_bytes());
+        row_full.extend_from_slice(&2026u16.to_le_bytes());
+        row_full.push(5);
+        row_full.extend_from_slice(b"hello");
+        row_full.push(3);
+        row_full.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+
+        let mut row_nulls = vec![0x00u8, 0, 0, 0];
+        for null_col in [0usize, 10, 14] {
+            let bit = null_col + 2;
+            row_nulls[1 + (bit >> 3)] |= 1 << (bit & 7);
+        }
+        row_nulls.push(42u8);
+        row_nulls.extend_from_slice(&10i16.to_le_bytes());
+        row_nulls.extend_from_slice(&20u16.to_le_bytes());
+        row_nulls.extend_from_slice(&30i32.to_le_bytes());
+        row_nulls.extend_from_slice(&40u32.to_le_bytes());
+        row_nulls.extend_from_slice(&50i64.to_le_bytes());
+        row_nulls.extend_from_slice(&60u64.to_le_bytes());
+        row_nulls.extend_from_slice(&0.5f32.to_le_bytes());
+        row_nulls.extend_from_slice(&0.25f64.to_le_bytes());
+        // col 10 NULL
+        row_nulls.extend_from_slice(&[4, 0xEA, 0x07, 12, 11]); // cached date hit!
+        row_nulls.push(11);
+        row_nulls.extend_from_slice(&2026u16.to_le_bytes());
+        row_nulls.extend_from_slice(&[12, 11, 8, 9, 10]);
+        row_nulls.extend_from_slice(&123456u32.to_le_bytes()); // cached datetime hit!
+        row_nulls.extend_from_slice(&2025u16.to_le_bytes());
+        // col 14 NULL
+        row_nulls.push(2);
+        row_nulls.extend_from_slice(&[1, 2]);
+
+        let mut bb_fast = BatchBuilder::new(kinds.clone(), usize::MAX >> 1);
+        let mut bb_ref = BatchBuilder::new(kinds, usize::MAX >> 1);
+        let mut caches = vec![MyColCache::default(); encs.len()];
+        for row in [&row_full, &row_nulls, &row_full] {
+            walk_raw_row_cached(row, &encs, &mut bb_fast, &mut caches).unwrap();
+            bb_fast.row_done();
+            walk_raw_cells(row, &encs, |i, c| match c {
+                None => {
+                    bb_ref.append_cell(i, CellVal::Null);
+                    Ok(())
+                }
+                Some(b) => {
+                    bb_ref.append_cell(i, ar_cell(b, encs[i])?);
+                    Ok(())
+                }
+            })
+            .unwrap();
+            bb_ref.row_done();
+        }
+        let b_fast = bb_fast.finish().unwrap().unwrap();
+        let b_ref = bb_ref.finish().unwrap().unwrap();
+        assert_eq!(b_fast.rows, b_ref.rows);
+        assert_eq!(b_fast.cols, b_ref.cols);
     }
 }

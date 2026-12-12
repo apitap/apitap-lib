@@ -569,6 +569,7 @@ fn read(
         computed: Vec::new(),
         max_spans: None,
         gates: Vec::new(),
+        key_range_hint: None,
         // What the Python consumer holds beside the read (to_parquet's
         // writer); the pipe count leaves it room.
         consumer_reserve,

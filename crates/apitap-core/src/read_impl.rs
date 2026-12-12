@@ -80,9 +80,9 @@ fn read_dialect(src_url: &str) -> Result<ReadDialect> {
 pub(crate) async fn schema(src_url: &str, table: &str) -> Result<Vec<ArrowField>> {
     let dialect = read_dialect(src_url)?;
     match dialect {
-        ReadDialect::Pg => schema_with(&PgSource::connect(src_url, 1).await?, table, dialect).await,
+        ReadDialect::Pg => schema_with(&PgSource::connect_shared(src_url).await?, table, dialect).await,
         ReadDialect::My => {
-            schema_with(&MySqlSource::connect(src_url, 1).await?, table, dialect).await
+            schema_with(&MySqlSource::connect_shared(src_url).await?, table, dialect).await
         }
         ReadDialect::Gh => schema_with(&GithubSource::connect(src_url).await?, table, dialect).await,
         ReadDialect::GhApi => {
@@ -358,12 +358,20 @@ pub(crate) async fn start(src_url: &str, table: &str, opts: &ReadOptions) -> Res
     let started: Result<ReadHandle> = async {
         match dialect {
             ReadDialect::Pg => {
-                let src = PgSource::connect(src_url, parallel + 1).await?;
+                let src = if crate::sql::is_serial_capped() {
+                    PgSource::connect(src_url, parallel + 1).await?
+                } else {
+                    PgSource::connect_shared(src_url).await?
+                };
                 let rp = plan_read(&src, dialect, table, opts, parallel).await?;
                 Ok(launch_loaders(src, rp, chunk))
             }
             ReadDialect::My => {
-                let src = MySqlSource::connect(src_url, parallel + 1).await?;
+                let src = if crate::sql::is_serial_capped() {
+                    MySqlSource::connect(src_url, parallel + 1).await?
+                } else {
+                    MySqlSource::connect_shared(src_url).await?
+                };
                 let rp = plan_read(&src, dialect, table, opts, parallel).await?;
                 // Direct-Arrow lane by default: cells decode straight into the
                 // column builders (one dispatch, one copy). APITAP_MY_ARROW=0
@@ -671,7 +679,9 @@ async fn plan_read<S: Source>(
 
     let want = if parallel > 1 { parallel * 6 } else { 1 };
     let want = opts.max_spans.map_or(want, |m| want.min(m.max(1)));
-    let stmts = src.span_stmts(table, &plan, &lane, want, None).await?;
+    let stmts = src
+        .span_stmts_hint(table, &plan, &lane, want, None, opts.key_range_hint.as_ref())
+        .await?;
     let used = parallel.min(stmts.len()).max(1);
 
     // Residency model: N partial builders + C sealed batches in the channel
@@ -753,10 +763,13 @@ fn launch_loaders<S: Source + 'static>(src: S, rp: ReadPlan, chunk: usize) -> Re
     let tx = BatchTx::new(tx, gate_bytes);
     let gate = tx.gate();
     let completed = Arc::new(AtomicBool::new(false));
+    let recycle_cap = used + 2;
+    let recycle = Arc::new(std::sync::Mutex::new(Vec::with_capacity(recycle_cap)));
     let loaders: Vec<ArrowLoader> = (0..used)
         .map(|_| {
             let mut b = BatchBuilder::new(kinds.clone(), batch_bytes);
             b.set_gates(&gates);
+            b.set_recycle(Arc::clone(&recycle));
             ArrowLoader { b, tx: tx.clone(), spare: None }
         })
         .collect();
@@ -776,6 +789,7 @@ fn launch_loaders<S: Source + 'static>(src: S, rp: ReadPlan, chunk: usize) -> Re
     ReadHandle::new(schema, rx, supervisor, completed)
         .with_pipes(used)
         .with_gate(gate)
+        .with_recycle(recycle, recycle_cap)
 }
 
 /// The MySQL direct-Arrow lane: workers append decoded cells straight into
@@ -790,17 +804,21 @@ fn launch_my_arrow(src: MySqlSource, rp: ReadPlan) -> ReadHandle {
         cap,
         batch_bytes,
         gate_bytes,
+        gates,
         ..
     } = rp;
     let (tx, rx) = mpsc::channel::<Result<ArrowBatch>>(cap);
     let tx = BatchTx::new(tx, gate_bytes);
     let gate = tx.gate();
     let completed = Arc::new(AtomicBool::new(false));
+    let recycle_cap = used + 2;
+    let recycle = Arc::new(std::sync::Mutex::new(Vec::with_capacity(recycle_cap)));
+    let recycle_w = Arc::clone(&recycle);
 
     let done = completed.clone();
     let supervisor = tokio::spawn(async move {
         if let Err(e) = src
-            .run_arrow_read(&plan, stmts, kinds, batch_bytes, tx.clone(), used)
+            .run_arrow_read(&plan, stmts, kinds, batch_bytes, tx.clone(), used, gates, Some(recycle_w))
             .await
         {
             let _ = tx.send(Err(e)).await;
@@ -813,6 +831,7 @@ fn launch_my_arrow(src: MySqlSource, rp: ReadPlan) -> ReadHandle {
     ReadHandle::new(schema, rx, supervisor, completed)
         .with_pipes(used)
         .with_gate(gate)
+        .with_recycle(recycle, recycle_cap)
 }
 
 /// One per worker: parses the worker's COPY stream into columnar builders

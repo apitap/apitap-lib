@@ -53,19 +53,13 @@ async fn connect_pool(url: &str, max: u32) -> Result<PgPool> {
                 // ClickHouse's best_effort parser reads — saves an AT TIME ZONE cast on
                 // every row. Binary streams are timezone-independent, so this is safe
                 // for every lane.
-                sqlx::Executor::execute(&mut *conn, "SET timezone = 'UTC'").await?;
-                // A text-mode bytea is `\x` hex everywhere apitap reads it,
-                // whatever the role or database sets (deep review D33). And
-                // every value rendered as text spells as a logical
-                // replication subscriber's walsender renders it (p22, QA: a
-                // role with IntervalStyle = postgres_verbose bootstrapped
-                // '@ 1 day' while the stream sent '1 day'): the same
-                // round trip, one simple-query batch.
                 sqlx::Executor::execute(
-                    conn,
-                    "SET bytea_output = 'hex'; SET intervalstyle = 'postgres'; SET datestyle = 'ISO'; SET extra_float_digits = 3",
+                    &mut *conn,
+                    "SET timezone = 'UTC'; SET bytea_output = 'hex'; SET intervalstyle = 'postgres'; SET datestyle = 'ISO'; SET extra_float_digits = 3",
                 )
                 .await?;
+                // Best-effort: avoid ~200ms PG LLVM JIT compile on cold MIN/MAX & fallback scans.
+                let _ = sqlx::Executor::execute(&mut *conn, "SET jit = off").await;
                 Ok(())
             })
         })
@@ -201,23 +195,72 @@ impl PgSource {
         // The snapshot rides an internal URL param so it can cross the
         // scheme-dispatch boundary without widening every trait; it is
         // stripped before sqlx sees the URL.
-        let (url, snapshot) = match url.split_once("__apitap_snapshot=") {
-            Some((head, tail)) => {
-                let (snap, rest) = tail.split_once('&').map_or((tail, ""), |(a, b)| (a, b));
-                let mut clean = head.trim_end_matches(['?', '&']).to_string();
-                if !rest.is_empty() {
-                    clean.push(if clean.contains('?') { '&' } else { '?' });
-                    clean.push_str(rest);
-                }
-                (clean, Some(std::sync::Arc::<str>::from(snap)))
-            }
-            None => (url.to_string(), None),
-        };
+        let (url, snapshot) = split_pg_snapshot(url);
         Ok(Self {
             pool: connect_pool(&url, max_conns as u32).await?,
             url: std::sync::Arc::from(url.as_str()),
             snapshot,
         })
+    }
+
+    fn shared_pools() -> &'static std::sync::Mutex<std::collections::HashMap<String, PgPool>> {
+        static POOLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PgPool>>> =
+            std::sync::OnceLock::new();
+        POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Reuse a process-wide lazy `PgPool` (`max_connections = 8`, opening 1
+    /// connection on demand for planning/metadata and supporting fallback
+    /// readers) keyed by the snapshot-stripped URL. Eliminates repeated
+    /// SCRAM-SHA-256 handshakes across planning, key-range probes, and reads.
+    pub(crate) async fn connect_shared(url: &str) -> Result<Self> {
+        let (clean, snapshot) = split_pg_snapshot(url);
+        if let Some(pool) = Self::shared_pools()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&clean).filter(|p| !p.is_closed()).cloned())
+        {
+            return Ok(Self {
+                pool,
+                url: std::sync::Arc::from(clean.as_str()),
+                snapshot,
+            });
+        }
+        let pool = connect_pool(&clean, 8).await?;
+        if let Ok(mut g) = Self::shared_pools().lock() {
+            g.insert(clean.clone(), pool.clone());
+        }
+        Ok(Self {
+            pool,
+            url: std::sync::Arc::from(clean.as_str()),
+            snapshot,
+        })
+    }
+
+    /// Evict and close any shared pool for `url` (used under tight role caps).
+    pub(crate) async fn evict_shared(url: &str) {
+        let (clean, _) = split_pg_snapshot(url);
+        let old = Self::shared_pools().lock().ok().and_then(|mut g| g.remove(&clean));
+        if let Some(p) = old {
+            p.close().await;
+        }
+        crate::wire::walsender::Walsender::evict_read_pooled(&clean);
+        evict_warm_snapshot(&clean);
+    }
+}
+
+fn split_pg_snapshot(url: &str) -> (String, Option<std::sync::Arc<str>>) {
+    match url.split_once("__apitap_snapshot=") {
+        Some((head, tail)) => {
+            let (snap, rest) = tail.split_once('&').map_or((tail, ""), |(a, b)| (a, b));
+            let mut clean = head.trim_end_matches(['?', '&']).to_string();
+            if !rest.is_empty() {
+                clean.push(if clean.contains('?') { '&' } else { '?' });
+                clean.push_str(rest);
+            }
+            (clean, Some(std::sync::Arc::<str>::from(snap)))
+        }
+        None => (url.to_string(), None),
     }
 }
 
@@ -322,6 +365,28 @@ impl Source for PgSource {
         let mut conn = planning_conn(&self.pool)
             .await
             .map_err(|e| Error::InvalidInput(format!("probing {table}: {e}")))?;
+        static PG_PROBE_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<(String, String), ((i64, String, i16), TablePlan)>>,
+        > = std::sync::OnceLock::new();
+        let probe_cache = PG_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let sig: Option<(i64, String, i16)> = sqlx::query_as(
+            "SELECT c.oid::int8, c.xmin::text, c.relnatts FROM pg_class c WHERE c.oid = $1::regclass",
+        )
+        .bind(&t)
+        .fetch_optional(conn.c())
+        .await
+        .ok()
+        .flatten();
+        if let Some(ref s) = sig {
+            if let Some(cached) = probe_cache.lock().ok().and_then(|g| {
+                g.get(&(self.url.to_string(), t.clone()))
+                    .filter(|(cs, _)| cs == s)
+                    .map(|(_, tp)| tp.clone())
+            }) {
+                conn.done().await;
+                return Ok(cached);
+            }
+        }
         let rows = sqlx::query(
             "SELECT a.attname AS name, t.typname AS udt, \
                     format_type(a.atttypid, a.atttypmod) AS native, \
@@ -411,13 +476,22 @@ impl Source for PgSource {
                 }
             })
             .collect();
-        Ok(TablePlan {
+        let plan = TablePlan {
             engine: "postgres",
             cols,
             cursor: None,
             pk_cols,
             cursor_col: None,
-        })
+        };
+        if let Some(s) = sig {
+            if let Ok(mut g) = probe_cache.lock() {
+                if g.len() > 256 {
+                    g.clear();
+                }
+                g.insert((self.url.to_string(), t), (s, plan.clone()));
+            }
+        }
+        Ok(plan)
     }
 
     fn can_produce(&self, plan: &TablePlan, format: WireFormat) -> bool {
@@ -822,22 +896,79 @@ impl Source for PgSource {
 pub(crate) struct HeldSnapshot {
     pub(crate) id: std::sync::Arc<str>,
     conn: sqlx::PgConnection,
+    url: String,
+    allow_cache: bool,
+}
+
+fn warm_snap_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, sqlx::PgConnection)>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, sqlx::PgConnection)>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn evict_warm_snapshot(url: &str) {
+    if let Ok(mut guard) = warm_snap_pool().lock() {
+        guard.remove(url);
+    }
 }
 
 impl HeldSnapshot {
     pub(crate) async fn open(url: &str) -> Result<Self> {
-        let src = PgSource::connect(url, 1).await?;
-        // The pool's own connection goes before the holder's opens: one
-        // connection for the holder, never two at once (W1 round P, p5: on a
-        // role with one connection free the pin waited on itself).
-        let opts = src.pool.connect_options();
-        src.pool.close().await;
-        let (id, conn) = export_snapshot_with(&opts).await?;
-        Ok(Self { id, conn })
+        Self::open_with_cache(url, true).await
     }
 
-    pub(crate) async fn close(self) {
-        use sqlx::Connection as _;
+    pub(crate) async fn open_with_cache(url: &str, allow_cache: bool) -> Result<Self> {
+        use sqlx::Executor as _;
+        if allow_cache {
+            let cached = warm_snap_pool().lock().ok().and_then(|mut g| {
+                g.remove(url)
+                    .filter(|(ts, _)| ts.elapsed().as_secs() < 30)
+                    .map(|(_, c)| c)
+            });
+            if let Some(mut conn) = cached {
+                if conn
+                    .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(snap) = sqlx::query_scalar::<_, String>("SELECT pg_export_snapshot()")
+                        .fetch_one(&mut conn)
+                        .await
+                    {
+                        return Ok(Self {
+                            id: std::sync::Arc::from(snap.as_str()),
+                            conn,
+                            url: url.to_string(),
+                            allow_cache,
+                        });
+                    }
+                }
+            }
+        }
+        let sec = crate::dialect::postgres::secure_url(url);
+        let opts: sqlx::postgres::PgConnectOptions = sec
+            .parse()
+            .map_err(|e| crate::dialect::postgres::connect_error("postgres source", url, e))?;
+        let (id, conn) = export_snapshot_with(&opts).await?;
+        Ok(Self {
+            id,
+            conn,
+            url: url.to_string(),
+            allow_cache,
+        })
+    }
+
+    pub(crate) async fn close(mut self) {
+        use sqlx::{Connection as _, Executor as _};
+        if self.allow_cache {
+            if self.conn.execute("ROLLBACK").await.is_ok() {
+                if let Ok(mut guard) = warm_snap_pool().lock() {
+                    guard.insert(self.url, (std::time::Instant::now(), self.conn));
+                    return;
+                }
+            }
+        }
         let _ = self.conn.close().await;
     }
 }
@@ -1164,9 +1295,16 @@ async fn copy_out_worker<L: Loader>(
     // other transfer planes keep the fixed 4 MiB `connect_sql` asks for.
     let read_lane = matches!(mode, PgReadMode::FrameRaw) || framed_ok;
     let mut _rcv = crate::rcvbuf::Reservation::default();
+    let mut from_pool = false;
     let mut raw = if raw_wanted {
         let c = if read_lane {
-            crate::wire::walsender::Walsender::connect_read(&url).await
+            match crate::wire::walsender::Walsender::connect_read_pooled(&url).await {
+                Ok((ws, fp)) => {
+                    from_pool = fp;
+                    Ok(ws)
+                }
+                Err(e) => Err(e),
+            }
         } else {
             crate::wire::walsender::Walsender::connect_sql(&url).await
         };
@@ -1184,6 +1322,7 @@ async fn copy_out_worker<L: Loader>(
         _rcv = crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg);
     }
     let mut piece: Vec<u8> = Vec::new();
+    let mut first_span = true;
     while let Some(sql) = spans.next()? {
         if let Some(ws) = raw.as_mut() {
             if let Some(snap) = &snapshot {
@@ -1193,16 +1332,48 @@ async fn copy_out_worker<L: Loader>(
                     snap.replace('\'', "''")
                 );
                 if let Err(e) = ws.simple_query(&pin).await {
-                    return Err(Error::Transfer(format!(
-                        "SET TRANSACTION SNAPSHOT: {e} — the session that exported it \
+                    if first_span && from_pool {
+                        // Pooled idle socket went stale; redial once seamlessly.
+                        let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
+                        let _ = fresh.simple_query("SET jit = off").await;
+                        if fresh.raw_fd() >= 0 {
+                            _rcv = crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url));
+                        }
+                        *ws = fresh;
+                        from_pool = false;
+                        if let Err(e2) = ws.simple_query(&pin).await {
+                            return Err(Error::Transfer(format!(
+                                "SET TRANSACTION SNAPSHOT: {e2} — the session that exported it \
+                                 (a CDC slot's walsender, or a parallel read's snapshot holder) \
+                                 has ended; a server timeout or a terminated backend ends it"
+                            )));
+                        }
+                    } else {
+                        return Err(Error::Transfer(format!(
+                            "SET TRANSACTION SNAPSHOT: {e} — the session that exported it \
                              (a CDC slot's walsender, or a parallel read's snapshot holder) \
                              has ended; a server timeout or a terminated backend ends it"
-                    )));
+                        )));
+                    }
                 }
             }
             if let Err(e) = ws.copy_out_start(&sql).await {
-                return Err(Error::Transfer(format!("COPY OUT: {e}")));
+                if first_span && from_pool && snapshot.is_none() {
+                    let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
+                    let _ = fresh.simple_query("SET jit = off").await;
+                    if fresh.raw_fd() >= 0 {
+                        _rcv = crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url));
+                    }
+                    *ws = fresh;
+                    from_pool = false;
+                    ws.copy_out_start(&sql)
+                        .await
+                        .map_err(|e2| Error::Transfer(format!("COPY OUT: {e2}")))?;
+                } else {
+                    return Err(Error::Transfer(format!("COPY OUT: {e}")));
+                }
             }
+            first_span = false;
             if framed_ok {
                 // Framed OWNED window: the builder walks the raw wire bytes
                 // in place (CopyData headers included) — the per-piece
@@ -1440,6 +1611,11 @@ async fn copy_out_worker<L: Loader>(
     }
     if !out.is_empty() {
         pipe.send(out).await?;
+    }
+    if read_lane {
+        if let Some(ws) = raw {
+            ws.return_read_pooled(&url);
+        }
     }
     Ok(Rows::FromLoader)
 }

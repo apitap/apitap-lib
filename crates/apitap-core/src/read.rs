@@ -62,6 +62,11 @@ pub struct ReadOptions {
     /// much of the limit to it. 0 = a consumer that holds one batch at a
     /// time (an Arrow/Polars stream).
     pub consumer_reserve: u64,
+    /// Optional known integer bounds `(col, lo, hi)` on the split key (e.g.
+    /// from `apitap.sql()`'s clamped join key range) so MySQL span planning
+    /// splits `[lo..hi]` directly without re-running an unfiltered `MIN/MAX`
+    /// or creating empty spans outside `[lo..hi]`.
+    pub key_range_hint: Option<(String, i64, i64)>,
 }
 
 /// One column of the result schema.
@@ -223,6 +228,10 @@ pub struct ReadHandle {
     /// The read's claim on the pipes the open reads planned (given back
     /// when the handle drops).
     _planned: Option<crate::read_impl::ReadPlanned>,
+    /// Optional buffer-recycling pool shared with workers' `BatchBuilder`s so
+    /// consumed `ArrowBatch` `Vec`s return warm instead of triggering `mmap` /
+    /// `clear_page_erms` zero-page faults on every batch in 256 MiB cages.
+    recycle: Option<(std::sync::Arc<std::sync::Mutex<Vec<ArrowBatch>>>, usize)>,
 }
 
 /// The sending end of a read: a sealed batch takes its bytes from the read's
@@ -280,6 +289,28 @@ impl ReadHandle {
             gate: None,
             held: 0,
             _planned: None,
+            recycle: None,
+        }
+    }
+
+    pub(crate) fn with_recycle(
+        mut self,
+        pool: std::sync::Arc<std::sync::Mutex<Vec<ArrowBatch>>>,
+        max_keep: usize,
+    ) -> Self {
+        self.recycle = Some((pool, max_keep));
+        self
+    }
+
+    /// Return a consumed `ArrowBatch`'s column `Vec` allocations to the read's
+    /// warm recycle pool (bounded to `max_keep` batches so peak RSS stays flat).
+    pub(crate) fn recycle(&self, batch: ArrowBatch) {
+        if let Some((pool, max_keep)) = &self.recycle {
+            if let Ok(mut g) = pool.lock() {
+                if g.len() < *max_keep {
+                    g.push(batch);
+                }
+            }
         }
     }
 
@@ -410,6 +441,7 @@ impl ReadHandle {
             gate: None,
             held: 0,
             _planned: None,
+            recycle: None,
         }
     }
 

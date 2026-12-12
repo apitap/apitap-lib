@@ -437,6 +437,45 @@ impl Tuple {
         }
     }
 
+    /// Borrow cell `i` along with its pgoutput wire format tag (`b'b'` for
+    /// Postgres binary send-format cells, `b't'` for text). For `Owned`/`Slab`
+    /// tuples (e.g. replayed from a transaction spill file), returns
+    /// `default_tag` supplied by the window's `binary` flag.
+    #[inline]
+    pub(crate) fn view_tagged(&self, i: usize, default_tag: u8) -> (u8, Cellv<'_>) {
+        match &self.cells {
+            TupleCells::Owned(_) | TupleCells::Slab(_, _, _) => (default_tag, self.view(i)),
+            TupleCells::PgoRaw { body_off, .. } => {
+                let frame = &self.frame[..];
+                let mut pos = *body_off as usize;
+                for _ in 0..i {
+                    let tag = frame[pos];
+                    pos += 1;
+                    if tag == b't' || tag == b'b' {
+                        let b: [u8; 4] = frame[pos..pos + 4].try_into().unwrap();
+                        let len = u32::from_be_bytes(b) as usize;
+                        pos += 4 + len;
+                    }
+                }
+                let tag = frame[pos];
+                pos += 1;
+                match tag {
+                    b'n' => (default_tag, Cellv::Null),
+                    b'u' => (default_tag, Cellv::UnchangedToast),
+                    b't' | b'b' => {
+                        let b: [u8; 4] = frame[pos..pos + 4].try_into().unwrap();
+                        let len = u32::from_be_bytes(b) as usize;
+                        (tag, Cellv::Text(&frame[pos + 4..pos + 4 + len]))
+                    }
+                    _ => unreachable!("validated pgoutput cell tag"),
+                }
+            }
+            TupleCells::BinlogRaw { .. } => {
+                unreachable!("view_tagged() called directly on BinlogRaw tuple — materialize via to_text_tuple()")
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn get(&self, i: usize) -> Option<Cellv<'_>> {
         if i < self.len() {
