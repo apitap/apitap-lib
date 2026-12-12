@@ -69,6 +69,16 @@ pub fn mem_limit_bytes() -> Option<u64> {
 /// at ~240 MB in a 256 MB cage until its second probe was OOM-killed.
 pub(crate) fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(limit) = pipeline::mem_limit_bytes() {
+        if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.current") {
+            if let Ok(cur) = s.trim().parse::<u64>() {
+                if cur < limit * 9 / 20 {
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only returns free pages; it takes no pointers.
     unsafe {
         libc::malloc_trim(0);

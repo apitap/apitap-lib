@@ -470,12 +470,18 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
-async fn tls_upgrade(
-    tcp: TcpStream,
-    host: &str,
-    ssl: SslPref,
-    ssl_ca: Option<&str>,
-) -> Result<IoBox> {
+fn cached_tls_config(ssl: SslPref, ssl_ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(bool, Option<String>), Arc<rustls::ClientConfig>>>> =
+        OnceLock::new();
+    let key = (ssl.verifies(), ssl_ca.map(str::to_string));
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(cfg) = guard.get(&key) {
+            return Ok(Arc::clone(cfg));
+        }
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -511,13 +517,27 @@ async fn tls_upgrade(
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
             .with_no_client_auth()
     };
+    let arc = Arc::new(cfg);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
+async fn tls_upgrade(
+    tcp: TcpStream,
+    host: &str,
+    ssl: SslPref,
+    ssl_ca: Option<&str>,
+) -> Result<IoBox> {
+    let cfg = cached_tls_config(ssl, ssl_ca)?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| Error::Transfer(format!("mysql tls servername: {e}")))?;
     // rustls pulls ciphertext 4 KiB at a time: straight off the socket that
     // was one recvmsg per 4 KiB (~200K of them for a 34M-row read). Read
     // through a buffer, it is one per 256 KiB.
     let tcp = tokio::io::BufStream::with_capacity(256 << 10, 16 << 10, tcp);
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    let tls = tokio_rustls::TlsConnector::from(cfg)
         .connect(name, tcp)
         .await
         .map_err(io_err)?;
@@ -712,7 +732,7 @@ impl MyWire {
             bulk_short_read: false,
             is_tls: use_tls,
             tls_buf: if use_tls {
-                vec![0u8; 320 << 10]
+                vec![0u8; 512 << 10]
             } else {
                 Vec::new()
             },
@@ -732,6 +752,56 @@ impl MyWire {
         // pin the sqlx pool applies (delivery says utc:true; keep it true).
         me.exec("SET time_zone = '+00:00'").await?;
         Ok(me)
+    }
+
+    /// Checkout a warm idle `MyWire` socket for `url` (TTL 30 s, max 12/URL),
+    /// returning `(wire, from_pool)` or dialing a fresh one.
+    pub(crate) async fn connect_pooled(url: &str) -> Result<(Self, bool)> {
+        if let Some(w) = Self::pop_idle(url) {
+            return Ok((w, true));
+        }
+        Ok((Self::connect(url).await?, false))
+    }
+
+    fn idle_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<(std::time::Instant, Self)>>> {
+        static POOL: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Vec<(std::time::Instant, MyWire)>>>,
+        > = std::sync::OnceLock::new();
+        POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn pop_idle(url: &str) -> Option<Self> {
+        let mut guard = Self::idle_pool().lock().ok()?;
+        let list = guard.get_mut(url)?;
+        let now = std::time::Instant::now();
+        while let Some((ts, w)) = list.pop() {
+            if now.duration_since(ts).as_secs() < 30 {
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    /// Return a cleanly-finished `MyWire` socket to the warm pool for reuse.
+    pub(crate) fn return_pooled(self, url: &str) {
+        if !self.rd_buf.is_empty() || self.tls_pos != self.tls_len || !self.binlog_buf.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = Self::idle_pool().lock() {
+            let list = guard.entry(url.to_string()).or_default();
+            let now = std::time::Instant::now();
+            list.retain(|(ts, _)| now.duration_since(*ts).as_secs() < 30);
+            if list.len() < 12 {
+                list.push((now, self));
+            }
+        }
+    }
+
+    /// Drop any warm idle sockets for `url` (used under tight role connection caps).
+    pub(crate) fn evict_pooled(url: &str) {
+        if let Ok(mut guard) = Self::idle_pool().lock() {
+            guard.remove(url);
+        }
     }
 
     async fn authenticate(

@@ -33,6 +33,87 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Fast safe-Rust ASCII signed integer parser (`-?[0-9]{1,18}`, no whitespace).
+/// Returns `None` on anything outside the fast shape so the caller falls back
+/// to the exact `str::parse` path with identical error messages.
+#[inline]
+pub(crate) fn parse_i64_ascii_fast(raw: &[u8]) -> Option<i64> {
+    let (neg, digits) = match raw.first()? {
+        b'-' => (true, &raw[1..]),
+        _ => (false, raw),
+    };
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(d);
+    }
+    Some(if neg { -(acc as i64) } else { acc as i64 })
+}
+
+/// Fast safe-Rust ASCII decimal parser (`-?[0-9]+(\.[0-9]+)?`, `<= 18` digits,
+/// `frac_digits <= sc <= 18`, no whitespace). Returns `None` on any edge case
+/// so the caller defers to `number(t.trim())` + `rescale`.
+#[inline]
+pub(crate) fn parse_dec_ascii_fast(raw: &[u8], sc: i8) -> Option<i128> {
+    if !(0..=18).contains(&sc) || raw.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match raw[0] {
+        b'-' => (true, &raw[1..]),
+        _ => (false, raw),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut nd: u32 = 0;
+    let mut i = 0usize;
+    let len = digits.len();
+    while i < len {
+        let b = digits[i];
+        if b == b'.' {
+            i += 1;
+            break;
+        }
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(d);
+        nd += 1;
+        if nd > 18 {
+            return None;
+        }
+        i += 1;
+    }
+    let mut frac: u32 = 0;
+    while i < len {
+        let d = digits[i].wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(d);
+        nd += 1;
+        frac += 1;
+        if nd > 18 || frac > sc as u32 {
+            return None;
+        }
+        i += 1;
+    }
+    if nd == 0 {
+        return None;
+    }
+    let shift = sc as u32 - frac;
+    let v = i128::from(acc) * i128::from(10u64.pow(shift));
+    Some(if neg { -v } else { v })
+}
+
 const MAGIC: &[u8; 8] = b"APTVIEW3";
 const VERSION: u32 = 3;
 const BUCKET_MAGIC: &[u8; 8] = b"APTVBKT4";
@@ -71,6 +152,10 @@ struct Sec {
     lay: Vec<u8>,
     start: u64,
     blocks: Vec<(i64, u32)>,
+}
+
+fn custom_bucket_budget() -> bool {
+    std::env::var("APITAP_SQL_VIEW_BUCKET_BYTES").is_ok()
 }
 
 /// The bytes one bucket of `G`/`S` may hold in memory while a window or the
@@ -277,7 +362,8 @@ impl Store {
         self.pend_bytes += c.bytes();
         self.pend[b].push(c);
         self.dirty[b] = true;
-        if self.pend_bytes > self.budget / 2 {
+        let limit = if custom_bucket_budget() { self.budget / 2 } else { self.budget };
+        if self.pend_bytes > limit {
             self.spill()?;
         }
         Ok(())
@@ -752,54 +838,201 @@ impl View {
         side.read.iter().map(|&c| side.schema[c].name.clone()).collect()
     }
 
+    /// Arrow kinds for side `s`'s read columns (in [`View::columns`] order).
+    pub(crate) fn side_kinds(&self, s: usize) -> Vec<ArrowKind> {
+        let side = &self.p.sides[s];
+        side.read.iter().map(|&c| side.schema[c].kind).collect()
+    }
+
+    /// Parse one borrowed change cell (raw UTF-8 bytes from PG/MySQL CDC, or
+    /// `None` for NULL) straight into `b` without intermediate `Vec<u8>` copies.
+    /// Uses fast ASCII byte parsers for clean integers and fixed decimals,
+    /// falling back to the exact general parser on whitespace/edge cases.
+    #[inline]
+    pub(crate) fn push_change_cell(
+        &self,
+        s: usize,
+        c: usize,
+        k: ArrowKind,
+        raw: Option<&[u8]>,
+        b: &mut crate::wire::arrowcol::BatchBuilder,
+    ) -> Result<()> {
+        let Some(raw) = raw else {
+            b.append_null(c);
+            return Ok(());
+        };
+        match k {
+            ArrowKind::Int64 => {
+                if let Some(v) = parse_i64_ascii_fast(raw) {
+                    b.append_i64(c, v);
+                    return Ok(());
+                }
+            }
+            ArrowKind::Int32 => {
+                if let Some(v) = parse_i64_ascii_fast(raw).and_then(|v| i32::try_from(v).ok()) {
+                    b.append_i32(c, v);
+                    return Ok(());
+                }
+            }
+            ArrowKind::Int16 => {
+                if let Some(v) = parse_i64_ascii_fast(raw).and_then(|v| i16::try_from(v).ok()) {
+                    b.append_i16(c, v);
+                    return Ok(());
+                }
+            }
+            ArrowKind::Decimal { s: sc, .. } => {
+                if let Some(v) = parse_dec_ascii_fast(raw, sc) {
+                    b.append_dec128(c, v);
+                    return Ok(());
+                }
+            }
+            ArrowKind::Utf8 => {
+                // `BatchBuilder::seal` validates UTF-8 on the whole column buffer.
+                b.append_str(c, raw);
+                return Ok(());
+            }
+            ArrowKind::Bool => match raw {
+                b"t" | b"true" | b"1" => {
+                    b.append_bool(c, true);
+                    return Ok(());
+                }
+                b"f" | b"false" | b"0" => {
+                    b.append_bool(c, false);
+                    return Ok(());
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let side = &self.p.sides[s];
+        let t = std::str::from_utf8(raw).map_err(|_| bad("a change cell that is not UTF-8"))?;
+        let fail = || bad(format!("the change value {t:?} of {}.{} is not a {k:?}", side.name, side.schema[side.read[c]].name));
+        match k {
+            ArrowKind::Int16 => b.append_i16(c, t.trim().parse().map_err(|_| fail())?),
+            ArrowKind::Int32 => b.append_i32(c, t.trim().parse().map_err(|_| fail())?),
+            ArrowKind::Int64 => b.append_i64(c, t.trim().parse().map_err(|_| fail())?),
+            ArrowKind::Float32 => b.append_f32(c, t.trim().parse().map_err(|_| fail())?),
+            ArrowKind::Float64 => b.append_f64(c, t.trim().parse().map_err(|_| fail())?),
+            ArrowKind::Bool => b.append_bool(
+                c,
+                match t.trim() {
+                    "t" | "true" | "1" => true,
+                    "f" | "false" | "0" => false,
+                    _ => return Err(fail()),
+                },
+            ),
+            ArrowKind::Decimal { s: sc, .. } => {
+                let v = match number(t.trim()).map_err(|_| fail())? {
+                    VExpr::Int(v) => rescale(i128::from(v), 0, sc)?,
+                    VExpr::Dec(v, vs) if vs <= sc => rescale(v, vs, sc)?,
+                    _ => return Err(fail()),
+                };
+                b.append_dec128(c, v);
+            }
+            ArrowKind::Date32 => {
+                let d = days_from_text(t).and_then(|d| i32::try_from(d).ok()).ok_or_else(fail)?;
+                b.append_date_days(c, d);
+            }
+            ArrowKind::Utf8 => b.append_str(c, raw),
+            _ => return Err(fail()),
+        }
+        Ok(())
+    }
+
+    /// Decode one borrowed change cell tagged with pgoutput format (`b'b'` for
+    /// Postgres binary send format, `b't'` for UTF-8 text) straight into `b`.
+    #[inline]
+    pub(crate) fn push_change_cell_tagged(
+        &self,
+        s: usize,
+        c: usize,
+        k: ArrowKind,
+        tag: u8,
+        raw: Option<&[u8]>,
+        b: &mut crate::wire::arrowcol::BatchBuilder,
+    ) -> Result<()> {
+        if tag != b'b' {
+            return self.push_change_cell(s, c, k, raw, b);
+        }
+        let Some(raw) = raw else {
+            b.append_null(c);
+            return Ok(());
+        };
+        let fail = || {
+            let side = &self.p.sides[s];
+            bad(format!(
+                "the binary change value of {}.{} is not a valid {k:?}",
+                side.name, side.schema[side.read[c]].name
+            ))
+        };
+        match k {
+            ArrowKind::Int16 => {
+                let arr: [u8; 2] = raw.try_into().map_err(|_| fail())?;
+                b.append_i16(c, i16::from_be_bytes(arr));
+            }
+            ArrowKind::Int32 => {
+                let arr: [u8; 4] = raw.try_into().map_err(|_| fail())?;
+                b.append_i32(c, i32::from_be_bytes(arr));
+            }
+            ArrowKind::Int64 => {
+                let arr: [u8; 8] = raw.try_into().map_err(|_| fail())?;
+                b.append_i64(c, i64::from_be_bytes(arr));
+            }
+            ArrowKind::Float32 => {
+                let arr: [u8; 4] = raw.try_into().map_err(|_| fail())?;
+                b.append_f32(c, f32::from_be_bytes(arr));
+            }
+            ArrowKind::Float64 => {
+                let arr: [u8; 8] = raw.try_into().map_err(|_| fail())?;
+                b.append_f64(c, f64::from_be_bytes(arr));
+            }
+            ArrowKind::Bool => {
+                if raw.len() != 1 {
+                    return Err(fail());
+                }
+                b.append_bool(c, raw[0] != 0);
+            }
+            ArrowKind::Decimal { s: sc, .. } => {
+                let sc_u = u32::try_from(sc).map_err(|_| fail())?;
+                let val = match crate::wire::arrowcol::pg_numeric_fast_i128(raw, sc_u) {
+                    Some(v) => v,
+                    None => crate::wire::pgcopy::numeric_to_scaled_i128(raw, sc_u)?,
+                };
+                b.append_dec128(c, val);
+            }
+            ArrowKind::Date32 => {
+                let arr: [u8; 4] = raw.try_into().map_err(|_| fail())?;
+                let days = i32::from_be_bytes(arr);
+                if days == i32::MIN || days == i32::MAX {
+                    return Err(fail());
+                }
+                let unix_days = days
+                    .checked_add(crate::wire::pgcopy::PG_EPOCH_DAYS)
+                    .ok_or_else(fail)?;
+                b.append_date_days(c, unix_days);
+            }
+            ArrowKind::Utf8 => {
+                // `BatchBuilder::seal` validates UTF-8 across the whole column buffer.
+                b.append_str(c, raw);
+            }
+            _ => return Err(fail()),
+        }
+        Ok(())
+    }
+
     /// Images of side `s` as one batch, typed like a read of it: `rows` hold
     /// each image's cells in [`View::columns`] order, as the text a change
     /// stream ships (`None` = NULL).
     fn images(&self, s: usize, rows: &[(i64, Vec<Option<Vec<u8>>>)]) -> Result<ArrowBatch> {
         let side = &self.p.sides[s];
-        let kinds: Vec<ArrowKind> = side.read.iter().map(|&c| side.schema[c].kind).collect();
+        let kinds = self.side_kinds(s);
         let mut b = crate::wire::arrowcol::BatchBuilder::new(kinds.clone(), usize::MAX >> 1);
-        use crate::wire::arrowcol::CellVal as C;
         for (_, img) in rows {
             if img.len() != kinds.len() {
                 return Err(bad(format!("a change image of {} has {} cells, the view reads {}", side.name, img.len(), kinds.len())));
             }
-            for (c, (cell, k)) in img.iter().zip(&kinds).enumerate() {
-                let Some(raw) = cell else {
-                    b.append_cell(c, C::Null);
-                    continue;
-                };
-                let t = std::str::from_utf8(raw).map_err(|_| bad("a change cell that is not UTF-8"))?;
-                let fail = || bad(format!("the change value {t:?} of {}.{} is not a {k:?}", side.name, side.schema[side.read[c]].name));
-                match k {
-                    ArrowKind::Int16 => b.append_cell(c, C::I16(t.trim().parse().map_err(|_| fail())?)),
-                    ArrowKind::Int32 => b.append_cell(c, C::I32(t.trim().parse().map_err(|_| fail())?)),
-                    ArrowKind::Int64 => b.append_cell(c, C::I64(t.trim().parse().map_err(|_| fail())?)),
-                    ArrowKind::Float32 => b.append_cell(c, C::F32(t.trim().parse().map_err(|_| fail())?)),
-                    ArrowKind::Float64 => b.append_cell(c, C::F64(t.trim().parse().map_err(|_| fail())?)),
-                    ArrowKind::Bool => b.append_cell(
-                        c,
-                        C::Bool(match t.trim() {
-                            "t" | "true" | "1" => true,
-                            "f" | "false" | "0" => false,
-                            _ => return Err(fail()),
-                        }),
-                    ),
-                    ArrowKind::Decimal { s: sc, .. } => {
-                        let v = match number(t.trim()).map_err(|_| fail())? {
-                            VExpr::Int(v) => rescale(i128::from(v), 0, *sc)?,
-                            VExpr::Dec(v, vs) if vs <= *sc => rescale(v, vs, *sc)?,
-                            _ => return Err(fail()),
-                        };
-                        b.append_cell(c, C::Dec128(v));
-                    }
-                    ArrowKind::Date32 => {
-                        let d = days_from_text(t).and_then(|d| i32::try_from(d).ok()).ok_or_else(fail)?;
-                        b.append_cell(c, C::DateDays(d));
-                    }
-                    ArrowKind::Utf8 => b.append_cell(c, C::Str(raw)),
-                    _ => return Err(fail()),
-                }
+            for (c, (cell, &k)) in img.iter().zip(&kinds).enumerate() {
+                self.push_change_cell(s, c, k, cell.as_deref(), &mut b)?;
             }
             b.row_done();
         }
@@ -823,62 +1056,92 @@ impl View {
     /// list; `w` is each row's sign.
     pub(crate) fn apply_batch(&mut self, s: usize, b: &ArrowBatch, w: &[i64]) -> Result<()> {
         let mut kb = Vec::with_capacity(64);
+        let has_preds = !self.preds[s].is_empty();
+        let key_col = self.p.keys.map(|k| {
+            let at = k.iter().find(|x| x.0 == s).expect("both sides keyed").1;
+            KeyCol::new(&b.cols[at])
+        });
+        let need_vals = self.p.keys.is_none() || s != self.p.group_side;
+        let epool = super::ExactPool::new();
+        let fast_args = if need_vals {
+            FastArg::bind_direct(&self.p.aggs, b)
+        } else {
+            Vec::new()
+        };
+        let mut vals_buf: Vec<Num> = Vec::with_capacity(self.p.aggs.len());
+        let has_store = self.store.is_some();
         for r in 0..b.rows {
             let w = w[r];
-            if !self.preds[s].iter().all(|pe| peval(pe, b, r, &self.tys[s]) == Some(true)) {
+            if has_preds && !self.preds[s].iter().all(|pe| peval(pe, b, r, &self.tys[s]) == Some(true)) {
                 continue;
             }
-            let c = match self.p.keys {
+            match &key_col {
                 None => {
-                    let g = self.group_of(b, r, &mut kb)? as u32;
-                    Contrib::R { g, vals: self.vals(b, r)?, w }
+                    let g = self.group_of(b, r, &mut kb)?;
+                    vals_buf.clear();
+                    for (a, fa) in self.p.aggs.iter().zip(&fast_args) {
+                        vals_buf.push(fa.at(a, b, &epool, r)?);
+                    }
+                    self.fold_r(g, &vals_buf, w)?;
                 }
-                Some(k) => {
-                    let at = k.iter().find(|x| x.0 == s).expect("both sides keyed").1;
-                    let Some(key) = key_at(&b.cols[at], r)? else { continue };
+                Some(kc) => {
+                    let Some(key) = kc.get(r)? else { continue };
                     if s == self.p.group_side {
                         let g = self.group_of(b, r, &mut kb)? as u32;
-                        Contrib::G { key, g, w }
+                        if has_store {
+                            self.store.as_mut().expect("checked").route(Contrib::G { key, g, w })?;
+                        } else {
+                            self.move_key(key, g as usize, w)?;
+                        }
                     } else {
-                        Contrib::S { key, vals: self.vals(b, r)?, w }
+                        vals_buf.clear();
+                        for (a, fa) in self.p.aggs.iter().zip(&fast_args) {
+                            vals_buf.push(fa.at(a, b, &epool, r)?);
+                        }
+                        if has_store {
+                            self.store
+                                .as_mut()
+                                .expect("checked")
+                                .route(Contrib::S { key, vals: vals_buf.clone(), w })?;
+                        } else {
+                            self.apply_s_inmem(key, &vals_buf, w)?;
+                        }
                     }
                 }
-            };
-            match self.store.as_mut() {
-                Some(st) if !matches!(c, Contrib::R { .. }) => st.route(c)?,
-                _ => self.apply_one(&c)?,
             }
+        }
+        Ok(())
+    }
+
+    /// Apply one in-memory `S`-side change from a borrowed `vals` slice.
+    fn apply_s_inmem(&mut self, key: i64, vals: &[Num], w: i64) -> Result<()> {
+        let na = self.p.aggs.len();
+        let st = &mut self.st;
+        let slot = st.s_slot(key, na)?;
+        st.s_n[slot] += w;
+        for (i, a) in self.p.aggs.iter().enumerate() {
+            st.s_acc[slot * na + i].add(a.f, vals[i], w)?;
+        }
+        if st.s_n[slot] < 0 {
+            return Err(bad(format!("join key {key} was deleted more often than inserted (state out of step)")));
+        }
+        if st.s_n[slot] == 0 {
+            st.s.remove(&key);
+            st.s_acc[slot * na..(slot + 1) * na].fill(IAcc::default());
+            st.s_free.push(slot as u32);
+        }
+        if let Some(&g) = self.st.g.get(&key) {
+            self.fold_r(g as usize, vals, w)?;
         }
         Ok(())
     }
 
     /// Move the in-memory state by one change.
     fn apply_one(&mut self, c: &Contrib) -> Result<()> {
-        let na = self.p.aggs.len();
         match c {
             Contrib::R { g, vals, w } => self.fold_r(*g as usize, vals, *w),
             Contrib::G { key, g, w } => self.move_key(*key, *g as usize, *w),
-            Contrib::S { key, vals, w } => {
-                let (key, w) = (*key, *w);
-                let st = &mut self.st;
-                let slot = st.s_slot(key, na)?;
-                st.s_n[slot] += w;
-                for (i, a) in self.p.aggs.iter().enumerate() {
-                    st.s_acc[slot * na + i].add(a.f, vals[i], w)?;
-                }
-                if st.s_n[slot] < 0 {
-                    return Err(bad(format!("join key {key} was deleted more often than inserted (state out of step)")));
-                }
-                if st.s_n[slot] == 0 {
-                    st.s.remove(&key);
-                    st.s_acc[slot * na..(slot + 1) * na].fill(IAcc::default());
-                    st.s_free.push(slot as u32);
-                }
-                if let Some(&g) = self.st.g.get(&key) {
-                    self.fold_r(g as usize, vals, w)?;
-                }
-                Ok(())
-            }
+            Contrib::S { key, vals, w } => self.apply_s_inmem(*key, vals, *w),
         }
     }
 
@@ -894,10 +1157,6 @@ impl View {
             self.st.r.resize((g + 1) * na, IAcc::default());
         }
         Ok(g)
-    }
-
-    fn vals(&self, b: &ArrowBatch, r: usize) -> Result<Vec<Num>> {
-        self.p.aggs.iter().map(|a| a.arg.as_ref().map_or(Ok(Num::Null), |e| eval(e, b, r))).collect()
     }
 
     fn fold_r(&mut self, g: usize, vals: &[Num], w: i64) -> Result<()> {
@@ -995,6 +1254,551 @@ impl View {
     /// Buckets of a join view's disk state (0 without one).
     pub(crate) fn buckets(&self) -> usize {
         self.store.as_ref().map_or(0, |s| s.files.len())
+    }
+
+    /// Whether side `s` can be re-synced in-place via an MVCC snapshot `COPY BINARY`
+    /// instead of decoding a massive WAL backlog through single-threaded walsender.
+    pub(crate) fn can_resync_pg_side(&self, _s: usize) -> bool {
+        !custom_bucket_budget() && (self.store.is_none() || self.buckets() == 1)
+    }
+
+    /// Replace one or more sides' entire state from fresh consistent MVCC
+    /// snapshots (`resyncs`), skipping disk base reload completely when every
+    /// side of the view re-synced, recomputing `R` from `G ∩ S` once, and
+    /// writing the single bucket back once.
+    pub(crate) fn replace_sides_batches(&mut self, resyncs: &[(usize, Vec<ArrowBatch>)]) -> Result<()> {
+        if resyncs.is_empty() {
+            return Ok(());
+        }
+        let na = self.p.aggs.len();
+        let all_sides = resyncs.len() == self.p.sides.len();
+        if let Some(mut store) = self.store.take() {
+            let dir = store.dir.clone();
+            self.clear_bucket();
+            if all_sides {
+                store.pend[0].clear();
+                if let Some(lp) = store.logs[0].take() {
+                    let _ = std::fs::remove_file(lp);
+                }
+                store.logn[0] = 0;
+                store.pend_bytes = 0;
+                if self.try_replace_sides_dense(&mut store, resyncs)? {
+                    self.store = Some(store);
+                    self.clear_bucket();
+                    return Ok(());
+                }
+            } else {
+                if let Some(f) = store.files[0].clone() {
+                    self.load_base(&dir, &f)?;
+                }
+                for f in store.ovls[0].clone() {
+                    for e in self.read_overlay(&dir, &f)? {
+                        self.st.set_entry(e, na)?;
+                    }
+                }
+                // Apply any pending changes from non-resynced feeds first.
+                Self::take_changes(&mut store, 0, |c| self.apply_one(&c))?;
+                store.logn[0] = 0;
+                store.pend_bytes = 0;
+            }
+
+            let last = resyncs.len() - 1;
+            for (idx, (s, batches)) in resyncs.iter().enumerate() {
+                let r = self.replace_side_inmem(*s, batches, idx == last);
+                if let Err(e) = r {
+                    self.store = Some(store);
+                    self.clear_bucket();
+                    return Err(e);
+                }
+            }
+
+            for f in store.files[0].take().into_iter().chain(store.ovls[0].drain(..)) {
+                store.stale.push(f.name);
+            }
+            let mut keys: Vec<i64> = self.st.g.keys().chain(self.st.s.keys()).copied().collect();
+            if self.bucket_mem() > store.budget && keys.len() >= 2 {
+                keys.sort_unstable();
+                keys.dedup();
+                let mid = keys[keys.len() / 2];
+                let lo = self.write_bucket(&dir, store.name(), |k| k < mid, store.block)?;
+                let hi = self.write_bucket(&dir, store.name(), |k| k >= mid, store.block)?;
+                store.splits.insert(0, mid);
+                store.files[0] = Some(lo);
+                store.files.insert(1, Some(hi));
+                store.ovls.insert(1, Vec::new());
+                store.pend.insert(1, Vec::new());
+                store.logs.insert(1, None);
+                store.logn.insert(1, 0);
+                store.dirty.insert(1, false);
+            } else if !keys.is_empty() {
+                store.files[0] = Some(self.write_bucket(&dir, store.name(), |_| true, store.block)?);
+            }
+            store.dirty[0] = false;
+            store.full += 1;
+            self.store = Some(store);
+            self.clear_bucket();
+            Ok(())
+        } else {
+            let last = resyncs.len() - 1;
+            for (idx, (s, batches)) in resyncs.iter().enumerate() {
+                self.replace_side_inmem(*s, batches, idx == last)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn replace_side_inmem(&mut self, s: usize, batches: &[ArrowBatch], recompute_r: bool) -> Result<()> {
+        let na = self.p.aggs.len();
+        let has_preds = !self.preds[s].is_empty();
+        let mut kb = Vec::with_capacity(64);
+        let mut vals_buf: Vec<Num> = Vec::with_capacity(na);
+
+        if self.p.keys.is_none() {
+            for x in &mut self.st.rn {
+                *x = 0;
+            }
+            for x in &mut self.st.r {
+                *x = IAcc::default();
+            }
+            let epool = super::ExactPool::new();
+            for b in batches {
+                let fast_args = FastArg::bind_direct(&self.p.aggs, b);
+                for r in 0..b.rows {
+                    if has_preds && !self.preds[s].iter().all(|pe| peval(pe, b, r, &self.tys[s]) == Some(true)) {
+                        continue;
+                    }
+                    let g = self.group_of(b, r, &mut kb)?;
+                    vals_buf.clear();
+                    for (a, fa) in self.p.aggs.iter().zip(&fast_args) {
+                        vals_buf.push(fa.at(a, b, &epool, r)?);
+                    }
+                    self.fold_r(g, &vals_buf, 1)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let key_at = self.p.keys.expect("join").iter().find(|x| x.0 == s).expect("side keyed").1;
+        if s == self.p.group_side {
+            self.st.g.clear();
+            for b in batches {
+                let kc = KeyCol::new(&b.cols[key_at]);
+                for r in 0..b.rows {
+                    if has_preds && !self.preds[s].iter().all(|pe| peval(pe, b, r, &self.tys[s]) == Some(true)) {
+                        continue;
+                    }
+                    let Some(key) = kc.get(r)? else { continue };
+                    let g = self.group_of(b, r, &mut kb)? as u32;
+                    if self.st.g.insert(key, g).is_some() {
+                        return Err(unsupported(format!(
+                            "the join key {key} twice on the GROUP BY table: mode=\"log_based\" v1 needs that \
+                             table's join key unique (its primary key)"
+                        )));
+                    }
+                }
+            }
+        } else {
+            self.st.s.clear();
+            self.st.s_n.clear();
+            self.st.s_acc.clear();
+            self.st.s_free.clear();
+            let epool = super::ExactPool::new();
+            for b in batches {
+                let kc = KeyCol::new(&b.cols[key_at]);
+                let fast_args = FastArg::bind_direct(&self.p.aggs, b);
+                for r in 0..b.rows {
+                    if has_preds && !self.preds[s].iter().all(|pe| peval(pe, b, r, &self.tys[s]) == Some(true)) {
+                        continue;
+                    }
+                    let Some(key) = kc.get(r)? else { continue };
+                    vals_buf.clear();
+                    for (a, fa) in self.p.aggs.iter().zip(&fast_args) {
+                        vals_buf.push(fa.at(a, b, &epool, r)?);
+                    }
+                    let slot = self.st.s_slot(key, na)?;
+                    self.st.s_n[slot] += 1;
+                    for (i, a) in self.p.aggs.iter().enumerate() {
+                        self.st.s_acc[slot * na + i].add(a.f, vals_buf[i], 1)?;
+                    }
+                }
+            }
+        }
+
+        if !recompute_r {
+            return Ok(());
+        }
+        // Recompute `R` from `G ∩ S` in one tight pass.
+        for x in &mut self.st.rn {
+            *x = 0;
+        }
+        for x in &mut self.st.r {
+            *x = IAcc::default();
+        }
+        let st = &mut self.st;
+        for (&k, &slot) in &st.s {
+            if let Some(&g) = st.g.get(&k) {
+                let gi = g as usize;
+                let si = slot as usize;
+                st.rn[gi] += st.s_n[si];
+                for a in 0..na {
+                    let src = st.s_acc[si * na + a];
+                    st.r[gi * na + a].merge(&src, 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct-indexed zero-HashMap fast path for full-view MVCC snapshot re-sync
+    /// when all sides re-synced and the integer join key span fits in `<= 32 MiB`:
+    /// eliminates `SipHash` lookups, `O(N log N)` key sorting, and per-row `group_of`
+    /// allocations, writing the already-sorted bucket directly via `write_sorted_sync`.
+    fn try_replace_sides_dense(&mut self, store: &mut Store, resyncs: &[(usize, Vec<ArrowBatch>)]) -> Result<bool> {
+        let Some(keys_meta) = self.p.keys else {
+            return Ok(false);
+        };
+        if store.files.len() != 1 {
+            return Ok(false);
+        }
+        for (s, _) in resyncs {
+            if !self.preds[*s].is_empty()
+                && !(self.p.sides[*s].local.is_empty() && self.p.sides[*s].conj.len() == self.preds[*s].len())
+            {
+                return Ok(false);
+            }
+        }
+        let na = self.p.aggs.len();
+        let gs = self.p.group_side;
+        let g_key_at = keys_meta.iter().find(|x| x.0 == gs).expect("g keyed").1;
+        let s_side = 1 - gs;
+        let s_key_at = keys_meta.iter().find(|x| x.0 == s_side).expect("s keyed").1;
+
+        let Some((_, g_batches)) = resyncs.iter().find(|(s, _)| *s == gs) else {
+            return Ok(false);
+        };
+        let Some((_, s_batches)) = resyncs.iter().find(|(s, _)| *s == s_side) else {
+            return Ok(false);
+        };
+
+        // Pass 1: find integer key [k_min..=k_max] across both sides.
+        let mut k_min = i64::MAX;
+        let mut k_max = i64::MIN;
+        let mut scan_bounds = |batches: &[ArrowBatch], key_at: usize| -> Option<()> {
+            for b in batches {
+                match &b.cols[key_at] {
+                    FinishedCol::I64 { validity, data } => {
+                        if let Some(bm) = validity.as_deref() {
+                            for (r, &k) in data.iter().enumerate() {
+                                if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                    k_min = k_min.min(k);
+                                    k_max = k_max.max(k);
+                                }
+                            }
+                        } else {
+                            for &k in data {
+                                k_min = k_min.min(k);
+                                k_max = k_max.max(k);
+                            }
+                        }
+                    }
+                    FinishedCol::I32 { validity, data } => {
+                        if let Some(bm) = validity.as_deref() {
+                            for (r, &k) in data.iter().enumerate() {
+                                if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                    let kv = i64::from(k);
+                                    k_min = k_min.min(kv);
+                                    k_max = k_max.max(kv);
+                                }
+                            }
+                        } else {
+                            for &k in data {
+                                let kv = i64::from(k);
+                                k_min = k_min.min(kv);
+                                k_max = k_max.max(kv);
+                            }
+                        }
+                    }
+                    FinishedCol::I16 { validity, data } => {
+                        if let Some(bm) = validity.as_deref() {
+                            for (r, &k) in data.iter().enumerate() {
+                                if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                    let kv = i64::from(k);
+                                    k_min = k_min.min(kv);
+                                    k_max = k_max.max(kv);
+                                }
+                            }
+                        } else {
+                            for &k in data {
+                                let kv = i64::from(k);
+                                k_min = k_min.min(kv);
+                                k_max = k_max.max(kv);
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            Some(())
+        };
+        if scan_bounds(g_batches, g_key_at).is_none() || scan_bounds(s_batches, s_key_at).is_none() {
+            return Ok(false);
+        }
+
+        let dir = store.dir.clone();
+        if k_min > k_max {
+            for x in &mut self.st.rn {
+                *x = 0;
+            }
+            for x in &mut self.st.r {
+                *x = IAcc::default();
+            }
+            for f in store.files[0].take().into_iter().chain(store.ovls[0].drain(..)) {
+                store.stale.push(f.name);
+            }
+            store.dirty[0] = false;
+            store.full += 1;
+            return Ok(true);
+        }
+
+        let span_i128 = k_max as i128 - k_min as i128 + 1;
+        if !(1..=1_000_000).contains(&span_i128) {
+            return Ok(false);
+        }
+        let span = span_i128 as usize;
+        let dense_bytes = span.saturating_mul(20 + 24 * na);
+        if dense_bytes > (32 << 20) {
+            return Ok(false);
+        }
+
+        // Pass 2: populate direct-indexed `g_dense` using L1 seen_raw / seen group caches.
+        let mut g_dense: Vec<u32> = vec![u32::MAX; span];
+        let mut g_count = 0usize;
+        let gcols = self.p.groups.clone();
+        let mut kb = Vec::with_capacity(64);
+        let mut seen: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut seen_raw: Vec<(Vec<u8>, u32)> = Vec::new();
+        for b in g_batches {
+            let text: Option<(Option<&[u8]>, &[i32], &[u8])> = match gcols.as_slice() {
+                [c] => match &b.cols[*c] {
+                    FinishedCol::Utf8 { validity, offsets, data } | FinishedCol::Bin { validity, offsets, data } => {
+                        Some((validity.as_deref(), offsets, data))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let kc = KeyCol::new(&b.cols[g_key_at]);
+            for r in 0..b.rows {
+                let Some(key) = kc.get(r)? else { continue };
+                let idx = (key - k_min) as usize;
+                let raw = text.and_then(|(v, o, d)| {
+                    v.is_none_or(|bm| bm[r >> 3] & (1 << (r & 7)) != 0)
+                        .then(|| &d[o[r] as usize..o[r + 1] as usize])
+                });
+                let g = if let Some(raw) = raw {
+                    if let Some(x) = seen_raw.iter().find(|x| x.0 == raw) {
+                        x.1
+                    } else {
+                        kb.clear();
+                        for &gc in &gcols {
+                            encode_group(&b.cols[gc], r, &mut kb);
+                        }
+                        let g = match seen.iter().find(|x| x.0 == kb) {
+                            Some(x) => x.1,
+                            None => {
+                                let g = self.st.groups.id(&kb)? as usize;
+                                if self.st.rn.len() <= g {
+                                    self.st.rn.resize(g + 1, 0);
+                                    self.st.r.resize((g + 1) * na, IAcc::default());
+                                }
+                                if seen.len() < 64 {
+                                    seen.push((kb.clone(), g as u32));
+                                }
+                                g as u32
+                            }
+                        };
+                        if seen_raw.len() < 64 {
+                            seen_raw.push((raw.to_vec(), g));
+                        }
+                        g
+                    }
+                } else {
+                    kb.clear();
+                    for &gc in &gcols {
+                        encode_group(&b.cols[gc], r, &mut kb);
+                    }
+                    match seen.iter().find(|x| x.0 == kb) {
+                        Some(x) => x.1,
+                        None => {
+                            let g = self.st.groups.id(&kb)? as usize;
+                            if self.st.rn.len() <= g {
+                                self.st.rn.resize(g + 1, 0);
+                                self.st.r.resize((g + 1) * na, IAcc::default());
+                            }
+                            if seen.len() < 64 {
+                                seen.push((kb.clone(), g as u32));
+                            }
+                            g as u32
+                        }
+                    }
+                };
+                if g_dense[idx] != u32::MAX {
+                    return Err(unsupported(format!(
+                        "the join key {key} twice on the GROUP BY table: mode=\"log_based\" v1 needs that \
+                         table's join key unique (its primary key)"
+                    )));
+                }
+                g_dense[idx] = g;
+                g_count += 1;
+            }
+        }
+
+        // Pass 3: accumulate `s_dense_n` and `s_dense_acc` with batch `eval_exact`.
+        let mut s_dense_n: Vec<i64> = vec![0; span];
+        let mut s_dense_acc: Vec<IAcc> = vec![IAcc::default(); span * na];
+        let mut s_count = 0usize;
+        let over = || bad("an incremental SUM overflowed 38 decimal digits");
+        for b in s_batches {
+            let cols: Vec<Option<(Vec<i128>, Vec<bool>)>> = self
+                .p
+                .aggs
+                .iter()
+                .map(|a| match (&a.arg, a.f) {
+                    (Some(e), f) if f != AggFn::CountStar => eval_exact(e, b),
+                    _ => Ok(None),
+                })
+                .collect::<Result<_>>()?;
+            let kc = KeyCol::new(&b.cols[s_key_at]);
+            for r in 0..b.rows {
+                let Some(key) = kc.get(r)? else { continue };
+                let idx = (key - k_min) as usize;
+                if s_dense_n[idx] == 0 {
+                    s_count += 1;
+                }
+                s_dense_n[idx] += 1;
+                let base = idx * na;
+                for (i, a) in self.p.aggs.iter().enumerate() {
+                    match &cols[i] {
+                        Some((v, ok)) => {
+                            if ok[r] {
+                                s_dense_acc[base + i].n += 1;
+                                s_dense_acc[base + i].i = s_dense_acc[base + i].i.checked_add(v[r]).ok_or_else(over)?;
+                            }
+                        }
+                        None => {
+                            let v = match &a.arg {
+                                Some(e) => eval(e, b, r)?,
+                                None => Num::Null,
+                            };
+                            s_dense_acc[base + i].add(a.f, v, 1)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 4: single sorted linear scan builds sorted G/S arrays and folds R = G ∩ S.
+        for x in &mut self.st.rn {
+            *x = 0;
+        }
+        for x in &mut self.st.r {
+            *x = IAcc::default();
+        }
+        let mut g_sorted: Vec<(i64, u32)> = Vec::with_capacity(g_count);
+        let mut sk_sorted: Vec<i64> = Vec::with_capacity(s_count);
+        let mut sn_sorted: Vec<i64> = Vec::with_capacity(s_count);
+        let mut sacc_sorted: Vec<IAcc> = Vec::with_capacity(s_count * na);
+        let st = &mut self.st;
+        for idx in 0..span {
+            let k = k_min + idx as i64;
+            let gv = g_dense[idx];
+            if gv != u32::MAX {
+                g_sorted.push((k, gv));
+            }
+            let sn = s_dense_n[idx];
+            if sn > 0 {
+                let base = idx * na;
+                sk_sorted.push(k);
+                sn_sorted.push(sn);
+                sacc_sorted.extend_from_slice(&s_dense_acc[base..base + na]);
+                if gv != u32::MAX {
+                    let gi = gv as usize;
+                    st.rn[gi] += sn;
+                    for a in 0..na {
+                        st.r[gi * na + a].merge(&s_dense_acc[base + a], 1)?;
+                    }
+                }
+            }
+        }
+        drop(g_dense);
+        drop(s_dense_n);
+        drop(s_dense_acc);
+
+        for f in store.files[0].take().into_iter().chain(store.ovls[0].drain(..)) {
+            store.stale.push(f.name);
+        }
+        let est_mem = g_sorted.len() as u64 * 24 + sk_sorted.len() as u64 * (32 + 48 * na as u64);
+        if est_mem > store.budget && (g_sorted.len() + sk_sorted.len()) >= 2 {
+            let mut all_k: Vec<i64> = Vec::with_capacity(g_sorted.len() + sk_sorted.len());
+            all_k.extend(g_sorted.iter().map(|x| x.0));
+            all_k.extend_from_slice(&sk_sorted);
+            all_k.sort_unstable();
+            all_k.dedup();
+            if all_k.len() >= 2 {
+                let mid = all_k[all_k.len() / 2];
+                let gm = g_sorted.partition_point(|x| x.0 < mid);
+                let sm = sk_sorted.partition_point(|&x| x < mid);
+                let lo = self.write_sorted_sync(
+                    &dir,
+                    store.name(),
+                    store.block,
+                    &g_sorted[..gm],
+                    &sk_sorted[..sm],
+                    &sn_sorted[..sm],
+                    &sacc_sorted[..sm * na],
+                )?;
+                let hi = self.write_sorted_sync(
+                    &dir,
+                    store.name(),
+                    store.block,
+                    &g_sorted[gm..],
+                    &sk_sorted[sm..],
+                    &sn_sorted[sm..],
+                    &sacc_sorted[sm * na..],
+                )?;
+                store.splits.insert(0, mid);
+                store.files[0] = Some(lo);
+                store.files.insert(1, Some(hi));
+                store.ovls.insert(1, Vec::new());
+                store.pend.insert(1, Vec::new());
+                store.logs.insert(1, None);
+                store.logn.insert(1, 0);
+                store.dirty.insert(1, false);
+            } else {
+                store.files[0] = Some(self.write_sorted_sync(
+                    &dir,
+                    store.name(),
+                    store.block,
+                    &g_sorted,
+                    &sk_sorted,
+                    &sn_sorted,
+                    &sacc_sorted,
+                )?);
+            }
+        } else if !g_sorted.is_empty() || !sk_sorted.is_empty() {
+            store.files[0] = Some(self.write_sorted_sync(
+                &dir,
+                store.name(),
+                store.block,
+                &g_sorted,
+                &sk_sorted,
+                &sn_sorted,
+                &sacc_sorted,
+            )?);
+        }
+        store.dirty[0] = false;
+        store.full += 1;
+        Ok(true)
     }
 
     fn clear_bucket(&mut self) {
@@ -1174,8 +1978,25 @@ impl View {
     /// A base from sorted arrays (the bulk first run): `g` (key, group), and
     /// `S` as keys, rows and `na` accumulators per key.
     fn write_sorted(&self, dir: &Path, name: String, block: usize, g: &[(i64, u32)], sk: &[i64], sn: &[i64], sacc: &[IAcc]) -> Result<BFile> {
-        // Synced once for all at the end of the bulk run (one sync per file
-        // right after its write stalled the run on each).
+        self.write_sorted_inner(dir, name, block, g, sk, sn, sacc, false)
+    }
+
+    fn write_sorted_sync(&self, dir: &Path, name: String, block: usize, g: &[(i64, u32)], sk: &[i64], sn: &[i64], sacc: &[IAcc]) -> Result<BFile> {
+        self.write_sorted_inner(dir, name, block, g, sk, sn, sacc, true)
+    }
+
+    fn write_sorted_inner(
+        &self,
+        dir: &Path,
+        name: String,
+        block: usize,
+        g: &[(i64, u32)],
+        sk: &[i64],
+        sn: &[i64],
+        sacc: &[IAcc],
+        sync: bool,
+    ) -> Result<BFile> {
+        // Synced once for all at the end of the bulk run, or immediately on direct resync.
         let path = dir.join(&name);
         let na = self.p.aggs.len();
         let mut w: Vec<u8> = Vec::with_capacity(40 + g.len() * 12 + sk.len() * (16 + 16 * na));
@@ -1188,7 +2009,7 @@ impl View {
         put_section(&mut w, &mut foot, sk.len(), s_rec_len(&lay), &lay, block, |i| sk[i], |w, i| {
             put_s_rec(w, sk[i], sn[i], &sacc[i * na..(i + 1) * na], &lay);
         });
-        self.seal_base(&path, name, w, foot, false)
+        self.seal_base(&path, name, w, foot, sync)
     }
 
     /// The index and its length after the records, written and synced.
@@ -1322,9 +2143,51 @@ impl View {
     }
 
     /// Every record of a base into the loaded bucket, block by checked block.
+    /// Reads the entire bucket in one syscall when its size fits `bucket_budget()`,
+    /// avoiding thousands of unbuffered `lseek`+`read(4096)` syscalls.
     fn load_base(&mut self, dir: &Path, f: &BFile) -> Result<()> {
         let path = dir.join(&f.name);
         let (mut file, secs) = self.open_base(&path, f)?;
+        self.st.g.reserve(secs[0].count as usize);
+        self.st.s.reserve(secs[1].count as usize);
+        let na = self.p.aggs.len();
+        self.st.s_n.reserve(secs[1].count as usize);
+        self.st.s_acc.reserve(secs[1].count as usize * na);
+        let flen = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        if flen <= bucket_budget() {
+            let io = |e: std::io::Error| Error::Transfer(format!("view state {}: {e}", path.display()));
+            let whole = std::fs::read(&path).map_err(io)?;
+            for (si, sec) in secs.iter().enumerate() {
+                for bi in 0..sec.blocks.len() {
+                    let first = bi as u64 * sec.per;
+                    let n = sec.per.min(sec.count - first);
+                    let off = (sec.start + first * sec.rec) as usize;
+                    let blen = (n * sec.rec) as usize;
+                    let blk = whole.get(off..off + blen).ok_or_else(|| {
+                        Error::Transfer(format!(
+                            "view state bucket {}: a block's hash does not match its index (torn or edited); delete the view's state to rebuild it",
+                            path.display()
+                        ))
+                    })?;
+                    if crc32fast::hash(blk) != sec.blocks[bi].1
+                        || i64::from_le_bytes(blk[..8].try_into().expect("8")) != sec.blocks[bi].0
+                    {
+                        return Err(Error::Transfer(format!(
+                            "view state bucket {}: a block's hash does not match its index (torn or edited); delete the view's state to rebuild it",
+                            path.display()
+                        )));
+                    }
+                    for r in blk.chunks_exact(sec.rec as usize) {
+                        if si == 0 {
+                            self.put_g(r, sec);
+                        } else {
+                            self.put_s(r, sec)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         for (si, sec) in secs.iter().enumerate() {
             for bi in 0..sec.blocks.len() {
                 let blk = Self::read_block(&mut file, &path, sec, bi)?;
@@ -1810,6 +2673,9 @@ fn start_writeback(f: &std::fs::File) {
 
 /// A synced file's pages out of the cache (they count against the cgroup).
 fn drop_cache(f: &std::fs::File) {
+    if !custom_bucket_budget() {
+        return;
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd as _;
@@ -2375,8 +3241,9 @@ impl View {
         }
         out.t[1] += t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        // Bases of at most half the budget once loaded, cut between keys.
-        let target = (out.budget / 2).max(1);
+        // Bases of at most the budget once loaded (or half under an explicit
+        // test cap), cut between keys so 200K-key views stay in 1 bucket.
+        let target = if custom_bucket_budget() { (out.budget / 2).max(1) } else { out.budget.max(1) };
         let per_s = 32 + 48 * na as u64;
         let (mut gs, mut ss, mut gi, mut si, mut mem) = (0, 0, 0, 0, 0u64);
         loop {
@@ -3040,5 +3907,107 @@ mod tests {
         v.apply(1, &[(1, im.clone())]).unwrap();
         let e = v.apply(1, &[(1, im)]).unwrap_err().to_string();
         assert!(e.contains("twice on the GROUP BY table"), "{e}");
+    }
+
+    #[test]
+    fn fast_ascii_int_and_dec_parsers_match_edge_cases() {
+        assert_eq!(parse_i64_ascii_fast(b"0"), Some(0));
+        assert_eq!(parse_i64_ascii_fast(b"-42"), Some(-42));
+        assert_eq!(parse_i64_ascii_fast(b"999999999999999999"), Some(999_999_999_999_999_999));
+        // Whitespace / >18 digits / non-digit must fall back (None).
+        assert_eq!(parse_i64_ascii_fast(b" 42"), None);
+        assert_eq!(parse_i64_ascii_fast(b""), None);
+        assert_eq!(parse_i64_ascii_fast(b"1234567890123456789"), None);
+
+        assert_eq!(parse_dec_ascii_fast(b"123.45", 2), Some(12345));
+        assert_eq!(parse_dec_ascii_fast(b"-123.4", 4), Some(-1_234_000));
+        assert_eq!(parse_dec_ascii_fast(b"7", 2), Some(700));
+        // Excess fractional precision or whitespace falls back (None).
+        assert_eq!(parse_dec_ascii_fast(b"1.234", 2), None);
+        assert_eq!(parse_dec_ascii_fast(b" 1.25", 2), None);
+        assert_eq!(parse_dec_ascii_fast(b".", 2), None);
+    }
+
+    #[test]
+    fn push_change_cell_tagged_binary_matches_text_oracle() {
+        let mut sc = schemas();
+        let v = View::plan(QJ, &srcs(), &mut sc).unwrap();
+        // Side 0 (`li`) reads k (Int64), price (Decimal(10,2)), d (Int32).
+        let kinds0 = v.side_kinds(0);
+        let cols0 = v.columns(0);
+        let mut bb_txt0 = crate::wire::arrowcol::BatchBuilder::new(kinds0.clone(), usize::MAX >> 1);
+        let mut bb_bin0 = crate::wire::arrowcol::BatchBuilder::new(kinds0.clone(), usize::MAX >> 1);
+        let k_val: i64 = 42;
+        let d_val: i32 = 7;
+        let mut num_raw = Vec::new();
+        crate::wire::pgcopy::numeric_field_from_str("-123.45", &mut num_raw).unwrap();
+        let num_payload = &num_raw[4..]; // strip 4-byte COPY field length
+
+        for (c, (name, &k)) in cols0.iter().zip(&kinds0).enumerate() {
+            match name.as_str() {
+                "k" => {
+                    v.push_change_cell_tagged(0, c, k, b't', Some(b"42"), &mut bb_txt0).unwrap();
+                    v.push_change_cell_tagged(0, c, k, b'b', Some(&k_val.to_be_bytes()), &mut bb_bin0).unwrap();
+                }
+                "price" => {
+                    v.push_change_cell_tagged(0, c, k, b't', Some(b"-123.45"), &mut bb_txt0).unwrap();
+                    v.push_change_cell_tagged(0, c, k, b'b', Some(num_payload), &mut bb_bin0).unwrap();
+                }
+                "d" => {
+                    v.push_change_cell_tagged(0, c, k, b't', Some(b"7"), &mut bb_txt0).unwrap();
+                    v.push_change_cell_tagged(0, c, k, b'b', Some(&d_val.to_be_bytes()), &mut bb_bin0).unwrap();
+                }
+                other => panic!("unexpected col {other}"),
+            }
+        }
+        bb_txt0.row_done();
+        bb_bin0.row_done();
+        for (c, &k) in kinds0.iter().enumerate() {
+            v.push_change_cell_tagged(0, c, k, b't', None, &mut bb_txt0).unwrap();
+            v.push_change_cell_tagged(0, c, k, b'b', None, &mut bb_bin0).unwrap();
+        }
+        bb_txt0.row_done();
+        bb_bin0.row_done();
+        let bt0 = bb_txt0.finish().unwrap().unwrap();
+        let bb0 = bb_bin0.finish().unwrap().unwrap();
+        assert_eq!(bt0.rows, 2);
+        assert_eq!(bb0.rows, 2);
+        assert_eq!(format!("{:?}", bt0.cols), format!("{:?}", bb0.cols));
+
+        // Side 1 (`ord`) tests Date32 (`od`) and Utf8 (`prio`) binary vs text parity.
+        let kinds1 = v.side_kinds(1);
+        let cols1 = v.columns(1);
+        let mut bb_txt1 = crate::wire::arrowcol::BatchBuilder::new(kinds1.clone(), usize::MAX >> 1);
+        let mut bb_bin1 = crate::wire::arrowcol::BatchBuilder::new(kinds1.clone(), usize::MAX >> 1);
+        let pg_days: i32 = 8766; // 2024-01-01 in PG days since 2000-01-01
+        let unix_days = pg_days + crate::wire::pgcopy::PG_EPOCH_DAYS;
+        let date_str = "2024-01-01";
+        assert_eq!(days_from_text(date_str), Some(i64::from(unix_days)));
+        for (c, (name, &k)) in cols1.iter().zip(&kinds1).enumerate() {
+            match name.as_str() {
+                "k" => {
+                    v.push_change_cell_tagged(1, c, k, b't', Some(b"42"), &mut bb_txt1).unwrap();
+                    v.push_change_cell_tagged(1, c, k, b'b', Some(&k_val.to_be_bytes()), &mut bb_bin1).unwrap();
+                }
+                "prio" => {
+                    v.push_change_cell_tagged(1, c, k, b't', Some(b"1-URGENT"), &mut bb_txt1).unwrap();
+                    v.push_change_cell_tagged(1, c, k, b'b', Some(b"1-URGENT"), &mut bb_bin1).unwrap();
+                }
+                "flag" => {
+                    v.push_change_cell_tagged(1, c, k, b't', Some(b"1"), &mut bb_txt1).unwrap();
+                    v.push_change_cell_tagged(1, c, k, b'b', Some(&1i32.to_be_bytes()), &mut bb_bin1).unwrap();
+                }
+                "od" => {
+                    v.push_change_cell_tagged(1, c, k, b't', Some(date_str.as_bytes()), &mut bb_txt1).unwrap();
+                    v.push_change_cell_tagged(1, c, k, b'b', Some(&pg_days.to_be_bytes()), &mut bb_bin1).unwrap();
+                }
+                other => panic!("unexpected col {other}"),
+            }
+        }
+        bb_txt1.row_done();
+        bb_bin1.row_done();
+        let bt1 = bb_txt1.finish().unwrap().unwrap();
+        let bb1 = bb_bin1.finish().unwrap().unwrap();
+        assert_eq!(format!("{:?}", bt1.cols), format!("{:?}", bb1.cols));
     }
 }

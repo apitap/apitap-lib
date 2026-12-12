@@ -85,6 +85,20 @@ pub(crate) trait Source: Sized + Send + Sync {
         want: usize,
         delta: Option<&Delta>,
     ) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// Like [`Self::span_stmts`], with an optional known `(col, lo, hi)` bound
+    /// hint so sources that range-split on an integer key can split `[lo..hi]`
+    /// directly without an extra unfiltered `MIN/MAX` query.
+    fn span_stmts_hint(
+        &self,
+        table: &str,
+        plan: &TablePlan,
+        lane: &Lane,
+        want: usize,
+        delta: Option<&Delta>,
+        _hint: Option<&(String, i64, i64)>,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send {
+        self.span_stmts(table, plan, lane, want, delta)
+    }
     /// Consume `pipes` with `pipe::Pipes::run` (parallel) or
     /// `pipe::Pipes::run_inline` (one stream); nothing else can. The queue is
     /// `pipe::Spans`, whose `next` refuses as soon as the set's latch is set,

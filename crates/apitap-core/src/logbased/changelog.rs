@@ -110,10 +110,10 @@ impl Changes {
         TableWindow::seal(table, layout, self)
     }
 
-    /// O(cols) once, and only until the first masked row is seen.
+    /// O(1) via `Tuple::has_toast`, and only until the first masked row is seen.
     fn note_mask(&mut self, row: &Tuple) {
         if !self.masked {
-            self.masked = (0..row.len()).any(|i| matches!(row.view(i), Cellv::UnchangedToast));
+            self.masked = row.has_toast();
         }
     }
 

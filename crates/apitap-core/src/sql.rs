@@ -360,15 +360,28 @@ enum OExpr {
     Bin(Box<OExpr>, char, Box<OExpr>),
 }
 
+/// Convert an integer/decimal-sum `Acc::AvgD(s, n)` to its `f64` average once
+/// at finalize time, avoiding per-row `i128 -> f64` division during folding.
+#[inline]
+pub(crate) fn avgd_f64(s: i128, n: u64, ty: Option<Ty>) -> f64 {
+    let sc = scale(ty.unwrap_or(Ty::Int));
+    if sc == 0 {
+        s as f64 / n as f64
+    } else {
+        (s as f64 / pow10f(sc)) / n as f64
+    }
+}
+
 /// An aggregate's value as a float (`None`: NULL).
 fn acc_f64(a: &Acc, ag: &Agg) -> Option<f64> {
     match *a {
         Acc::None if matches!(ag.f, AggFn::Count | AggFn::CountStar) => Some(0.0),
         Acc::None => None,
         Acc::I(x) => Some(x as f64),
-        Acc::D(x) => Some(x as f64 / 10f64.powi(i32::from(scale(ag.ty.unwrap_or(Ty::Int))))),
+        Acc::D(x) => Some(x as f64 / pow10f(scale(ag.ty.unwrap_or(Ty::Int)))),
         Acc::F(x) => Some(x),
         Acc::Avg(s, n) => Some(s / n as f64),
+        Acc::AvgD(s, n) => Some(avgd_f64(s, n, ag.ty)),
         Acc::N(n) => Some(n as f64),
         // Refused in arithmetic at plan time (`oexpr`).
         Acc::T(_) => None,
@@ -554,6 +567,293 @@ fn as_f64(n: Num, t: Ty) -> Option<f64> {
         Num::Int(i) => Some(i as f64),
         Num::Dec(d) => Some(d as f64 / pow10f(scale(t))),
         Num::Float(f) => Some(f),
+    }
+}
+
+/// Structural equality for exact arithmetic `VExpr` subtrees, enabling
+/// per-batch Common Subexpression Elimination (e.g. `l_extendedprice * (1 - l_discount)`
+/// computed once and reused across multiple aggregates in TPC-H Q1/Q7/Q8/Q9).
+fn vexpr_eq(a: &VExpr, b: &VExpr) -> bool {
+    match (a, b) {
+        (VExpr::Col(i1, k1), VExpr::Col(i2, k2)) => i1 == i2 && k1 == k2,
+        (VExpr::Int(x), VExpr::Int(y)) => x == y,
+        (VExpr::Dec(v1, s1), VExpr::Dec(v2, s2)) => v1 == v2 && s1 == s2,
+        (VExpr::Neg(x), VExpr::Neg(y)) => vexpr_eq(x, y),
+        (VExpr::Scaled(x, s1), VExpr::Scaled(y, s2)) => s1 == s2 && vexpr_eq(x, y),
+        (VExpr::Bin(l1, o1, r1), VExpr::Bin(l2, o2, r2)) => o1 == o2 && vexpr_eq(l1, l2) && vexpr_eq(r1, r2),
+        _ => false,
+    }
+}
+
+/// Per-batch zero-copy + CSE exact-arithmetic pool. Leaf `Dec128` columns
+/// borrow straight from the `ArrowBatch` without cloning, non-null results
+/// carry `None` validity (zero `Vec<bool>` allocation), and shared
+/// subexpressions are evaluated once per batch.
+pub(crate) struct ExactPool<'p, 'a> {
+    exprs: Vec<&'p VExpr>,
+    cols: Vec<(std::borrow::Cow<'a, [i128]>, Option<std::borrow::Cow<'a, [u8]>>)>,
+}
+
+impl<'p, 'a> ExactPool<'p, 'a> {
+    pub(crate) fn new() -> Self {
+        Self { exprs: Vec::new(), cols: Vec::new() }
+    }
+
+    fn and_valid(
+        a: &Option<std::borrow::Cow<'a, [u8]>>,
+        b: &Option<std::borrow::Cow<'a, [u8]>>,
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        match (a, b) {
+            (None, None) => None,
+            (Some(x), None) => Some(x.clone()),
+            (None, Some(y)) => Some(y.clone()),
+            (Some(x), Some(y)) => {
+                let v: Vec<u8> = x.iter().zip(y.iter()).map(|(&p, &q)| p & q).collect();
+                Some(std::borrow::Cow::Owned(v))
+            }
+        }
+    }
+
+    fn eval(&mut self, e: &'p VExpr, b: &'a ArrowBatch) -> Result<Option<usize>> {
+        if let Some(pos) = self.exprs.iter().position(|x| vexpr_eq(x, e)) {
+            return Ok(Some(pos));
+        }
+        let n = b.rows;
+        let res: (std::borrow::Cow<'a, [i128]>, Option<std::borrow::Cow<'a, [u8]>>) = match e {
+            VExpr::Col(i, k) => {
+                let int = matches!(kind_ty(*k), Some(Ty::Int));
+                match (&b.cols[*i], int) {
+                    (FinishedCol::Dec128 { validity, data }, false) if matches!(kind_ty(*k), Some(Ty::Dec(_))) => {
+                        (std::borrow::Cow::Borrowed(data.as_slice()), validity.as_deref().map(std::borrow::Cow::Borrowed))
+                    }
+                    (FinishedCol::I16 { validity, data }, true) => {
+                        (std::borrow::Cow::Owned(data.iter().map(|&x| i128::from(x)).collect()), validity.as_deref().map(std::borrow::Cow::Borrowed))
+                    }
+                    (FinishedCol::I32 { validity, data }, true) => {
+                        (std::borrow::Cow::Owned(data.iter().map(|&x| i128::from(x)).collect()), validity.as_deref().map(std::borrow::Cow::Borrowed))
+                    }
+                    (FinishedCol::I64 { validity, data }, true) => {
+                        (std::borrow::Cow::Owned(data.iter().map(|&x| i128::from(x)).collect()), validity.as_deref().map(std::borrow::Cow::Borrowed))
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            VExpr::Int(v) => (std::borrow::Cow::Owned(vec![i128::from(*v); n]), None),
+            VExpr::Dec(v, _) => (std::borrow::Cow::Owned(vec![*v; n]), None),
+            VExpr::Scaled(x, _) => {
+                if !matches!(type_of(x)?, Ty::Int) {
+                    return Ok(None);
+                }
+                return self.eval(x, b);
+            }
+            VExpr::Neg(x) => {
+                let int = matches!(type_of(x)?, Ty::Int);
+                let Some(ix) = self.eval(x, b)? else { return Ok(None) };
+                let (src, ok) = (&self.cols[ix].0, self.cols[ix].1.clone());
+                let mut out = Vec::with_capacity(n);
+                match &ok {
+                    None => {
+                        for &v in src.iter() {
+                            if int && v == i128::from(i64::MIN) {
+                                return Err(bad("integer overflow"));
+                            }
+                            out.push(-v);
+                        }
+                    }
+                    Some(bm) => {
+                        for (r, &v) in src.iter().enumerate() {
+                            if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                if int && v == i128::from(i64::MIN) {
+                                    return Err(bad("integer overflow"));
+                                }
+                                out.push(-v);
+                            } else {
+                                out.push(0);
+                            }
+                        }
+                    }
+                }
+                (std::borrow::Cow::Owned(out), ok)
+            }
+            VExpr::Bin(l, op, rt) => {
+                let (tl, tr, tout) = (type_of(l)?, type_of(rt)?, type_of(e)?);
+                if !matches!(op, '+' | '-' | '*') || matches!(tout, Ty::Float) {
+                    return Ok(None);
+                }
+                let lit = |e: &VExpr| match e {
+                    VExpr::Int(v) => Some(i128::from(*v)),
+                    VExpr::Dec(v, _) => Some(*v),
+                    _ => None,
+                };
+                if let (Ty::Dec(sc), Some(c)) = (tout, lit(l).or_else(|| lit(rt))) {
+                    let left = lit(l).is_some();
+                    let (other, so, sl) = if left { (rt.as_ref(), scale(tr), scale(tl)) } else { (l.as_ref(), scale(tl), scale(tr)) };
+                    let Some(io) = self.eval(other, b)? else { return Ok(None) };
+                    let src: &[i128] = &self.cols[io].0;
+                    let ok = self.cols[io].1.clone();
+                    let over = || bad("decimal overflow");
+                    let mut out = Vec::with_capacity(n);
+                    match (op, &ok) {
+                        ('*', None) => {
+                            for &v in src {
+                                out.push(v.checked_mul(c).ok_or_else(over)?);
+                            }
+                        }
+                        ('*', Some(bm)) => {
+                            for (r, &v) in src.iter().enumerate() {
+                                if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                    out.push(v.checked_mul(c).ok_or_else(over)?);
+                                } else {
+                                    out.push(0);
+                                }
+                            }
+                        }
+                        (_, None) => {
+                            let c = rescale(c, sl, sc)?;
+                            let up = P10.get((sc - so) as usize).copied().ok_or_else(|| bad("decimal scale past 38"))?;
+                            match (op, left, so == sc) {
+                                ('+', _, true) => {
+                                    for &v in src {
+                                        out.push(c.checked_add(v).ok_or_else(over)?);
+                                    }
+                                }
+                                ('-', true, true) => {
+                                    for &v in src {
+                                        out.push(c.checked_sub(v).ok_or_else(over)?);
+                                    }
+                                }
+                                ('-', false, true) => {
+                                    for &v in src {
+                                        out.push(v.checked_sub(c).ok_or_else(over)?);
+                                    }
+                                }
+                                _ => {
+                                    for &v in src {
+                                        let x = v.checked_mul(up).ok_or_else(over)?;
+                                        let r = match (op, left) {
+                                            ('+', _) => c.checked_add(x),
+                                            ('-', true) => c.checked_sub(x),
+                                            _ => x.checked_sub(c),
+                                        }
+                                        .ok_or_else(over)?;
+                                        out.push(r);
+                                    }
+                                }
+                            }
+                        }
+                        (_, Some(bm)) => {
+                            let c = rescale(c, sl, sc)?;
+                            let up = P10.get((sc - so) as usize).copied().ok_or_else(|| bad("decimal scale past 38"))?;
+                            for (r, &v) in src.iter().enumerate() {
+                                if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                    let x = if so == sc { v } else { v.checked_mul(up).ok_or_else(over)? };
+                                    let val = match (op, left) {
+                                        ('+', _) => c.checked_add(x),
+                                        ('-', true) => c.checked_sub(x),
+                                        _ => x.checked_sub(c),
+                                    }
+                                    .ok_or_else(over)?;
+                                    out.push(val);
+                                } else {
+                                    out.push(0);
+                                }
+                            }
+                        }
+                    }
+                    let idx = self.cols.len();
+                    self.exprs.push(e);
+                    self.cols.push((std::borrow::Cow::Owned(out), ok));
+                    return Ok(Some(idx));
+                }
+                let Some(il) = self.eval(l, b)? else { return Ok(None) };
+                let Some(ir) = self.eval(rt, b)? else { return Ok(None) };
+                let ok = Self::and_valid(&self.cols[il].1, &self.cols[ir].1);
+                let x: &[i128] = &self.cols[il].0;
+                let y: &[i128] = &self.cols[ir].0;
+                let mut out = Vec::with_capacity(n);
+                match (tout, &ok) {
+                    (Ty::Dec(_), None) if *op == '*' => {
+                        let over = || bad("decimal overflow");
+                        for (&xv, &yv) in x.iter().zip(y.iter()) {
+                            out.push(xv.checked_mul(yv).ok_or_else(over)?);
+                        }
+                    }
+                    (Ty::Dec(sc), None) => {
+                        let (sx, sy) = (scale(tl), scale(tr));
+                        let over = || bad("decimal overflow");
+                        let ux = P10.get((sc - sx) as usize).copied().ok_or_else(|| bad("decimal scale past 38"))?;
+                        let uy = P10.get((sc - sy) as usize).copied().ok_or_else(|| bad("decimal scale past 38"))?;
+                        for (&xv, &yv) in x.iter().zip(y.iter()) {
+                            let ax = if sx == sc { xv } else { xv.checked_mul(ux).ok_or_else(over)? };
+                            let ay = if sy == sc { yv } else { yv.checked_mul(uy).ok_or_else(over)? };
+                            let v = if *op == '+' { ax.checked_add(ay) } else { ax.checked_sub(ay) }.ok_or_else(over)?;
+                            out.push(v);
+                        }
+                    }
+                    (Ty::Dec(sc), Some(bm)) => {
+                        let (sx, sy) = (scale(tl), scale(tr));
+                        let over = || bad("decimal overflow");
+                        let ux = P10.get((sc - sx) as usize).copied().ok_or_else(|| bad("decimal scale past 38"))?;
+                        let uy = P10.get((sc - sy) as usize).copied().ok_or_else(|| bad("decimal scale past 38"))?;
+                        for r in 0..n {
+                            if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                let v = match op {
+                                    '*' => x[r].checked_mul(y[r]).ok_or_else(over)?,
+                                    '+' => {
+                                        let ax = if sx == sc { x[r] } else { x[r].checked_mul(ux).ok_or_else(over)? };
+                                        let ay = if sy == sc { y[r] } else { y[r].checked_mul(uy).ok_or_else(over)? };
+                                        ax.checked_add(ay).ok_or_else(over)?
+                                    }
+                                    _ => {
+                                        let ax = if sx == sc { x[r] } else { x[r].checked_mul(ux).ok_or_else(over)? };
+                                        let ay = if sy == sc { y[r] } else { y[r].checked_mul(uy).ok_or_else(over)? };
+                                        ax.checked_sub(ay).ok_or_else(over)?
+                                    }
+                                };
+                                out.push(v);
+                            } else {
+                                out.push(0);
+                            }
+                        }
+                    }
+                    (Ty::Int, None) => {
+                        for (&xv, &yv) in x.iter().zip(y.iter()) {
+                            let (a, c) = (xv as i64, yv as i64);
+                            let v = match op {
+                                '+' => a.checked_add(c),
+                                '-' => a.checked_sub(c),
+                                _ => a.checked_mul(c),
+                            }
+                            .ok_or_else(|| bad("integer overflow"))?;
+                            out.push(i128::from(v));
+                        }
+                    }
+                    (Ty::Int, Some(bm)) => {
+                        for r in 0..n {
+                            if bm[r >> 3] & (1 << (r & 7)) != 0 {
+                                let (a, c) = (x[r] as i64, y[r] as i64);
+                                let v = match op {
+                                    '+' => a.checked_add(c),
+                                    '-' => a.checked_sub(c),
+                                    _ => a.checked_mul(c),
+                                }
+                                .ok_or_else(|| bad("integer overflow"))?;
+                                out.push(i128::from(v));
+                            } else {
+                                out.push(0);
+                            }
+                        }
+                    }
+                    (Ty::Float, _) => unreachable!("returned above"),
+                }
+                (std::borrow::Cow::Owned(out), ok)
+            }
+            VExpr::Float(_) | VExpr::Cast(..) | VExpr::Case { .. } | VExpr::CaseB { .. } => return Ok(None),
+        };
+        let idx = self.cols.len();
+        self.exprs.push(e);
+        self.cols.push(res);
+        Ok(Some(idx))
     }
 }
 
@@ -846,6 +1146,40 @@ fn key_at(c: &FinishedCol, r: usize) -> Result<Option<i64>> {
         Num::Int(v) => Some(v),
         _ => None,
     })
+}
+
+/// Pre-bound join-key column reader for tight row loops (avoids per-row
+/// `FinishedCol` enum dispatch on the dense integer key lanes).
+enum KeyCol<'a> {
+    I16(&'a [i16], Option<&'a [u8]>),
+    I32(&'a [i32], Option<&'a [u8]>),
+    I64(&'a [i64], Option<&'a [u8]>),
+    Fallback(&'a FinishedCol),
+}
+
+impl<'a> KeyCol<'a> {
+    #[inline]
+    fn new(c: &'a FinishedCol) -> Self {
+        match c {
+            FinishedCol::I16 { validity, data } => Self::I16(data, validity.as_deref()),
+            FinishedCol::I32 { validity, data } => Self::I32(data, validity.as_deref()),
+            FinishedCol::I64 { validity, data } => Self::I64(data, validity.as_deref()),
+            _ => Self::Fallback(c),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, r: usize) -> Result<Option<i64>> {
+        match *self {
+            Self::I32(d, None) => Ok(Some(i64::from(d[r]))),
+            Self::I64(d, None) => Ok(Some(d[r])),
+            Self::I16(d, None) => Ok(Some(i64::from(d[r]))),
+            Self::I32(d, Some(bm)) => Ok(if bm[r >> 3] & (1 << (r & 7)) != 0 { Some(i64::from(d[r])) } else { None }),
+            Self::I64(d, Some(bm)) => Ok(if bm[r >> 3] & (1 << (r & 7)) != 0 { Some(d[r]) } else { None }),
+            Self::I16(d, Some(bm)) => Ok(if bm[r >> 3] & (1 << (r & 7)) != 0 { Some(i64::from(d[r])) } else { None }),
+            Self::Fallback(c) => key_at(c, r),
+        }
+    }
 }
 
 /// A text cell's bytes, if it is a non-NULL Utf8 cell.
@@ -1912,6 +2246,36 @@ impl KeyMap {
         }
     }
 
+    fn key_bounds(&self) -> Option<(i64, i64)> {
+        match self {
+            KeyMap::Direct8(lo, a) => {
+                let first = a.iter().position(|&g| g != u8::MAX)?;
+                let last = a.iter().rposition(|&g| g != u8::MAX)?;
+                Some((*lo + first as i64, *lo + last as i64))
+            }
+            KeyMap::Direct16(lo, a) => {
+                let first = a.iter().position(|&g| g != u16::MAX)?;
+                let last = a.iter().rposition(|&g| g != u16::MAX)?;
+                Some((*lo + first as i64, *lo + last as i64))
+            }
+            KeyMap::Direct32(lo, a) => {
+                let first = a.iter().position(|&g| g != u32::MAX)?;
+                let last = a.iter().rposition(|&g| g != u32::MAX)?;
+                Some((*lo + first as i64, *lo + last as i64))
+            }
+            KeyMap::Hash(m) => {
+                let mut it = m.keys();
+                let first = *it.next()?;
+                let (mut lo, mut hi) = (first, first);
+                for &k in it {
+                    lo = lo.min(k);
+                    hi = hi.max(k);
+                }
+                Some((lo, hi))
+            }
+        }
+    }
+
     fn bytes(&self) -> u64 {
         match self {
             KeyMap::Direct8(_, a) => a.len() as u64,
@@ -2047,6 +2411,10 @@ impl BuildMap {
         self.map.for_each_key(f)
     }
 
+    fn key_bounds(&self) -> Option<(i64, i64)> {
+        self.map.key_bounds()
+    }
+
     #[inline]
     fn look(&self, k: i64) -> Look<'_> {
         match (self.map.get(k), &self.multi) {
@@ -2108,6 +2476,9 @@ enum Acc {
     D(i128),
     F(f64),
     Avg(f64, u64),
+    /// Exact integer/decimal running sum + count for `AVG`, dividing once at
+    /// finalize (`avgd_f64`) instead of per-row `i128 -> f64` division.
+    AvgD(i128, u64),
     N(u64),
     /// MIN/MAX of text under a byte collation (`Agg::txt`).
     T(Txt),
@@ -2279,6 +2650,17 @@ fn merge_acc(a: &mut Acc, b: Acc, ag: &Agg) -> Result<()> {
         (Acc::None, y) => y,
         (Acc::N(x), Acc::N(y)) => Acc::N(x + y),
         (Acc::Avg(s, n), Acc::Avg(t, m)) => Acc::Avg(s + t, n + m),
+        (Acc::AvgD(s, n), Acc::AvgD(t, m)) => match s.checked_add(t) {
+            Some(ns) => Acc::AvgD(ns, n + m),
+            None => {
+                let p10 = pow10f(scale(ag.ty.unwrap_or(Ty::Int)));
+                Acc::Avg(s as f64 / p10 + t as f64 / p10, n + m)
+            }
+        },
+        (Acc::AvgD(s, n), Acc::Avg(t, m)) | (Acc::Avg(t, m), Acc::AvgD(s, n)) => {
+            let p10 = pow10f(scale(ag.ty.unwrap_or(Ty::Int)));
+            Acc::Avg(s as f64 / p10 + t, n + m)
+        }
         (Acc::I(x), Acc::I(y)) => Acc::I(match f {
             AggFn::Sum => x.checked_add(y).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?,
             AggFn::Min => x.min(y),
@@ -2453,13 +2835,36 @@ fn fold(a: &mut Acc, f: AggFn, ty: Option<Ty>, v: Num) -> Result<()> {
         AggFn::Count => {
             *a = Acc::N(if let Acc::N(n) = a { *n + 1 } else { 1 });
         }
-        AggFn::Avg => {
-            let x = as_f64(v, ty.unwrap_or(Ty::Float)).unwrap_or(0.0);
-            *a = match a {
-                Acc::Avg(s, n) => Acc::Avg(*s + x, *n + 1),
-                _ => Acc::Avg(x, 1),
-            };
-        }
+        AggFn::Avg => match (v, &mut *a) {
+            (Num::Int(x), Acc::AvgD(s, n)) => {
+                if let Some(ns) = s.checked_add(i128::from(x)) {
+                    *s = ns;
+                    *n += 1;
+                } else {
+                    let cur = *s as f64 / pow10f(scale(ty.unwrap_or(Ty::Int)));
+                    *a = Acc::Avg(cur + x as f64, *n + 1);
+                }
+            }
+            (Num::Dec(x), Acc::AvgD(s, n)) => {
+                if let Some(ns) = s.checked_add(x) {
+                    *s = ns;
+                    *n += 1;
+                } else {
+                    let p10 = pow10f(scale(ty.unwrap_or(Ty::Int)));
+                    *a = Acc::Avg(*s as f64 / p10 + x as f64 / p10, *n + 1);
+                }
+            }
+            (Num::Int(x), Acc::None) => *a = Acc::AvgD(i128::from(x), 1),
+            (Num::Dec(x), Acc::None) => *a = Acc::AvgD(x, 1),
+            _ => {
+                let x = as_f64(v, ty.unwrap_or(Ty::Float)).unwrap_or(0.0);
+                *a = match *a {
+                    Acc::Avg(s, n) => Acc::Avg(s + x, n + 1),
+                    Acc::AvgD(s, n) => Acc::Avg(s as f64 / pow10f(scale(ty.unwrap_or(Ty::Int))) + x, n + 1),
+                    _ => Acc::Avg(x, 1),
+                };
+            }
+        },
         AggFn::Sum | AggFn::Min | AggFn::Max => {
             *a = match (&*a, v) {
                 (&Acc::None, Num::Int(x)) => Acc::I(x),
@@ -4299,13 +4704,168 @@ fn intersect(a: Kr, b: Kr) -> Kr {
     }
 }
 
+/// Extract exact integer literal bounds on `key_col` from parsed single-side
+/// WHERE conjuncts (`=`, `<=`, `<`, `>=`, `>`, `BETWEEN`). Returns `None` if
+/// the conjuncts are contradictory (`lo > hi`), else `Some((min, max))`.
+fn key_bounds_from_conj(conjs: &[Expr], key_col: &str) -> Option<(Option<i64>, Option<i64>)> {
+    fn strip_nested(mut e: &Expr) -> &Expr {
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    fn matches_col(e: &Expr, col: &str) -> bool {
+        match strip_nested(e) {
+            Expr::Identifier(id) => id.value.eq_ignore_ascii_case(col),
+            Expr::CompoundIdentifier(parts) => {
+                parts.last().is_some_and(|id| id.value.eq_ignore_ascii_case(col))
+            }
+            _ => false,
+        }
+    }
+    fn int_lit(e: &Expr) -> Option<i64> {
+        match strip_nested(e) {
+            Expr::Value(v) => match &v.value {
+                Value::Number(s, _) => s.parse::<i64>().ok(),
+                _ => None,
+            },
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match strip_nested(expr) {
+                Expr::Value(v) => match &v.value {
+                    Value::Number(s, _) if s == "9223372036854775808" => Some(i64::MIN),
+                    _ => int_lit(expr)?.checked_neg(),
+                },
+                _ => int_lit(expr)?.checked_neg(),
+            },
+            Expr::UnaryOp { op: UnaryOperator::Plus, expr } => int_lit(expr),
+            _ => None,
+        }
+    }
+    fn visit(e: &Expr, col: &str, lo: &mut Option<i64>, hi: &mut Option<i64>, empty: &mut bool) {
+        let mut set_lo = |v: i64| *lo = Some(lo.map_or(v, |cur| cur.max(v)));
+        let mut set_hi = |v: i64| *hi = Some(hi.map_or(v, |cur| cur.min(v)));
+        match strip_nested(e) {
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                visit(left, col, lo, hi, empty);
+                visit(right, col, lo, hi, empty);
+            }
+            Expr::BinaryOp { left, op, right } => {
+                if matches_col(left, col) {
+                    if let Some(v) = int_lit(right) {
+                        match op {
+                            BinaryOperator::Eq => {
+                                set_lo(v);
+                                set_hi(v);
+                            }
+                            BinaryOperator::LtEq => set_hi(v),
+                            BinaryOperator::Lt => match v.checked_sub(1) {
+                                Some(u) => set_hi(u),
+                                None => *empty = true,
+                            },
+                            BinaryOperator::GtEq => set_lo(v),
+                            BinaryOperator::Gt => match v.checked_add(1) {
+                                Some(u) => set_lo(u),
+                                None => *empty = true,
+                            },
+                            _ => {}
+                        }
+                    }
+                } else if matches_col(right, col) {
+                    if let Some(v) = int_lit(left) {
+                        match op {
+                            BinaryOperator::Eq => {
+                                set_lo(v);
+                                set_hi(v);
+                            }
+                            BinaryOperator::GtEq => set_hi(v),
+                            BinaryOperator::Gt => match v.checked_sub(1) {
+                                Some(u) => set_hi(u),
+                                None => *empty = true,
+                            },
+                            BinaryOperator::LtEq => set_lo(v),
+                            BinaryOperator::Lt => match v.checked_add(1) {
+                                Some(u) => set_lo(u),
+                                None => *empty = true,
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Expr::Between { expr, negated: false, low, high } if matches_col(expr, col) => {
+                if let Some(a) = int_lit(low) {
+                    set_lo(a);
+                }
+                if let Some(b) = int_lit(high) {
+                    set_hi(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut lo, mut hi, mut empty) = (None, None, false);
+    for c in conjs {
+        visit(c, key_col, &mut lo, &mut hi, &mut empty);
+    }
+    if empty || matches!((lo, hi), (Some(a), Some(b)) if a > b) {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+fn merge_key_bounds(
+    a: Option<(Option<i64>, Option<i64>)>,
+    b: Option<(Option<i64>, Option<i64>)>,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let ((al, ah), (bl, bh)) = (a?, b?);
+    let lo = match (al, bl) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    };
+    let hi = match (ah, bh) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    };
+    if matches!((lo, hi), (Some(x), Some(y)) if x > y) {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+fn clamp_kr(kr: Kr, bounds: Option<(Option<i64>, Option<i64>)>) -> Kr {
+    let Some((lo, hi)) = bounds else {
+        return Kr::Empty;
+    };
+    match kr {
+        Kr::Known(mut a, mut b) => {
+            if let Some(l) = lo {
+                a = a.max(l);
+            }
+            if let Some(h) = hi {
+                b = b.min(h);
+            }
+            if a > b {
+                Kr::Empty
+            } else {
+                Kr::Known(a, b)
+            }
+        }
+        other => other,
+    }
+}
+
 /// Whether an index leads with `col` on the side's table (its MIN/MAX is
 /// then a lookup, not a scan). Unknown is `false`.
 pub(crate) async fn key_indexed(side: &Side, col: &str) -> bool {
     let t = side.table.rsplit('.').next().unwrap_or(&side.table).trim_matches(|c| c == '"' || c == '`').to_string();
     match side.dialect {
         Dialect::Pg => {
-            let Ok(src) = crate::source::postgres::PgSource::connect(&side.url, 1).await else { return false };
+            let src = if is_serial_capped() {
+                crate::source::postgres::PgSource::connect(&side.url, 1).await
+            } else {
+                crate::source::postgres::PgSource::connect_shared(&side.url).await
+            };
+            let Ok(src) = src else { return false };
             sqlx::query_scalar::<_, bool>(
                 // A valid, whole-table btree led by the column: what a range
                 // read can use (not a partial, invalid or hash index).
@@ -4321,7 +4881,12 @@ pub(crate) async fn key_indexed(side: &Side, col: &str) -> bool {
             .unwrap_or(false)
         }
         Dialect::My => {
-            let Ok(src) = crate::source::mysql::MySqlSource::connect(&side.url, 1).await else { return false };
+            let src = if is_serial_capped() {
+                crate::source::mysql::MySqlSource::connect(&side.url, 1).await
+            } else {
+                crate::source::mysql::MySqlSource::connect_shared(&side.url).await
+            };
+            let Ok(src) = src else { return false };
             sqlx::query_scalar::<_, i64>(
                 // A whole-column BTREE led by it (not a prefix or a hash one).
                 "SELECT COUNT(*) FROM information_schema.STATISTICS \
@@ -4402,6 +4967,11 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
     let side = S { dialect, name: &name, url: &url, table: &table };
     let col = col.as_str();
     if side.dialect == Dialect::Other {
+        if mem::is_mem(side.url) {
+            if let Some(kr) = mem::key_range(side.url, side.table, col) {
+                return Ok((kr, Vec::new()));
+            }
+        }
         return Ok((Kr::Unknown, Vec::new()));
     }
     let sql = format!(
@@ -4414,38 +4984,20 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
         Dialect::Pg => {
             let want = conns.clamp(1, KEY_RANGE_PARTS);
             let busy = || Error::Transfer(format!("sql: key range of {}: {KR_POOL_WAIT}", side.name));
-            let src = match crate::source::postgres::PgSource::connect(&side.url, want).await {
-                // A server full at the first connect is waited for like one
-                // full later (`key_range_of`), within the same bound.
-                Err(Error::Connect(m)) if m.contains(crate::source::postgres::NO_CONNECTION) => return Err(busy()),
-                r => r?,
+            // Probe `pg_index` on 1 single connection FIRST (reusing the warm
+            // shared control pool when not under a tight role cap) — never dial
+            // 8 parallel SCRAM-SHA-256 connections for an indexed key!
+            let src1 = if is_serial_capped() {
+                match crate::source::postgres::PgSource::connect(&side.url, 1).await {
+                    Err(Error::Connect(m)) if m.contains(crate::source::postgres::NO_CONNECTION) => return Err(busy()),
+                    r => r?,
+                }
+            } else {
+                match crate::source::postgres::PgSource::connect_shared(&side.url).await {
+                    Err(Error::Connect(m)) if m.contains(crate::source::postgres::NO_CONNECTION) => return Err(busy()),
+                    r => r?,
+                }
             };
-            let pool = src.pool();
-            // All of its share or none (W1 round P, L4): the probe takes the
-            // connections its parts will run on before any part starts, each
-            // within a short wait; short of them it gives back what it got
-            // and the caller backs off and asks for half. A probe never holds
-            // some connections while it waits for more, so statements run at
-            // once on a server (or role) with fewer connections than they ask
-            // for cannot hold each other up; the pool's size is the share, so
-            // a part never opens one past it.
-            {
-                let mut held = Vec::with_capacity(want);
-                for _ in 0..want {
-                    match tokio::time::timeout(std::time::Duration::from_secs(3), pool.acquire()).await {
-                        Ok(Ok(c)) => held.push(c),
-                        _ => break,
-                    }
-                }
-                if held.len() < want {
-                    drop(held);
-                    pool.close().await;
-                    return Err(busy());
-                }
-            }
-            // A key no index leads is a full scan for MIN/MAX: it runs as
-            // page ranges on several backends at once (TID range scans,
-            // PostgreSQL 14+), each answering its own part.
             let tb = quote(Dialect::Pg, &side.table);
             let probe: Option<(bool, i32, i64)> = sqlx::query_as(
                 "SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid \
@@ -4455,12 +5007,92 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
             )
             .bind(&tb)
             .bind(col)
-            .fetch_optional(pool)
+            .fetch_optional(src1.pool())
             .await
             .ok()
             .flatten();
             match probe {
+                Some((false, ver, pages)) if ver >= 140_000 && pages >= 1024 && !is_serial_capped() => {
+                    let (clean_url, snap) = split_pg_snap_url(side.url);
+                    let n = KEY_RANGE_PARTS as i64;
+                    let bounds: Vec<(i64, Option<i64>)> = (0..n).map(|i| (pages * i / n, (i < n - 1).then(|| pages * (i + 1) / n))).collect();
+                    let parts = bounds.iter().map(|&(a, b)| {
+                        let upper = b.map(|b| format!(" AND ctid < '({b},0)'::tid")).unwrap_or_default();
+                        let q = format!("{sql} WHERE ctid >= '({a},0)'::tid{upper}");
+                        let u = clean_url.clone();
+                        let sn = snap.clone();
+                        async move {
+                            let (mut ws, from_pool) = crate::wire::walsender::Walsender::connect_read_pooled(&u)
+                                .await
+                                .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                            async fn run_pg_minmax(
+                                ws: &mut crate::wire::walsender::Walsender,
+                                q: &str,
+                                sn: &Option<String>,
+                            ) -> Result<Vec<Vec<Option<String>>>> {
+                                let full_q = match sn {
+                                    Some(s) => format!(
+                                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'; {q}",
+                                        s.replace('\'', "''")
+                                    ),
+                                    None => q.to_string(),
+                                };
+                                let rows = ws.simple_query(&full_q).await?;
+                                if sn.is_some() {
+                                    let _ = ws.simple_query("COMMIT").await;
+                                }
+                                Ok(rows)
+                            }
+                            let rows = match run_pg_minmax(&mut ws, &q, &sn).await {
+                                Ok(r) => r,
+                                Err(_) if from_pool => {
+                                    let mut fresh = crate::wire::walsender::Walsender::connect_read(&u)
+                                        .await
+                                        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                                    let _ = fresh.simple_query("SET jit = off").await;
+                                    ws = fresh;
+                                    run_pg_minmax(&mut ws, &q, &sn)
+                                        .await
+                                        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+                                }
+                                Err(e) => return Err(sqlx::Error::Protocol(e.to_string())),
+                            };
+                            ws.return_read_pooled(&u);
+                            let r = rows.last();
+                            let lo = r.and_then(|v| v.first()).and_then(|o| o.as_deref()).and_then(|s| s.parse::<i64>().ok());
+                            let hi = r.and_then(|v| v.get(1)).and_then(|o| o.as_deref()).and_then(|s| s.parse::<i64>().ok());
+                            Ok::<(Option<i64>, Option<i64>), sqlx::Error>((lo, hi))
+                        }
+                    });
+                    futures::future::try_join_all(parts).await.map(|rs| {
+                        for (&pg, &(a, b)) in bounds.iter().zip(&rs) {
+                            parts_out.push(Part { pages: pg, keys: a.zip(b) });
+                        }
+                        rs.into_iter().fold((None, None), |(lo, hi): (Option<i64>, Option<i64>), (a, b)| {
+                            (lo.into_iter().chain(a).min(), hi.into_iter().chain(b).max())
+                        })
+                    })
+                }
                 Some((false, ver, pages)) if ver >= 140_000 && pages >= 1024 => {
+                    let src = match crate::source::postgres::PgSource::connect(&side.url, want).await {
+                        Err(Error::Connect(m)) if m.contains(crate::source::postgres::NO_CONNECTION) => return Err(busy()),
+                        r => r?,
+                    };
+                    let pool = src.pool();
+                    {
+                        let mut held = Vec::with_capacity(want);
+                        for _ in 0..want {
+                            match tokio::time::timeout(std::time::Duration::from_secs(3), pool.acquire()).await {
+                                Ok(Ok(c)) => held.push(c),
+                                _ => break,
+                            }
+                        }
+                        if held.len() < want {
+                            drop(held);
+                            pool.close().await;
+                            return Err(busy());
+                        }
+                    }
                     let n = KEY_RANGE_PARTS as i64;
                     let bounds: Vec<(i64, Option<i64>)> = (0..n).map(|i| (pages * i / n, (i < n - 1).then(|| pages * (i + 1) / n))).collect();
                     let parts = bounds.iter().map(|&(a, b)| {
@@ -4478,11 +5110,15 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
                         })
                     })
                 }
-                _ => src.fetch_one_pinned(&sql).await,
+                _ => src1.fetch_one_pinned(&sql).await,
             }
         }
         Dialect::My => {
-            let src = crate::source::mysql::MySqlSource::connect(&side.url, 1).await?;
+            let src = if is_serial_capped() {
+                crate::source::mysql::MySqlSource::connect(&side.url, 1).await?
+            } else {
+                crate::source::mysql::MySqlSource::connect_shared(&side.url).await?
+            };
             sqlx::query_as(&sql).fetch_one(src.pool()).await
         }
         Dialect::Other => unreachable!("answered above"),
@@ -4549,25 +5185,118 @@ fn key_filter_sql(col: &str, a: i64, b: i64, bits: &[u8]) -> String {
 /// which go the row way. A column that errs (an overflow, maybe in a row the
 /// filter or the join drops) is left to the row way too, so a query fails
 /// exactly where it did.
-type ArgCol = Option<(Vec<i128>, Vec<bool>)>;
-
-fn arg_cols(p: &Plan, b: &ArrowBatch) -> Vec<ArgCol> {
-    p.aggs
-        .iter()
-        .map(|a| match (&a.arg, a.ty) {
-            (Some(e), Some(Ty::Dec(_))) => eval_exact(e, b).ok().flatten(),
-            _ => None,
-        })
-        .collect()
+/// Pre-bound per-batch aggregate argument reader. Direct columns borrow the
+/// underlying Arrow slice without cloning or calling the recursive `eval()`,
+/// and pooled exact expressions reuse shared subexpressions via `ExactPool`.
+enum FastArg<'a> {
+    None,
+    ColI16(&'a [i16], Option<&'a [u8]>),
+    ColI32(&'a [i32], Option<&'a [u8]>),
+    ColI64(&'a [i64], Option<&'a [u8]>),
+    ColF32(&'a [f32], Option<&'a [u8]>),
+    ColF64(&'a [f64], Option<&'a [u8]>),
+    ColDec128(&'a [i128], Option<&'a [u8]>),
+    /// Index into the batch's `ExactPool` (zero-copy + CSE).
+    PoolDec(usize),
+    Eval,
 }
 
-/// Aggregate `a`'s argument at row `r`, off its batch column when it has one.
-#[inline]
-fn arg_at(a: &Agg, col: &ArgCol, b: &ArrowBatch, r: usize) -> Result<Num> {
-    match col {
-        Some((v, ok)) => Ok(if ok[r] { Num::Dec(v[r]) } else { Num::Null }),
-        None => a.arg.as_ref().map_or(Ok(Num::Null), |e| eval(e, b, r)),
+impl<'a> FastArg<'a> {
+    /// Bind direct column slices without borrowing `aggs` (for callers that
+    /// mutate `self` while iterating rows, such as `View::apply_batch`).
+    pub(crate) fn bind_direct(aggs: &[Agg], b: &'a ArrowBatch) -> Vec<Self> {
+        let mut out = Vec::with_capacity(aggs.len());
+        for a in aggs {
+            if a.txt.is_some() || matches!(a.arg, Some(VExpr::CaseB { .. })) {
+                out.push(Self::None);
+                continue;
+            }
+            let fa = match &a.arg {
+                None => Self::None,
+                Some(VExpr::Col(i, _)) => match &b.cols[*i] {
+                    FinishedCol::I16 { validity, data } => Self::ColI16(data, validity.as_deref()),
+                    FinishedCol::I32 { validity, data } => Self::ColI32(data, validity.as_deref()),
+                    FinishedCol::I64 { validity, data } => Self::ColI64(data, validity.as_deref()),
+                    FinishedCol::F32 { validity, data } => Self::ColF32(data, validity.as_deref()),
+                    FinishedCol::F64 { validity, data } => Self::ColF64(data, validity.as_deref()),
+                    FinishedCol::Dec128 { validity, data } => Self::ColDec128(data, validity.as_deref()),
+                    _ => Self::Eval,
+                },
+                Some(_) => Self::Eval,
+            };
+            out.push(fa);
+        }
+        out
     }
+
+    fn bind_all<'p>(aggs: &'p [Agg], b: &'a ArrowBatch, allow_pre_dec: bool) -> (ExactPool<'p, 'a>, Vec<Self>) {
+        let mut pool = ExactPool::new();
+        let mut out = Vec::with_capacity(aggs.len());
+        for a in aggs {
+            if a.txt.is_some() || matches!(a.arg, Some(VExpr::CaseB { .. })) {
+                out.push(Self::None);
+                continue;
+            }
+            let fa = match &a.arg {
+                None => Self::None,
+                Some(VExpr::Col(i, _)) => match &b.cols[*i] {
+                    FinishedCol::I16 { validity, data } => Self::ColI16(data, validity.as_deref()),
+                    FinishedCol::I32 { validity, data } => Self::ColI32(data, validity.as_deref()),
+                    FinishedCol::I64 { validity, data } => Self::ColI64(data, validity.as_deref()),
+                    FinishedCol::F32 { validity, data } => Self::ColF32(data, validity.as_deref()),
+                    FinishedCol::F64 { validity, data } => Self::ColF64(data, validity.as_deref()),
+                    FinishedCol::Dec128 { validity, data } => Self::ColDec128(data, validity.as_deref()),
+                    _ => Self::Eval,
+                },
+                Some(e) => {
+                    if allow_pre_dec && matches!(a.ty, Some(Ty::Dec(_))) {
+                        if let Ok(Some(idx)) = pool.eval(e, b) {
+                            Self::PoolDec(idx)
+                        } else {
+                            Self::Eval
+                        }
+                    } else {
+                        Self::Eval
+                    }
+                }
+            };
+            out.push(fa);
+        }
+        (pool, out)
+    }
+
+    #[inline(always)]
+    fn at(&self, a: &Agg, b: &ArrowBatch, pool: &ExactPool<'_, '_>, r: usize) -> Result<Num> {
+        #[inline(always)]
+        fn ok_bit(bm: Option<&[u8]>, r: usize) -> bool {
+            bm.is_none_or(|m| m[r >> 3] & (1 << (r & 7)) != 0)
+        }
+        Ok(match self {
+            Self::None => Num::Null,
+            Self::ColI64(d, bm) => if ok_bit(*bm, r) { Num::Int(d[r]) } else { Num::Null },
+            Self::ColI32(d, bm) => if ok_bit(*bm, r) { Num::Int(i64::from(d[r])) } else { Num::Null },
+            Self::ColI16(d, bm) => if ok_bit(*bm, r) { Num::Int(i64::from(d[r])) } else { Num::Null },
+            Self::ColDec128(d, bm) => if ok_bit(*bm, r) { Num::Dec(d[r]) } else { Num::Null },
+            Self::ColF64(d, bm) => if ok_bit(*bm, r) { Num::Float(d[r]) } else { Num::Null },
+            Self::ColF32(d, bm) => if ok_bit(*bm, r) { Num::Float(f64::from(d[r])) } else { Num::Null },
+            Self::PoolDec(idx) => {
+                let (d, bm) = &pool.cols[*idx];
+                if ok_bit(bm.as_deref(), r) { Num::Dec(d[r]) } else { Num::Null }
+            }
+            Self::Eval => match a.arg.as_ref() {
+                Some(e) => eval(e, b, r)?,
+                None => Num::Null,
+            },
+        })
+    }
+}
+
+/// Cached Pass-1 lookup result for the multi-table star-join path so Pass 2
+/// never repeats `key_at` or `look(key)` on single-group PK matches.
+#[derive(Clone, Copy)]
+enum Pass1Hit {
+    One(u32),
+    ManyKey(i64),
 }
 
 /// Fold one probe batch into the accumulators through `look`.
@@ -4589,7 +5318,7 @@ fn fold_probe<'m>(
     let na = p.aggs.len();
     let ps = p.agg_side;
     let pgroup = sx.is_some_and(|x| !x.0.pgroup.is_empty());
-    let mut ck = Vec::new();
+    let has_local = !p.sides[ps].local.is_empty() || !p.sides[ps].semis.is_empty();
     // Sized by the build's groups, or (probe-side GROUP BY) grown per
     // combined group below.
     if !pgroup {
@@ -4601,6 +5330,67 @@ fn fold_probe<'m>(
         }
     }
     let mut matched = 0u64;
+
+    // Fast single-pass inner-join lane: no probe-side star work, no cross-table OR,
+    // no text MIN/MAX, no build-side CASE. One KeyCol load and one `look(key)`
+    // lookup per row, zero `sel` vector allocation, zero direct-column cloning.
+    // Build-only star plans (e.g. TPC-H Q3, Q10) have already baked their dimensions
+    // into `BuildMap`, so `probe_star_noop` lets them use this fast lane too.
+    let probe_star_noop = sx.is_none_or(|(st, _, _)| {
+        st.pfields.is_empty()
+            && st.pkids.is_empty()
+            && st.local_p.is_empty()
+            && st.plookups.is_empty()
+            && st.cross.is_empty()
+            && st.pgroup.is_empty()
+            && st.pflags.is_empty()
+    });
+    if probe_star_noop
+        && p.orx.is_empty()
+        && p.aggs.iter().all(|a| a.txt.is_none() && !matches!(a.arg, Some(VExpr::CaseB { .. })))
+    {
+        let b: &ArrowBatch = b;
+        let key_col = KeyCol::new(&b.cols[pkey]);
+        let (epool, fast_args) = FastArg::bind_all(&p.aggs, b, false);
+        let mut vals: Vec<Num> = Vec::with_capacity(na);
+        for r in 0..b.rows {
+            if has_local && !local_ok(&p.sides[ps], ptys, b, r) {
+                continue;
+            }
+            let Some(key) = key_col.get(r)? else { continue };
+            match look(key) {
+                Look::Miss => continue,
+                Look::One(g) => {
+                    matched += 1;
+                    let gi = g as usize;
+                    hit[gi] = true;
+                    let base = gi * na;
+                    for (i, (a, fa)) in p.aggs.iter().zip(&fast_args).enumerate() {
+                        let v = fa.at(a, b, &epool, r)?;
+                        fold(&mut accs[base + i], a.f, a.ty, v)?;
+                    }
+                }
+                Look::Many(gs) => {
+                    matched += gs.len() as u64;
+                    vals.clear();
+                    for (a, fa) in p.aggs.iter().zip(&fast_args) {
+                        vals.push(fa.at(a, b, &epool, r)?);
+                    }
+                    for &g in gs {
+                        let gi = g as usize;
+                        hit[gi] = true;
+                        let base = gi * na;
+                        for (i, a) in p.aggs.iter().enumerate() {
+                            fold(&mut accs[base + i], a.f, a.ty, vals[i])?;
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(matched);
+    }
+
+    let mut ck = Vec::new();
     let mut pv = Vec::new();
     // The rows the fold takes, in one pass: past the local conjuncts, the
     // build's keys (one load, before any dimension is looked at) and a star
@@ -4609,26 +5399,32 @@ fn fold_probe<'m>(
     // fold below read them (TPC-H Q8/Q9 looked every row of 60M up once per
     // lookup column and again in the fold).
     let mut sel: Vec<u32> = Vec::new();
+    let mut hits: Vec<Pass1Hit> = Vec::new();
     let mut pvs: Vec<u8> = Vec::new();
     let mut pvo: Vec<u32> = vec![0];
     {
         let b: &ArrowBatch = b;
+        let key_col = KeyCol::new(&b.cols[pkey]);
+        let star_cols = sx.map(|(st, maps, _)| star::ProbeDimCols::new(st, maps, b));
         for r in 0..b.rows {
-            if !local_ok(&p.sides[ps], ptys, b, r) {
+            if has_local && !local_ok(&p.sides[ps], ptys, b, r) {
                 continue;
             }
-            let Some(key) = key_at(&b.cols[pkey], r)? else { continue };
-            if matches!(look(key), Look::Miss) {
-                continue;
-            }
-            if let Some((st, maps, _)) = sx {
-                if !star::probe_row(st, maps, b, r, &mut pv)? {
+            let Some(key) = key_col.get(r)? else { continue };
+            let h = match look(key) {
+                Look::Miss => continue,
+                Look::One(g) => Pass1Hit::One(g),
+                Look::Many(_) => Pass1Hit::ManyKey(key),
+            };
+            if let (Some((st, maps, _)), Some(sc)) = (sx, star_cols.as_ref()) {
+                if !star::probe_row_bound(st, maps, b, sc, r, &mut pv)? {
                     continue;
                 }
                 pvs.extend_from_slice(&pv);
                 pvo.push(u32::try_from(pvs.len()).map_err(|_| bad("a probe batch's dimension fields past 4 GiB"))?);
             }
             sel.push(r as u32);
+            hits.push(h);
         }
     }
     let pv_of = |i: usize| -> &[u8] {
@@ -4676,13 +5472,17 @@ fn fold_probe<'m>(
     }
     let b: &ArrowBatch = b;
     // The arguments a column at a time over the batch, unless few rows are
-    // taken (then each taken row's alone).
-    let cols = if sel.len() * 8 >= b.rows { arg_cols(p, b) } else { vec![None; p.aggs.len()] };
+    // taken (then each taken row's alone). Direct columns borrow in place.
+    let dense = sel.len() * 8 >= b.rows;
+    let (epool, fast_args) = FastArg::bind_all(&p.aggs, b, dense);
     let mut vals: Vec<Num> = Vec::with_capacity(na);
+    let mut pf_buf: Vec<(u8, &[u8])> = Vec::with_capacity(8);
+    let need_pf = sx.is_some_and(|(st, _, _)| !st.cross.is_empty() || pgroup || !st.pflags.is_empty());
+    // 16-slot direct-mapped L1 combined-group cache for `pgroup` queries (e.g. TPC-H Q7/Q8/Q9).
+    let mut cg_cache: [(u32, [u8; 24], u8, u32); 16] = [(u32::MAX, [0u8; 24], 0, u32::MAX); 16];
     for (i, &r) in sel.iter().enumerate() {
         let r = r as usize;
         let pv = pv_of(i);
-        let Some(key) = key_at(&b.cols[pkey], r)? else { continue };
         // An OR over both tables: the branches this probe row holds.
         let pm: u64 = if p.orx.is_empty() {
             0
@@ -4694,25 +5494,33 @@ fn fold_probe<'m>(
             m
         };
         let one;
-        let gs: &[u32] = match look(key) {
-            Look::Miss => continue,
-            Look::One(g) => {
+        let gs: &[u32] = match hits[i] {
+            Pass1Hit::One(g) => {
                 one = [g];
                 &one
             }
-            Look::Many(s) => s,
+            Pass1Hit::ManyKey(key) => match look(key) {
+                Look::Miss => continue,
+                Look::One(g) => {
+                    one = [g];
+                    &one
+                }
+                Look::Many(s) => s,
+            },
         };
         matched += gs.len() as u64;
         // The aggregate arguments once per probe row, folded per match.
         vals.clear();
-        for (a, c) in p.aggs.iter().zip(&cols) {
+        for (a, fa) in p.aggs.iter().zip(&fast_args) {
             // A CASE over the build table is valued per matched group below.
             // A text MIN/MAX reads its column at the fold below.
-            vals.push(if matches!(a.arg, Some(VExpr::CaseB { .. })) || a.txt.is_some() { Num::Null } else { arg_at(a, c, b, r)? });
+            vals.push(if matches!(a.arg, Some(VExpr::CaseB { .. })) || a.txt.is_some() { Num::Null } else { fa.at(a, b, &epool, r)? });
         }
-        let pf = match sx {
-            Some((st, _, _)) if !st.cross.is_empty() || pgroup || !st.pflags.is_empty() => Some(group_fields(&pv)),
-            _ => None,
+        let pf: Option<&[(u8, &[u8])]> = if need_pf {
+            group_fields_into(pv, &mut pf_buf);
+            Some(pf_buf.as_slice())
+        } else {
+            None
         };
         for &g in gs {
             // A branch whose build condition (bit) and probe condition both hold.
@@ -4724,7 +5532,7 @@ fn fold_probe<'m>(
                     continue;
                 }
             }
-            if let (Some((st, _, gc)), Some(pf)) = (sx, pf.as_deref()) {
+            if let (Some((st, _, gc)), Some(pf)) = (sx, pf) {
                 if !st.cross.is_empty() && !star::cross_ok(st, gc, g, pf) {
                     matched -= 1;
                     continue;
@@ -4732,7 +5540,7 @@ fn fold_probe<'m>(
             }
             // The accumulators' group: the build's, or with probe-side GROUP
             // BY fields the (build group, those fields) pair's.
-            let gi = match (pgroup, sx, pf.as_deref(), cg.as_deref_mut()) {
+            let gi = match (pgroup, sx, pf, cg.as_deref_mut()) {
                 (true, Some((st, _, _)), Some(pf), Some(cg)) => {
                     ck.clear();
                     ck.extend_from_slice(&g.to_le_bytes());
@@ -4744,7 +5552,31 @@ fn fold_probe<'m>(
                             ck.extend_from_slice(v);
                         }
                     }
-                    let c = cg.id(&ck)? as usize;
+                    let tail = &ck[4..];
+                    let c = if tail.len() <= 24 {
+                        let slot = ((g as usize)
+                            ^ (tail.first().copied().unwrap_or(0) as usize)
+                            ^ ((tail.last().copied().unwrap_or(0) as usize) << 1)
+                            ^ tail.len())
+                            & 15;
+                        let entry = &mut cg_cache[slot];
+                        if entry.3 != u32::MAX
+                            && entry.0 == g
+                            && entry.2 as usize == tail.len()
+                            && &entry.1[..tail.len()] == tail
+                        {
+                            entry.3 as usize
+                        } else {
+                            let id = cg.id(&ck)?;
+                            entry.0 = g;
+                            entry.1[..tail.len()].copy_from_slice(tail);
+                            entry.2 = tail.len() as u8;
+                            entry.3 = id;
+                            id as usize
+                        }
+                    } else {
+                        cg.id(&ck)? as usize
+                    };
                     if accs.len() < (c + 1) * na {
                         accs.resize((c + 1) * na, Acc::None);
                     }
@@ -4762,7 +5594,7 @@ fn fold_probe<'m>(
                     Some(VExpr::CaseB { arms, els, side }) => {
                         // The build group's flags, or a probe dimension's
                         // (the field its payload carries).
-                        let m = match (*side >= 2, sx, pf.as_deref()) {
+                        let m = match (*side >= 2, sx, pf) {
                             (true, Some((st, _, _)), Some(pf)) => {
                                 let at = st.pflags.iter().find(|x| x.0 == side - 2).ok_or_else(|| bad("a CASE's dimension without its flags"))?.1;
                                 i64::from_le_bytes(pf[at].1.try_into().map_err(|_| bad("a flag field"))?) as u64
@@ -4978,20 +5810,25 @@ fn substr_bounds(from: i64, len: Option<i64>) -> (usize, Option<usize>) {
 
 impl Rows {
     fn of(h: ReadHandle, side: &Side) -> Rows {
-        if side.virt.is_empty() && side.lookups.is_empty() {
+        Self::of_reordered(h, side, None)
+    }
+
+    fn of_reordered(h: ReadHandle, side: &Side, orig_to_wire: Option<&[usize]>) -> Rows {
+        if side.virt.is_empty() && side.lookups.is_empty() && orig_to_wire.is_none() {
             return Rows { h, slots: None };
         }
         let virt_of = |c: usize| side.virt.iter().find(|v| v.0 == c).map(|v| (v.1, v.2));
         let lookup = |c: usize| side.lookups.iter().any(|v| v.0 == c);
         let src: Vec<usize> = side.read.iter().copied().filter(|&c| virt_of(c).is_none() && !lookup(c)).collect();
+        let wire_at = |orig: usize| orig_to_wire.map_or(orig, |m| m[orig]);
         let slots = side
             .read
             .iter()
             .map(|&c| match virt_of(c) {
                 None if lookup(c) => Slot::Lookup,
-                None => Slot::Src(src.iter().position(|&x| x == c).expect("a source column")),
+                None => Slot::Src(wire_at(src.iter().position(|&x| x == c).expect("a source column"))),
                 Some((base, how)) => {
-                    let at = src.iter().position(|&x| x == base).expect("a virtual column's base is read");
+                    let at = wire_at(src.iter().position(|&x| x == base).expect("a virtual column's base is read"));
                     match how {
                         Virt::Year => Slot::Year(at, matches!(side.schema[base].kind, ArrowKind::TimestampUtc | ArrowKind::TimestampNaive)),
                         Virt::Substr(from, len) => Slot::Substr(at, from, len),
@@ -5042,6 +5879,12 @@ impl Rows {
     fn cancel(&mut self) {
         self.h.cancel()
     }
+
+    fn recycle(&self, b: ArrowBatch) {
+        if self.slots.is_none() {
+            self.h.recycle(b);
+        }
+    }
 }
 
 /// [`open`] with a trusted server-side filter (`push_where`: the join's key
@@ -5053,6 +5896,19 @@ async fn open_filtered(side: &Side, extra: Option<String>, parallel: Option<usiz
 
 /// [`open_filtered`] with row gates the decoder applies ([`KeyGate`]).
 async fn open_gated(side: &Side, extra: Option<String>, parallel: Option<usize>, push: Option<String>, gates: Vec<Arc<KeyGate>>) -> Result<Rows> {
+    open_gated_hint(side, extra, parallel, push, gates, None).await
+}
+
+/// [`open_gated`] with an optional `(key_col, lo, hi)` span-splitting hint so
+/// MySQL skips unfiltered `MIN/MAX` and dead spans outside `[lo..hi]`.
+async fn open_gated_hint(
+    side: &Side,
+    extra: Option<String>,
+    parallel: Option<usize>,
+    push: Option<String>,
+    gates: Vec<Arc<KeyGate>>,
+    key_range_hint: Option<(String, i64, i64)>,
+) -> Result<Rows> {
     // A source with few connections free: at most the statement's cap.
     let parallel = match (serial_cap(), side.dialect) {
         (Some(c), Dialect::Pg | Dialect::My) => Some(parallel.map_or(c, |p| p.min(c)).max(1)),
@@ -5063,23 +5919,75 @@ async fn open_gated(side: &Side, extra: Option<String>, parallel: Option<usize>,
     // One pipe on an unpinned source: one span too, or the read would hold a
     // second connection to export a snapshot for its spans (p5).
     let one = serial_cap() == Some(1) && !side.url.contains("__apitap_snapshot=");
+    let max_spans = if one {
+        Some(1)
+    } else if push.is_some() {
+        parallel
+    } else if side.dialect == Dialect::My && key_range_hint.is_some() {
+        // 1 prepared statement per pipe over the known `[lo..hi]` key range
+        // instead of 4x tiny sub-spans (cuts MySQL prepare/execute round-trips).
+        parallel
+    } else {
+        None
+    };
+    let mut cols_opt: Option<Vec<String>> = (!side.whole).then(|| {
+        side.read
+            .iter()
+            .filter(|&&c| !side.virt.iter().any(|v| v.0 == c) && !side.lookups.iter().any(|v| v.0 == c))
+            .map(|&c| side.schema[c].name.clone())
+            .collect()
+    });
+    // Place gated wire columns FIRST (sorted by tightest gate density ascending)
+    // so both PG `gate_skips` and MySQL `my_wire_gates_pass` reject 80-99.99% of
+    // rows at wire column 0 without scanning past NUMERIC/CHAR payload fields.
+    let mut gates = gates;
+    let mut orig_to_wire: Option<Vec<usize>> = None;
+    if let Some(cols) = cols_opt.as_mut() {
+        if matches!(side.dialect, Dialect::Pg | Dialect::My)
+            && side.computed.is_empty()
+            && !gates.is_empty()
+            && cols.len() > 1
+            && gates.iter().all(|g| g.col < cols.len())
+        {
+            let mut order: Vec<usize> = (0..cols.len()).collect();
+            let col_dens = |orig: usize| -> f64 {
+                gates
+                    .iter()
+                    .filter(|g| g.col == orig)
+                    .map(|g| g.density())
+                    .fold(2.0_f64, f64::min)
+            };
+            order.sort_by(|&a, &b| col_dens(a).total_cmp(&col_dens(b)));
+            if order.iter().enumerate().any(|(i, &orig)| i != orig) {
+                let mut map = vec![0usize; cols.len()];
+                for (new_pos, &orig) in order.iter().enumerate() {
+                    map[orig] = new_pos;
+                }
+                let reordered: Vec<String> = order.iter().map(|&orig| cols[orig].clone()).collect();
+                *cols = reordered;
+                gates = gates.iter().map(|g| Arc::new(g.with_col(map[g.col]))).collect();
+                orig_to_wire = Some(map);
+            }
+        }
+    }
+    let batch_bytes = (!gates.is_empty() && gate_density(&gates) <= 0.25).then_some(1 << 20);
     let opts = ReadOptions {
-        max_spans: if one { Some(1) } else { push.as_ref().and(parallel) },
+        max_spans,
         push_where: push,
         parallel,
-        columns: (!side.whole).then(|| {
-            side.read
-                .iter()
-                .filter(|&&c| !side.virt.iter().any(|v| v.0 == c) && !side.lookups.iter().any(|v| v.0 == c))
-                .map(|&c| side.schema[c].name.clone())
-                .collect()
-        }),
+        batch_bytes,
+        columns: cols_opt,
         where_sql: (!conj.is_empty()).then(|| conj.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" AND ")),
         computed: side.computed.clone(),
         gates,
+        key_range_hint,
         ..Default::default()
     };
-    Ok(Rows::of(crate::read::read_start(&side.url, &side.table, &opts).await?, side))
+    Ok(Rows::of_reordered(
+        crate::read::read_start(&side.url, &side.table, &opts).await?,
+        side,
+        orig_to_wire.as_deref(),
+    ))
 }
 
 /// Pipes a probe read takes at `cores`: twice the cores (a probe is
@@ -5110,12 +6018,10 @@ fn probe_pipe_cap(cores: f64, side: &Side, held: u64, density: f64) -> usize {
     let light = if side.dialect == Dialect::Other { t32 } else { t40 };
     let floor = if density <= 1.0 / 8.0 || held <= light { PROBE_MIN_PIPES } else { 2 };
     let cap = ((cores.ceil() as usize) * 2).max(floor);
-    if (!side.conj.is_empty() && held <= t48) || (density <= 1.0 / 16.0 && held <= t96) {
+    if (!side.conj.is_empty() && held <= t48) || (density <= 0.25 && held <= t96) {
         cap.max(SERVER_SCAN_PIPES)
-    } else if density <= 1.0 / 8.0 && held <= t96 {
-        // An eighth through: the decode is an eighth, the pipes' memory
-        // flat (the T0 join, 0.5 core / 256 MB: 2 pipes 24.7 s / 123 MB,
-        // 4 pipes 15.8 s / 121 MB, 6 pipes 13.0 s / 152 MB).
+    } else if density <= 0.35 && held <= t96 {
+        // Selective wire gate: the decode is small and the pipes' memory flat.
         cap.max(GATED_SCAN_PIPES)
     } else {
         cap
@@ -5189,7 +6095,7 @@ fn probe_extra(p: &Plan, ps: usize, between_of: &dyn Fn(usize, i64, i64) -> Opti
 /// gate can be placed on it: an integer column the server sends (not a
 /// virtual or lookup one) of a Postgres side read by columns.
 fn gate_col(side: &Side, pos: usize) -> Option<usize> {
-    if side.dialect != Dialect::Pg || side.whole || !side.computed.is_empty() || std::env::var("APITAP_SQL_GATE").is_ok_and(|v| v == "0") {
+    if !matches!(side.dialect, Dialect::Pg | Dialect::My) || side.whole || !side.computed.is_empty() || std::env::var("APITAP_SQL_GATE").is_ok_and(|v| v == "0") {
         return None;
     }
     let local = |x: usize| side.virt.iter().any(|v| v.0 == x) || side.lookups.iter().any(|v| v.0 == x);
@@ -5197,7 +6103,8 @@ fn gate_col(side: &Side, pos: usize) -> Option<usize> {
     if local(c) || !matches!(side.schema[c].kind, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64) {
         return None;
     }
-    side.read.iter().filter(|&&x| !local(x)).position(|&x| x == c)
+    let idx = side.read.iter().filter(|&&x| !local(x)).position(|&x| x == c)?;
+    Some(idx)
 }
 
 /// A gate on `side`'s read position `pos` letting through `n` keys of
@@ -5224,6 +6131,34 @@ fn dim_gates(side: &Side, of: &[(usize, &star::DimMap)]) -> Vec<Arc<KeyGate>> {
             gate_of(side, pos, lo, hi, m.key_count(), |g| m.for_each_key(|k| g.set(k)))
         })
         .collect()
+}
+
+/// Ultra-sparse `IN (<= 256 keys)` SQL clauses for `side` from small loaded
+/// dimension maps (`of`: `(read position, DimMap)` pairs).
+fn dim_sparse_in_clauses(side: &Side, of: &[(usize, &star::DimMap)]) -> Vec<String> {
+    if !semi::sparse_in_enabled() || !matches!(side.dialect, Dialect::Pg | Dialect::My) || side.whole {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(pos, m) in of {
+        let cnt = m.key_count();
+        if cnt == 0 || cnt > semi::SPARSE_IN_MAX_KEYS as u64 {
+            continue;
+        }
+        let Some(&c) = side.read.get(pos) else { continue };
+        if side.virt.iter().any(|v| v.0 == c)
+            || side.lookups.iter().any(|v| v.0 == c)
+            || !matches!(side.schema[c].kind, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64)
+        {
+            continue;
+        }
+        let mut ks = Vec::with_capacity(cnt as usize);
+        m.for_each_key(|k| ks.push(k));
+        if let Some(sql) = semi::format_sparse_in(side.dialect, &side.schema[c].name, ks) {
+            out.push(sql);
+        }
+    }
+    out
 }
 
 /// A heavy pushdown, off unless asked for (`=1`): the source database is
@@ -5452,6 +6387,7 @@ async fn pin_statement(query: &str, sources: &HashMap<String, String>) -> Result
         // than once does, and the holder would take the only connection.
         let free = if pinned.iter().any(|(u, _)| u == url) { None } else { headroom(url).await };
         if free.is_some_and(|h| h < 2) {
+            crate::source::postgres::PgSource::evict_shared(url).await;
             if reads.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) < 2 {
                 // Unpinned: the statement's first plan reads this answer
                 // (`headroom_once`) instead of asking again.
@@ -5469,7 +6405,7 @@ async fn pin_statement(query: &str, sources: &HashMap<String, String>) -> Result
         }
         let to = match pinned.iter().find(|(u, _)| u == url) {
             Some((_, t)) => t.clone(),
-            None => match crate::source::postgres::HeldSnapshot::open(url).await {
+            None => match crate::source::postgres::HeldSnapshot::open_with_cache(url, free.is_none_or(|f| f >= 8)).await {
                 Ok(h) => {
                     let t = format!("{url}{}__apitap_snapshot={}", if url.contains('?') { '&' } else { '?' }, h.id);
                     held.push(h);
@@ -6350,6 +7286,12 @@ async fn run_engine(query: &str, sources: &HashMap<String, String>) -> Result<Sq
 }
 
 tokio::task_local! {
+    /// Native 1-pass LEFT OUTER JOIN (`stage::left_join` without COUNT(*)):
+    /// preserve every build-side group (`hit[g] = true`, including NULL keys)
+    /// so unmatched left groups emit COUNT=0 / SUM=NULL without a second
+    /// NOT EXISTS scan.
+    pub(crate) static PRESERVE_BUILD_GROUPS: ();
+
     /// A statement whose sources have few connections free (W1 round P, p5):
     /// the pipes each read may take. The statement then runs serially: the
     /// probe side's key range before the build read (no overlap), no
@@ -6360,6 +7302,10 @@ tokio::task_local! {
 
 fn serial_cap() -> Option<usize> {
     SERIAL_CAP.try_with(|c| c.0).ok()
+}
+
+fn preserve_build_active() -> bool {
+    PRESERVE_BUILD_GROUPS.try_with(|_| ()).is_ok()
 }
 
 /// The connections free on the scarcest source when the statement started
@@ -6395,7 +7341,11 @@ async fn headroom(url: &str) -> Option<i64> {
         )
         .fetch_one(src.pool())
         .await;
-        return Some(r.map_or(1, |x| x.0 + 1));
+        let v = r.map_or(1, |x| x.0 + 1);
+        if v < 16 {
+            crate::source::postgres::PgSource::evict_shared(url).await;
+        }
+        return Some(v);
     }
     if url.starts_with("mysql://") || url.starts_with("mariadb://") {
         let Ok(src) = planning_my(url).await else { return Some(1) };
@@ -6406,13 +7356,17 @@ async fn headroom(url: &str) -> Option<i64> {
         )
         .fetch_one(src.pool())
         .await;
-        return Some(match r {
+        let v = match r {
             Ok((mu, mc, u, all)) => {
                 let per_user = if mu > 0 { mu - u } else { i64::MAX };
                 per_user.min(mc - all) + 1
             }
             Err(_) => 1,
-        });
+        };
+        if v < 16 {
+            crate::source::mysql::MySqlSource::evict_shared(url).await;
+        }
+        return Some(v);
     }
     None
 }
@@ -6480,9 +7434,227 @@ async fn run_engine_planned(mut p: Plan, query: &str, sources: &HashMap<String, 
     }
 }
 
+/// Columnar fold for global single-table aggregates (`p.groups.is_empty()`),
+/// avoiding per-row dispatch and `Num` boxing on tight slice loops (e.g. TPC-H Q6).
+fn fold_col_global(
+    aggs: &[Agg],
+    fast_args: &[FastArg<'_>],
+    epool: &ExactPool<'_, '_>,
+    b: &ArrowBatch,
+    accs: &mut [Acc],
+) -> Result<()> {
+    let n = b.rows;
+    for (i, (a, fa)) in aggs.iter().zip(fast_args).enumerate() {
+        let slot = &mut accs[i];
+        match a.f {
+            AggFn::CountStar => {
+                *slot = match *slot {
+                    Acc::N(c) => Acc::N(c + n as u64),
+                    _ => Acc::N(n as u64),
+                };
+                continue;
+            }
+            AggFn::Sum => {
+                let dec_slice: Option<(&[i128], Option<&[u8]>)> = match fa {
+                    FastArg::ColDec128(d, bm) => Some((*d, *bm)),
+                    FastArg::PoolDec(idx) => Some((&epool.cols[*idx].0, epool.cols[*idx].1.as_deref())),
+                    _ => None,
+                };
+                if let Some((d, None)) = dec_slice {
+                    let mut sum = match *slot {
+                        Acc::D(s) => s,
+                        Acc::None => 0,
+                        _ => return Err(bad("aggregate type invariant")),
+                    };
+                    for &x in d {
+                        sum = sum.checked_add(x).ok_or_else(|| bad("SUM overflowed 38 decimal digits"))?;
+                    }
+                    *slot = Acc::D(sum);
+                    continue;
+                }
+                if let FastArg::ColI64(d, None) = fa {
+                    let mut sum = match *slot {
+                        Acc::I(s) => s,
+                        Acc::None => 0,
+                        _ => return Err(bad("aggregate type invariant")),
+                    };
+                    for &x in *d {
+                        sum = sum.checked_add(x).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?;
+                    }
+                    *slot = Acc::I(sum);
+                    continue;
+                }
+            }
+            AggFn::Avg => {
+                let dec_slice: Option<(&[i128], Option<&[u8]>)> = match fa {
+                    FastArg::ColDec128(d, bm) => Some((*d, *bm)),
+                    FastArg::PoolDec(idx) => Some((&epool.cols[*idx].0, epool.cols[*idx].1.as_deref())),
+                    _ => None,
+                };
+                if let Some((d, None)) = dec_slice {
+                    if let Acc::None | Acc::AvgD(_, _) = *slot {
+                        let (mut sum, mut cnt) = match *slot {
+                            Acc::AvgD(s, c) => (s, c),
+                            _ => (0i128, 0u64),
+                        };
+                        let mut overflowed = false;
+                        for &x in d {
+                            if let Some(ns) = sum.checked_add(x) {
+                                sum = ns;
+                                cnt += 1;
+                            } else {
+                                overflowed = true;
+                                break;
+                            }
+                        }
+                        if !overflowed {
+                            *slot = Acc::AvgD(sum, cnt);
+                            continue;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for r in 0..n {
+            fold(slot, a.f, a.ty, fa.at(a, b, epool, r)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Columnar fold for grouped single-table aggregates (`gids` already assigned),
+/// eliminating per-row `match a.f` / `match fast_arg` / `Num` boxing (e.g. TPC-H Q1).
+fn fold_col_grouped(
+    aggs: &[Agg],
+    fast_args: &[FastArg<'_>],
+    epool: &ExactPool<'_, '_>,
+    b: &ArrowBatch,
+    gids: &[u32],
+    accs: &mut [Acc],
+) -> Result<()> {
+    let na = aggs.len();
+    for (i, (a, fa)) in aggs.iter().zip(fast_args).enumerate() {
+        match a.f {
+            AggFn::CountStar => {
+                for &g in gids {
+                    let slot = &mut accs[g as usize * na + i];
+                    match slot {
+                        Acc::N(c) => *c += 1,
+                        _ => *slot = Acc::N(1),
+                    }
+                }
+                continue;
+            }
+            AggFn::Sum => {
+                let dec_slice: Option<(&[i128], Option<&[u8]>)> = match fa {
+                    FastArg::ColDec128(d, bm) => Some((*d, *bm)),
+                    FastArg::PoolDec(idx) => Some((&epool.cols[*idx].0, epool.cols[*idx].1.as_deref())),
+                    _ => None,
+                };
+                if let Some((d, None)) = dec_slice {
+                    for (&g, &x) in gids.iter().zip(d.iter()) {
+                        let slot = &mut accs[g as usize * na + i];
+                        match slot {
+                            Acc::D(s) => *s = s.checked_add(x).ok_or_else(|| bad("SUM overflowed 38 decimal digits"))?,
+                            Acc::None => *slot = Acc::D(x),
+                            _ => return Err(bad("aggregate type invariant")),
+                        }
+                    }
+                    continue;
+                }
+                if let FastArg::ColI64(d, None) = fa {
+                    for (&g, &x) in gids.iter().zip(d.iter()) {
+                        let slot = &mut accs[g as usize * na + i];
+                        match slot {
+                            Acc::I(s) => *s = s.checked_add(x).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?,
+                            Acc::None => *slot = Acc::I(x),
+                            _ => return Err(bad("aggregate type invariant")),
+                        }
+                    }
+                    continue;
+                }
+                if let FastArg::ColI32(d, None) = fa {
+                    for (&g, &x) in gids.iter().zip(d.iter()) {
+                        let slot = &mut accs[g as usize * na + i];
+                        match slot {
+                            Acc::I(s) => *s = s.checked_add(i64::from(x)).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?,
+                            Acc::None => *slot = Acc::I(i64::from(x)),
+                            _ => return Err(bad("aggregate type invariant")),
+                        }
+                    }
+                    continue;
+                }
+            }
+            AggFn::Avg => {
+                let dec_slice: Option<(&[i128], Option<&[u8]>)> = match fa {
+                    FastArg::ColDec128(d, bm) => Some((*d, *bm)),
+                    FastArg::PoolDec(idx) => Some((&epool.cols[*idx].0, epool.cols[*idx].1.as_deref())),
+                    _ => None,
+                };
+                if let Some((d, None)) = dec_slice {
+                    for (&g, &x) in gids.iter().zip(d.iter()) {
+                        let slot = &mut accs[g as usize * na + i];
+                        match slot {
+                            Acc::AvgD(s, c) => {
+                                if let Some(ns) = s.checked_add(x) {
+                                    *s = ns;
+                                    *c += 1;
+                                } else {
+                                    let p10 = pow10f(scale(a.ty.unwrap_or(Ty::Int)));
+                                    *slot = Acc::Avg(*s as f64 / p10 + x as f64 / p10, *c + 1);
+                                }
+                            }
+                            Acc::None => *slot = Acc::AvgD(x, 1),
+                            Acc::Avg(s, c) => {
+                                let p10 = pow10f(scale(a.ty.unwrap_or(Ty::Int)));
+                                *s += x as f64 / p10;
+                                *c += 1;
+                            }
+                            _ => return Err(bad("aggregate type invariant")),
+                        }
+                    }
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        for (r, &g) in gids.iter().enumerate() {
+            fold(&mut accs[g as usize * na + i], a.f, a.ty, fa.at(a, b, epool, r)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// [`plan`] with each table's schema probed as the planner asks for it.
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 async fn plan_probed(query: &str, sources: &HashMap<String, String>) -> Result<Plan> {
+    // Pre-warm distinct PG/MySQL shared control pools concurrently so cross-DB
+    // queries overlap TCP + TLS handshakes instead of paying them serially.
+    if !is_serial_capped() && sources.len() > 1 {
+        let mut urls: Vec<&str> = sources
+            .values()
+            .map(String::as_str)
+            .filter(|u| {
+                u.starts_with("postgres://")
+                    || u.starts_with("postgresql://")
+                    || u.starts_with("mysql://")
+                    || u.starts_with("mariadb://")
+            })
+            .collect();
+        urls.sort_unstable();
+        urls.dedup();
+        if urls.len() > 1 {
+            let _ = futures::future::join_all(urls.into_iter().map(|u| async move {
+                if u.starts_with("postgres://") || u.starts_with("postgresql://") {
+                    let _ = crate::source::postgres::PgSource::connect_shared(u).await;
+                } else {
+                    let _ = crate::source::mysql::MySqlSource::connect_shared(u).await;
+                }
+            }))
+            .await;
+        }
+    }
     // The planner asks for schemas (and row estimates) synchronously; each
     // one not probed yet stops the pass, is probed, and the pass runs again.
     let mut cache: HashMap<(String, String), Vec<ArrowField>> = HashMap::new();
@@ -6555,13 +7727,23 @@ fn planning_keep(url: &str, s: PlanSrc) {
     let _ = PLANNING.try_with(|m| m.borrow_mut().push((url.to_string(), s)));
 }
 
-/// The planning connection to a Postgres source (one connection; outside
-/// a statement, a fresh one the caller drops).
+/// Whether the current statement is running under a tight role connection cap
+/// (`serial_cap().is_some()`), where shared/idle pools must be evicted.
+pub(crate) fn is_serial_capped() -> bool {
+    serial_cap().is_some()
+}
+
+/// The planning connection to a Postgres source (reuses process-wide shared
+/// control pool unless under a tight role cap).
 async fn planning_pg(url: &str) -> Result<Arc<crate::source::postgres::PgSource>> {
     if let Some(PlanSrc::Pg(s)) = planning_cached(url) {
         return Ok(s);
     }
-    let s = Arc::new(crate::source::postgres::PgSource::connect(url, 1).await?);
+    let s = if is_serial_capped() {
+        Arc::new(crate::source::postgres::PgSource::connect(url, 1).await?)
+    } else {
+        Arc::new(crate::source::postgres::PgSource::connect_shared(url).await?)
+    };
     planning_keep(url, PlanSrc::Pg(s.clone()));
     Ok(s)
 }
@@ -6571,16 +7753,23 @@ async fn planning_my(url: &str) -> Result<Arc<crate::source::mysql::MySqlSource>
     if let Some(PlanSrc::My(s)) = planning_cached(url) {
         return Ok(s);
     }
-    let s = Arc::new(crate::source::mysql::MySqlSource::connect(url, 1).await?);
+    let s = if is_serial_capped() {
+        Arc::new(crate::source::mysql::MySqlSource::connect(url, 1).await?)
+    } else {
+        Arc::new(crate::source::mysql::MySqlSource::connect_shared(url).await?)
+    };
     planning_keep(url, PlanSrc::My(s.clone()));
     Ok(s)
 }
 
-/// Close the statement's planning connections (before its reads open: on a
-/// role with one connection free, the read needs the one the planning held).
-/// A later question opens one again.
+/// Close the statement's planning connections when under a tight role cap
+/// (`serial_cap().is_some()`); under healthy headroom keep shared control pools
+/// warm across reads and sequential queries.
 async fn close_planning() {
     let v = PLANNING.try_with(|m| std::mem::take(&mut *m.borrow_mut())).unwrap_or_default();
+    if !is_serial_capped() {
+        return;
+    }
     for (_, s) in v {
         match s {
             PlanSrc::Pg(s) => s.pool().close().await,
@@ -6984,6 +8173,11 @@ struct PassCtx<'a> {
     over: std::cell::Cell<f64>,
     /// The key ranges still to come after this pass.
     rest: &'a [(i64, i64)],
+    /// True only on the initial unsplit pass (`passes == 0 && rest.is_empty()`).
+    first_unsplit: bool,
+    /// True on the first split pass of a `LEFT JOIN` that has not yet scanned
+    /// `IS NULL` build keys.
+    scan_null_key: bool,
     /// Grace spill: probe rows an earlier pass read for a later range, on
     /// disk under that range.
     spill: &'a std::cell::RefCell<Vec<((i64, i64), mem::MemTable)>>,
@@ -7116,6 +8310,2351 @@ fn overlap_chunk() -> i64 {
 /// still being computed (an unindexed key is a full scan on its server): the
 /// build reads chunk by chunk meanwhile, and `range` narrows to the
 /// intersection the moment it is known. Rows read past it are never probed.
+/// Wire encoding of a MySQL column used by [`try_fused_join`].
+#[derive(Clone, Copy)]
+enum FusedMyCol {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    Str,
+}
+
+impl FusedMyCol {
+    fn from_plan(c: &crate::plan::ColumnPlan) -> Option<Self> {
+        let unsigned = c.native_ddl.as_deref().unwrap_or("").contains("unsigned");
+        match c.udt.as_str() {
+            "tinyint" if unsigned => Some(Self::U8),
+            "tinyint" => Some(Self::I8),
+            "smallint" if unsigned => Some(Self::U16),
+            "smallint" => Some(Self::I16),
+            "mediumint" | "int" if unsigned => Some(Self::U32),
+            "mediumint" | "int" => Some(Self::I32),
+            "bigint" if !unsigned => Some(Self::I64),
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" => Some(Self::Str),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn read_int(self, p: &[u8], off: &mut usize) -> Option<i64> {
+        let o = *off;
+        match self {
+            Self::I8 => {
+                let v = *p.get(o)? as i8;
+                *off = o + 1;
+                Some(i64::from(v))
+            }
+            Self::U8 => {
+                let v = *p.get(o)?;
+                *off = o + 1;
+                Some(i64::from(v))
+            }
+            Self::I16 => {
+                let v = i16::from_le_bytes(p.get(o..o + 2)?.try_into().ok()?);
+                *off = o + 2;
+                Some(i64::from(v))
+            }
+            Self::U16 => {
+                let v = u16::from_le_bytes(p.get(o..o + 2)?.try_into().ok()?);
+                *off = o + 2;
+                Some(i64::from(v))
+            }
+            Self::I32 => {
+                let v = i32::from_le_bytes(p.get(o..o + 4)?.try_into().ok()?);
+                *off = o + 4;
+                Some(i64::from(v))
+            }
+            Self::U32 => {
+                let v = u32::from_le_bytes(p.get(o..o + 4)?.try_into().ok()?);
+                *off = o + 4;
+                Some(i64::from(v))
+            }
+            Self::I64 => {
+                let v = i64::from_le_bytes(p.get(o..o + 8)?.try_into().ok()?);
+                *off = o + 8;
+                Some(v)
+            }
+            Self::Str => None,
+        }
+    }
+}
+
+/// Wire encoding of a Postgres binary COPY column used by [`try_fused_join`].
+#[derive(Clone, Copy)]
+enum FusedPgCol {
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Dec(u32),
+}
+
+impl FusedPgCol {
+    fn from_plan(c: &crate::plan::ColumnPlan, kind: ArrowKind) -> Option<Self> {
+        match (c.udt.as_str(), kind) {
+            ("int2", ArrowKind::Int16) => Some(Self::I16),
+            ("int4", ArrowKind::Int32) => Some(Self::I32),
+            ("int8", ArrowKind::Int64) => Some(Self::I64),
+            ("float4", ArrowKind::Float32) => Some(Self::F32),
+            ("float8", ArrowKind::Float64) => Some(Self::F64),
+            ("numeric", ArrowKind::Decimal { s, .. }) if s >= 0 => Some(Self::Dec(s as u32)),
+            _ => None,
+        }
+    }
+
+    /// Order-preserving binary wire decoder for equality/inequality comparisons
+    /// (adds Postgres binary `DATE` = 4-byte signed days since 2000-01-01).
+    pub(super) fn from_plan_cmp(c: &crate::plan::ColumnPlan, kind: ArrowKind) -> Option<Self> {
+        match (c.udt.as_str(), kind) {
+            ("date", ArrowKind::Date32) => Some(Self::I32),
+            _ => Self::from_plan(c, kind),
+        }
+    }
+
+    #[inline(always)]
+    fn decode_key(self, slice: &[u8]) -> Option<i64> {
+        match self {
+            Self::I16 if slice.len() == 2 => Some(i64::from(i16::from_be_bytes([slice[0], slice[1]]))),
+            Self::I32 if slice.len() == 4 => Some(i64::from(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))),
+            Self::I64 if slice.len() == 8 => Some(i64::from_be_bytes(slice.try_into().ok()?)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn decode_num(self, slice: &[u8]) -> Result<Num> {
+        match self {
+            Self::I16 if slice.len() == 2 => Ok(Num::Int(i64::from(i16::from_be_bytes([slice[0], slice[1]])))),
+            Self::I32 if slice.len() == 4 => Ok(Num::Int(i64::from(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])))),
+            Self::I64 if slice.len() == 8 => Ok(Num::Int(i64::from_be_bytes(slice.try_into().unwrap()))),
+            Self::F32 if slice.len() == 4 => Ok(Num::Float(f64::from(f32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])))),
+            Self::F64 if slice.len() == 8 => Ok(Num::Float(f64::from_be_bytes(slice.try_into().unwrap()))),
+            Self::Dec(sc) => Ok(Num::Dec(decode_pg_numeric_i128_fast(slice, sc)?)),
+            _ => Err(bad("fused pg wire: unexpected field length")),
+        }
+    }
+
+    #[inline(always)]
+    fn decode_i128(self, slice: &[u8]) -> Result<i128> {
+        match self {
+            Self::I16 if slice.len() == 2 => Ok(i128::from(i16::from_be_bytes([slice[0], slice[1]]))),
+            Self::I32 if slice.len() == 4 => Ok(i128::from(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))),
+            Self::I64 if slice.len() == 8 => Ok(i128::from(i64::from_be_bytes(slice.try_into().unwrap()))),
+            Self::Dec(sc) => decode_pg_numeric_i128_fast(slice, sc),
+            _ => Err(bad("fused pg wire: unexpected exact field length")),
+        }
+    }
+}
+
+/// Zero-loop safe-Rust fast path for Postgres binary `NUMERIC(p, 2)` (`scale == 2`,
+/// `dscale <= 2`, `ndigits <= 3`) using pure `i64` arithmetic; delegates any other
+/// shape, scale, or exotic header to [`crate::wire::arrowcol::decode_pg_numeric_i128`].
+#[inline(always)]
+fn decode_pg_numeric_i128_fast(f: &[u8], scale: u32) -> Result<i128> {
+    if scale == 2 && f.len() >= 8 {
+        let hdr = u64::from_be_bytes([f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]]);
+        let nd = (hdr >> 48) as usize;
+        let sign = (hdr >> 16) as u16;
+        let dscale = (hdr & 0xFFFF) as u32;
+        if (sign == 0x0000 || sign == 0x4000) && dscale <= 2 && f.len() == 8 + nd * 2 {
+            let weight = ((hdr >> 32) as u16) as i16;
+            let fast: Option<i64> = match (nd, weight) {
+                (0, _) => Some(0),
+                (1, -1) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    (d0 < 10_000).then_some((d0 / 100) as i64)
+                }
+                (1, 0) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    (d0 < 10_000).then_some((d0 as i64) * 100)
+                }
+                (1, 1) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    (d0 < 10_000).then_some((d0 as i64) * 1_000_000)
+                }
+                (2, 0) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    let d1 = u16::from_be_bytes([f[10], f[11]]);
+                    (d0 < 10_000 && d1 < 10_000).then_some((d0 as i64) * 100 + (d1 / 100) as i64)
+                }
+                (2, 1) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    let d1 = u16::from_be_bytes([f[10], f[11]]);
+                    (d0 < 10_000 && d1 < 10_000).then_some(((d0 as i64) * 10_000 + d1 as i64) * 100)
+                }
+                (3, 1) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    let d1 = u16::from_be_bytes([f[10], f[11]]);
+                    let d2 = u16::from_be_bytes([f[12], f[13]]);
+                    (d0 < 10_000 && d1 < 10_000 && d2 < 10_000)
+                        .then_some(((d0 as i64) * 10_000 + d1 as i64) * 100 + (d2 / 100) as i64)
+                }
+                (3, 2) => {
+                    let d0 = u16::from_be_bytes([f[8], f[9]]);
+                    let d1 = u16::from_be_bytes([f[10], f[11]]);
+                    let d2 = u16::from_be_bytes([f[12], f[13]]);
+                    (d0 < 10_000 && d1 < 10_000 && d2 < 10_000)
+                        .then_some((((d0 as i64) * 10_000 + d1 as i64) * 10_000 + d2 as i64) * 100)
+                }
+                _ => None,
+            };
+            if let Some(v) = fast {
+                return Ok(i128::from(if sign == 0x4000 { -v } else { v }));
+            }
+        }
+    }
+    crate::wire::arrowcol::decode_pg_numeric_i128(f, scale)
+}
+
+#[derive(Clone, Copy)]
+struct FusedAggSpec {
+    f: AggFn,
+    ty: Option<Ty>,
+    /// Index in the PG SELECT column list (`None` for `COUNT(*)`).
+    pg_col_idx: Option<usize>,
+    pg_col_enc: Option<FusedPgCol>,
+}
+
+fn split_pg_snap_url(url: &str) -> (String, Option<String>) {
+    match url.split_once("__apitap_snapshot=") {
+        Some((head, tail)) => {
+            let (snap, rest) = tail.split_once('&').map_or((tail, ""), |(a, b)| (a, b));
+            let mut clean = head.trim_end_matches(['?', '&']).to_string();
+            if !rest.is_empty() {
+                clean.push(if clean.contains('?') { '&' } else { '?' });
+                clean.push_str(rest);
+            }
+            (clean, (!snap.is_empty()).then(|| snap.to_string()))
+        }
+        None => (url.to_string(), None),
+    }
+}
+
+/// One register instruction in [`FlatExactTape`] (exact `Int`/`Dec` arithmetic
+/// matching [`eval`] scale & checked-overflow semantics 100%).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatOp {
+    Lit(i128),
+    Neg { x: u8, is_int: bool },
+    Add { l: u8, r: u8, ml: i128, mr: i128, is_int: bool },
+    Sub { l: u8, r: u8, ml: i128, mr: i128, is_int: bool },
+    Mul { l: u8, r: u8, is_int: bool },
+}
+
+/// CSE-deduplicated flat register tape for [`try_fused_pg_agg`].
+/// Registers `0..base_regs` hold decoded wire columns; `base_regs..n_regs` hold
+/// deduplicated sub-expressions (`l_extendedprice * (1 - l_discount)` computed once
+/// and reused across multiple aggregates!). Evaluates in `i64` registers on the
+/// fast path with automatic exact `i128` fallback on any `Dec` `i64` overflow.
+#[derive(Clone)]
+struct FlatExactTape {
+    base_regs: usize,
+    ops: Vec<FlatOp>,
+    ops_i64_ok: bool,
+}
+
+impl FlatExactTape {
+    fn new(base_regs: usize) -> Self {
+        Self { base_regs, ops: Vec::new(), ops_i64_ok: true }
+    }
+
+    fn emit(&mut self, op: FlatOp) -> Option<u8> {
+        if let Some(pos) = self.ops.iter().position(|x| *x == op) {
+            return Some((self.base_regs + pos) as u8);
+        }
+        let reg = self.base_regs + self.ops.len();
+        if reg >= 32 {
+            return None;
+        }
+        match op {
+            FlatOp::Lit(v) if i64::try_from(v).is_err() => self.ops_i64_ok = false,
+            FlatOp::Add { ml, mr, .. } | FlatOp::Sub { ml, mr, .. }
+                if i64::try_from(ml).is_err() || i64::try_from(mr).is_err() =>
+            {
+                self.ops_i64_ok = false;
+            }
+            _ => {}
+        }
+        self.ops.push(op);
+        Some(reg as u8)
+    }
+
+    fn compile(
+        &mut self,
+        e: &VExpr,
+        col_map: &mut dyn FnMut(usize) -> Option<usize>,
+    ) -> Option<(u8, Ty)> {
+        let tout = type_of(e).ok()?;
+        match tout {
+            Ty::Int | Ty::Dec(_) => {}
+            Ty::Float => return None,
+        }
+        match e {
+            VExpr::Col(ci, k) => {
+                if !matches!(k, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64)
+                    && !matches!(k, ArrowKind::Decimal { s, .. } if *s >= 0)
+                {
+                    return None;
+                }
+                let pg_i = col_map(*ci)?;
+                (pg_i < self.base_regs).then_some((pg_i as u8, tout))
+            }
+            VExpr::Int(v) => Some((self.emit(FlatOp::Lit(i128::from(*v)))?, Ty::Int)),
+            VExpr::Dec(v, s) => Some((self.emit(FlatOp::Lit(*v))?, Ty::Dec(*s))),
+            VExpr::Neg(x) => {
+                let (rx, t) = self.compile(x, col_map)?;
+                Some((self.emit(FlatOp::Neg { x: rx, is_int: t == Ty::Int })?, t))
+            }
+            VExpr::Bin(l, op, r) if matches!(op, '+' | '-' | '*') => {
+                let (rl, tl) = self.compile(l, col_map)?;
+                let (rr, tr) = self.compile(r, col_map)?;
+                let is_int = tout == Ty::Int;
+                match op {
+                    '*' => Some((self.emit(FlatOp::Mul { l: rl, r: rr, is_int })?, tout)),
+                    '+' | '-' => {
+                        let s = scale(tout);
+                        let sl = scale(tl);
+                        let sr = scale(tr);
+                        if sl > s || sr > s {
+                            return None;
+                        }
+                        let ml = 10i128.checked_pow((s - sl) as u32)?;
+                        let mr = 10i128.checked_pow((s - sr) as u32)?;
+                        let node = if *op == '+' {
+                            FlatOp::Add { l: rl, r: rr, ml, mr, is_int }
+                        } else {
+                            FlatOp::Sub { l: rl, r: rr, ml, mr, is_int }
+                        };
+                        Some((self.emit(node)?, tout))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluate the tape in `i64` registers. Returns `Ok(Some(null_mask))` on
+    /// fast-path success, `Ok(None)` if any `Dec` intermediate overflowed `i64`
+    /// (caller runs [`Self::eval_i128`]), or `Err` on a true `Ty::Int` overflow.
+    #[inline(always)]
+    fn eval_i64(&self, regs: &mut [i64; 32], mut null_mask: u32) -> Result<Option<u32>> {
+        let mut dst = self.base_regs;
+        for &op in &self.ops {
+            let bit = 1u32 << dst;
+            match op {
+                FlatOp::Lit(v) => {
+                    regs[dst] = v as i64;
+                }
+                FlatOp::Neg { x, is_int } => {
+                    if (null_mask & (1u32 << x)) != 0 {
+                        null_mask |= bit;
+                    } else {
+                        match regs[x as usize].checked_neg() {
+                            Some(v) => regs[dst] = v,
+                            None if is_int => return Err(bad("integer overflow")),
+                            None => return Ok(None),
+                        }
+                    }
+                }
+                FlatOp::Add { l, r, ml, mr, is_int } => {
+                    if (null_mask & ((1u32 << l) | (1u32 << r))) != 0 {
+                        null_mask |= bit;
+                    } else if is_int {
+                        regs[dst] = regs[l as usize]
+                            .checked_add(regs[r as usize])
+                            .ok_or_else(|| bad("integer overflow"))?;
+                    } else {
+                        let a = regs[l as usize];
+                        let b = regs[r as usize];
+                        let xa = if ml == 1 { a } else { match a.checked_mul(ml as i64) { Some(v) => v, None => return Ok(None) } };
+                        let xb = if mr == 1 { b } else { match b.checked_mul(mr as i64) { Some(v) => v, None => return Ok(None) } };
+                        match xa.checked_add(xb) {
+                            Some(v) => regs[dst] = v,
+                            None => return Ok(None),
+                        }
+                    }
+                }
+                FlatOp::Sub { l, r, ml, mr, is_int } => {
+                    if (null_mask & ((1u32 << l) | (1u32 << r))) != 0 {
+                        null_mask |= bit;
+                    } else if is_int {
+                        regs[dst] = regs[l as usize]
+                            .checked_sub(regs[r as usize])
+                            .ok_or_else(|| bad("integer overflow"))?;
+                    } else {
+                        let a = regs[l as usize];
+                        let b = regs[r as usize];
+                        let xa = if ml == 1 { a } else { match a.checked_mul(ml as i64) { Some(v) => v, None => return Ok(None) } };
+                        let xb = if mr == 1 { b } else { match b.checked_mul(mr as i64) { Some(v) => v, None => return Ok(None) } };
+                        match xa.checked_sub(xb) {
+                            Some(v) => regs[dst] = v,
+                            None => return Ok(None),
+                        }
+                    }
+                }
+                FlatOp::Mul { l, r, is_int } => {
+                    if (null_mask & ((1u32 << l) | (1u32 << r))) != 0 {
+                        null_mask |= bit;
+                    } else if is_int {
+                        regs[dst] = regs[l as usize]
+                            .checked_mul(regs[r as usize])
+                            .ok_or_else(|| bad("integer overflow"))?;
+                    } else {
+                        match regs[l as usize].checked_mul(regs[r as usize]) {
+                            Some(v) => regs[dst] = v,
+                            None => return Ok(None),
+                        }
+                    }
+                }
+            }
+            dst += 1;
+        }
+        Ok(Some(null_mask))
+    }
+
+    #[inline(never)]
+    fn eval_i128(&self, regs: &mut [i128; 32], mut null_mask: u32) -> Result<u32> {
+        let mut dst = self.base_regs;
+        for &op in &self.ops {
+            let bit = 1u32 << dst;
+            match op {
+                FlatOp::Lit(v) => {
+                    regs[dst] = v;
+                }
+                FlatOp::Neg { x, is_int } => {
+                    if (null_mask & (1u32 << x)) != 0 {
+                        null_mask |= bit;
+                    } else {
+                        let v = regs[x as usize];
+                        if is_int && v == i128::from(i64::MIN) {
+                            return Err(bad("integer overflow"));
+                        }
+                        regs[dst] = v.checked_neg().ok_or_else(|| bad("decimal overflow"))?;
+                    }
+                }
+                FlatOp::Add { l, r, ml, mr, is_int } => {
+                    if (null_mask & ((1u32 << l) | (1u32 << r))) != 0 {
+                        null_mask |= bit;
+                    } else if is_int {
+                        let res = (regs[l as usize] as i64)
+                            .checked_add(regs[r as usize] as i64)
+                            .ok_or_else(|| bad("integer overflow"))?;
+                        regs[dst] = i128::from(res);
+                    } else {
+                        let a = regs[l as usize];
+                        let b = regs[r as usize];
+                        let xa = if ml == 1 { a } else { a.checked_mul(ml).ok_or_else(|| bad("decimal overflow"))? };
+                        let xb = if mr == 1 { b } else { b.checked_mul(mr).ok_or_else(|| bad("decimal overflow"))? };
+                        regs[dst] = xa.checked_add(xb).ok_or_else(|| bad("decimal overflow"))?;
+                    }
+                }
+                FlatOp::Sub { l, r, ml, mr, is_int } => {
+                    if (null_mask & ((1u32 << l) | (1u32 << r))) != 0 {
+                        null_mask |= bit;
+                    } else if is_int {
+                        let res = (regs[l as usize] as i64)
+                            .checked_sub(regs[r as usize] as i64)
+                            .ok_or_else(|| bad("integer overflow"))?;
+                        regs[dst] = i128::from(res);
+                    } else {
+                        let a = regs[l as usize];
+                        let b = regs[r as usize];
+                        let xa = if ml == 1 { a } else { a.checked_mul(ml).ok_or_else(|| bad("decimal overflow"))? };
+                        let xb = if mr == 1 { b } else { b.checked_mul(mr).ok_or_else(|| bad("decimal overflow"))? };
+                        regs[dst] = xa.checked_sub(xb).ok_or_else(|| bad("decimal overflow"))?;
+                    }
+                }
+                FlatOp::Mul { l, r, is_int } => {
+                    if (null_mask & ((1u32 << l) | (1u32 << r))) != 0 {
+                        null_mask |= bit;
+                    } else if is_int {
+                        let res = (regs[l as usize] as i64)
+                            .checked_mul(regs[r as usize] as i64)
+                            .ok_or_else(|| bad("integer overflow"))?;
+                        regs[dst] = i128::from(res);
+                    } else {
+                        regs[dst] = regs[l as usize]
+                            .checked_mul(regs[r as usize])
+                            .ok_or_else(|| bad("decimal overflow"))?;
+                    }
+                }
+            }
+            dst += 1;
+        }
+        Ok(null_mask)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FusedPgSelCol {
+    Utf8 { padded: bool },
+    Int(FusedPgCol),
+    Dec(FusedPgCol),
+    Float(FusedPgCol),
+}
+
+#[derive(Clone, Copy)]
+enum FusedPgAggPlan {
+    CountStar,
+    Exact(AggFn, Option<Ty>, u8 /* tape reg */),
+    FloatCol(AggFn, Option<Ty>, usize),
+}
+
+/// Fused zero-`ArrowBatch` single-table Postgres wire aggregator (TPC-H Q1, Q6, Q17/Q20
+/// stage 1): streams parallel `ctid` `COPY BINARY` spans off pooled `Walsender` sockets,
+/// checks positive semi-join bitmaps at wire col 0 before decoding payload columns,
+/// evaluates CSE `FlatExactTape` in `i64` registers, and folds directly into flat
+/// worker-local accumulators with `rcvbuf` socket reservations and exact `eval` parity.
+async fn try_fused_pg_agg(
+    p: &Plan,
+    t0: std::time::Instant,
+    groups: &mut Groups,
+    accs: &mut Vec<Acc>,
+) -> Result<bool> {
+    if std::env::var("APITAP_SQL_FUSED").is_ok_and(|v| v == "0")
+        || serial_cap().is_some()
+        || p.sides.len() != 1
+        || p.star.is_some()
+        || p.keys.is_some()
+        || p.groups.len() > 2
+        || p.aggs.is_empty()
+        || p.aggs.len() > 16
+        || GROUPS_EXACT.try_with(|_| ()).is_ok()
+        || ROWS_ENOUGH.try_with(|_| ()).is_ok()
+    {
+        return Ok(false);
+    }
+    let side = &p.sides[p.group_side];
+    if side.dialect != Dialect::Pg
+        || side.whole
+        || !side.local.is_empty()
+        || !side.virt.is_empty()
+        || !side.lookups.is_empty()
+        || !side.computed.is_empty()
+    {
+        return Ok(false);
+    }
+
+    // Only positive equality semi-filters with already-populated integer KeySets.
+    for s in &side.semis {
+        if s.anti || s.not_in || s.cmp.is_some() || s.set.get().is_none() {
+            return Ok(false);
+        }
+        let f = &side.schema[side.read[s.col]];
+        if !matches!(f.kind, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64) {
+            return Ok(false);
+        }
+    }
+
+    // Check if any semi-filter is provably empty (instant 0-row answer, zero PG scan!).
+    let mut semi_bounds_sql: Vec<String> = Vec::new();
+    for s in &side.semis {
+        match semi::narrowing_bounds(side, s.col) {
+            Some(Kr::Empty) => return Ok(true),
+            Some(Kr::Known(lo, hi)) => {
+                let cname = &side.schema[side.read[s.col]].name;
+                if let Some(in_sql) = s.set.get().and_then(|set| semi::sparse_in_for_set(Dialect::Pg, cname, set)) {
+                    semi_bounds_sql.push(in_sql);
+                } else {
+                    semi_bounds_sql.push(format!("{} BETWEEN {lo} AND {hi}", quote(Dialect::Pg, cname)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build deduplicated PG SELECT column list: semi cols FIRST (wire col 0 gating!),
+    // then group cols, then agg cols.
+    let mut pg_cols: Vec<(String, ArrowKind, bool /* padded */)> = Vec::new();
+    let add_pg_col = |cols: &mut Vec<(String, ArrowKind, bool)>, f: &ArrowField| -> usize {
+        if let Some(i) = cols.iter().position(|x| x.0 == f.name) {
+            i
+        } else {
+            cols.push((f.name.clone(), f.kind, f.padded));
+            cols.len() - 1
+        }
+    };
+
+    let mut semi_checks: Vec<(usize, Arc<std::sync::OnceLock<semi::KeySet>>)> = Vec::with_capacity(side.semis.len());
+    for s in &side.semis {
+        let f = &side.schema[side.read[s.col]];
+        let idx = add_pg_col(&mut pg_cols, f);
+        semi_checks.push((idx, Arc::clone(&s.set)));
+    }
+
+    let mut grp_pg_idx: Vec<usize> = Vec::with_capacity(p.groups.len());
+    for &gc in &p.groups {
+        let f = &side.schema[side.read[gc]];
+        match f.kind {
+            ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64 => {}
+            ArrowKind::Utf8 if !f.ci && !f.ai && f.locale.is_none() => {}
+            _ => return Ok(false),
+        }
+        grp_pg_idx.push(add_pg_col(&mut pg_cols, f));
+    }
+
+    // Collect all columns referenced by aggregates first so `pg_cols.len()` is fixed
+    // before compiling the CSE `FlatExactTape` (which reserves `0..pg_cols.len()`).
+    fn collect_vexpr_cols(e: &VExpr, out: &mut Vec<usize>) {
+        match e {
+            VExpr::Col(ci, _) => out.push(*ci),
+            VExpr::Neg(x) | VExpr::Cast(x, _) | VExpr::Scaled(x, _) => collect_vexpr_cols(x, out),
+            VExpr::Bin(l, _, r) => {
+                collect_vexpr_cols(l, out);
+                collect_vexpr_cols(r, out);
+            }
+            _ => {}
+        }
+    }
+    for a in &p.aggs {
+        if a.txt.is_some() {
+            return Ok(false);
+        }
+        if let Some(expr) = &a.arg {
+            let mut cis = Vec::new();
+            collect_vexpr_cols(expr, &mut cis);
+            for ci in cis {
+                let f = &side.schema[side.read[ci]];
+                add_pg_col(&mut pg_cols, f);
+            }
+        }
+    }
+    if pg_cols.len() > 16 || pg_cols.is_empty() {
+        return Ok(false);
+    }
+
+    let mut tape = FlatExactTape::new(pg_cols.len());
+    let mut agg_plans: Vec<FusedPgAggPlan> = Vec::with_capacity(p.aggs.len());
+    for a in &p.aggs {
+        match (a.f, &a.arg) {
+            (AggFn::CountStar, _) => agg_plans.push(FusedPgAggPlan::CountStar),
+            (f, Some(VExpr::Col(ci, k))) if matches!(k, ArrowKind::Float32 | ArrowKind::Float64) => {
+                let cname = &side.schema[side.read[*ci]].name;
+                let idx = pg_cols.iter().position(|x| x.0 == *cname).expect("col added");
+                agg_plans.push(FusedPgAggPlan::FloatCol(f, a.ty, idx));
+            }
+            (f, Some(expr)) => {
+                let Some((reg, _)) = tape.compile(expr, &mut |ci| {
+                    let cname = &side.schema[side.read[ci]].name;
+                    pg_cols.iter().position(|x| x.0 == *cname)
+                }) else {
+                    return Ok(false);
+                };
+                agg_plans.push(FusedPgAggPlan::Exact(f, a.ty, reg));
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    let use_flat_accs = agg_plans.iter().all(|ap| match ap {
+        FusedPgAggPlan::CountStar => true,
+        FusedPgAggPlan::Exact(f, ty, _) => matches!(
+            (*f, *ty),
+            (AggFn::Sum, Some(Ty::Dec(_)) | Some(Ty::Int))
+                | (AggFn::Avg, Some(Ty::Dec(_)) | Some(Ty::Int))
+                | (AggFn::Count, _)
+        ),
+        FusedPgAggPlan::FloatCol(..) => false,
+    });
+
+    let (clean_url, snap) = split_pg_snap_url(&side.url);
+    let pg_src_t = quote(Dialect::Pg, &side.table);
+    let src = crate::source::postgres::PgSource::connect_shared(&clean_url).await?;
+    let pg_plan = crate::source::Source::probe(&src, &side.table).await?;
+    let (ver, npages): (i32, i64) = sqlx::query_as(
+        "SELECT current_setting('server_version_num')::int4, \
+                (pg_relation_size($1::regclass) / current_setting('block_size')::int8)::int8",
+    )
+    .bind(&pg_src_t)
+    .fetch_one(src.pool())
+    .await
+    .map_err(|e| Error::Transfer(format!("fused pg agg sizing: {e}")))?;
+    if ver < 140_000 || npages <= 0 {
+        return Ok(false);
+    }
+
+    let mut sel_encs: Vec<FusedPgSelCol> = Vec::with_capacity(pg_cols.len());
+    for (cname, ckind, padded) in &pg_cols {
+        let Some(cp) = pg_plan.cols.iter().find(|col| col.name == *cname) else {
+            return Ok(false);
+        };
+        if *ckind == ArrowKind::Utf8 {
+            if !matches!(cp.udt.as_str(), "varchar" | "bpchar" | "text" | "name") {
+                return Ok(false);
+            }
+            sel_encs.push(FusedPgSelCol::Utf8 { padded: *padded });
+        } else {
+            let Some(enc) = FusedPgCol::from_plan(cp, *ckind) else {
+                return Ok(false);
+            };
+            match enc {
+                FusedPgCol::I16 | FusedPgCol::I32 | FusedPgCol::I64 => sel_encs.push(FusedPgSelCol::Int(enc)),
+                FusedPgCol::Dec(_) => sel_encs.push(FusedPgSelCol::Dec(enc)),
+                FusedPgCol::F32 | FusedPgCol::F64 => sel_encs.push(FusedPgSelCol::Float(enc)),
+            }
+        }
+    }
+
+    let want_pg = if npages >= 8_000 { 8usize } else if npages >= 1_000 { 4usize } else { 2usize };
+    let n_pg = crate::rcvbuf::pipes_within(
+        want_pg,
+        crate::pipeline::mem_limit_bytes(),
+        &crate::rcvbuf::endpoint_of(&clean_url),
+    )
+    .min(npages.max(1) as usize)
+    .max(1);
+    let sockets = crate::rcvbuf::Sockets::plan(n_pg);
+
+    let sel_sql = pg_cols
+        .iter()
+        .map(|(n, ..)| quote(Dialect::Pg, n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut all_conj = side.conj.clone();
+    all_conj.extend(semi_bounds_sql);
+    let base_where = all_conj.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" AND ");
+    let step_pages = (npages / n_pg as i64).max(1);
+    let mut pg_sqls: Vec<String> = Vec::with_capacity(n_pg);
+    for k in 0..n_pg {
+        let p_lo = k as i64 * step_pages;
+        let p_hi = (k as i64 + 1) * step_pages;
+        let ctid = if n_pg == 1 {
+            String::new()
+        } else if k == 0 {
+            format!("ctid < '({p_hi},0)'::tid")
+        } else if k + 1 == n_pg {
+            format!("ctid >= '({p_lo},0)'::tid")
+        } else {
+            format!("ctid >= '({p_lo},0)'::tid AND ctid < '({p_hi},0)'::tid")
+        };
+        let wh = match (ctid.is_empty(), base_where.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!(" WHERE {ctid}"),
+            (true, false) => format!(" WHERE {base_where}"),
+            (false, false) => format!(" WHERE {ctid} AND {base_where}"),
+        };
+        pg_sqls.push(format!("COPY (SELECT {sel_sql} FROM {pg_src_t}{wh}) TO STDOUT (FORMAT binary)"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum FlatAccOp {
+        CountStar,
+        Count(u8),
+        SumDec(u8),
+        SumInt(u8),
+        Avg(u8),
+    }
+    let flat_ops_vec: Vec<FlatAccOp> = if use_flat_accs {
+        agg_plans
+            .iter()
+            .map(|ap| match *ap {
+                FusedPgAggPlan::CountStar => FlatAccOp::CountStar,
+                FusedPgAggPlan::Exact(AggFn::Count, _, r) => FlatAccOp::Count(r),
+                FusedPgAggPlan::Exact(AggFn::Sum, Some(Ty::Dec(_)), r) => FlatAccOp::SumDec(r),
+                FusedPgAggPlan::Exact(AggFn::Sum, Some(Ty::Int), r) => FlatAccOp::SumInt(r),
+                FusedPgAggPlan::Exact(AggFn::Avg, _, r) => FlatAccOp::Avg(r),
+                _ => unreachable!(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sel_encs = Arc::new(sel_encs);
+    let tape = Arc::new(tape);
+    let agg_plans = Arc::new(agg_plans);
+    let flat_ops = Arc::new(flat_ops_vec);
+    let grp_pg_idx = Arc::new(grp_pg_idx);
+    let semi_checks = Arc::new(semi_checks);
+    let abort_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let na = p.aggs.len();
+    let ngcols = p.groups.len();
+    let pg_ncols = pg_cols.len();
+    let max_groups: usize = if !semi_checks.is_empty() && na <= 4 {
+        20_000
+    } else if ngcols == 1 && na <= 2 {
+        16_384
+    } else {
+        1024
+    };
+    let two_utf8_grp = ngcols == 2
+        && matches!(sel_encs[grp_pg_idx[0]], FusedPgSelCol::Utf8 { .. })
+        && matches!(sel_encs[grp_pg_idx[1]], FusedPgSelCol::Utf8 { .. });
+
+    let mut handles = Vec::with_capacity(pg_sqls.len());
+    for sql in pg_sqls {
+        let url = clean_url.clone();
+        let snap = snap.clone();
+        let sockets = sockets.clone();
+        let encs = Arc::clone(&sel_encs);
+        let tape = Arc::clone(&tape);
+        let plans = Arc::clone(&agg_plans);
+        let fops = Arc::clone(&flat_ops);
+        let gidx = Arc::clone(&grp_pg_idx);
+        let semis = Arc::clone(&semi_checks);
+        let abort = Arc::clone(&abort_fallback);
+        handles.push(tokio::spawn(async move {
+            let (mut ws, from_pool) = crate::wire::walsender::Walsender::connect_read_pooled(&url).await?;
+            let mut _rcv = if ws.raw_fd() >= 0 {
+                crate::rcvbuf::apply(ws.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url))
+            } else {
+                crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
+            };
+            let start_res = async {
+                if let Some(sn) = &snap {
+                    ws.simple_query(&format!(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
+                        sn.replace('\'', "''")
+                    ))
+                    .await?;
+                }
+                ws.copy_out_start(&sql).await
+            }
+            .await;
+            if start_res.is_err() && from_pool {
+                let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
+                let _ = fresh.simple_query("SET jit = off").await;
+                _rcv = if fresh.raw_fd() >= 0 {
+                    crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url))
+                } else {
+                    crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
+                };
+                ws = fresh;
+                if let Some(sn) = &snap {
+                    ws.simple_query(&format!(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
+                        sn.replace('\'', "''")
+                    ))
+                    .await?;
+                }
+                ws.copy_out_start(&sql).await?;
+            } else {
+                start_res?;
+            }
+
+            let mut local_groups = Groups::default();
+            let mut local_accs: Vec<Acc> = Vec::new();
+            let mut flat_sums: Vec<i128> = Vec::new();
+            let mut flat_cnts: Vec<u64> = Vec::new();
+            let mut lut2: [(u16, u32); 16] = [(0, u32::MAX); 16];
+            let mut lut2_len = 0usize;
+            let mut kb = Vec::with_capacity(48);
+            let mut piece: Vec<u8> = Vec::with_capacity(264 << 10);
+            let mut carry: Vec<u8> = Vec::new();
+            let mut header_done = false;
+            let mut eof_trailer = false;
+            let mut regs_i64 = [0i64; 32];
+            let mut regs_i128 = [0i128; 32];
+            let mut vals_f64 = [0.0f64; 16];
+            let mut field_spans = [(0usize, 0usize); 16];
+            let has_semis = !semis.is_empty();
+            let semi0_ks: Option<&semi::KeySet> = semis.first().and_then(|(ci, s)| (*ci == 0).then(|| s.get()).flatten());
+
+            while !eof_trailer
+                && !abort.load(std::sync::atomic::Ordering::Relaxed)
+                && ws.copy_out_next(&mut piece, 256 << 10).await?
+            {
+                let use_carry = !carry.is_empty();
+                if use_carry {
+                    carry.extend_from_slice(&piece);
+                }
+                let buf: &[u8] = if use_carry { &carry } else { &piece };
+                let buf_len = buf.len();
+                let mut pos = 0usize;
+                let mut need_more = false;
+                if !header_done {
+                    if buf_len < 19 {
+                        need_more = true;
+                    } else {
+                        if &buf[..11] != b"PGCOPY\n\xff\r\n\0" {
+                            return Err(Error::Transfer("fused pg agg: bad PGCOPY header".into()));
+                        }
+                        let ext = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]) as usize;
+                        if buf_len < 19 + ext {
+                            need_more = true;
+                        } else {
+                            pos = 19 + ext;
+                            header_done = true;
+                        }
+                    }
+                }
+                while !need_more && pos + 2 <= buf_len {
+                    let row_start = pos;
+                    let nf = i16::from_be_bytes([buf[pos], buf[pos + 1]]);
+                    if nf == -1 {
+                        eof_trailer = true;
+                        pos += 2;
+                        break;
+                    }
+                    if nf as usize != pg_ncols {
+                        return Err(Error::Transfer(format!(
+                            "fused pg agg: expected {pg_ncols} cols, got {nf}"
+                        )));
+                    }
+                    let mut p2 = pos + 2;
+                    let mut complete = true;
+                    let mut skipped_row = false;
+                    let mut null_mask: u32 = 0;
+                    let mut all_i64 = tape.ops_i64_ok;
+                    for ci in 0..pg_ncols {
+                        if p2 + 4 > buf_len {
+                            complete = false;
+                            break;
+                        }
+                        let fl = i32::from_be_bytes([buf[p2], buf[p2 + 1], buf[p2 + 2], buf[p2 + 3]]);
+                        p2 += 4;
+                        if fl < 0 {
+                            null_mask |= 1u32 << ci;
+                            if ci == 0 && semi0_ks.is_some() {
+                                skipped_row = true;
+                                // Skip remaining columns without decoding payloads.
+                                let mut rem_c = 1usize;
+                                while rem_c < pg_ncols {
+                                    if p2 + 4 > buf_len {
+                                        complete = false;
+                                        break;
+                                    }
+                                    let rl = i32::from_be_bytes([buf[p2], buf[p2 + 1], buf[p2 + 2], buf[p2 + 3]]);
+                                    p2 += 4;
+                                    if rl >= 0 {
+                                        let url = rl as usize;
+                                        if p2 + url > buf_len {
+                                            complete = false;
+                                            break;
+                                        }
+                                        p2 += url;
+                                    }
+                                    rem_c += 1;
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        let ufl = fl as usize;
+                        if p2 + ufl > buf_len {
+                            complete = false;
+                            break;
+                        }
+                        let sl = &buf[p2..p2 + ufl];
+                        field_spans[ci] = (p2, p2 + ufl);
+                        p2 += ufl;
+                        match encs[ci] {
+                            FusedPgSelCol::Utf8 { .. } => {}
+                            FusedPgSelCol::Int(ec) => {
+                                let Some(k) = ec.decode_key(sl) else {
+                                    return Err(bad("fused pg agg: bad int col"));
+                                };
+                                if ci == 0 {
+                                    if let Some(ks) = semi0_ks {
+                                        if !ks.has(k) {
+                                            skipped_row = true;
+                                            let mut rem_c = 1usize;
+                                            while rem_c < pg_ncols {
+                                                if p2 + 4 > buf_len {
+                                                    complete = false;
+                                                    break;
+                                                }
+                                                let rl = i32::from_be_bytes([buf[p2], buf[p2 + 1], buf[p2 + 2], buf[p2 + 3]]);
+                                                p2 += 4;
+                                                if rl >= 0 {
+                                                    let url = rl as usize;
+                                                    if p2 + url > buf_len {
+                                                        complete = false;
+                                                        break;
+                                                    }
+                                                    p2 += url;
+                                                }
+                                                rem_c += 1;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                regs_i64[ci] = k;
+                                regs_i128[ci] = i128::from(k);
+                            }
+                            FusedPgSelCol::Dec(ec) => {
+                                let v = ec.decode_i128(sl)?;
+                                regs_i128[ci] = v;
+                                if let Ok(v64) = i64::try_from(v) {
+                                    regs_i64[ci] = v64;
+                                } else {
+                                    all_i64 = false;
+                                }
+                            }
+                            FusedPgSelCol::Float(ec) => {
+                                match ec.decode_num(sl)? {
+                                    Num::Float(x) => vals_f64[ci] = x,
+                                    _ => return Err(bad("fused pg agg: bad float col")),
+                                }
+                            }
+                        }
+                    }
+                    if !complete {
+                        pos = row_start;
+                        break;
+                    }
+                    pos = p2;
+                    if skipped_row {
+                        continue;
+                    }
+                    if has_semis && semis.len() > 1 {
+                        let mut pass = true;
+                        for (sci, sset) in semis.iter().skip(1) {
+                            if (null_mask & (1u32 << *sci)) != 0
+                                || !sset.get().expect("semi loaded").has(regs_i64[*sci])
+                            {
+                                pass = false;
+                                break;
+                            }
+                        }
+                        if !pass {
+                            continue;
+                        }
+                    }
+
+                    // Resolve group id (fast 0-group / 2-col 1-byte ASCII LUT / general <= max_groups).
+                    let gid: usize = if ngcols == 0 {
+                        if local_groups.keys.is_empty() {
+                            local_groups.id(&[])?;
+                            if use_flat_accs {
+                                flat_sums.resize(na, 0);
+                                flat_cnts.resize(na, 0);
+                            } else {
+                                local_accs.resize(na, Acc::None);
+                            }
+                        }
+                        0
+                    } else if two_utf8_grp
+                        && (null_mask & ((1u32 << gidx[0]) | (1u32 << gidx[1]))) == 0
+                        && (field_spans[gidx[0]].1 - field_spans[gidx[0]].0) == 1
+                        && (field_spans[gidx[1]].1 - field_spans[gidx[1]].0) == 1
+                        && buf[field_spans[gidx[0]].0] < 0x80
+                        && buf[field_spans[gidx[1]].0] < 0x80
+                        && buf[field_spans[gidx[0]].0] != b' '
+                        && buf[field_spans[gidx[1]].0] != b' '
+                    {
+                        let b0 = buf[field_spans[gidx[0]].0];
+                        let b1 = buf[field_spans[gidx[1]].0];
+                        let pair = ((b0 as u16) << 8) | (b1 as u16);
+                        let mut found = u32::MAX;
+                        for &(pk, pg) in &lut2[..lut2_len] {
+                            if pk == pair {
+                                found = pg;
+                                break;
+                            }
+                        }
+                        if found != u32::MAX {
+                            found as usize
+                        } else {
+                            kb.clear();
+                            kb.extend_from_slice(&[5, 1, 0, 0, 0, b0, 5, 1, 0, 0, 0, b1]);
+                            let g = local_groups.id(&kb)?;
+                            if local_groups.keys.len() > max_groups {
+                                abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                            if lut2_len < lut2.len() {
+                                lut2[lut2_len] = (pair, g);
+                                lut2_len += 1;
+                            }
+                            let gi = g as usize;
+                            if use_flat_accs {
+                                if flat_cnts.len() < (gi + 1) * na {
+                                    flat_sums.resize((gi + 1) * na, 0);
+                                    flat_cnts.resize((gi + 1) * na, 0);
+                                }
+                            } else if local_accs.len() < (gi + 1) * na {
+                                local_accs.resize((gi + 1) * na, Acc::None);
+                            }
+                            gi
+                        }
+                    } else {
+                        kb.clear();
+                        for &ci in gidx.iter() {
+                            if (null_mask & (1u32 << ci)) != 0 {
+                                kb.push(0);
+                                continue;
+                            }
+                            match encs[ci] {
+                                FusedPgSelCol::Utf8 { padded } => {
+                                    let (s0, s1) = field_spans[ci];
+                                    let mut sl = &buf[s0..s1];
+                                    if std::str::from_utf8(sl).is_err() {
+                                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
+                                    if padded {
+                                        while sl.last() == Some(&b' ') {
+                                            sl = &sl[..sl.len() - 1];
+                                        }
+                                    }
+                                    kb.push(5);
+                                    kb.extend_from_slice(&(sl.len() as u32).to_le_bytes());
+                                    kb.extend_from_slice(sl);
+                                }
+                                FusedPgSelCol::Int(_) => {
+                                    kb.push(1);
+                                    kb.extend_from_slice(&8u32.to_le_bytes());
+                                    kb.extend_from_slice(&regs_i64[ci].to_le_bytes());
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let g = local_groups.id(&kb)? as usize;
+                        if local_groups.keys.len() > max_groups {
+                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        if use_flat_accs {
+                            if flat_cnts.len() < (g + 1) * na {
+                                flat_sums.resize((g + 1) * na, 0);
+                                flat_cnts.resize((g + 1) * na, 0);
+                            }
+                        } else if local_accs.len() < (g + 1) * na {
+                            local_accs.resize((g + 1) * na, Acc::None);
+                        }
+                        g
+                    };
+
+                    // Evaluate CSE tape once per surviving row (i64 fast path with i128 fallback).
+                    let (used_i64, eval_null) = if tape.ops.is_empty() {
+                        (all_i64, null_mask)
+                    } else if all_i64 {
+                        match tape.eval_i64(&mut regs_i64, null_mask)? {
+                            Some(nm) => (true, nm),
+                            None => (false, tape.eval_i128(&mut regs_i128, null_mask)?),
+                        }
+                    } else {
+                        (false, tape.eval_i128(&mut regs_i128, null_mask)?)
+                    };
+
+                    let base = gid * na;
+                    if use_flat_accs {
+                        if used_i64 && eval_null == 0 {
+                            let sums = &mut flat_sums[base..base + na];
+                            let cnts = &mut flat_cnts[base..base + na];
+                            for (ai, &op) in fops.iter().enumerate() {
+                                match op {
+                                    FlatAccOp::CountStar | FlatAccOp::Count(_) => {
+                                        cnts[ai] += 1;
+                                    }
+                                    FlatAccOp::SumDec(reg) => {
+                                        let v = i128::from(regs_i64[reg as usize]);
+                                        sums[ai] = sums[ai]
+                                            .checked_add(v)
+                                            .ok_or_else(|| bad("SUM overflowed 38 decimal digits"))?;
+                                        cnts[ai] += 1;
+                                    }
+                                    FlatAccOp::SumInt(reg) => {
+                                        let next = (sums[ai] as i64)
+                                            .checked_add(regs_i64[reg as usize])
+                                            .ok_or_else(|| bad("SUM overflowed 64-bit integers"))?;
+                                        sums[ai] = i128::from(next);
+                                        cnts[ai] += 1;
+                                    }
+                                    FlatAccOp::Avg(reg) => {
+                                        let v = i128::from(regs_i64[reg as usize]);
+                                        if let Some(ns) = sums[ai].checked_add(v) {
+                                            sums[ai] = ns;
+                                            cnts[ai] += 1;
+                                        } else {
+                                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (ai, &op) in fops.iter().enumerate() {
+                                let idx = base + ai;
+                                match op {
+                                    FlatAccOp::CountStar => {
+                                        flat_cnts[idx] += 1;
+                                    }
+                                    FlatAccOp::Count(reg) => {
+                                        if (eval_null & (1u32 << reg)) == 0 {
+                                            flat_cnts[idx] += 1;
+                                        }
+                                    }
+                                    FlatAccOp::SumDec(reg) => {
+                                        if (eval_null & (1u32 << reg)) != 0 {
+                                            continue;
+                                        }
+                                        let v = if used_i64 {
+                                            i128::from(regs_i64[reg as usize])
+                                        } else {
+                                            regs_i128[reg as usize]
+                                        };
+                                        flat_sums[idx] = flat_sums[idx]
+                                            .checked_add(v)
+                                            .ok_or_else(|| bad("SUM overflowed 38 decimal digits"))?;
+                                        flat_cnts[idx] += 1;
+                                    }
+                                    FlatAccOp::SumInt(reg) => {
+                                        if (eval_null & (1u32 << reg)) != 0 {
+                                            continue;
+                                        }
+                                        let v = if used_i64 {
+                                            regs_i64[reg as usize]
+                                        } else {
+                                            regs_i128[reg as usize] as i64
+                                        };
+                                        let next = (flat_sums[idx] as i64)
+                                            .checked_add(v)
+                                            .ok_or_else(|| bad("SUM overflowed 64-bit integers"))?;
+                                        flat_sums[idx] = i128::from(next);
+                                        flat_cnts[idx] += 1;
+                                    }
+                                    FlatAccOp::Avg(reg) => {
+                                        if (eval_null & (1u32 << reg)) != 0 {
+                                            continue;
+                                        }
+                                        let v = if used_i64 {
+                                            i128::from(regs_i64[reg as usize])
+                                        } else {
+                                            regs_i128[reg as usize]
+                                        };
+                                        if let Some(ns) = flat_sums[idx].checked_add(v) {
+                                            flat_sums[idx] = ns;
+                                            flat_cnts[idx] += 1;
+                                        } else {
+                                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (ai, ap) in plans.iter().enumerate() {
+                            let slot = &mut local_accs[base + ai];
+                            match *ap {
+                                FusedPgAggPlan::CountStar => match slot {
+                                    Acc::N(c) => *c += 1,
+                                    _ => *slot = Acc::N(1),
+                                },
+                                FusedPgAggPlan::Exact(f, ty, reg) => {
+                                    if (eval_null & (1u32 << reg)) != 0 {
+                                        continue;
+                                    }
+                                    let v = if used_i64 {
+                                        i128::from(regs_i64[reg as usize])
+                                    } else {
+                                        regs_i128[reg as usize]
+                                    };
+                                    match (f, ty) {
+                                        (AggFn::Sum, Some(Ty::Dec(_))) => match slot {
+                                            Acc::D(s) => *s = s.checked_add(v).ok_or_else(|| bad("SUM overflowed 38 decimal digits"))?,
+                                            Acc::None => *slot = Acc::D(v),
+                                            _ => fold(slot, f, ty, Num::Dec(v))?,
+                                        },
+                                        (AggFn::Sum, Some(Ty::Int)) => match slot {
+                                            Acc::I(s) => *s = s.checked_add(v as i64).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?,
+                                            Acc::None => *slot = Acc::I(v as i64),
+                                            _ => fold(slot, f, ty, Num::Int(v as i64))?,
+                                        },
+                                        (AggFn::Avg, Some(Ty::Dec(_))) => match slot {
+                                            Acc::AvgD(s, c) => {
+                                                if let Some(ns) = s.checked_add(v) {
+                                                    *s = ns;
+                                                    *c += 1;
+                                                } else {
+                                                    let p10 = pow10f(scale(ty.unwrap_or(Ty::Int)));
+                                                    *slot = Acc::Avg(*s as f64 / p10 + v as f64 / p10, *c + 1);
+                                                }
+                                            }
+                                            Acc::None => *slot = Acc::AvgD(v, 1),
+                                            _ => fold(slot, f, ty, Num::Dec(v))?,
+                                        },
+                                        (AggFn::Count, _) => match slot {
+                                            Acc::N(c) => *c += 1,
+                                            _ => *slot = Acc::N(1),
+                                        },
+                                        (_, Some(Ty::Int)) => fold(slot, f, ty, Num::Int(v as i64))?,
+                                        _ => fold(slot, f, ty, Num::Dec(v))?,
+                                    }
+                                }
+                                FusedPgAggPlan::FloatCol(f, ty, ci) => {
+                                    if (null_mask & (1u32 << ci)) == 0 {
+                                        fold(slot, f, ty, Num::Float(vals_f64[ci]))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if pos < buf_len {
+                    let rem = buf_len - pos;
+                    if !use_carry {
+                        carry.extend_from_slice(&piece[pos..]);
+                    } else {
+                        carry.copy_within(pos.., 0);
+                        carry.truncate(rem);
+                    }
+                } else {
+                    carry.clear();
+                }
+            }
+            if snap.is_some() {
+                let _ = ws.simple_query("COMMIT").await;
+            }
+            if !abort.load(std::sync::atomic::Ordering::Acquire) {
+                ws.return_read_pooled(&url);
+                if use_flat_accs {
+                    let ng_loc = local_groups.keys.len().min(flat_cnts.len() / na);
+                    local_accs = Vec::with_capacity(ng_loc * na);
+                    for gi in 0..ng_loc {
+                        let base = gi * na;
+                        for (ai, ap) in plans.iter().enumerate() {
+                            let cnt = flat_cnts[base + ai];
+                            let sum = flat_sums[base + ai];
+                            let acc = if cnt == 0 {
+                                Acc::None
+                            } else {
+                                match *ap {
+                                    FusedPgAggPlan::CountStar | FusedPgAggPlan::Exact(AggFn::Count, ..) => Acc::N(cnt),
+                                    FusedPgAggPlan::Exact(AggFn::Sum, Some(Ty::Dec(_)), _) => Acc::D(sum),
+                                    FusedPgAggPlan::Exact(AggFn::Sum, Some(Ty::Int), _) => Acc::I(sum as i64),
+                                    FusedPgAggPlan::Exact(AggFn::Avg, ..) => Acc::AvgD(sum, cnt),
+                                    _ => unreachable!(),
+                                }
+                            };
+                            local_accs.push(acc);
+                        }
+                    }
+                }
+            }
+            Ok::<(Groups, Vec<Acc>), Error>((local_groups, local_accs))
+        }));
+    }
+
+    let mut parts: Vec<(Groups, Vec<Acc>)> = Vec::with_capacity(handles.len());
+    for h in handles {
+        parts.push(
+            h.await
+                .map_err(|e| Error::Transfer(format!("fused pg agg task panicked: {e}")))??,
+        );
+    }
+    if abort_fallback.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(false);
+    }
+    for (lg, la) in parts {
+        for gi in 0..lg.keys.len() {
+            let dst_g = groups.id(&lg.keys[gi])? as usize;
+            if accs.len() < (dst_g + 1) * na {
+                accs.resize((dst_g + 1) * na, Acc::None);
+            }
+            for (ai, ag) in p.aggs.iter().enumerate() {
+                merge_acc(&mut accs[dst_g * na + ai], la[gi * na + ai].clone(), ag)?;
+            }
+        }
+    }
+    if dbg() {
+        eprintln!(
+            "[sql] fused pg agg {}: {} groups in {:.2}s cpu={:.2}s",
+            side.name,
+            groups.keys.len(),
+            t0.elapsed().as_secs_f64(),
+            cpu_s()
+        );
+    }
+    Ok(true)
+}
+
+/// Fused zero-materialization cross-server join fast path (`MySQL build × PG probe`):
+/// builds directly off `MyWire` into `Arc<Vec<AtomicU8>>` while concurrently starting
+/// parallel Postgres `ctid` `COPY BINARY` scans into kernel buffers, then probes
+/// directly off `Walsender::copy_out_next` into worker-local `Vec<Acc>` with zero
+/// `ArrowBatch` allocations and zero intermediate channels.
+///
+/// Returns `Ok(true)` if the pass was executed and answered in full, or `Ok(false)`
+/// to fall back cleanly to the general [`join_pass`] path.
+#[allow(clippy::too_many_arguments)]
+async fn try_fused_join(
+    c: &PassCtx<'_>,
+    lo: i64,
+    hi: i64,
+    groups: &mut Groups,
+    accs: &mut Vec<Acc>,
+    hit: &mut Vec<bool>,
+) -> Result<bool> {
+    if std::env::var("APITAP_SQL_FUSED").is_ok_and(|v| v == "0") || serial_cap().is_some() {
+        return Ok(false);
+    }
+    let p = c.p;
+    let bs = p.group_side;
+    let ps = p.agg_side;
+    if p.star.is_some()
+        || !p.orx.is_empty()
+        || !c.first_unsplit
+        || !c.spill.borrow().is_empty()
+        || !groups.keys.is_empty()
+        || p.groups.len() > 1
+        || (lo, hi) == (i64::MIN, i64::MAX)
+        || lo > hi
+    {
+        return Ok(false);
+    }
+    let bside = &p.sides[bs];
+    let pside = &p.sides[ps];
+    if bside.dialect != Dialect::My || pside.dialect != Dialect::Pg {
+        return Ok(false);
+    }
+    if bside.whole
+        || pside.whole
+        || !bside.virt.is_empty()
+        || !pside.virt.is_empty()
+        || !bside.lookups.is_empty()
+        || !pside.lookups.is_empty()
+        || !bside.computed.is_empty()
+        || !pside.computed.is_empty()
+        || !bside.local.is_empty()
+        || !pside.local.is_empty()
+        || !bside.semis.is_empty()
+        || !pside.semis.is_empty()
+        || !bside.flags.is_empty()
+    {
+        return Ok(false);
+    }
+    let span = match u64::try_from(hi as i128 - lo as i128 + 1) {
+        Ok(s) if s > 0 && s <= c.dmax && s <= c.budget && s <= (24 << 20) => s as usize,
+        _ => return Ok(false),
+    };
+    let bkey = c.k.iter().find(|x| x.0 == bs).expect("both sides keyed").1;
+    let pkey = c.k.iter().find(|x| x.0 == ps).expect("both sides keyed").1;
+    let bkey_name = bside.schema[bside.read[bkey]].name.clone();
+    let pkey_name = pside.schema[pside.read[pkey]].name.clone();
+    let gcol_info: Option<(String, ArrowKind)> = p.groups.first().map(|&gc| {
+        let f = &bside.schema[bside.read[gc]];
+        (f.name.clone(), f.kind)
+    });
+    if let Some((_, k)) = &gcol_info {
+        if !matches!(k, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64 | ArrowKind::Bool | ArrowKind::Utf8) {
+            return Ok(false);
+        }
+    }
+
+    // Build deduplicated PG SELECT column list: col 0 = pkey, cols 1.. = direct agg cols.
+    let mut pg_select_cols: Vec<(String, ArrowKind)> = vec![(pkey_name.clone(), pside.schema[pside.read[pkey]].kind)];
+    let mut agg_raw: Vec<(AggFn, Option<Ty>, Option<usize>)> = Vec::with_capacity(p.aggs.len());
+    for a in &p.aggs {
+        if a.txt.is_some() {
+            return Ok(false);
+        }
+        match (a.f, &a.arg) {
+            (AggFn::CountStar, _) => agg_raw.push((AggFn::CountStar, a.ty, None)),
+            (f, Some(VExpr::Col(ci, k))) => {
+                if !matches!(k, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64 | ArrowKind::Float32 | ArrowKind::Float64 | ArrowKind::Decimal { .. }) {
+                    return Ok(false);
+                }
+                let cname = &pside.schema[pside.read[*ci]].name;
+                let idx = match pg_select_cols.iter().position(|(n, _)| n == cname) {
+                    Some(i) => i,
+                    None => {
+                        pg_select_cols.push((cname.clone(), *k));
+                        pg_select_cols.len() - 1
+                    }
+                };
+                agg_raw.push((f, a.ty, Some(idx)));
+            }
+            _ => return Ok(false),
+        }
+    }
+    if pg_select_cols.len() > 16 {
+        return Ok(false);
+    }
+
+    // Probe MySQL & PG column metadata + PG heap page count concurrently.
+    let (pg_clean_url, pg_snap) = split_pg_snap_url(&pside.url);
+    let pg_src_t = quote(Dialect::Pg, &pside.table);
+    let my_url_ref = bside.url.clone();
+    let my_table_ref = bside.table.clone();
+    let pg_url_ref = pg_clean_url.clone();
+    let pg_table_ref = pside.table.clone();
+    let pg_src_t_ref = pg_src_t.clone();
+    let (my_plan, (pg_plan, pg_pages)) = tokio::try_join!(
+        async {
+            let s = crate::source::mysql::MySqlSource::connect_shared(&my_url_ref).await?;
+            crate::source::Source::probe(&s, &my_table_ref).await
+        },
+        async {
+            let s = crate::source::postgres::PgSource::connect_shared(&pg_url_ref).await?;
+            let plan = crate::source::Source::probe(&s, &pg_table_ref).await?;
+            let (ver, npages): (i32, i64) = sqlx::query_as(
+                "SELECT current_setting('server_version_num')::int4, \
+                        (pg_relation_size($1::regclass) / current_setting('block_size')::int8)::int8",
+            )
+            .bind(&pg_src_t_ref)
+            .fetch_one(s.pool())
+            .await
+            .map_err(|e| Error::Transfer(format!("fused pg sizing: {e}")))?;
+            Ok::<_, Error>((plan, (ver >= 140_000 && npages > 0).then_some(npages)))
+        }
+    )?;
+    let Some(npages) = pg_pages else { return Ok(false) };
+
+    // Resolve MySQL wire encodings.
+    let my_key_enc = my_plan
+        .cols
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(&bkey_name))
+        .and_then(FusedMyCol::from_plan)
+        .filter(|e| !matches!(e, FusedMyCol::Str));
+    let Some(my_key_enc) = my_key_enc else { return Ok(false) };
+    let my_gcol_enc: Option<(FusedMyCol, ArrowKind)> = match &gcol_info {
+        None => None,
+        Some((gname, gkind)) => {
+            let Some(enc) = my_plan
+                .cols
+                .iter()
+                .find(|col| col.name.eq_ignore_ascii_case(gname))
+                .and_then(FusedMyCol::from_plan)
+            else {
+                return Ok(false);
+            };
+            Some((enc, *gkind))
+        }
+    };
+
+    // Resolve PG wire encodings.
+    let mut pg_encs: Vec<FusedPgCol> = Vec::with_capacity(pg_select_cols.len());
+    for (cname, ckind) in &pg_select_cols {
+        let Some(enc) = pg_plan
+            .cols
+            .iter()
+            .find(|col| col.name == *cname)
+            .and_then(|col| FusedPgCol::from_plan(col, *ckind))
+        else {
+            return Ok(false);
+        };
+        pg_encs.push(enc);
+    }
+    if !matches!(pg_encs[0], FusedPgCol::I16 | FusedPgCol::I32 | FusedPgCol::I64) {
+        return Ok(false);
+    }
+    let agg_specs: Arc<Vec<FusedAggSpec>> = Arc::new(
+        agg_raw
+            .into_iter()
+            .map(|(f, ty, ci)| FusedAggSpec {
+                f,
+                ty,
+                pg_col_idx: ci,
+                pg_col_enc: ci.map(|i| pg_encs[i]),
+            })
+            .collect(),
+    );
+
+    // Prepare MySQL build SQL spans (up to 8 pipes for large spans) and PG ctid COPY spans
+    // (up to 8 pipes). Run MySQL build FIRST and drop its socket reservations before starting
+    // PG ctid scans so neither server fights for host CPU or stalls on a full SO_RCVBUF.
+    let want_my = if span >= 250_000 { 8usize } else { 4usize };
+    let n_my = crate::rcvbuf::pipes_within(
+        want_my,
+        crate::pipeline::mem_limit_bytes(),
+        &crate::rcvbuf::endpoint_of(&bside.url),
+    )
+    .min(span)
+    .max(1);
+    let my_sel = match &gcol_info {
+        Some((gname, _)) => format!("{}, {}", quote(Dialect::My, &bkey_name), quote(Dialect::My, gname)),
+        None => quote(Dialect::My, &bkey_name),
+    };
+    let my_table_q = quote(Dialect::My, &bside.table);
+    let my_key_q = quote(Dialect::My, &bkey_name);
+    let my_base_where = if bside.conj.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {}", bside.conj.iter().map(|x| format!("({x})")).collect::<Vec<_>>().join(" AND "))
+    };
+    let mut my_sqls: Vec<(i64, i64, String)> = Vec::with_capacity(n_my);
+    let span_i128 = hi as i128 - lo as i128 + 1;
+    for k in 0..n_my {
+        let rlo = (lo as i128 + (span_i128 * k as i128) / n_my as i128) as i64;
+        let rhi = if k + 1 == n_my {
+            hi
+        } else {
+            (lo as i128 + (span_i128 * (k as i128 + 1)) / n_my as i128 - 1) as i64
+        };
+        if rlo <= rhi {
+            my_sqls.push((
+                rlo,
+                rhi,
+                format!(
+                    "SELECT {my_sel} FROM {my_table_q} WHERE {my_key_q} BETWEEN {rlo} AND {rhi}{my_base_where}"
+                ),
+            ));
+        }
+    }
+
+    // Compute PG ctid page span (narrowed via `c.parts` when key-ordered) and pipe count
+    // before reserving `my_sockets` so `pipes_within` sees the full budget.
+    let (page_start, page_end) = {
+        let guard = c.parts.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(parts)
+                if !parts.is_empty()
+                    && !std::env::var("APITAP_SQL_NARROW").is_ok_and(|v| v == "0") =>
+            {
+                let hit: Vec<&Part> = parts
+                    .iter()
+                    .filter(|x| x.keys.is_some_and(|(a, b)| a <= hi && b >= lo))
+                    .collect();
+                if hit.is_empty() {
+                    return Ok(true);
+                }
+                if hit.len() < parts.len() {
+                    let s = hit.iter().map(|x| x.pages.0).min().unwrap_or(0).max(0);
+                    let e = if hit.iter().any(|x| x.pages.1.is_none()) {
+                        npages
+                    } else {
+                        hit.iter()
+                            .filter_map(|x| x.pages.1)
+                            .max()
+                            .unwrap_or(npages)
+                            .min(npages)
+                    };
+                    if e > s { (s, e) } else { (0, npages) }
+                } else {
+                    (0, npages)
+                }
+            }
+            _ => (0, npages),
+        }
+    };
+    let span_pages = (page_end - page_start).max(1);
+    let want_pg = if span_pages >= 64_000 && span <= 8_000_000 {
+        8usize
+    } else if span_pages >= 16_000 {
+        6usize
+    } else {
+        4usize
+    };
+    let n_pg = crate::rcvbuf::pipes_within(
+        want_pg,
+        crate::pipeline::mem_limit_bytes(),
+        &crate::rcvbuf::endpoint_of(&pg_clean_url),
+    )
+    .min(span_pages as usize)
+    .max(1);
+    let pg_sel = pg_select_cols
+        .iter()
+        .map(|(n, _)| quote(Dialect::Pg, n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut pg_conj = pside.conj.clone();
+    pg_conj.push(format!("{} BETWEEN {lo} AND {hi}", quote(Dialect::Pg, &pkey_name)));
+    let pg_where = pg_conj.iter().map(|x| format!("({x})")).collect::<Vec<_>>().join(" AND ");
+    let mut pg_sqls: Vec<String> = Vec::with_capacity(n_pg);
+    let step_pages = (span_pages / n_pg as i64).max(1);
+    for k in 0..n_pg {
+        let p_lo = page_start + k as i64 * step_pages;
+        let p_hi = page_start + (k as i64 + 1) * step_pages;
+        let ctid_pred = if n_pg == 1 {
+            if page_start == 0 && page_end >= npages {
+                String::new()
+            } else if page_start == 0 {
+                format!("ctid < '({page_end},0)'::tid AND ")
+            } else if page_end >= npages {
+                format!("ctid >= '({page_start},0)'::tid AND ")
+            } else {
+                format!("ctid >= '({page_start},0)'::tid AND ctid < '({page_end},0)'::tid AND ")
+            }
+        } else if k == 0 {
+            if page_start == 0 {
+                format!("ctid < '({p_hi},0)'::tid AND ")
+            } else {
+                format!("ctid >= '({page_start},0)'::tid AND ctid < '({p_hi},0)'::tid AND ")
+            }
+        } else if k + 1 == n_pg {
+            if page_end >= npages {
+                format!("ctid >= '({p_lo},0)'::tid AND ")
+            } else {
+                format!("ctid >= '({p_lo},0)'::tid AND ctid < '({page_end},0)'::tid AND ")
+            }
+        } else {
+            format!("ctid >= '({p_lo},0)'::tid AND ctid < '({p_hi},0)'::tid AND ")
+        };
+        pg_sqls.push(format!(
+            "COPY (SELECT {pg_sel} FROM {pg_src_t} WHERE {ctid_pred}{pg_where}) TO STDOUT (FORMAT binary)"
+        ));
+    }
+
+    // Allocate direct atomic map (`span` bytes, initialized to u8::MAX).
+    let map: Arc<Vec<std::sync::atomic::AtomicU8>> = Arc::new(
+        (0..span).map(|_| std::sync::atomic::AtomicU8::new(u8::MAX)).collect(),
+    );
+    let shared_groups: Arc<std::sync::Mutex<Groups>> = Arc::new(std::sync::Mutex::new(Groups::default()));
+    let fallback_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // Phase 1: Spawn MySQL build tasks into `FuturesUnordered` so completed workers release
+    // their socket reservations immediately, allowing staggered early PG `ctid` pre-reads.
+    let n_my_tasks = my_sqls.len();
+    let my_sockets = crate::rcvbuf::Sockets::plan(n_my_tasks.max(1));
+    let mut my_handles: futures::stream::FuturesUnordered<tokio::task::JoinHandle<Result<u64>>> =
+        futures::stream::FuturesUnordered::new();
+    let my_url_arc: Arc<str> = Arc::from(bside.url.as_str());
+    for (rlo, rhi, sql) in my_sqls {
+        let url = Arc::clone(&my_url_arc);
+        let sockets = my_sockets.clone();
+        let map = Arc::clone(&map);
+        let sgroups = Arc::clone(&shared_groups);
+        let abort = Arc::clone(&fallback_flag);
+        my_handles.push(tokio::spawn(async move {
+            let (mut w, from_pool) = crate::wire::mywire::MyWire::connect_pooled(&url).await?;
+            let mut _rcv = if w.raw_fd() >= 0 {
+                crate::rcvbuf::apply(w.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
+            } else {
+                crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
+            };
+            let (sid, ncols) = match w.prepare(&sql).await {
+                Ok(v) => v,
+                Err(_) if from_pool => {
+                    let mut fresh = crate::wire::mywire::MyWire::connect(&url).await?;
+                    _rcv = if fresh.raw_fd() >= 0 {
+                        crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
+                    } else {
+                        crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
+                    };
+                    let v = fresh.prepare(&sql).await?;
+                    w = fresh;
+                    v
+                }
+                Err(e) => return Err(e),
+            };
+            w.execute(sid).await?;
+            let nbm = (ncols + 7 + 2) / 8;
+            let map_slice = map.as_slice();
+            let map_len = map_slice.len();
+            // Worker-local group-id caches (avoids locking `shared_groups` on 99.9999% of rows).
+            let mut int_cache = [u8::MAX; 384];
+            let mut null_cache = u8::MAX;
+            let mut str_cache: [([u8; 32], u8, u8); 8] = [([0u8; 32], 0, u8::MAX); 8];
+            let mut no_group_gid = u8::MAX;
+            let mut kb = Vec::with_capacity(48);
+            let mut count = 0u64;
+
+            loop {
+                if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(count);
+                }
+                let more = w
+                    .rows_buffered(|p| {
+                        if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        if p.first().copied() != Some(0x00) || p.len() < 1 + nbm {
+                            return Err(Error::Transfer("fused my: bad row packet".into()));
+                        }
+                        // Col 0 NULL -> skip row (NULL join keys never match).
+                        if (p[1] & 0x04) != 0 {
+                            return Ok(());
+                        }
+                        let mut off = 1 + nbm;
+                        let Some(k) = my_key_enc.read_int(p, &mut off) else {
+                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        };
+                        if k < rlo || k > rhi {
+                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        let idx = match k.checked_sub(lo).and_then(|d| usize::try_from(d).ok()) {
+                            Some(i) if i < map_len => i,
+                            _ => {
+                                abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Ok(());
+                            }
+                        };
+                        let g: u8 = match my_gcol_enc {
+                            None => {
+                                if no_group_gid == u8::MAX {
+                                    let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                    let id = guard.id(&[])?;
+                                    if id >= 255 {
+                                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return Ok(());
+                                    }
+                                    no_group_gid = id as u8;
+                                }
+                                no_group_gid
+                            }
+                            Some((genc, gkind)) => {
+                                let is_null = (p[1] & 0x08) != 0;
+                                if is_null {
+                                    if null_cache == u8::MAX {
+                                        kb.clear();
+                                        kb.push(0);
+                                        let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                        let id = guard.id(&kb)?;
+                                        if id >= 255 {
+                                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            return Ok(());
+                                        }
+                                        null_cache = id as u8;
+                                    }
+                                    null_cache
+                                } else {
+                                    match genc {
+                                        FusedMyCol::Str => {
+                                            let (slen, nlen) = crate::wire::mywire::lenenc(&p[off..])?;
+                                            off += nlen;
+                                            let s = p.get(off..off + slen as usize).ok_or_else(|| Error::Transfer("fused my: truncated str".into()))?;
+                                            if s.len() <= 32 {
+                                                let slot = if s.is_empty() {
+                                                    0
+                                                } else {
+                                                    ((s[0] as usize) ^ ((s[s.len() - 1] as usize) << 1) ^ s.len()) & 7
+                                                };
+                                                let entry = &mut str_cache[slot];
+                                                if entry.2 != u8::MAX && entry.1 as usize == s.len() && &entry.0[..s.len()] == s {
+                                                    entry.2
+                                                } else {
+                                                    kb.clear();
+                                                    kb.push(5);
+                                                    kb.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                                                    kb.extend_from_slice(s);
+                                                    let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                                    let id = guard.id(&kb)?;
+                                                    if id >= 255 {
+                                                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                        return Ok(());
+                                                    }
+                                                    entry.0[..s.len()].copy_from_slice(s);
+                                                    entry.1 = s.len() as u8;
+                                                    entry.2 = id as u8;
+                                                    id as u8
+                                                }
+                                            } else {
+                                                kb.clear();
+                                                kb.push(5);
+                                                kb.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                                                kb.extend_from_slice(s);
+                                                let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                                let id = guard.id(&kb)?;
+                                                if id >= 255 {
+                                                    abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                    return Ok(());
+                                                }
+                                                id as u8
+                                            }
+                                        }
+                                        int_enc => {
+                                            let Some(v) = int_enc.read_int(p, &mut off) else {
+                                                abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                return Ok(());
+                                            };
+                                            if gkind == ArrowKind::Bool {
+                                                let bv = u8::from(v != 0);
+                                                let cidx = 382 + bv as usize;
+                                                let mut cg = int_cache[cidx];
+                                                if cg == u8::MAX {
+                                                    kb.clear();
+                                                    kb.push(4);
+                                                    kb.extend_from_slice(&1u32.to_le_bytes());
+                                                    kb.push(bv);
+                                                    let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                                    let id = guard.id(&kb)?;
+                                                    if id >= 255 {
+                                                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                        return Ok(());
+                                                    }
+                                                    cg = id as u8;
+                                                    int_cache[cidx] = cg;
+                                                }
+                                                cg
+                                            } else if (-128..256).contains(&v) {
+                                                let cidx = (v + 128) as usize;
+                                                let mut cg = int_cache[cidx];
+                                                if cg == u8::MAX {
+                                                    kb.clear();
+                                                    kb.push(1);
+                                                    kb.extend_from_slice(&8u32.to_le_bytes());
+                                                    kb.extend_from_slice(&v.to_le_bytes());
+                                                    let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                                    let id = guard.id(&kb)?;
+                                                    if id >= 255 {
+                                                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                        return Ok(());
+                                                    }
+                                                    cg = id as u8;
+                                                    int_cache[cidx] = cg;
+                                                }
+                                                cg
+                                            } else {
+                                                kb.clear();
+                                                kb.push(1);
+                                                kb.extend_from_slice(&8u32.to_le_bytes());
+                                                kb.extend_from_slice(&v.to_le_bytes());
+                                                let mut guard = sgroups.lock().unwrap_or_else(|e| e.into_inner());
+                                                let id = guard.id(&kb)?;
+                                                if id >= 255 {
+                                                    abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                    return Ok(());
+                                                }
+                                                id as u8
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        // Each MySQL worker owns a strictly disjoint `[rlo..rhi]` key span,
+                        // so Relaxed load + store checks uniqueness with zero LOCK XCHG overhead.
+                        if map_slice[idx].load(std::sync::atomic::Ordering::Relaxed) != u8::MAX {
+                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        map_slice[idx].store(g, std::sync::atomic::Ordering::Relaxed);
+                        count += 1;
+                        Ok(())
+                    })
+                    .await?;
+                if !more {
+                    break;
+                }
+            }
+            w.stmt_close(sid).await?;
+            w.return_pooled(&url);
+            Ok::<u64, Error>(count)
+        }));
+    }
+
+    drop(my_sockets);
+
+    // Helper to spawn one PG `ctid` `COPY BINARY` probe worker. Early workers
+    // (spawned after half of MySQL workers finish and release their sockets)
+    // pre-read up to 4 × 256 KiB (<= 1 MiB/worker) while waiting on `pre_rx`,
+    // keeping total simultaneous socket reservations <= 8 (`OVER_RESERVED = 0`).
+    let pg_encs_arc = Arc::new(pg_encs);
+    let spawn_pg = |sql: String,
+                    sockets: crate::rcvbuf::Sockets,
+                    pre_rx: Option<tokio::sync::watch::Receiver<u8>>| {
+        let url = pg_clean_url.clone();
+        let snap = pg_snap.clone();
+        let map = Arc::clone(&map);
+        let specs = Arc::clone(&agg_specs);
+        let encs = Arc::clone(&pg_encs_arc);
+        let pg_ncols = encs.len();
+        let key_enc = encs[0];
+        tokio::spawn(async move {
+            let (mut ws, mut from_pool) = crate::wire::walsender::Walsender::connect_read_pooled(&url).await?;
+            let mut _rcv = if ws.raw_fd() >= 0 {
+                crate::rcvbuf::apply(ws.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url))
+            } else {
+                crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
+            };
+            let start_res = async {
+                if let Some(sn) = &snap {
+                    ws.simple_query(&format!(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
+                        sn.replace('\'', "''")
+                    ))
+                    .await?;
+                }
+                ws.copy_out_start(&sql).await
+            }
+            .await;
+            if start_res.is_err() && from_pool {
+                from_pool = false;
+                let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
+                let _ = fresh.simple_query("SET jit = off").await;
+                _rcv = if fresh.raw_fd() >= 0 {
+                    crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url))
+                } else {
+                    crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
+                };
+                ws = fresh;
+                if let Some(sn) = &snap {
+                    ws.simple_query(&format!(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
+                        sn.replace('\'', "''")
+                    ))
+                    .await?;
+                }
+                ws.copy_out_start(&sql).await?;
+            } else {
+                start_res?;
+            }
+            let _ = from_pool;
+
+            let na = specs.len();
+            let mut local_accs: Vec<Acc> = Vec::new();
+            let mut local_hit: Vec<bool> = Vec::new();
+            let mut carry: Vec<u8> = Vec::new();
+            let mut header_done = false;
+            let mut eof_trailer = false;
+            let (mut probed, mut matched) = (0u64, 0u64);
+            let map_slice = map.as_slice();
+            let map_len = map_slice.len();
+            let mut field_spans = [(0usize, 0usize); 16];
+            let mut field_null = [false; 16];
+
+            let mut pre_chunks: Vec<Vec<u8>> = Vec::new();
+            let mut pre_eof = false;
+            if let Some(mut rx) = pre_rx {
+                // Pre-drain up to 4 × 256 KiB (1 MiB) while MySQL finishes its tail.
+                while pre_chunks.len() < 4 && *rx.borrow() == 0 {
+                    let mut buf = Vec::with_capacity(264 << 10);
+                    if !ws.copy_out_next(&mut buf, 256 << 10).await? {
+                        pre_eof = true;
+                        break;
+                    }
+                    pre_chunks.push(buf);
+                }
+                while *rx.borrow_and_update() == 0 {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                if *rx.borrow() != 1 {
+                    return Ok::<Option<(Vec<Acc>, Vec<bool>, u64, u64)>, Error>(None);
+                }
+            }
+
+            let mut process_piece = |piece: &[u8], eof_trailer: &mut bool| -> Result<()> {
+                let use_carry = !carry.is_empty();
+                if use_carry {
+                    carry.extend_from_slice(piece);
+                }
+                let buf: &[u8] = if use_carry { &carry } else { piece };
+                let buf_len = buf.len();
+                let mut pos = 0usize;
+                let mut need_more = false;
+                if !header_done {
+                    if buf_len < 19 {
+                        need_more = true;
+                    } else {
+                        if &buf[..11] != b"PGCOPY\n\xff\r\n\0" {
+                            return Err(Error::Transfer("fused pg copy: bad PGCOPY header".into()));
+                        }
+                        let ext_len = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]) as usize;
+                        if buf_len < 19 + ext_len {
+                            need_more = true;
+                        } else {
+                            pos = 19 + ext_len;
+                            header_done = true;
+                        }
+                    }
+                }
+                while !need_more && pos + 2 <= buf_len {
+                    let row_start = pos;
+                    let nf = i16::from_be_bytes([buf[pos], buf[pos + 1]]);
+                    if nf == -1 {
+                        *eof_trailer = true;
+                        pos += 2;
+                        break;
+                    }
+                    if nf as usize != pg_ncols {
+                        return Err(Error::Transfer(format!("fused pg copy: expected {pg_ncols} cols, got {nf}")));
+                    }
+                    let mut p2 = pos + 2;
+                    let mut complete = true;
+                    // Read field 0 (join key) first.
+                    if p2 + 4 > buf.len() {
+                        complete = false;
+                    } else {
+                        let l0 = i32::from_be_bytes([buf[p2], buf[p2 + 1], buf[p2 + 2], buf[p2 + 3]]);
+                        p2 += 4;
+                        let key_opt = if l0 < 0 {
+                            None
+                        } else {
+                            let ul0 = l0 as usize;
+                            if p2 + ul0 > buf.len() {
+                                complete = false;
+                                None
+                            } else {
+                                let k = key_enc.decode_key(&buf[p2..p2 + ul0]);
+                                p2 += ul0;
+                                k
+                            }
+                        };
+                        if complete {
+                            let g_opt = key_opt.and_then(|k| {
+                                let idx = usize::try_from(k.checked_sub(lo)?).ok()?;
+                                if idx < map_len {
+                                    let g = map_slice[idx].load(std::sync::atomic::Ordering::Relaxed);
+                                    (g != u8::MAX).then_some(g as usize)
+                                } else {
+                                    None
+                                }
+                            });
+                            // Advance over remaining fields; record offsets only on hit.
+                            let mut cidx = 1usize;
+                            while cidx < pg_ncols {
+                                if p2 + 4 > buf.len() {
+                                    complete = false;
+                                    break;
+                                }
+                                let fl = i32::from_be_bytes([buf[p2], buf[p2 + 1], buf[p2 + 2], buf[p2 + 3]]);
+                                p2 += 4;
+                                if fl < 0 {
+                                    field_null[cidx] = true;
+                                } else {
+                                    let ufl = fl as usize;
+                                    if p2 + ufl > buf.len() {
+                                        complete = false;
+                                        break;
+                                    }
+                                    field_null[cidx] = false;
+                                    field_spans[cidx] = (p2, p2 + ufl);
+                                    p2 += ufl;
+                                }
+                                cidx += 1;
+                            }
+                            if complete {
+                                pos = p2;
+                                probed += 1;
+                                if let Some(gi) = g_opt {
+                                    matched += 1;
+                                    if local_hit.len() <= gi {
+                                        local_hit.resize(gi + 1, false);
+                                        local_accs.resize((gi + 1) * na, Acc::None);
+                                    }
+                                    local_hit[gi] = true;
+                                    let base = gi * na;
+                                    for (ai, sp) in specs.iter().enumerate() {
+                                        let slot = &mut local_accs[base + ai];
+                                        if sp.f == AggFn::CountStar {
+                                            match slot {
+                                                Acc::N(n) => *n += 1,
+                                                _ => *slot = Acc::N(1),
+                                            }
+                                            continue;
+                                        }
+                                        let ci = sp.pg_col_idx.expect("agg col");
+                                        if ci == 0 {
+                                            let v = key_opt.map(Num::Int).unwrap_or(Num::Null);
+                                            fold(slot, sp.f, sp.ty, v)?;
+                                        } else if field_null[ci] {
+                                            fold(slot, sp.f, sp.ty, Num::Null)?;
+                                        } else {
+                                            let (s0, s1) = field_spans[ci];
+                                            let sl = &buf[s0..s1];
+                                            let enc = sp.pg_col_enc.expect("enc");
+                                            if sp.f == AggFn::Sum {
+                                                match enc {
+                                                    FusedPgCol::I64 if sl.len() == 8 => {
+                                                        let x = i64::from_be_bytes(sl.try_into().unwrap());
+                                                        match slot {
+                                                            Acc::I(s) => *s = s.checked_add(x).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?,
+                                                            Acc::None => *slot = Acc::I(x),
+                                                            _ => fold(slot, sp.f, sp.ty, Num::Int(x))?,
+                                                        }
+                                                        continue;
+                                                    }
+                                                    FusedPgCol::I32 if sl.len() == 4 => {
+                                                        let x = i64::from(i32::from_be_bytes([sl[0], sl[1], sl[2], sl[3]]));
+                                                        match slot {
+                                                            Acc::I(s) => *s = s.checked_add(x).ok_or_else(|| bad("SUM overflowed 64-bit integers"))?,
+                                                            Acc::None => *slot = Acc::I(x),
+                                                            _ => fold(slot, sp.f, sp.ty, Num::Int(x))?,
+                                                        }
+                                                        continue;
+                                                    }
+                                                    FusedPgCol::Dec(sc) => {
+                                                        let x = decode_pg_numeric_i128_fast(sl, sc)?;
+                                                        match slot {
+                                                            Acc::D(s) => *s = s.checked_add(x).ok_or_else(|| bad("SUM overflowed 38 decimal digits"))?,
+                                                            Acc::None => *slot = Acc::D(x),
+                                                            _ => fold(slot, sp.f, sp.ty, Num::Dec(x))?,
+                                                        }
+                                                        continue;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            let v = enc.decode_num(sl)?;
+                                            fold(slot, sp.f, sp.ty, v)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !complete {
+                        pos = row_start;
+                        break;
+                    }
+                }
+                if pos < buf_len {
+                    let rem = buf_len - pos;
+                    if !use_carry {
+                        carry.extend_from_slice(&piece[pos..]);
+                    } else {
+                        carry.copy_within(pos.., 0);
+                        carry.truncate(rem);
+                    }
+                } else {
+                    carry.clear();
+                }
+                Ok(())
+            };
+
+            for chunk in &pre_chunks {
+                process_piece(chunk, &mut eof_trailer)?;
+                if eof_trailer {
+                    break;
+                }
+            }
+            drop(pre_chunks);
+            if pre_eof {
+                eof_trailer = true;
+            }
+            let mut piece: Vec<u8> = Vec::with_capacity(264 << 10);
+            while !eof_trailer && ws.copy_out_next(&mut piece, 256 << 10).await? {
+                process_piece(&piece, &mut eof_trailer)?;
+            }
+            if snap.is_some() {
+                ws.simple_query("COMMIT").await?;
+            }
+            ws.return_read_pooled(&url);
+            Ok::<Option<(Vec<Acc>, Vec<bool>, u64, u64)>, Error>(Some((local_accs, local_hit, probed, matched)))
+        })
+    };
+
+    let (build_tx, build_rx) = tokio::sync::watch::channel(0u8);
+    let mut pg_handles = Vec::with_capacity(pg_sqls.len());
+    let mut built_keys = 0u64;
+    let mut build_err: Option<Error> = None;
+    let mut done_my = 0usize;
+    let mut spawned_early = false;
+    {
+        use futures::StreamExt;
+        while let Some(res) = my_handles.next().await {
+            done_my += 1;
+            match res {
+                Ok(Ok(n)) => built_keys += n,
+                Ok(Err(e)) => {
+                    if build_err.is_none() {
+                        build_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if build_err.is_none() {
+                        build_err = Some(Error::Transfer(format!("fused build task panicked: {e}")));
+                    }
+                }
+            }
+            if !spawned_early
+                && n_my_tasks >= 4
+                && pg_sqls.len() >= 4
+                && done_my == n_my_tasks / 2
+                && built_keys > semi::SPARSE_IN_MAX_KEYS as u64
+                && build_err.is_none()
+                && !fallback_flag.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                spawned_early = true;
+                let early_n = pg_sqls.len() / 2;
+                let early_sockets = crate::rcvbuf::Sockets::plan(early_n);
+                for sql in pg_sqls.drain(..early_n) {
+                    pg_handles.push(spawn_pg(sql, early_sockets.clone(), Some(build_rx.clone())));
+                }
+            }
+        }
+    }
+    if let Some(e) = build_err {
+        let _ = build_tx.send(2);
+        for h in pg_handles {
+            let _ = h.await;
+        }
+        return Err(e);
+    }
+    if fallback_flag.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = build_tx.send(2);
+        for h in pg_handles {
+            let _ = h.await;
+        }
+        return Ok(false);
+    }
+    if built_keys == 0 && !spawned_early {
+        let built_groups = {
+            let mut g = shared_groups.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        let ng = built_groups.keys.len();
+        accs.resize(ng * p.aggs.len(), Acc::None);
+        hit.resize(ng, false);
+        *groups = built_groups;
+        return Ok(true);
+    }
+    if !spawned_early && built_keys <= semi::SPARSE_IN_MAX_KEYS as u64 {
+        let mut mks = Vec::with_capacity(built_keys as usize);
+        for (idx, cell) in map.iter().enumerate() {
+            if cell.load(std::sync::atomic::Ordering::Relaxed) != u8::MAX {
+                mks.push(lo + idx as i64);
+            }
+        }
+        if let Some(in_sql) = semi::format_sparse_in(Dialect::Pg, &pkey_name, mks) {
+            let suffix = ") TO STDOUT (FORMAT binary)";
+            let repl = format!(" AND ({in_sql}){suffix}");
+            for sql in &mut pg_sqls {
+                if sql.ends_with(suffix) {
+                    sql.truncate(sql.len() - suffix.len());
+                    sql.push_str(&repl);
+                }
+            }
+        }
+    }
+    // Release-publish all Relaxed stores to `map` before waking early PG workers and spawning the rest.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    let _ = build_tx.send(1);
+    if !pg_sqls.is_empty() {
+        let rest_sockets = crate::rcvbuf::Sockets::plan(pg_sqls.len());
+        for sql in pg_sqls {
+            pg_handles.push(spawn_pg(sql, rest_sockets.clone(), None));
+        }
+    }
+
+    let mut total_probed = 0u64;
+    let mut total_matched = 0u64;
+    let na = p.aggs.len();
+    let built_groups = {
+        let mut g = shared_groups.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    let ng = built_groups.keys.len();
+    accs.resize(ng * na, Acc::None);
+    hit.resize(ng, false);
+
+    for h in pg_handles {
+        let res = h
+            .await
+            .map_err(|e| Error::Transfer(format!("fused probe task panicked: {e}")))??;
+        if let Some((l_accs, l_hit, pr, ma)) = res {
+            total_probed += pr;
+            total_matched += ma;
+            for g in 0..l_hit.len().min(ng) {
+                if l_hit[g] {
+                    hit[g] = true;
+                    for (ai, ag) in p.aggs.iter().enumerate() {
+                        merge_acc(&mut accs[g * na + ai], l_accs[g * na + ai].clone(), ag)?;
+                    }
+                }
+            }
+        }
+    }
+    *groups = built_groups;
+    if dbg() {
+        eprintln!(
+            "[sql] fused join {} ({built_keys} keys, {ng} groups) x {} ({total_probed} rows, {total_matched} matched) in {:.2}s cpu={:.2}s",
+            bside.name,
+            pside.name,
+            c.t0.elapsed().as_secs_f64(),
+            cpu_s()
+        );
+    }
+    Ok(true)
+}
+
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 #[allow(clippy::too_many_arguments)]
 async fn join_pass(
@@ -7170,6 +10709,11 @@ async fn join_pass(
                 m
             })
     });
+    let preserve_build = preserve_build_active();
+    if !preserve_build && cached.is_none() && pending.is_none() && try_fused_join(c, lo, hi, groups, accs, hit).await? {
+        *range = (lo, hi);
+        return Ok(true);
+    }
     // Unique keys under 255 groups over a known range (the common shape: a
     // primary key grouped by a low-cardinality column) fill the direct array
     // as they stream, with no (key, group) pair staged: the build holds the
@@ -7208,6 +10752,17 @@ async fn join_pass(
     let mut filled: u64 = 0;
     // The probe read started beside the build's last statement (`Pre`).
     let mut pre: Option<Pre> = None;
+    // L1 single-column GROUP BY id cache for the build loop: `groups.id` is
+    // deterministic and append-only for the lifetime of this pass, so small
+    // integers (-128..256), NULL, and short Utf8/Bin strings avoid millions of
+    // `encode_group` + `HashMap` lookups.
+    let fast_gcol: Option<usize> = (p.star.is_none()
+        && p.sides[bs].flags.is_empty()
+        && p.groups.len() == 1)
+        .then(|| p.groups[0]);
+    let mut g_int_cache = [u32::MAX; 384];
+    let mut g_null_cache = u32::MAX;
+    let mut g_str_cache: [([u8; 32], u8, u32); 8] = [([0u8; 32], 0, u32::MAX); 8];
     while cached.is_none() {
         // The probe side's range, the moment it is there (or now, when the
         // array would otherwise outgrow its cap before knowing its end).
@@ -7312,13 +10867,75 @@ async fn join_pass(
         // server's sending instead of overlapping it).
         // No more pipes than the CPU decodes (twice the cores, at least 2):
         // a star plan's dimension maps share the memory with them.
-        let bpipes = if p.star.is_some() { crate::pipeline::cpu_limit_cores().map(|c| ((c.ceil() as usize) * 2).max(2)) } else { None };
-        let mut h = open(&p.sides[bs], between_of(bs, cur, chunk_hi), bpipes).await?;
+        let dims_bytes: u64 = c.dims.iter().map(|d| d.bytes()).sum();
+        let bcol_name = c.names[c.k.iter().position(|x| x.0 == bs).expect("both sides keyed")].clone();
+        // Native 1-pass LEFT JOIN: omit SQL BETWEEN on the single unsplit build
+        // pass so NULL join keys on the preserved side are retained as their
+        // own unmatched group (`e2e_sql_shapes::left_join_null_key`), and include
+        // `OR key IS NULL` on the first split pass if a LEFT JOIN splits.
+        let (mut b_extra, allow_bhint) = if preserve_build && c.first_unsplit && cur == lo && chunk_hi == hi {
+            (None, false)
+        } else if preserve_build && c.scan_null_key && cur == lo {
+            match between_of(bs, cur, chunk_hi) {
+                Some(bw) => (Some(format!("({bw} OR {bcol_name} IS NULL)")), false),
+                None => (None, false),
+            }
+        } else {
+            (between_of(bs, cur, chunk_hi), true)
+        };
+        let bhint = (allow_bhint && p.sides[bs].dialect == Dialect::My && b_extra.is_some() && (cur, chunk_hi) != (i64::MIN, i64::MAX))
+            .then(|| (bcol_name, cur, chunk_hi));
+        let mut b_gates = Vec::new();
+        let mut b_sparse = Vec::new();
+        if !preserve_build {
+            if let Some(st) = &p.star {
+                let of: Vec<(usize, &star::DimMap)> = st
+                    .bkids
+                    .iter()
+                    .filter(|&&k| st.dims[k].key2.is_none())
+                    .map(|&k| (st.dims[k].fk, &c.dims[k]))
+                    .collect();
+                b_gates.extend(dim_gates(&p.sides[bs], &of));
+                b_sparse.extend(dim_sparse_in_clauses(&p.sides[bs], &of));
+            }
+            b_gates.extend(semi::narrowing_gates(&p.sides[bs]));
+            b_sparse.extend(semi::sparse_in_clauses(&p.sides[bs]));
+        }
+        if !b_sparse.is_empty() {
+            let joined = b_sparse.join(" AND ");
+            b_extra = Some(match b_extra {
+                Some(ex) => format!("({ex}) AND ({joined})"),
+                None => joined,
+            });
+            if dbg() {
+                eprintln!("[sql] sparse in on build {}: {} clause(s)", p.sides[bs].name, b_sparse.len());
+            }
+        }
+        let mut bpipes = if p.star.is_some() {
+            crate::pipeline::cpu_limit_cores().map(|cores| {
+                let base = ((cores.ceil() as usize) * 2).max(2);
+                if dims_bytes <= (32 << 20) {
+                    if !b_gates.is_empty() && gate_density(&b_gates) <= 0.25 {
+                        base.max(6)
+                    } else {
+                        base.max(4)
+                    }
+                } else {
+                    base
+                }
+            })
+        } else {
+            None
+        };
+        if !b_sparse.is_empty() && p.sides[bs].dialect == Dialect::My {
+            bpipes = Some(1);
+        }
+        let mut h = open_gated_hint(&p.sides[bs], b_extra, bpipes, None, b_gates, bhint).await?;
         // The build's last statement, its range final: with memory to hold
         // what it reads meanwhile, the probe side's read starts now, on its
         // own server, instead of after the build (TPC-H Q8 at 8 cores read
         // orders from MySQL, then lineitem from Postgres, one after the other).
-        if pre.is_none() && pending.is_none() && early.is_none() && chunk_hi >= hi {
+        if !preserve_build && pre.is_none() && pending.is_none() && early.is_none() && chunk_hi >= hi {
             if let Some(room) = pre_room() {
                 let extra = probe_extra(p, ps, &between_of, c.parts, lo, hi);
                 // The probe dimensions' gates are known now (the build's
@@ -7358,34 +10975,217 @@ async fn join_pass(
             // A conversion or a doubling of `pairs` that would pass the
             // budget, priced before it allocated (the pass ends over it).
             let mut over_now: Option<u64> = None;
+            let bkey_col = KeyCol::new(&b.cols[bkey]);
+            let has_local_b = !p.sides[bs].local.is_empty() || !p.sides[bs].semis.is_empty();
             for r in 0..b.rows {
-                if !local_ok(&p.sides[bs], &btys, &b, r) {
+                if has_local_b && !local_ok(&p.sides[bs], &btys, &b, r) {
                     continue;
                 }
-                let Some(key) = key_at(&b.cols[bkey], r)? else { continue };
-                if let Some(st) = &p.star {
-                    if !star::build_key(st, c.dims, &b, r, kb, &mut full)? {
-                        continue;
+                let Some(key) = bkey_col.get(r)? else {
+                    if preserve_build {
+                        kb.clear();
+                        for &g in &p.groups {
+                            encode_group(&b.cols[g], r, kb);
+                        }
+                        groups.id(kb)?;
                     }
-                } else {
-                    kb.clear();
-                    for &g in &p.groups {
-                        encode_group(&b.cols[g], r, kb);
-                    }
-                }
-                if !p.sides[bs].flags.is_empty() {
-                    let mut m = 0u64;
-                    for (j, f) in p.sides[bs].flags.iter().enumerate() {
-                        if peval(f, &b, r, &btys) == Some(true) {
-                            m |= 1 << j;
+                    continue;
+                };
+                let g = if let Some(gc) = fast_gcol {
+                    match &b.cols[gc] {
+                        FinishedCol::I16 { validity, data } => {
+                            if !valid(validity, r) {
+                                if g_null_cache == u32::MAX {
+                                    kb.clear();
+                                    kb.push(0);
+                                    g_null_cache = groups.id(kb)?;
+                                }
+                                g_null_cache
+                            } else {
+                                let v = i64::from(data[r]);
+                                if (-128..256).contains(&v) {
+                                    let idx = (v + 128) as usize;
+                                    let mut cg = g_int_cache[idx];
+                                    if cg == u32::MAX {
+                                        kb.clear();
+                                        kb.push(1);
+                                        kb.extend_from_slice(&8u32.to_le_bytes());
+                                        kb.extend_from_slice(&v.to_le_bytes());
+                                        cg = groups.id(kb)?;
+                                        g_int_cache[idx] = cg;
+                                    }
+                                    cg
+                                } else {
+                                    kb.clear();
+                                    kb.push(1);
+                                    kb.extend_from_slice(&8u32.to_le_bytes());
+                                    kb.extend_from_slice(&v.to_le_bytes());
+                                    groups.id(kb)?
+                                }
+                            }
+                        }
+                        FinishedCol::I32 { validity, data } => {
+                            if !valid(validity, r) {
+                                if g_null_cache == u32::MAX {
+                                    kb.clear();
+                                    kb.push(0);
+                                    g_null_cache = groups.id(kb)?;
+                                }
+                                g_null_cache
+                            } else {
+                                let v = i64::from(data[r]);
+                                if (-128..256).contains(&v) {
+                                    let idx = (v + 128) as usize;
+                                    let mut cg = g_int_cache[idx];
+                                    if cg == u32::MAX {
+                                        kb.clear();
+                                        kb.push(1);
+                                        kb.extend_from_slice(&8u32.to_le_bytes());
+                                        kb.extend_from_slice(&v.to_le_bytes());
+                                        cg = groups.id(kb)?;
+                                        g_int_cache[idx] = cg;
+                                    }
+                                    cg
+                                } else {
+                                    kb.clear();
+                                    kb.push(1);
+                                    kb.extend_from_slice(&8u32.to_le_bytes());
+                                    kb.extend_from_slice(&v.to_le_bytes());
+                                    groups.id(kb)?
+                                }
+                            }
+                        }
+                        FinishedCol::I64 { validity, data } => {
+                            if !valid(validity, r) {
+                                if g_null_cache == u32::MAX {
+                                    kb.clear();
+                                    kb.push(0);
+                                    g_null_cache = groups.id(kb)?;
+                                }
+                                g_null_cache
+                            } else {
+                                let v = data[r];
+                                if (-128..256).contains(&v) {
+                                    let idx = (v + 128) as usize;
+                                    let mut cg = g_int_cache[idx];
+                                    if cg == u32::MAX {
+                                        kb.clear();
+                                        kb.push(1);
+                                        kb.extend_from_slice(&8u32.to_le_bytes());
+                                        kb.extend_from_slice(&v.to_le_bytes());
+                                        cg = groups.id(kb)?;
+                                        g_int_cache[idx] = cg;
+                                    }
+                                    cg
+                                } else {
+                                    kb.clear();
+                                    kb.push(1);
+                                    kb.extend_from_slice(&8u32.to_le_bytes());
+                                    kb.extend_from_slice(&v.to_le_bytes());
+                                    groups.id(kb)?
+                                }
+                            }
+                        }
+                        FinishedCol::Bool { validity, data } => {
+                            if !valid(validity, r) {
+                                if g_null_cache == u32::MAX {
+                                    kb.clear();
+                                    kb.push(0);
+                                    g_null_cache = groups.id(kb)?;
+                                }
+                                g_null_cache
+                            } else {
+                                let v = u8::from(data[r >> 3] & (1 << (r & 7)) != 0);
+                                let idx = 382 + v as usize;
+                                let mut cg = g_int_cache[idx];
+                                if cg == u32::MAX {
+                                    kb.clear();
+                                    kb.push(4);
+                                    kb.extend_from_slice(&1u32.to_le_bytes());
+                                    kb.push(v);
+                                    cg = groups.id(kb)?;
+                                    g_int_cache[idx] = cg;
+                                }
+                                cg
+                            }
+                        }
+                        FinishedCol::Utf8 { validity, offsets, data }
+                        | FinishedCol::Bin { validity, offsets, data } => {
+                            if !valid(validity, r) {
+                                if g_null_cache == u32::MAX {
+                                    kb.clear();
+                                    kb.push(0);
+                                    g_null_cache = groups.id(kb)?;
+                                }
+                                g_null_cache
+                            } else {
+                                let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                                if s.len() <= 32 {
+                                    let slot = if s.is_empty() {
+                                        0
+                                    } else {
+                                        ((s[0] as usize)
+                                            ^ ((s[s.len() - 1] as usize) << 1)
+                                            ^ s.len())
+                                            & 7
+                                    };
+                                    let entry = &mut g_str_cache[slot];
+                                    if entry.2 != u32::MAX
+                                        && entry.1 as usize == s.len()
+                                        && &entry.0[..s.len()] == s
+                                    {
+                                        entry.2
+                                    } else {
+                                        kb.clear();
+                                        kb.push(5);
+                                        kb.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                                        kb.extend_from_slice(s);
+                                        let cg = groups.id(kb)?;
+                                        entry.0[..s.len()].copy_from_slice(s);
+                                        entry.1 = s.len() as u8;
+                                        entry.2 = cg;
+                                        cg
+                                    }
+                                } else {
+                                    kb.clear();
+                                    kb.push(5);
+                                    kb.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                                    kb.extend_from_slice(s);
+                                    groups.id(kb)?
+                                }
+                            }
+                        }
+                        _ => {
+                            kb.clear();
+                            encode_group(&b.cols[gc], r, kb);
+                            groups.id(kb)?
                         }
                     }
-                    kb.push(1);
-                    kb.extend_from_slice(&8u32.to_le_bytes());
-                    kb.extend_from_slice(&(m as i64).to_le_bytes());
-                }
+                } else {
+                    if let Some(st) = &p.star {
+                        if !star::build_key(st, c.dims, &b, r, kb, &mut full)? {
+                            continue;
+                        }
+                    } else {
+                        kb.clear();
+                        for &g in &p.groups {
+                            encode_group(&b.cols[g], r, kb);
+                        }
+                    }
+                    if !p.sides[bs].flags.is_empty() {
+                        let mut m = 0u64;
+                        for (j, f) in p.sides[bs].flags.iter().enumerate() {
+                            if peval(f, &b, r, &btys) == Some(true) {
+                                m |= 1 << j;
+                            }
+                        }
+                        kb.push(1);
+                        kb.extend_from_slice(&8u32.to_le_bytes());
+                        kb.extend_from_slice(&(m as i64).to_le_bytes());
+                    }
+                    groups.id(kb)?
+                };
                 maxk = maxk.max(key);
-                let g = groups.id(kb)?;
                 if let Some(a) = &mut direct {
                     let at = key as i128 - base as i128;
                     if g < 255 && at >= 0 && (at as usize) < a.len() && a[at as usize] == u8::MAX {
@@ -7413,6 +11213,7 @@ async fn join_pass(
                 }
                 pairs.push((key, g));
             }
+            h.recycle(b);
             // The build's groups against the build budget (where a build's
             // memory is counted): a GROUP BY of a build-side column that is
             // not the key (orders' o_custkey over a join on o_orderkey, 70M
@@ -7492,7 +11293,6 @@ async fn join_pass(
         cur = chunk_hi + 1;
     }
     *range = (lo, hi);
-    let between = |s: usize| between_of(s, lo, hi);
     let reused = cached.is_some();
     let map = match cached {
         Some(m) => m,
@@ -7550,7 +11350,14 @@ async fn join_pass(
     // groups' (grown as the probe meets them).
     if !p.star.as_ref().is_some_and(|st| !st.pgroup.is_empty()) {
         accs.resize(groups.keys.len() * na, Acc::None);
-        hit.resize(groups.keys.len(), false);
+        if preserve_build {
+            hit.resize(groups.keys.len(), true);
+            for h in hit.iter_mut() {
+                *h = true;
+            }
+        } else {
+            hit.resize(groups.keys.len(), false);
+        }
     }
     if let Some(mut e) = early {
         let ng = groups.keys.len();
@@ -7596,6 +11403,29 @@ async fn join_pass(
     others.sort_unstable();
     let cover_hi = others.iter().map(|r| r.1).fold(hi, i64::max);
     let plain = others.is_empty() && src.is_none();
+    // Tighten probe key bounds to the actual surviving min/max keys in `map`
+    // (after build-side WHERE filters). If zero keys survived, skip the probe
+    // scan completely!
+    let (plo, phi) = if plain && pre.is_none() {
+        match map.key_bounds() {
+            None => {
+                if dbg() {
+                    eprintln!("[sql] probe {} skipped: 0 surviving build keys", p.sides[ps].name);
+                }
+                return Ok(true);
+            }
+            Some((alo, ahi)) => {
+                if (lo, hi) == (i64::MIN, i64::MAX) {
+                    (alo, ahi)
+                } else {
+                    (lo.max(alo), hi.min(ahi))
+                }
+            }
+        }
+    } else {
+        (lo, hi)
+    };
+    let p_cover_hi = if plain && pre.is_none() { phi } else { cover_hi };
     if dbg() && !plain {
         eprintln!(
             "[sql] probe {} [{lo}..{hi}]: {}{}",
@@ -7605,10 +11435,10 @@ async fn join_pass(
         );
     }
     let pkey_name = pcol.clone();
-    let span = u64::try_from(hi as i128 - lo as i128 + 1).unwrap_or(u64::MAX);
+    let span = u64::try_from(phi as i128 - plo as i128 + 1).unwrap_or(u64::MAX);
     let filter = (plain
         && p.sides[ps].dialect == Dialect::Pg
-        && (lo, hi) != (i64::MIN, i64::MAX)
+        && (plo, phi) != (i64::MIN, i64::MAX)
         && span <= KEY_FILTER_MAX_KEYS
         && (map.keys() as u64) * 2 < span
         && opt_in("APITAP_SQL_KEY_FILTER"))
@@ -7617,12 +11447,12 @@ async fn join_pass(
         map.for_each_key(|k| {
             // A build side the range was not pushed into (github, sheets)
             // holds keys outside it; the probe's BETWEEN drops those rows.
-            if (lo..=hi).contains(&k) {
-                let i = (k as i128 - lo as i128) as usize;
+            if (plo..=phi).contains(&k) {
+                let i = (k as i128 - plo as i128) as usize;
                 bits[i / 8] |= 1 << (i % 8);
             }
         });
-        key_filter_sql(&pkey_name, lo, hi, &bits)
+        key_filter_sql(&pkey_name, plo, phi, &bits)
     });
     let filter_bytes = filter.as_ref().map_or(0, |f| f.len() as u64);
     // Probe: fold every match into its group, with the pipes the memory left
@@ -7640,7 +11470,8 @@ async fn join_pass(
         // row they drop is dropped in whichever range it falls (TPC-H Q9's
         // part gate drops 96% of lineitem, which grace spilled to disk).
         if plain {
-            gates.extend(gate_of(&p.sides[ps], pkey, lo, hi, map.keys() as u64, |g| map.for_each_key(|k| g.set(k))));
+            gates.extend(gate_of(&p.sides[ps], pkey, plo, phi, map.keys() as u64, |g| map.for_each_key(|k| g.set(k))));
+            gates.extend(semi::narrowing_gates(&p.sides[ps]));
         }
         if let Some(st) = &p.star {
             let of: Vec<(usize, &star::DimMap)> = st.pkids.iter().filter(|&&k| st.dims[k].key2.is_none()).map(|&k| (st.dims[k].fk, &c.dims[k])).collect();
@@ -7652,21 +11483,26 @@ async fn join_pass(
     }
     let gate_bytes = gates.iter().map(|g| g.bytes()).sum::<u64>();
     let held = map.bytes() + (accs.len() as u64) * 32 + groups.bytes + c.dims.iter().map(|d| d.bytes()).sum::<u64>() + gate_bytes;
-    let mut parallel = crate::pipeline::mem_limit_bytes().map(|m| crate::read_impl::read_pipes_for(m.saturating_sub(held + ledger::probe_headroom())));
+    let gdens = gate_density(&gates);
+    let mut parallel = crate::pipeline::mem_limit_bytes().map(|m| {
+        let avail = m.saturating_sub(held + ledger::probe_headroom());
+        if !gates.is_empty() && gdens <= 0.25 {
+            crate::pipeline::fit(SERVER_SCAN_PIPES, Some(1 << 20), Some(avail), &crate::pipeline::PipeCost::READ).pipes
+        } else {
+            crate::read_impl::read_pipes_for(avail)
+        }
+    });
     // And no more pipes than the CPU decodes: a probe is decode-bound, so a
     // pipe past twice the cores buys no speed, only its buffers and its
     // socket's (kernel memory the cgroup charges too: five 256 MB-cage
     // pipes beside a 57 MiB map measured 213 MiB anon + 40 MiB kernel, and
     // were OOM-killed). The cap rises with the cores.
     if let Some(c) = crate::pipeline::cpu_limit_cores() {
-        let cap = probe_pipe_cap(c, &p.sides[ps], held, gate_density(&gates));
+        let cap = probe_pipe_cap(c, &p.sides[ps], held, gdens);
         parallel = Some(parallel.map_or(cap, |p| p.min(cap)));
     }
-    // A probe gated to an eighth decodes an eighth: the memory model prices
-    // each pipe at a whole decode and gave TPC-H Q3/Q8/Q10 two or three
-    // pipes beside 88-101 MiB; at four they peaked at 174-198 MB of 256 and
-    // ran 12-23% faster.
-    if gate_density(&gates) <= 1.0 / 8.0 && held <= ledger::held_thresholds()[4] {
+    // A probe gated to a quarter decodes a fraction: keep at least PROBE_MIN_PIPES.
+    if gdens <= 0.25 && held <= ledger::held_thresholds()[4] {
         parallel = parallel.map(|n| n.max(PROBE_MIN_PIPES));
     }
     // (APITAP_SQL_PROBE_PIPES=n: the probe's pipes, for measuring the rule.)
@@ -7689,9 +11525,51 @@ async fn join_pass(
         }
     }
     // A pass over part of the keys scans the pages they lie in.
-    let extra = if filter.is_some() { between(ps) } else { probe_extra(p, ps, &between_of, c.parts, lo, cover_hi) };
+    let mut extra = if filter.is_some() { between_of(ps, plo, phi) } else { probe_extra(p, ps, &between_of, c.parts, plo, p_cover_hi) };
+    if !preserve_build
+        && plain
+        && pre.is_none()
+        && filter.is_none()
+        && matches!(p.sides[ps].dialect, Dialect::Pg | Dialect::My)
+    {
+        let mut p_sparse = semi::sparse_in_clauses(&p.sides[ps]);
+        if let Some(st) = &p.star {
+            let of: Vec<(usize, &star::DimMap)> = st
+                .pkids
+                .iter()
+                .filter(|&&k| st.dims[k].key2.is_none())
+                .map(|&k| (st.dims[k].fk, &c.dims[k]))
+                .collect();
+            p_sparse.extend(dim_sparse_in_clauses(&p.sides[ps], &of));
+        }
+        if map.keys() > 0 && map.keys() <= semi::SPARSE_IN_MAX_KEYS && gate_col(&p.sides[ps], pkey).is_some() {
+            let mut mks = Vec::with_capacity(map.keys());
+            map.for_each_key(|k| {
+                if (plo..=phi).contains(&k) {
+                    mks.push(k);
+                }
+            });
+            let pcol_raw = &p.sides[ps].schema[p.sides[ps].read[pkey]].name;
+            if let Some(sql) = semi::format_sparse_in(p.sides[ps].dialect, pcol_raw, mks) {
+                p_sparse.push(sql);
+            }
+        }
+        if !p_sparse.is_empty() {
+            let joined = p_sparse.join(" AND ");
+            extra = Some(match extra {
+                Some(ex) => format!("({ex}) AND ({joined})"),
+                None => joined,
+            });
+            if p.sides[ps].dialect == Dialect::My {
+                parallel = Some(1);
+            }
+            if dbg() {
+                eprintln!("[sql] sparse in on probe {}: {} clause(s)", p.sides[ps].name, p_sparse.len());
+            }
+        }
+    }
     if dbg() && extra.as_deref().is_some_and(|x| x.contains("ctid")) {
-        eprintln!("[sql] probe pass [{lo}..{hi}] scans {}", extra.as_deref().unwrap_or(""));
+        eprintln!("[sql] probe pass [{plo}..{phi}] scans {}", extra.as_deref().unwrap_or(""));
     }
     // The read started beside the build (its filter is this one: the pass
     // and the probe range were final then), or a fresh one.
@@ -7705,7 +11583,11 @@ async fn join_pass(
                 }
                 (Some(x.rows), x.buf)
             }
-            None => (Some(open_gated(&p.sides[ps], extra, parallel, filter, gates).await?), Vec::new()),
+            None => {
+                let phint = (p.sides[ps].dialect == Dialect::My && (plo, p_cover_hi) != (i64::MIN, i64::MAX))
+                    .then(|| (pcol.clone(), plo, p_cover_hi));
+                (Some(open_gated_hint(&p.sides[ps], extra, parallel, filter, gates, phint).await?), Vec::new())
+            }
         }
     };
     let (mut probed, mut matched) = (0u64, 0u64);
@@ -7761,10 +11643,11 @@ async fn join_pass(
         route(&b)?;
         step(&mut b)?;
     }
-    if let Some(h) = h.as_mut() {
-        while let Some(mut b) = h.recv().await? {
+    if let Some(rd) = h.as_mut() {
+        while let Some(mut b) = rd.recv().await? {
             route(&b)?;
             step(&mut b)?;
+            rd.recycle(b);
         }
     }
     drop(h);
@@ -7883,7 +11766,7 @@ async fn pin_snapshots(p: &mut Plan) -> Result<Vec<crate::source::postgres::Held
     }
     let mut held = Vec::with_capacity(urls.len());
     for u in &urls {
-        match crate::source::postgres::HeldSnapshot::open(u).await {
+        match crate::source::postgres::HeldSnapshot::open_with_cache(u, !is_serial_capped()).await {
             Ok(h) => held.push(h),
             Err(e) => {
                 for h in held {
@@ -7944,73 +11827,167 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
         .unwrap_or_default();
     let mut pending: Option<PendingKr<'_>> = None;
     let probe_parts: std::sync::Mutex<Option<Vec<Part>>> = std::sync::Mutex::new(None);
+    let preserve_build = preserve_build_active();
     if let Some(k) = p.keys {
         let names = &key_names;
         let bi = k.iter().position(|x| x.0 == p.group_side).expect("both sides keyed");
         let (bside, pside) = (&p.sides[k[bi].0], &p.sides[k[1 - bi].0]);
-        // Idea 1b: when the probe side's range costs a scan, the build does
-        // not wait for it (see `join_pass`).
-        if bside.dialect != Dialect::Other && pside.dialect != Dialect::Other && !std::env::var("APITAP_SQL_OVERLAP").is_ok_and(|v| v == "0") && serial_cap().is_none() {
-            // Its own task: a future only moves when polled, and the build
-            // polls it between chunks only.
-            // Aborted when the query is done with it: a range still running
-            // (an unindexed MIN/MAX, 30 s for Q13's o_custkey) no longer
-            // outlives the query, nor runs once per part.
-            let mut task = AbortOnDrop(tokio::spawn(key_range_of(pside.dialect, pside.name.clone(), pside.url.clone(), pside.table.clone(), names[1 - bi].clone())));
-            let delay = probe_range_delay();
-            let mut f: PendingKr<'_> = Box::pin(async move {
-                let r = (&mut task.0).await.map_err(|e| Error::Transfer(format!("sql: key range task: {e}")))?;
-                if let Some(d) = delay {
-                    tokio::time::sleep(d).await;
-                }
-                r
+        if preserve_build {
+            // Native 1-pass LEFT JOIN: never clip the preserved left side by the
+            // right side's key range, and skip any probe-side MIN/MAX scan.
+            let b_bounds = key_bounds_from_conj(&bside.conj_src, &names[bi]);
+            let rb = clamp_kr(key_range(bside, &names[bi]).await?, b_bounds);
+            range = Some(match rb {
+                Kr::Known(a, b) => (a, b),
+                // Even if non-null keys are empty, read bside once in case it
+                // holds NULL keys (`e2e_sql_shapes::left_join_null_key`).
+                Kr::Empty | Kr::Unknown => (i64::MIN, i64::MAX),
             });
-            let rb = key_range(bside, &names[bi]).await?;
-            match rb {
-                Kr::Known(a, b) => {
-                    if let std::task::Poll::Ready(rp) = futures::poll!(f.as_mut()) {
-                        let rp = rp?;
-                        *probe_parts.lock().unwrap_or_else(|e| e.into_inner()) = Some(rp.1.clone());
-                        range = Some(match intersect(rb, rp.0) {
-                            Kr::Known(x, y) => (x, y),
-                            _ => (1, 0),
-                        });
-                    } else {
-                        range = Some((a, b));
-                        pending = Some(f);
+        } else {
+            let mut where_bounds = merge_key_bounds(
+                key_bounds_from_conj(&bside.conj_src, &names[bi]),
+                key_bounds_from_conj(&pside.conj_src, &names[1 - bi]),
+            );
+            let mut empty_semi = false;
+            for (sd, pos) in [(bside, k[bi].1), (pside, k[1 - bi].1)] {
+                match semi::narrowing_bounds(sd, pos) {
+                    Some(Kr::Empty) => {
+                        empty_semi = true;
+                        break;
                     }
-                }
-                _ => {
-                    let rp = f.await?;
-                    *probe_parts.lock().unwrap_or_else(|e| e.into_inner()) = Some(rp.1);
-                    let rp = rp.0;
-                    range = Some(match intersect(rb, rp) {
-                        Kr::Known(x, y) => (x, y),
-                        Kr::Empty => (1, 0),
-                        Kr::Unknown => (i64::MIN, i64::MAX),
-                    });
+                    Some(Kr::Known(a, b)) => {
+                        where_bounds = merge_key_bounds(where_bounds, Some((Some(a), Some(b))));
+                    }
+                    _ => {}
                 }
             }
-            if dbg() {
-                eprintln!(
-                    "[sql] build side range {rb:?} in {:.1}s{}",
-                    t0.elapsed().as_secs_f64(),
-                    if pending.is_some() { "; the probe side's range is still running, the build starts" } else { "" }
+            if empty_semi || matches!(where_bounds, Some((Some(a), Some(b))) if a > b) {
+                range = Some((1, 0));
+            } else if bside.dialect != Dialect::Other && pside.dialect != Dialect::Other && !std::env::var("APITAP_SQL_OVERLAP").is_ok_and(|v| v == "0") && serial_cap().is_none() {
+                let (pside_idx, rb_res) = tokio::join!(
+                    key_indexed(pside, &names[1 - bi]),
+                    key_range(bside, &names[bi]),
                 );
+                let rb = clamp_kr(rb_res?, where_bounds);
+                let delay = probe_range_delay();
+                let skip_probe_kr = !pside_idx
+                    && delay.is_none()
+                    && matches!(rb, Kr::Known(a, b) if (b as i128 - a as i128 + 1) <= build_budget() as i128);
+                if skip_probe_kr {
+                    if let Kr::Known(a, b) = rb {
+                        range = Some((a, b));
+                        if dbg() {
+                            eprintln!("[sql] probe {} key {} unindexed; skipped MIN/MAX scan (using build range [{a}..{b}])", pside.name, names[1 - bi]);
+                        }
+                    }
+                } else {
+                    let mut task = AbortOnDrop(tokio::spawn(key_range_of(pside.dialect, pside.name.clone(), pside.url.clone(), pside.table.clone(), names[1 - bi].clone())));
+                    let mut f: PendingKr<'_> = Box::pin(async move {
+                        let r = (&mut task.0).await.map_err(|e| Error::Transfer(format!("sql: key range task: {e}")))?;
+                        if let Some(d) = delay {
+                            tokio::time::sleep(d).await;
+                        }
+                        r
+                    });
+                    match rb {
+                        Kr::Known(_, _) if pside_idx && delay.is_none() => {
+                            // Indexed probe key: MIN/MAX is a sub-2ms B-tree endpoint
+                            // lookup. Resolving it immediately keeps `pending = None`,
+                            // enabling `try_fused_join` on indexed cross-server joins.
+                            let rp = f.await?;
+                            *probe_parts.lock().unwrap_or_else(|e| e.into_inner()) = Some(rp.1.clone());
+                            range = Some(match clamp_kr(intersect(rb, rp.0), where_bounds) {
+                                Kr::Known(x, y) => (x, y),
+                                _ => (1, 0),
+                            });
+                        }
+                        Kr::Known(a, b) => {
+                            if let std::task::Poll::Ready(rp) = futures::poll!(f.as_mut()) {
+                                let rp = rp?;
+                                *probe_parts.lock().unwrap_or_else(|e| e.into_inner()) = Some(rp.1.clone());
+                                range = Some(match clamp_kr(intersect(rb, rp.0), where_bounds) {
+                                    Kr::Known(x, y) => (x, y),
+                                    _ => (1, 0),
+                                });
+                            } else {
+                                range = Some((a, b));
+                                pending = Some(f);
+                            }
+                        }
+                        _ => {
+                            let rp = f.await?;
+                            *probe_parts.lock().unwrap_or_else(|e| e.into_inner()) = Some(rp.1);
+                            let rp = clamp_kr(rp.0, where_bounds);
+                            range = Some(match intersect(rb, rp) {
+                                Kr::Known(x, y) => (x, y),
+                                Kr::Empty => (1, 0),
+                                Kr::Unknown => (i64::MIN, i64::MAX),
+                            });
+                        }
+                    }
+                    if dbg() {
+                        eprintln!(
+                            "[sql] build side range {rb:?} in {:.1}s{}",
+                            t0.elapsed().as_secs_f64(),
+                            if pending.is_some() { "; the probe side's range is still running, the build starts" } else { "" }
+                        );
+                    }
+                }
             }
         }
     }
     if let (Some(k), None) = (p.keys, range) {
         let names = &key_names;
-        let (ra, rb) = tokio::try_join!(key_range(&p.sides[k[0].0], &names[0]), key_range(&p.sides[k[1].0], &names[1]))?;
-        range = Some(match intersect(ra, rb) {
-            Kr::Known(a, b) => (a, b),
-            Kr::Empty => (1, 0),
-            // Neither side has a server to ask: every key, split if needed.
-            Kr::Unknown => (i64::MIN, i64::MAX),
-        });
-        if dbg() {
-            eprintln!("[sql] key ranges {ra:?} ∩ {rb:?} = {range:?} in {:.1}s", t0.elapsed().as_secs_f64());
+        let mut where_bounds = merge_key_bounds(
+            key_bounds_from_conj(&p.sides[k[0].0].conj_src, &names[0]),
+            key_bounds_from_conj(&p.sides[k[1].0].conj_src, &names[1]),
+        );
+        let mut empty_semi = false;
+        for &(s, pos) in &k {
+            match semi::narrowing_bounds(&p.sides[s], pos) {
+                Some(Kr::Empty) => {
+                    empty_semi = true;
+                    break;
+                }
+                Some(Kr::Known(a, b)) => {
+                    where_bounds = merge_key_bounds(where_bounds, Some((Some(a), Some(b))));
+                }
+                _ => {}
+            }
+        }
+        if empty_semi || matches!(where_bounds, Some((Some(a), Some(b))) if a > b) {
+            range = Some((1, 0));
+        } else {
+            let s0 = &p.sides[k[0].0];
+            let s1 = &p.sides[k[1].0];
+            let delay = probe_range_delay();
+            let (ra, rb) = if delay.is_none() && (s0.dialect == Dialect::Other) != (s1.dialect == Dialect::Other) {
+                let (mem_s, mem_n, srv_s, srv_n) = if s0.dialect == Dialect::Other {
+                    (s0, &names[0], s1, &names[1])
+                } else {
+                    (s1, &names[1], s0, &names[0])
+                };
+                let rm = clamp_kr(key_range(mem_s, mem_n).await?, where_bounds);
+                let skip_srv = matches!(rm, Kr::Empty)
+                    || (matches!(rm, Kr::Known(a, b) if (b as i128 - a as i128 + 1) <= build_budget() as i128)
+                        && !key_indexed(srv_s, srv_n).await);
+                if skip_srv {
+                    (rm, Kr::Unknown)
+                } else {
+                    (rm, key_range(srv_s, srv_n).await?)
+                }
+            } else {
+                tokio::try_join!(key_range(s0, &names[0]), key_range(s1, &names[1]))?
+            };
+            range = Some(match clamp_kr(intersect(ra, rb), where_bounds) {
+                Kr::Known(a, b) => (a, b),
+                Kr::Empty => (1, 0),
+                // Neither side has a server to ask: every key, split if needed.
+                Kr::Unknown => (i64::MIN, i64::MAX),
+            });
+            if dbg() {
+                eprintln!("[sql] key ranges {ra:?} ∩ {rb:?} = {range:?} in {:.1}s", t0.elapsed().as_secs_f64());
+            }
         }
     }
     let empty_range = range.is_some_and(|(lo, hi)| lo > hi);
@@ -8048,10 +12025,32 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
         let mut grace: Option<bool> = None;
         let spill = std::cell::RefCell::new(Vec::new());
         let mut passes = 0u32;
+        let mut left_null_scanned = false;
         while let Some(mut rg) = todo.pop() {
             let rest = todo.clone();
-            let ctx = PassCtx { p: &p, parts: &probe_parts, dims: &dims, k, names: &key_names, budget, t0, over: std::cell::Cell::new(0.0), rest: &rest, spill: &spill, grace: grace.unwrap_or(false), dmax: ledger::direct_max(), tail: std::cell::Cell::new(None) };
+            let first_unsplit = passes == 0 && rest.is_empty();
+            let scan_null_key = preserve_build && !first_unsplit && !left_null_scanned;
+            let ctx = PassCtx {
+                p: &p,
+                parts: &probe_parts,
+                dims: &dims,
+                k,
+                names: &key_names,
+                budget,
+                t0,
+                over: std::cell::Cell::new(0.0),
+                rest: &rest,
+                first_unsplit,
+                scan_null_key,
+                spill: &spill,
+                grace: grace.unwrap_or(false),
+                dmax: ledger::direct_max(),
+                tail: std::cell::Cell::new(None),
+            };
             let done = join_pass(&ctx, &mut rg, &mut pending, &mut groups, &mut cgroups, &mut kb, &mut accs, &mut hit).await?;
+            if done && scan_null_key {
+                left_null_scanned = true;
+            }
             // The keys a pass left (it stopped where its direct array ended):
             // the next pass, before the ranges already planned.
             if let Some(t) = ctx.tail.take() {
@@ -8176,6 +12175,9 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
             groups = combine(&groups, std::mem::take(&mut cgroups))?;
         }
     } else if p.keys.is_none() {
+        if try_fused_pg_agg(&p, t0, &mut groups, &mut accs).await? {
+            // Fused single-table PG wire aggregator populated `groups` and `accs`.
+        } else {
         // One table: group and aggregate as it streams.
         let s = p.group_side;
         let tys = side_tys(&p.sides[s]);
@@ -8303,7 +12305,67 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
                 });
             }
         }
-        let mut h = open(&p.sides[s], None, parallel).await?;
+        let mut skip_empty = false;
+        let mut s_extra: Option<String> = None;
+        let mut s_gates: Vec<Arc<KeyGate>> = Vec::new();
+        let mut s_hint: Option<(String, i64, i64)> = None;
+        if top.is_none() && enough.is_none() && !p.sides[s].semis.is_empty() {
+            s_gates = semi::narrowing_gates(&p.sides[s]);
+            let mut bcols: Vec<usize> = p.sides[s]
+                .semis
+                .iter()
+                .filter(|n| !n.anti && !n.not_in && n.cmp.is_none())
+                .map(|n| n.col)
+                .collect();
+            bcols.sort_unstable();
+            bcols.dedup();
+            let mut bpreds = Vec::new();
+            for cpos in bcols {
+                match semi::narrowing_bounds(&p.sides[s], cpos) {
+                    Some(Kr::Empty) => {
+                        skip_empty = true;
+                        break;
+                    }
+                    Some(Kr::Known(a, b)) if p.sides[s].dialect != Dialect::Other => {
+                        let cname = &p.sides[s].schema[p.sides[s].read[cpos]].name;
+                        bpreds.push(format!("{} BETWEEN {a} AND {b}", quote(p.sides[s].dialect, cname)));
+                        if p.sides[s].dialect == Dialect::My && s_hint.is_none() {
+                            s_hint = Some((cname.clone(), a, b));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            bpreds.extend(semi::sparse_in_clauses(&p.sides[s]));
+            if !bpreds.is_empty() {
+                s_extra = Some(bpreds.join(" AND "));
+            }
+            if !s_gates.is_empty() && parallel.is_none() {
+                let held = semi::held_bytes().unwrap_or(0) + s_gates.iter().map(|g| g.bytes()).sum::<u64>();
+                let dens = gate_density(&s_gates);
+                let mut np = crate::pipeline::mem_limit_bytes().map(|m| {
+                    let avail = m.saturating_sub(held + ledger::probe_headroom());
+                    if dens <= 0.25 {
+                        crate::pipeline::fit(SERVER_SCAN_PIPES, Some(1 << 20), Some(avail), &crate::pipeline::PipeCost::READ).pipes
+                    } else {
+                        crate::read_impl::read_pipes_for(avail)
+                    }
+                });
+                if let Some(c) = crate::pipeline::cpu_limit_cores() {
+                    let cap = probe_pipe_cap(c, &p.sides[s], held, dens);
+                    np = Some(np.map_or(cap, |x| x.min(cap)));
+                }
+                if dens <= 0.25 && held <= ledger::held_thresholds()[4] {
+                    np = np.map(|n| n.max(PROBE_MIN_PIPES));
+                }
+                parallel = np.map(|n| n.clamp(1, SERVER_SCAN_PIPES));
+            }
+        }
+        let mut h = if skip_empty {
+            None
+        } else {
+            Some(open_gated_hint(&p.sides[s], s_extra, parallel, None, s_gates, s_hint).await?)
+        };
         let cut_at = top.filter(|_| !guarded);
         let mut spare = Groups::default();
         let mut spare_accs: Vec<Acc> = Vec::new();
@@ -8316,7 +12378,14 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
                 spare_accs = Vec::with_capacity(n.max(64) * na);
             }
         }
-        'read: while let Some(b) = h.recv().await? {
+        let mut gids: Vec<u32> = Vec::new();
+        let mut lut2: [(u16, u32); 16] = [(0, u32::MAX); 16];
+        let mut lut2_len: usize = 0;
+        let has_txt_agg = p.aggs.iter().any(|a| a.txt.is_some());
+        'read: while let Some(b) = match h.as_mut() {
+            Some(rd) => rd.recv().await?,
+            None => None,
+        } {
             // The rows passed the estimate and their bytes the reservation's
             // counted cap: grow (p18) before the cap's checks below refuse.
             if let Some(n) = top.filter(|_| {
@@ -8384,9 +12453,99 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
                     _ => e,
                 })?;
             }
-            let cols = arg_cols(&p, &b);
+            let (epool, fast_args) = FastArg::bind_all(&p.aggs, &b, true);
+            let has_local = !p.sides[s].local.is_empty() || !p.sides[s].semis.is_empty();
+            if top.is_none() && enough.is_none() && !has_txt_agg && !has_local {
+                if b.rows > 0 && p.groups.is_empty() {
+                    if groups.keys.is_empty() {
+                        groups.id(&[])?;
+                    }
+                    if accs.len() < na {
+                        accs.resize(na, Acc::None);
+                    }
+                    fold_col_global(&p.aggs, &fast_args, &epool, &b, &mut accs)?;
+                    if let Some(rd) = h.as_ref() {
+                        rd.recycle(b);
+                    }
+                    continue 'read;
+                }
+                if b.rows > 0 && !p.groups.is_empty() {
+                    gids.clear();
+                    gids.reserve(b.rows);
+                    let mut fast_2b = false;
+                    if p.groups.len() == 2 {
+                        if let (
+                            FinishedCol::Utf8 { validity: None, offsets: o0, data: d0 },
+                            FinishedCol::Utf8 { validity: None, offsets: o1, data: d1 },
+                        ) = (&b.cols[p.groups[0]], &b.cols[p.groups[1]])
+                        {
+                            fast_2b = true;
+                            for r in 0..b.rows {
+                                let (a0, b0) = (o0[r] as usize, o0[r + 1] as usize);
+                                let (a1, b1) = (o1[r] as usize, o1[r + 1] as usize);
+                                if b0 - a0 == 1 && b1 - a1 == 1 {
+                                    let pair = ((d0[a0] as u16) << 8) | (d1[a1] as u16);
+                                    let mut found = u32::MAX;
+                                    for &(pk, pg) in &lut2[..lut2_len] {
+                                        if pk == pair {
+                                            found = pg;
+                                            break;
+                                        }
+                                    }
+                                    if found != u32::MAX {
+                                        gids.push(found);
+                                    } else {
+                                        kb.clear();
+                                        kb.extend_from_slice(&[5, 1, 0, 0, 0, d0[a0], 5, 1, 0, 0, 0, d1[a1]]);
+                                        let g = groups.id(&kb)?;
+                                        if lut2_len < lut2.len() {
+                                            lut2[lut2_len] = (pair, g);
+                                            lut2_len += 1;
+                                        }
+                                        gids.push(g);
+                                    }
+                                } else {
+                                    kb.clear();
+                                    encode_group(&b.cols[p.groups[0]], r, &mut kb);
+                                    encode_group(&b.cols[p.groups[1]], r, &mut kb);
+                                    let g = groups.id(&kb)?;
+                                    gids.push(g);
+                                }
+                            }
+                        }
+                    }
+                    if !fast_2b {
+                        for r in 0..b.rows {
+                            kb.clear();
+                            for &g in &p.groups {
+                                encode_group(&b.cols[g], r, &mut kb);
+                            }
+                            let g = match seen.iter().find(|x| x.0 == kb) {
+                                Some(x) => x.1 as u32,
+                                None => {
+                                    let g = groups.id(&kb)?;
+                                    if seen.len() < 64 {
+                                        seen.push((kb.clone(), g as usize));
+                                    }
+                                    g
+                                }
+                            };
+                            gids.push(g);
+                        }
+                    }
+                    let ng = groups.keys.len();
+                    if accs.len() < ng * na {
+                        accs.resize(ng * na, Acc::None);
+                    }
+                    fold_col_grouped(&p.aggs, &fast_args, &epool, &b, &gids, &mut accs)?;
+                    if let Some(rd) = h.as_ref() {
+                        rd.recycle(b);
+                    }
+                    continue 'read;
+                }
+            }
             for r in 0..b.rows {
-                if !local_ok(&p.sides[s], &tys, &b, r) {
+                if has_local && !local_ok(&p.sides[s], &tys, &b, r) {
                     continue;
                 }
                 if enough.is_some_and(|n| taken >= n) {
@@ -8423,13 +12582,17 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
                 if accs.len() < (g + 1) * na {
                     accs.resize((g + 1) * na, Acc::None);
                 }
-                for (i, (a, c)) in p.aggs.iter().zip(&cols).enumerate() {
+                for (i, (a, fa)) in p.aggs.iter().zip(&fast_args).enumerate() {
                     match a.txt {
                         Some(pad) => fold_text(&mut accs[g * na + i], a.f, pad, text_at(a, &b, r)?)?,
-                        None => fold(&mut accs[g * na + i], a.f, a.ty, arg_at(a, c, &b, r)?)?,
+                        None => fold(&mut accs[g * na + i], a.f, a.ty, fa.at(a, &b, &epool, r)?)?,
                     }
                 }
             }
+            if let Some(rd) = h.as_ref() {
+                rd.recycle(b);
+            }
+        }
         }
     }
     // A star plan's check fields leave the group keys (per pass already when
@@ -8546,6 +12709,7 @@ fn having_ok(acc: &Acc, ag: &Agg, op: star::Op, v: &VExpr) -> bool {
         }
         Acc::F(x) => x.partial_cmp(&fl),
         Acc::Avg(s, n) => (s / n as f64).partial_cmp(&fl),
+        Acc::AvgD(s, n) => avgd_f64(s, n, ag.ty).partial_cmp(&fl),
         // Refused at plan time.
         Acc::T(_) => None,
     };
@@ -8581,8 +12745,8 @@ fn group_field(key: &[u8], at: usize) -> (u8, &[u8]) {
     (0, &key[0..0])
 }
 
-fn group_fields(key: &[u8]) -> Vec<(u8, &[u8])> {
-    let mut out = Vec::new();
+fn group_fields_into<'a>(key: &'a [u8], out: &mut Vec<(u8, &'a [u8])>) {
+    out.clear();
     let mut i = 0;
     while i < key.len() {
         let tag = key[i];
@@ -8596,6 +12760,11 @@ fn group_fields(key: &[u8]) -> Vec<(u8, &[u8])> {
         out.push((tag, &key[i..i + n]));
         i += n;
     }
+}
+
+fn group_fields(key: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut out = Vec::new();
+    group_fields_into(key, &mut out);
     out
 }
 
@@ -8749,6 +12918,7 @@ fn order_rows(p: &Plan, groups: &Groups, accs: &[Acc], keep: Option<&[bool]>, bu
                 Acc::D(x) => K::I(x),
                 Acc::F(x) => K::F(x),
                 Acc::Avg(s, n) => K::F(s / n as f64),
+                Acc::AvgD(s, n) => K::F(avgd_f64(s, n, p.aggs[*a].ty)),
                 Acc::N(n) => K::I(n as i128),
                 // A text MIN/MAX: byte order is its column's (`Agg::txt`).
                 Acc::T(ref t) => match p.aggs[*a].txt.unwrap_or_default() {
@@ -8936,6 +13106,7 @@ fn result(p: &Plan, groups: &Groups, accs: &[Acc], keep: Option<&[bool]>) -> Res
                         Acc::D(x) => (true, 0, 0.0, x),
                         Acc::F(x) => (true, 0, x, 0),
                         Acc::Avg(s, n) => (true, 0, s / n as f64, 0),
+                        Acc::AvgD(s, n) => (true, 0, avgd_f64(s, n, ag.ty), 0),
                         Acc::N(n) => (true, i64::try_from(n).unwrap_or(i64::MAX), n as f64, 0),
                         Acc::T(_) => unreachable!("a text accumulator is pushed above"),
                     };
@@ -10280,5 +14451,65 @@ mod tests {
             _ => panic!("key 5 repeats"),
         }
         assert!(matches!(m.look(7), Look::Many(&[2])) && matches!(m.look(6), Look::Miss));
+    }
+
+    #[test]
+    fn key_col_and_fast_arg_match_key_at_and_eval_with_nulls() {
+        let b = ArrowBatch {
+            rows: 3,
+            cols: vec![
+                FinishedCol::I32 { validity: Some(vec![0b101]), data: vec![10, 99, -5] },
+                FinishedCol::I64 { validity: None, data: vec![100, 200, 300] },
+                FinishedCol::Dec128 { validity: Some(vec![0b011]), data: vec![125, 250, 999] },
+                FinishedCol::Utf8 { validity: None, offsets: vec![0, 2, 2, 4], data: b"42-7".to_vec() },
+            ],
+        };
+        for c in [0usize, 1, 3] {
+            let kc = KeyCol::new(&b.cols[c]);
+            for r in 0..b.rows {
+                assert_eq!(kc.get(r).unwrap(), key_at(&b.cols[c], r).unwrap(), "col={c} r={r}");
+            }
+        }
+        let aggs = vec![
+            Agg { f: AggFn::CountStar, arg: None, ty: Some(Ty::Int), txt: None, when: None },
+            Agg { f: AggFn::Sum, arg: Some(VExpr::Col(1, ArrowKind::Int64)), ty: Some(Ty::Int), txt: None, when: None },
+            Agg { f: AggFn::Sum, arg: Some(VExpr::Col(2, ArrowKind::Decimal { p: 18, s: 2 })), ty: Some(Ty::Dec(2)), txt: None, when: None },
+        ];
+        let (epool, fas) = FastArg::bind_all(&aggs, &b, true);
+        for (a, fa) in aggs.iter().zip(&fas) {
+            for r in 0..b.rows {
+                let got = fa.at(a, &b, &epool, r).unwrap();
+                let want = a.arg.as_ref().map_or(Num::Null, |e| eval(e, &b, r).unwrap());
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "r={r}");
+            }
+        }
+    }
+
+    #[test]
+    fn where_key_bounds_clamp_join_range() {
+        let parse_where = |sql: &str| -> Vec<Expr> {
+            let mut stmts = sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::PostgreSqlDialect {},
+                sql,
+            )
+            .unwrap();
+            let Statement::Query(q) = stmts.remove(0) else { panic!() };
+            let SetExpr::Select(sel) = *q.body else { panic!() };
+            sel.selection.into_iter().collect()
+        };
+        let c1 = parse_where("SELECT 1 FROM t p WHERE p.id <= 5000000");
+        let b1 = key_bounds_from_conj(&c1, "id");
+        assert_eq!(b1, Some((None, Some(5_000_000))));
+        assert!(matches!(clamp_kr(Kr::Known(1, 11_800_000), b1), Kr::Known(1, 5_000_000)));
+        assert!(matches!(clamp_kr(Kr::Unknown, b1), Kr::Unknown));
+
+        let c2 = parse_where("SELECT 1 FROM t WHERE id > 10 AND 100 >= id");
+        let b2 = key_bounds_from_conj(&c2, "id");
+        assert_eq!(b2, Some((Some(11), Some(100))));
+        assert!(matches!(clamp_kr(Kr::Known(1, 1000), b2), Kr::Known(11, 100)));
+
+        let c3 = parse_where("SELECT 1 FROM t WHERE id BETWEEN -5 AND 50 AND id > 60");
+        assert_eq!(key_bounds_from_conj(&c3, "id"), None);
+        assert!(matches!(clamp_kr(Kr::Known(1, 100), None), Kr::Empty));
     }
 }
