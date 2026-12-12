@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "apitap-mcp"
-SERVER_VERSION = "0.69.3"
+SERVER_VERSION = "0.69.4"
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05")
 SKILL_URL = "https://apitap.dev/ai/SKILL.md"
 LLMS_URL = "https://apitap.dev/llms.txt"
@@ -88,7 +88,7 @@ description: >-
   join tables across Postgres and MySQL without staging.
 ---
 
-# apitap — Zero-Hallucination Cheatsheet (0.69.3)
+# apitap — Zero-Hallucination Cheatsheet (0.69.4)
 
 1. Only 4 entry points exist: `apitap.transfer(...)`, `apitap.read(...)`, `apitap.sql(...)`, `apitap.request_stop()`.
 2. NEVER invent dlt/Airbyte kwargs (`write_disposition`, `primary_key`, `batch_size`, `workers`, `incremental`, `credentials`).
@@ -1005,8 +1005,8 @@ def handle_rpc(msg: dict[str, Any]) -> dict[str, Any] | None:
             "resources": [
                 {
                     "uri": "apitap://docs/skill",
-                    "name": "apitap 0.69.3 Zero-Hallucination Cheatsheet",
-                    "description": "Exact signatures, URL schemes, port/TLS pitfalls, and SQL rules for apitap 0.69.3.",
+                    "name": "apitap 0.69.4 Zero-Hallucination Cheatsheet",
+                    "description": "Exact signatures, URL schemes, port/TLS pitfalls, and SQL rules for apitap 0.69.4.",
                     "mimeType": "text/markdown",
                 }
             ]
@@ -1215,7 +1215,7 @@ def cmd_init(agent: str, install_global: bool, allow_transfer: bool, global_only
         cur_rule.parent.mkdir(parents=True, exist_ok=True)
         mdc = (
             "---\n"
-            "description: Zero-hallucination apitap 0.69.3 data transfer, CDC, and cross-DB SQL rules\n"
+            "description: Zero-hallucination apitap 0.69.4 data transfer, CDC, and cross-DB SQL rules\n"
             "globs: **/*.py\n"
             "alwaysApply: false\n"
             "---\n\n"

@@ -138,6 +138,7 @@ its connectorx backend was OOM-killed on all four routes at the same 4 GB cap.
 - **Postgres → Apache Iceberg (`0.69.2` / `0.69.3`):** 10M × 15-col rows in **`9.94 s`** (`1.01M rows/s`, `119 MB` peak) capped-cardinality and **`11.06 s`** (`904K rows/s`, `159 MB` peak) skewed wide (`4.6–5.1×` faster than `0.69.1`; `dlt + pyiceberg` is OOM-killed at 256 MB even on 1M rows); `append` +1M delta in **`8.0–8.3 s`**, `merge` 1M upsert delta in **`8.8–10.3 s`**, and `log_based` CDC `500K` wide 15-col changes in **`3.71 s`** (`134.9K changes/s`, `109.2 MB` peak).
 - **MySQL → Apache Iceberg (`0.69.2`):** 11.8M × 15-col wide rows in **`18.85–19.94 s`** (`592K–626K rows/s`, `144 MB` peak; `26.68 s` TLS).
 - **MySQL & Postgres → ClickHouse (`0.69.1` – `0.69.3`):** 10M × 15 OLTP rows MySQL → ClickHouse in **`5.53 s`** (`1.81M rows/s`, `75 MB` peak); `log_based` CDC `1,000,000` wide 15-col changes in **`0.82 s`** (`1.22M changes/s`, `61.6 MB` peak) from MySQL and **`1.66 s`** (`602K changes/s`, `61.2 MB` peak) from Postgres (`PeerDB v0.37.18` `203.0 s`, `ClickHouse/walshadow v0.2.1` OOM at 256 MB).
+- **Cross-DB SQL & live CDC views (`apitap.sql()`, `0.69.4`):** all **22 TPC-H SF=1.0** cross-DB queries (Postgres × MySQL TLS) in **`31.94 s`** (`155.4 MB` peak, `1.85×` faster than `0.69.3`, source PG+MySQL server CPU `-27.3%`; `Q17` `3.84×`, `Q13` `3.25×`, `Q18` `3.02×`); **`10M` cross-DB wide join (`5M PG × 5M MySQL`)** in **`2.96–3.40 s`** (`69.5 MB` peak — `7.0×` faster than DuckDB `22.6 s`, while `clickhouse-local` and Polars OOM at 256 MB); and **`300K`-mutation `mode="log_based"` live cross-DB SQL view** in **`0.55–0.59 s`** (`70.2 MB` peak, `8.7–10.3×` faster).
 - **Multi-table capped runs (`0.57.0` from PyPI, ten tables in one call, three interleaved rounds):**
 Postgres → ClickHouse 10M rows in **18.4 s** at a 119 MB peak where walshadow
 0.1.2 is OOM-killed in every leg; MySQL → ClickHouse in **36.1 s** at 99 MB where
@@ -240,6 +241,34 @@ silence budget instead of parking forever, and refuses a lost replication slot,
 a destination foreign key into a CDC group, or a non-UTF-8 MySQL column before a
 row moves. No error message ever echoes a password: a URL that fails to parse is
 shown with the secret struck out and the offending character named.
+
+### `apitap.sql()` — Cross-database SQL & live CDC views
+
+Join and aggregate tables across Postgres and MySQL directly in apitap's safe-Rust
+engine inside a **256 MB / 0.5 vCPU** container — into a zero-copy Polars/Arrow
+DataFrame, a destination table (`dest=`, `table=`), or an incremental CDC view
+(`mode="log_based"`):
+
+```python
+# One-shot cross-DB join & aggregate (all 22 TPC-H queries supported, exact decimals):
+df = apitap.sql(
+    """SELECT o_orderpriority, SUM(l_extendedprice * (1 - l_discount)) AS revenue
+       FROM pg.lineitem l JOIN my.orders o ON l.l_orderkey = o.o_orderkey
+       WHERE l.l_shipdate > DATE '1995-03-15' GROUP BY 1 ORDER BY 1""",
+    sources={"pg": "postgres://…", "my": "mysql://…"},
+).to_polars()
+
+# Incremental cross-DB SQL view kept up to date from Postgres WAL + MySQL binlog:
+apitap.sql(
+    """SELECT o.o_orderpriority, COUNT(*), SUM(l.l_extendedprice)
+       FROM pg.lineitem l JOIN my.orders o ON l.l_orderkey = o.o_orderkey
+       GROUP BY 1""",
+    sources={"pg": "postgres://…", "my": "mysql://…"},
+    dest="clickhouse://…/analytics",
+    table="revenue_by_priority",
+    mode="log_based",
+)
+```
 
 ### `apitap.read()` → Arrow / polars
 

@@ -11,14 +11,14 @@ description: >-
   ClickHouse/Iceberg/BigQuery/S3/Parquet in Python with low memory, or wants to
   join tables across Postgres and MySQL without staging.
 license: MIT
-compatibility: Python 3.9+, Linux x86_64 / aarch64 & macOS arm64. pip install apitap (latest 0.69.3).
+compatibility: Python 3.9+, Linux x86_64 / aarch64 & macOS arm64. pip install apitap (latest 0.69.4).
 metadata:
   author: apitap
-  version: "0.69.3"
+  version: "0.69.4"
   homepage: https://apitap.dev
 ---
 
-# apitap — Wire-Speed Data Movement, Batch CDC & Cross-DB SQL (`0.69.3`)
+# apitap — Wire-Speed Data Movement, Batch CDC & Cross-DB SQL (`0.69.4`)
 
 `apitap` is a Rust data-movement and cross-database SQL engine with a one-line Python API (`pip install apitap`, zero mandatory Python dependencies). Peak RAM is bounded by `pipes × chunk_bytes` (auto-clamped to cgroup memory limits, designed for `0.5 vCPU / 256 MB` containers), never table size.
 

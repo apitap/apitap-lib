@@ -296,12 +296,32 @@ docker run --rm --network=host \
     -v "$REPO/benchmarks":/bench:ro \
     apitap-pgo:inst python /bench/pgo_train_sql.py 0.1
 
+# 0.69.4: train try_fused_join on 1M x 1M (both TLS and plaintext MySQL) so
+# the staggered 4+4 direct-wire join loop is hot in the PGO profile.
+docker run --rm --network=host \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+q = 'SELECT b.small_str, COUNT(*), SUM(a.decimal_val) FROM pg.bench_data_1m a JOIN my.bench_my_1m b ON a.id = b.id GROUP BY 1'
+for my_u in ('$MY', '$MY?ssl-mode=disabled'):
+    apitap.sql(q, sources={'pg': '$PS', 'my': my_u}).to_polars()"
+
+# Purge temporary MySQL binlogs generated during Phase 2 training before Phase 3.
+for ctr in apitap-bench-my apitap-bench-my-dst apitap-bench-my-gtid; do
+    docker exec "$ctr" mysql -uroot -pbench -e "FLUSH BINARY LOGS;" >/dev/null 2>&1 || true
+    LAST=$(docker exec "$ctr" mysql -uroot -pbench -N -e "SHOW BINARY LOGS;" 2>/dev/null | tail -n 1 | awk '{print $1}')
+    if [ -n "${LAST:-}" ]; then
+        docker exec "$ctr" mysql -uroot -pbench -e "PURGE BINARY LOGS TO '$LAST';" >/dev/null 2>&1 || true
+    fi
+done
+
 echo "== 3/3 merge + optimized build =="
 docker run --rm -v "$REPO":/io --entrypoint /bin/bash ghcr.io/pyo3/maturin -c \
     'rustup component add llvm-tools-preview >/dev/null 2>&1; \
-     $(find /root/.rustup -name llvm-profdata | head -1) merge -o /io/merged.profdata /io/pgo-data/*.profraw'
+     $(find /root/.rustup -name llvm-profdata | head -1) merge -o /io/merged.profdata /io/pgo-data/*.profraw && \
+     rm -rf /io/pgo-data /io/target'
 find crates py-apitap vendor -name '*.rs' -exec touch {} +
-rm -f benchmarks/wheels/*.whl 2>/dev/null || true
+sudo -n rm -f benchmarks/wheels/*.whl 2>/dev/null || rm -f benchmarks/wheels/*.whl 2>/dev/null || true
 docker run --rm -v "$REPO":/io -v apitap-bench-cargo:/root/.cargo/registry \
     -e RUSTFLAGS="-Cprofile-use=/io/merged.profdata" \
     ghcr.io/pyo3/maturin build --release -m py-apitap/Cargo.toml -o benchmarks/wheels
