@@ -2530,7 +2530,7 @@ async fn drain_loop(
         // every window but a spilled transaction's chunk: that one holds the
         // watermark (`end` == `cur`) while its rows move on (`ver`), and was
         // dropped here when only `end` was compared.
-        if ver > cur_ver && win_tx.send(outcome).await.is_err() {
+        if ver > cur_ver && send_window(ws, &win_tx, &mut applied_rx, outcome).await.is_err() {
             // Apply task died — its JoinHandle carries the real error.
             break;
         }
@@ -2578,6 +2578,34 @@ async fn drain_loop(
         }
     }
     Ok(())
+}
+
+/// Hand a sealed window to the apply task while keeping the Postgres walsender
+/// fed every <=10s if the bounded channel is full (apply slower than drain).
+/// Without this, a slow apply or back-to-back spilled replay chunk could block
+/// `win_tx.send` longer than `wal_sender_timeout` (60s default) and get the
+/// replication connection killed mid-stream.
+async fn send_window(
+    ws: &mut crate::wire::walsender::Walsender,
+    win_tx: &tokio::sync::mpsc::Sender<DrainOutcome>,
+    applied_rx: &mut tokio::sync::watch::Receiver<u64>,
+    outcome: DrainOutcome,
+) -> std::result::Result<(), ()> {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            permit = win_tx.reserve() => {
+                let permit = permit.map_err(|_| ())?;
+                permit.send(outcome);
+                return Ok(());
+            }
+            _ = tick.tick() => {
+                let _ = ws.standby_status(*applied_rx.borrow(), false).await;
+            }
+        }
+    }
 }
 
 /// Wait for the apply task to land `p`, keeping the replication connection

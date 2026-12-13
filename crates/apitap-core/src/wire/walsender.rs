@@ -162,7 +162,11 @@ impl FrameScanner {
     /// into spare capacity. Bounded by the silence budget — the one timer
     /// per refill that keeps the half-open guarantee (G0.5). `false` when a
     /// ping interval passed with nothing to read.
-    async fn refill(&mut self, rd: &mut BufReader<PgRead>) -> Result<bool> {
+    async fn refill_stream<R: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut BufReader<R>,
+        is_tls: bool,
+    ) -> Result<bool> {
         let buffered = {
             let b = rd.buffer();
             if b.is_empty() {
@@ -217,26 +221,25 @@ impl FrameScanner {
         if left.is_zero() {
             return Err(silent());
         }
-        let n =
-            match tokio::time::timeout(left.min(self.ping), rd.get_mut().read_buf(&mut self.win))
-                .await
-            {
-                Ok(r) => r.map_err(io_err)?,
-                Err(_) if since.elapsed() >= self.silence => return Err(silent()),
-                Err(_) => return Ok(false),
-            };
+        let n = match tokio::time::timeout(
+            left.min(self.ping),
+            read_into_window(rd.get_mut(), &mut self.win, is_tls),
+        )
+        .await
+        {
+            Ok(r) => r.map_err(io_err)?,
+            Err(_) if since.elapsed() >= self.silence => return Err(silent()),
+            Err(_) => return Ok(false),
+        };
         if n == 0 {
             return Err(Error::Transfer(
                 "walsender: stream ended unexpectedly".into(),
             ));
         }
-        // On TLS (`PgRead::Tls`), rustls yields at most one 16 KiB decrypted
-        // record per `poll_read` even during a full-speed backlog, so full
-        // 16 KiB TLS records must not be treated as short reads.
-        let short_thresh = match rd.get_ref() {
-            PgRead::Tcp(_) => 64 << 10,
-            PgRead::Tls(_) => 16 << 10,
-        };
+        // On TLS (`PgRead::Tls`), `read_into_window` drains all already-ready
+        // TLS records up to `SCAN_WINDOW`, so `n < 16 KiB` only holds when the
+        // socket genuinely went `Poll::Pending` during a live steady trickle.
+        let short_thresh = if is_tls { 16 << 10 } else { 64 << 10 };
         self.short_read = n < short_thresh;
         self.quiet_since = None;
         Ok(true)
@@ -250,15 +253,61 @@ impl FrameScanner {
         &mut self,
         rd: &mut BufReader<PgRead>,
     ) -> Result<Option<(u8, bytes::Bytes)>> {
+        let is_tls = matches!(rd.get_ref(), PgRead::Tls(_));
+        self.next_raw_from(rd, is_tls).await
+    }
+
+    async fn next_raw_from<R: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut BufReader<R>,
+        is_tls: bool,
+    ) -> Result<Option<(u8, bytes::Bytes)>> {
         loop {
             if let Some(f) = self.step()? {
                 return Ok(Some(f));
             }
-            if !self.refill(rd).await? {
+            if !self.refill_stream(rd, is_tls).await? {
                 return Ok(None);
             }
         }
     }
+}
+
+/// Read into `win`. Over plaintext TCP a single `read_buf` already pulls up to
+/// spare capacity from the kernel; over TLS (`tokio_rustls`), `poll_read`
+/// yields at most ONE TLS record per poll, and Postgres `walsender` flushes
+/// each ~500 B `XLogData` row as its own TLS record. Without draining the
+/// already-ready records in the same refill, every single row triggers
+/// `short_read = true` and a 5 ms coalesce sleep (~180 rows/s over TLS).
+///
+/// Safe Rust: polls `read_buf` once per iteration via `poll_fn`, stopping as
+/// soon as `win` fills to `SCAN_WINDOW`, spare capacity falls below 16 KiB, or
+/// the underlying reader returns `Poll::Pending` (genuinely caught up).
+async fn read_into_window<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    win: &mut bytes::BytesMut,
+    is_tls: bool,
+) -> std::io::Result<usize> {
+    use std::future::Future as _;
+    let mut total = r.read_buf(win).await?;
+    if total == 0 || !is_tls {
+        return Ok(total);
+    }
+    while win.len() < SCAN_WINDOW && win.capacity() - win.len() >= (16 << 10) {
+        let mut fut = std::pin::pin!(r.read_buf(win));
+        let extra = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await;
+        match extra {
+            Some(Ok(0)) | None => break,
+            Some(Ok(n)) => total += n,
+            // Preserve the bytes already read; the next refill will surface the error.
+            Some(Err(_)) => break,
+        }
+    }
+    Ok(total)
 }
 
 /// Half the silence budget, at most 30 s — the default wal_sender_timeout's
@@ -2826,5 +2875,127 @@ mod tests {
         let diff_it = hi_cached(b"pencil", &salt, 1024);
         assert_eq!(diff_it.as_slice(), hi(b"pencil", &salt, 1024).as_slice());
         assert_ne!(diff_it, got1);
+    }
+
+    /// Reproduces the 2026-12-13 Postgres TLS CDC stall (`BUG-2026-12-13-pg-multislot-cdc-stall`):
+    /// PostgreSQL walsender flushes each ~500 B XLogData row as its own TLS record, and
+    /// `tokio_rustls::client::TlsStream::poll_read` yields at most one TLS record per poll even
+    /// when megabytes of records are already queued in kernel Recv-Q. Before the fix, every single
+    /// 500 B record tripped `short_read = true` (< 16 KiB), drained `self.win` to empty, and slept
+    /// `READ_COALESCE_US` (5 ms) on EVERY row (~385 s per 32 MiB window = ~180 rows/s).
+    #[test]
+    fn tls_backlog_small_records_do_not_sleep_per_record() {
+        struct RecordCappedReader {
+            records: std::collections::VecDeque<Vec<u8>>,
+        }
+        impl tokio::io::AsyncRead for RecordCappedReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if let Some(rec) = self.records.pop_front() {
+                    let take = rec.len().min(buf.remaining());
+                    buf.put_slice(&rec[..take]);
+                    if take < rec.len() {
+                        self.records.push_front(rec[take..].to_vec());
+                    }
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let _g = crate::dialect::postgres::env_guard();
+        std::env::remove_var("APITAP_READ_COALESCE_US");
+
+        const N_FRAMES: usize = 200;
+        const PAYLOAD_LEN: usize = 500;
+        let mut records = std::collections::VecDeque::with_capacity(N_FRAMES);
+        for _ in 0..N_FRAMES {
+            let mut frame = Vec::with_capacity(5 + PAYLOAD_LEN);
+            frame.push(b'd');
+            frame.extend_from_slice(&((4 + PAYLOAD_LEN) as u32).to_be_bytes());
+            frame.resize(5 + PAYLOAD_LEN, b'x');
+            records.push_back(frame);
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rd = tokio::io::BufReader::new(RecordCappedReader { records });
+            let mut scan = FrameScanner::new();
+            assert_eq!(scan.coalesce_us, READ_COALESCE_US);
+
+            let t0 = std::time::Instant::now();
+            for i in 0..N_FRAMES {
+                let (tag, body) = scan
+                    .next_raw_from(&mut rd, true)
+                    .await
+                    .expect("read ok")
+                    .expect("frame present");
+                assert_eq!(tag, b'd', "frame {i}");
+                assert_eq!(body.len(), PAYLOAD_LEN, "frame {i}");
+            }
+            let elapsed = t0.elapsed();
+            // Without draining ready TLS records per refill, 200 records * 5 ms >= 1.0 s.
+            // With the fix, all 200 ready records coalesce in one refill (< 50 ms).
+            assert!(
+                elapsed < std::time::Duration::from_millis(250),
+                "TLS backlog of {N_FRAMES} ready 500 B records took {elapsed:?} — slept per record!"
+            );
+            assert!(
+                !scan.short_read,
+                "a 100 KB ready TLS backlog must not stay flagged as short_read"
+            );
+        });
+    }
+
+    /// Steady-state TLS trickle (one 500 B record ready, then Poll::Pending) must
+    /// still set `short_read = true` so idle streams keep their coalesce savings.
+    #[test]
+    fn tls_trickle_still_marks_short_read_when_pending() {
+        struct OneThenPending {
+            rec: Option<Vec<u8>>,
+        }
+        impl tokio::io::AsyncRead for OneThenPending {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if let Some(rec) = self.rec.take() {
+                    buf.put_slice(&rec);
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut frame = Vec::with_capacity(505);
+            frame.push(b'd');
+            frame.extend_from_slice(&(504u32).to_be_bytes());
+            frame.resize(505, b'y');
+            let mut rd = tokio::io::BufReader::new(OneThenPending { rec: Some(frame) });
+            let mut scan = FrameScanner::new();
+            let (tag, body) = scan
+                .next_raw_from(&mut rd, true)
+                .await
+                .expect("ok")
+                .expect("frame");
+            assert_eq!(tag, b'd');
+            assert_eq!(body.len(), 500);
+            assert!(
+                scan.short_read,
+                "a single 500 B TLS record followed by Pending must keep short_read=true"
+            );
+        });
     }
 }

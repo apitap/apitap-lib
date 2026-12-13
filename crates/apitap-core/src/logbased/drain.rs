@@ -783,6 +783,9 @@ pub(crate) async fn drain(
         carried_to_stop = e >= stop_line;
     }
 
+    let mut last_status = std::time::Instant::now();
+    let mut status_probe = 0u32;
+
     loop {
         if carried_to_stop {
             break;
@@ -841,6 +844,7 @@ pub(crate) async fn drain(
                     // the APPLY side committed (under overlap the previous
                     // window may still be in flight — start_lsn would lie).
                     ws.standby_status(*applied.borrow(), false).await?;
+                    last_status = std::time::Instant::now();
                 }
                 // Between stream blocks, not "no stream open": a streamed
                 // transaction left open on the source (a batch job, an idle
@@ -900,6 +904,17 @@ pub(crate) async fn drain(
                 }
             }
             Some(WalEvent::XLogData { payload, .. }) => {
+                // Keep Postgres walsender alive during long-running windows or
+                // large streamed transactions (default wal_sender_timeout=60s):
+                // probe the clock every 1024 frames (~0% overhead) and send a
+                // non-advancing standby_status with the last applied LSN every 10s.
+                status_probe = status_probe.wrapping_add(1);
+                if status_probe & 0x3FF == 0
+                    && last_status.elapsed() >= std::time::Duration::from_secs(10)
+                {
+                    ws.standby_status(*applied.borrow(), false).await?;
+                    last_status = std::time::Instant::now();
+                }
                 let t_ph = dbg_stream.then(std::time::Instant::now);
                 let (msg, change_xid) =
                     pgoutput::decode(&payload, in_stream.is_some(), &sess.rel_oids, keep_binary)?;

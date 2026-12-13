@@ -44,7 +44,7 @@ never silently.
 Pin exactly while we are pre-1.0:
 
 ```
-apitap==0.69.4
+apitap==0.69.5
 ```
 
 Not `>=`. The surface above is committed, but the release cadence is fast enough
