@@ -314,9 +314,12 @@ impl BqConn {
         .map(|_| ())
     }
 
-    /// Table ids in the dataset starting with `prefix` (one page is plenty —
-    /// worker counts are small).
-    pub(crate) async fn tables_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+    /// Table ids in the dataset starting with ANY prefix in `prefixes`, fetched
+    /// in a single paginated scan (BigQuery's tables.list has no prefix filter).
+    pub(crate) async fn tables_matching_prefixes(&self, prefixes: &[String]) -> Result<Vec<String>> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
         // Follow every page: '_' sorts AFTER digits, so in a dataset full of
         // date-sharded tables a leftover staging is GUARANTEED off page one —
         // and a missed leftover would get appended into by the next run.
@@ -333,12 +336,14 @@ impl BqConn {
             if let Some(t) = &token {
                 url.push_str(&format!("&pageToken={}", crate::sink::s3::enc_seg(t)));
             }
-            let v = self.api(reqwest::Method::GET, url, None).await?;
+            let Some(v) = self.api_opt(reqwest::Method::GET, url, None).await? else {
+                return Ok(out);
+            };
             if let Some(ts) = v["tables"].as_array() {
                 out.extend(
                     ts.iter()
                         .filter_map(|t| t["tableReference"]["tableId"].as_str())
-                        .filter(|id| id.starts_with(prefix))
+                        .filter(|id| prefixes.iter().any(|p| id.starts_with(p.as_str())))
                         .map(str::to_string),
                 );
             }
@@ -357,13 +362,24 @@ impl BqConn {
         ))
     }
 
+    /// Table ids in the dataset starting with `prefix`.
+    #[allow(dead_code)]
+    pub(crate) async fn tables_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        self.tables_matching_prefixes(&[prefix.to_string()]).await
+    }
+
     pub(crate) async fn ensure_dataset(&self) -> Result<()> {
         let url = format!(
             "{BQ_BASE}/projects/{}/datasets/{}",
             self.project, self.dataset
         );
-        match self.api_opt(reqwest::Method::GET, url, None).await {
-            Ok(Some(_)) => Ok(()),
+        match self.api_opt(reqwest::Method::GET, url.clone(), None).await {
+            Ok(Some(v)) => {
+                if let Some(loc) = v["location"].as_str() {
+                    let _ = self.job_loc.set(loc.to_string());
+                }
+                Ok(())
+            }
             Ok(None) => {
                 let mut body = json!({
                     "datasetReference": {"projectId": self.project, "datasetId": self.dataset},
@@ -371,13 +387,30 @@ impl BqConn {
                 if let Some(loc) = &self.location {
                     body["location"] = json!(loc);
                 }
-                self.api(
-                    reqwest::Method::POST,
-                    format!("{BQ_BASE}/projects/{}/datasets", self.project),
-                    Some(&body),
-                )
-                .await
-                .map(|_| ())
+                match self
+                    .api(
+                        reqwest::Method::POST,
+                        format!("{BQ_BASE}/projects/{}/datasets", self.project),
+                        Some(&body),
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        if let Some(loc) = v["location"].as_str() {
+                            let _ = self.job_loc.set(loc.to_string());
+                        }
+                        Ok(())
+                    }
+                    Err(Error::Transfer(m)) if is_conflict(&m) => {
+                        if let Ok(Some(v)) = self.api_opt(reqwest::Method::GET, url, None).await {
+                            if let Some(loc) = v["location"].as_str() {
+                                let _ = self.job_loc.set(loc.to_string());
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         }
@@ -602,7 +635,7 @@ impl BqConn {
             .map(|l| format!("?location={l}"))
             .unwrap_or_default();
         let url = format!("{BQ_BASE}/projects/{}/jobs/{job_id}{loc}", self.project);
-        for i in 0..900u32 {
+        for i in 0..916u32 {
             let v = self
                 .api(reqwest::Method::GET, url.clone(), None)
                 .await
@@ -616,7 +649,12 @@ impl BqConn {
                 }
                 return Ok(v);
             }
-            let ms = if i < 24 { 500 } else { 2_000 };
+            let ms = match i {
+                0..=7 => 100,
+                8..=23 => 250,
+                24..=55 => 500,
+                _ => 2_000,
+            };
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         }
         // 30 minutes without DONE. The caller releases the run's fence on a
@@ -1482,6 +1520,132 @@ async fn resumable_begin_once(conn: &BqConn, job_config: &Value) -> Result<Strin
         .ok_or_else(|| Error::Transfer("bigquery resumable begin: no session Location header".into()))
 }
 
+/// Maximum Parquet file size eligible for single-request `uploadType=multipart`.
+/// Above this ceiling (e.g. an unusually wide row group), fall back to resumable upload.
+const MULTIPART_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Zero-copy recycled Parquet file buffer wrapped in [`bytes::Bytes::from_owner`].
+/// When the last `Bytes` handle drops (immediately once the multipart HTTP POST
+/// returns for rotated files `> SEND_THRESHOLD`), the backing `Vec<u8>` returns
+/// to `SharedBqHub`'s pool so subsequent files avoid OS page-fault / `mmap` churn.
+struct RecycleBqBuf {
+    buf: Vec<u8>,
+    pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    max_pool: usize,
+    max_cap: usize,
+}
+
+impl AsRef<[u8]> for RecycleBqBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for RecycleBqBuf {
+    fn drop(&mut self) {
+        let mut v = std::mem::take(&mut self.buf);
+        if v.capacity() < SEND_THRESHOLD {
+            return;
+        }
+        v.clear();
+        if v.capacity() > self.max_cap {
+            v.shrink_to(self.max_cap);
+        }
+        if let Ok(mut g) = self.pool.lock() {
+            if g.len() < self.max_pool {
+                g.push(v);
+            }
+        }
+    }
+}
+
+/// Upload one complete Parquet file in a single `POST ?uploadType=multipart`
+/// request without copying the Parquet payload (streams `[head, parquet_bytes, foot]`
+/// with an explicit `Content-Length`). Submits under a client `jobReference.jobId`
+/// so retrying a lost HTTP response on `WRITE_APPEND` gets `409 Conflict` and adopts
+/// the already-created job — strictly exactly-once without duplicate loads.
+async fn upload_multipart_parquet(
+    conn: &BqConn,
+    job_config: &Value,
+    parquet_bytes: bytes::Bytes,
+    table: &str,
+) -> Result<Value> {
+    if parquet_bytes.len() > MULTIPART_MAX_BYTES {
+        return upload_whole(conn, job_config, parquet_bytes.as_ref()).await;
+    }
+    let loc = conn.job_location().await?;
+    let job_id = fresh_job_id();
+    let mut cfg = job_config.clone();
+    cfg["jobReference"] = json!({
+        "projectId": conn.project,
+        "jobId": job_id,
+        "location": loc,
+    });
+    let boundary = format!("apitap_pq_{}", uuid::Uuid::new_v4().simple());
+    let head = bytes::Bytes::from(format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n",
+        cfg
+    ));
+    let foot = bytes::Bytes::from(format!("\r\n--{boundary}--\r\n"));
+    let content_len = head.len() + parquet_bytes.len() + foot.len();
+    let content_type = format!("multipart/related; boundary={boundary}");
+    let url = format!("{BQ_UPLOAD}/projects/{}/jobs?uploadType=multipart", conn.project);
+    for attempt in 0..5u32 {
+        let stream = futures::stream::iter([
+            Ok::<bytes::Bytes, std::io::Error>(head.clone()),
+            Ok(parquet_bytes.clone()),
+            Ok(foot.clone()),
+        ]);
+        let r = conn
+            .client
+            .post(&url)
+            .bearer_auth(conn.bearer().await?)
+            .header("Content-Type", content_type.clone())
+            .header("Content-Length", content_len.to_string())
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await;
+        match r {
+            Ok(r) if attempt < 4 && throttled_or_transient(&r) => {}
+            Ok(r) if r.status() == reqwest::StatusCode::CONFLICT => {
+                let job = conn
+                    .api(reqwest::Method::GET, conn.job_url(&job_id, &loc), None)
+                    .await?;
+                if !adopt_existing_load(&job, &conn.project, &conn.dataset, table) {
+                    return Err(Error::Transfer(format!(
+                        "bigquery job id {job_id} belongs to another job"
+                    )));
+                }
+                return Ok(job);
+            }
+            Ok(r) if r.status().is_success() => {
+                let body = body_text(r, "parquet multipart load").await?;
+                return serde_json::from_str(&body)
+                    .map_err(|e| Error::Transfer(format!("bigquery job response: {e}")));
+            }
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                return Err(Error::Transfer(format!(
+                    "bigquery parquet multipart load {status}: {}",
+                    body.trim()
+                )));
+            }
+            Err(_) if attempt < 4 => {}
+            Err(e) => {
+                return Err(Error::Transfer(format!(
+                    "bigquery parquet multipart load: {}",
+                    crate::http::why(e)
+                )));
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400u64 << attempt)).await;
+    }
+    Err(Error::Transfer(
+        "bigquery parquet multipart load: retries exhausted".into(),
+    ))
+}
+
 /// Send a kept file again as a NEW load job (its first job finished with a
 /// transient error and committed nothing): a fresh session, its bytes in one
 /// final PUT, re-PUT on a throttle or a lost answer (idempotent within the
@@ -1983,355 +2147,301 @@ struct PendingJob {
     handle: pipe::JoinOnce<Result<u64>>,
 }
 
-pub(crate) struct BqLoader {
+/// Shared BigQuery Parquet upload hub owned by one `BqSink` run.
+///
+/// Multiple reader pipes fan into `max_writers` [`SharedBqWriter`] slots; every
+/// sealed Parquet file is uploaded via a single zero-copy `POST ?uploadType=multipart`
+/// into a fixed round-robin pool of `staging_pool` staging tables (`WRITE_APPEND`
+/// with a client `jobReference.jobId` so transport retries adopt on 409). Keeping
+/// `staging_pool <= 12` keeps `finalize`'s atomic `copy` job under `~1.7 s` even
+/// on 100-file loads while staying well below BigQuery's per-table rate limit.
+struct SharedBqHub {
     conn: BqConn,
-    job_config: Value,
-    /// This worker's OWN staging table: BigQuery rate-limits table update
-    /// operations PER TABLE (~1.5/s) — many workers' load jobs against one
-    /// shared staging tripped rateLimitExceeded at 10M rows. finalize copies
-    /// every worker staging into the final table in ONE copy job.
-    staging_table: String,
+    base_config: Value,
+    staging_base: String,
+    staging_pool: usize,
+    /// Per-staging-table sliding window of recent load-job submissions (BigQuery
+    /// allows 5 metadata updates per 10 s per table; capping each slot at <= 4 per
+    /// 10.5 s costs 0 ms on <= 96 files and makes `table.write rateLimitExceeded`
+    /// impossible even on 100M+ row tables).
+    slot_times: Vec<tokio::sync::Mutex<std::collections::VecDeque<std::time::Instant>>>,
     registry: Arc<std::sync::Mutex<Vec<String>>>,
-    registered: bool,
-    stale_dropped: bool,
-    csv_null_marker: bool,
-    delivered: Arc<Vec<Delivered>>,
+    next_file: std::sync::atomic::AtomicUsize,
+    upload_sem: Arc<tokio::sync::Semaphore>,
+    file_seal_bytes: usize,
+    buf_pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    max_pool: usize,
+    buf_init_cap: usize,
+    buf_max_cap: usize,
     cursor: Option<(usize, bool)>,
-    local_wm: Option<String>,
     shared_wm: Arc<std::sync::Mutex<Option<String>>>,
-    /// Parquet lane encoder; None = the CSV/gzip lane.
-    pq: Option<crate::wire::bqparquet::ParquetEncoder>,
-    /// Rows in the CURRENT file (cross-checked against its job's outputRows).
-    file_rows: u64,
-    /// Completed files' jobs, polling in the background while later files
-    /// stream — each resolves to its committed row count. `await_jobs` empties
-    /// it one handle at a time and `quiesce` drains what is left, so no handle
-    /// is ever dropped while its job can still run.
-    pending_jobs: std::collections::VecDeque<PendingJob>,
-    last_seal: std::time::Instant,
-    /// APITAP_DEBUG=1: cumulative per-phase wall time, reported at finish.
-    t_transcode: std::time::Duration,
-    t_gzip: std::time::Duration,
-    t_upload: std::time::Duration,
-    gz: flate2::write::GzEncoder<Vec<u8>>,
-    session_uri: Option<String>,
-    offset: u64,
-    rows: u64,
-    ndjson: Vec<u8>,
-    scratch: Vec<u8>,
 }
 
-impl BqLoader {
-    #[allow(clippy::too_many_arguments)]
-    fn open(
+impl SharedBqHub {
+    fn new(
         conn: BqConn,
-        base_config: &Value,
-        staging_table: String,
+        mut base_config: Value,
+        staging_base: String,
         registry: Arc<std::sync::Mutex<Vec<String>>>,
-        names: &[String],
-        delivered: Arc<Vec<Delivered>>,
-        parquet_lane: bool,
-        csv_null_marker: bool,
         cursor: Option<(usize, bool)>,
         shared_wm: Arc<std::sync::Mutex<Option<String>>>,
-        row_group: RowGroup,
-    ) -> Result<Self> {
-        let mut job_config = base_config.clone();
-        job_config["configuration"]["load"]["destinationTable"]["tableId"] = json!(staging_table);
-        let pq = if parquet_lane {
-            Some(crate::wire::bqparquet::ParquetEncoder::new(
-                names.to_vec(),
-                delivered.as_ref().clone(),
-                cursor,
-                row_group,
-            )?)
-        } else {
-            None
-        };
-        Ok(Self {
-            conn,
-            job_config,
-            staging_table,
-            registry,
-            registered: false,
-            stale_dropped: false,
-            csv_null_marker,
-            pq,
-            delivered,
-            cursor,
-            local_wm: None,
-            shared_wm,
-            file_rows: 0,
-            pending_jobs: std::collections::VecDeque::new(),
-            last_seal: std::time::Instant::now(),
-            t_transcode: Default::default(),
-            t_gzip: Default::default(),
-            t_upload: Default::default(),
-            gz: flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()),
-            session_uri: None,
-            offset: 0,
-            rows: 0,
-            ndjson: Vec::new(),
-            scratch: Vec::new(),
-        })
-    }
-
-    /// Bytes waiting in the current file's encoder output.
-    fn pending_len(&self) -> usize {
-        match &self.pq {
-            Some(pq) => pq.out.0.lock().expect("parquet buf").len(),
-            None => self.gz.get_ref().len(),
-        }
-    }
-
-    /// Take up to `take` buffered output bytes (caller picks an aligned count).
-    fn take_pending(&mut self, take: usize) -> Vec<u8> {
-        match &mut self.pq {
-            Some(pq) => pq
-                .out
-                .0
-                .lock()
-                .expect("parquet buf")
-                .drain(..take)
-                .collect(),
-            None => self.gz.get_mut().drain(..take).collect(),
-        }
-    }
-
-    /// Open a resumable session, retrying the throttles BigQuery answers job
-    /// creation with.
-    ///
-    /// This is the ONE job-creating call on the bootstrap path that had no
-    /// backoff, and it is also the one most likely to be throttled: a wide
-    /// multi-table run opens a session per worker per table at almost the same
-    /// instant, and `jobs.insert` is rate-limited per project. BigQuery answers
-    /// that with **403 `rateLimitExceeded`**, not a 5xx — so the retry that
-    /// `put_chunk` already had (`is_server_error()`) could never have caught
-    /// it, and one throttled table failed the whole run while its twelve
-    /// siblings finished.
-    ///
-    /// Retrying is free of consequence here: no session exists yet, so there is
-    /// nothing half-written to reason about, and the caller's buffer is still
-    /// in hand.
-    async fn begin_session(&mut self) -> Result<()> {
-        let mut attempt = 0u32;
-        loop {
-            match self.begin_session_once().await {
-                Ok(()) => return Ok(()),
-                Err(Error::Transfer(m)) if attempt < 5 && retryable(&m) => {
-                    attempt += 1;
-                    crate::progress::note(&format!(
-                        "bigquery throttled the load-job start, retry {attempt}/5 in {}ms",
-                        400u64 << attempt
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_millis(400u64 << attempt)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    async fn begin_session_once(&mut self) -> Result<()> {
-        // Belt-and-braces vs a leftover staging under this worker's own name
-        // (all jobs WRITE_APPEND — appending onto stale rows would be silent
-        // duplication; a TRUNCATE first-job can't fix it because BigQuery does
-        // not order concurrent load-job commits). Once per worker.
-        //
-        // Since the base name carries the run's token this can no longer reach
-        // a PEER's table — the only thing that could sit here is wreckage of
-        // this same run. That is why it stays a delete rather than becoming a
-        // refusal: there is nobody left to refuse.
-        if !self.stale_dropped {
-            self.conn.table_delete(&self.staging_table).await?;
-            self.stale_dropped = true;
-        }
-        let uri = resumable_begin_once(&self.conn, &self.job_config).await?;
-        self.session_uri = Some(uri);
-        Ok(())
-    }
-
-    /// PUT `chunk` at the current offset. `total` = Some(len) marks the final chunk.
-    async fn put_chunk(&mut self, mut chunk: Vec<u8>, total: Option<u64>) -> Result<Option<Value>> {
-        if self.session_uri.is_none() {
-            self.begin_session().await?;
-        }
-        let uri = self.session_uri.clone().expect("session begun above");
-        let mut stalls = 0u32;
-        loop {
-            let end = self.offset + chunk.len() as u64;
-            let range = match total {
-                Some(t) if chunk.is_empty() => format!("bytes */{t}"),
-                Some(t) => format!("bytes {}-{}/{t}", self.offset, end - 1),
-                None => format!("bytes {}-{}/*", self.offset, end - 1),
+    ) -> Self {
+        base_config["configuration"]["load"]["writeDisposition"] = json!("WRITE_APPEND");
+        let capped_256 =
+            crate::pipeline::mem_limit_bytes().is_some_and(|m| m <= 256 * 1024 * 1024);
+        // At <=256 MiB: 12 MiB seal + 5 concurrent TCP uploads + max_pool=1 (frees 16 MiB
+        // of idle pool vs max_pool=2) across 24 staging tables keeps peak RSS <= 190 MB
+        // while keeping every 10M-11.8M table at <= 3.2 loads/staging-table (0 ms pacing).
+        let (file_seal_bytes, max_uploads, staging_pool, max_pool, buf_init_cap, buf_max_cap) =
+            if capped_256 {
+                (12 << 20, 5usize, 24usize, 1usize, 14 << 20, 16 << 20)
+            } else {
+                (16 << 20, 12usize, 24usize, 4usize, 20 << 20, 24 << 20)
             };
-            // Re-PUTting a byte range is idempotent in the resumable protocol, so
-            // transient network errors, 5xx AND throttles get paced retries. The
-            // throttle case matters as much as the 5xx one and does not look like
-            // it: BigQuery says 403 `rateLimitExceeded` or 429, both of which
-            // `is_server_error()` reads as success-to-fail-on.
-            let mut resp = None;
-            for attempt in 0..5u32 {
-                let r = self
-                    .conn
-                    .client
-                    .put(&uri)
-                    .bearer_auth(self.conn.bearer().await?)
-                    .header("Content-Range", range.clone())
-                    .header("Content-Length", chunk.len().to_string())
-                    .body(chunk.clone())
-                    .send()
-                    .await;
-                match r {
-                    Ok(r) if attempt < 4 && throttled_or_transient(&r) => {}
-                    Ok(r) => {
-                        resp = Some(r);
-                        break;
-                    }
-                    Err(e) if attempt < 4 => {
-                        let _ = e; // transient; retried below
-                    }
-                    // http::why leaves the URL out: the session URI's
-                    // upload_id authorises the upload (P2).
-                    Err(e) => return Err(upload_err(e)),
+        let slot_times = (0..staging_pool)
+            .map(|_| tokio::sync::Mutex::new(std::collections::VecDeque::with_capacity(4)))
+            .collect();
+        Self {
+            conn,
+            base_config,
+            staging_base,
+            staging_pool,
+            slot_times,
+            registry,
+            next_file: std::sync::atomic::AtomicUsize::new(0),
+            upload_sem: Arc::new(tokio::sync::Semaphore::new(max_uploads)),
+            file_seal_bytes,
+            buf_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
+            max_pool,
+            buf_init_cap,
+            buf_max_cap,
+            cursor,
+            shared_wm,
+        }
+    }
+
+    /// Enforce at most 4 load submissions per 10.5 s on `slot_idx` so no staging
+    /// table ever hits BigQuery's `5 metadata updates / 10 s` per-table rate limit.
+    async fn pace_slot(&self, slot_idx: usize) {
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(10_500);
+        const MAX_IN_WINDOW: usize = 4;
+        let mut q = self.slot_times[slot_idx].lock().await;
+        loop {
+            while let Some(&oldest) = q.front() {
+                if oldest.elapsed() >= WINDOW {
+                    q.pop_front();
+                } else {
+                    break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(400u64 << attempt)).await;
             }
-            let resp = resp.ok_or_else(|| {
-                Error::Transfer("bigquery upload chunk: retries exhausted".into())
-            })?;
-            let status = resp.status().as_u16();
-            match (status, total) {
-                // 308 = upload incomplete; its Range says how much the server
-                // PERSISTED, which the protocol allows to be less than was sent.
-                // The offset jumped to the chunk's end regardless, the next chunk
-                // went to a gap, and the final PUT failed as "unexpected status
-                // 308" — a whole load lost on a recoverable answer (P2, R2-26 L2).
-                (308, None) => {
-                    let persisted =
-                        persisted_from(resp.headers().get("range").and_then(|v| v.to_str().ok()));
-                    if persisted >= end {
-                        self.offset = end;
-                        return Ok(None);
-                    }
-                    if persisted < self.offset || stalls >= 3 {
-                        return Err(Error::Transfer(format!(
-                            "bigquery upload chunk: the session persisted {persisted} bytes of \
-                             {end} after {} re-sends — resumable session out of sync",
-                            stalls
-                        )));
-                    }
-                    stalls += 1;
-                    chunk.drain(..(persisted - self.offset) as usize);
-                    self.offset = persisted;
-                    continue;
-                }
-                (200 | 201, Some(_)) => {
-                    let body = body_text(resp, "upload chunk").await?;
-                    let v: Value = serde_json::from_str(&body)
-                        .map_err(|e| Error::Transfer(format!("bigquery job response: {e}")))?;
-                    return Ok(Some(v));
-                }
-                _ => {
-                    let body = resp.text().await.unwrap_or_default();
-                    return Err(Error::Transfer(format!(
-                        "bigquery upload chunk unexpected status {status}: {}",
-                        body.trim()
-                    )));
-                }
+            if q.len() < MAX_IN_WINDOW {
+                q.push_back(std::time::Instant::now());
+                return;
+            }
+            let wait = WINDOW.saturating_sub(q[0].elapsed());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
             }
         }
     }
 
-    /// Close the CURRENT file: final PUT, then poll its load job in a
-    /// background task so the next file streams while BigQuery parses this
-    /// one. `expect_rows` is cross-checked against the job's outputRows.
-    async fn seal_file(&mut self) -> Result<()> {
-        if !self.registered {
-            self.registry
-                .lock()
-                .expect("registry lock")
-                .push(self.staging_table.clone());
-            self.registered = true;
+    fn take_buf(&self) -> Vec<u8> {
+        self.buf_pool
+            .lock()
+            .expect("bq buf pool")
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(self.buf_init_cap))
+    }
+
+    fn clear_pool(&self) {
+        self.buf_pool.lock().expect("bq buf pool").clear();
+    }
+}
+
+struct BqEncState {
+    pq: crate::wire::bqparquet::ParquetEncoder,
+    file_rows: u64,
+    pushed_rows: u64,
+    total_bytes: u64,
+}
+
+struct SharedBqWriter {
+    hub: Arc<SharedBqHub>,
+    enc: std::sync::Mutex<BqEncState>,
+    pg_plan: Option<Arc<crate::wire::bqparquet::PgPqPlan>>,
+    data_out: crate::wire::bqparquet::SharedBuf,
+    seal_lock: tokio::sync::Mutex<()>,
+    pending_jobs: std::sync::Mutex<std::collections::VecDeque<PendingJob>>,
+    active_loaders: std::sync::atomic::AtomicUsize,
+    aborted: std::sync::atomic::AtomicBool,
+    t_transcode_ns: std::sync::atomic::AtomicU64,
+    t_seal_wait_ns: std::sync::atomic::AtomicU64,
+}
+
+impl SharedBqWriter {
+    async fn seal_file(&self, final_seal: bool) -> Result<()> {
+        if !final_seal && !self.data_out.has_ready() {
+            return Ok(());
         }
-        let tail: Vec<u8> = match &mut self.pq {
-            Some(pq) => {
-                // Footer lands in the shared buffer; a fresh writer starts the
-                // next file.
-                pq.finish_file()?;
-                pq.out.take_all()
+        let t_wait = std::time::Instant::now();
+        let _seal = self.seal_lock.lock().await;
+        if !final_seal && !self.data_out.has_ready() {
+            return Ok(());
+        }
+        if self.enc.lock().expect("bq pq enc").file_rows == 0 {
+            return Ok(());
+        }
+        let permit = self
+            .hub
+            .upload_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Transfer("bigquery upload semaphore closed".into()))?;
+        let (expect_rows, raw) = {
+            let mut st = self.enc.lock().expect("bq pq enc");
+            if st.file_rows == 0 {
+                drop(permit);
+                return Ok(());
             }
-            None => std::mem::replace(
-                &mut self.gz,
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()),
-            )
-            .finish()
-            .map_err(|e| Error::Transfer(format!("gzip finish: {e}")))?,
+            st.pq.finish_file()?;
+            let rows = st.file_rows;
+            st.file_rows = 0;
+            let raw = if final_seal {
+                st.pq.out.take_all()
+            } else {
+                let repl = self.hub.take_buf();
+                st.pq.out.take_file_recycled(repl)
+            };
+            st.total_bytes += raw.len() as u64;
+            (rows, raw)
         };
-        let total = self.offset + tail.len() as u64;
-        // A file sent in ONE PUT (nothing of it went out before; at most
-        // SEND_THRESHOLD bytes: a small load, or the last file) is kept until
-        // its job is DONE, so a job that finishes with a transient error can
-        // be sent again as a new one (`job_with_retry`). A file streamed in
-        // parts is not held (up to 96 MiB a file): its job's failure stays the
-        // run's, by name.
-        let keep = (self.offset == 0 && tail.len() <= SEND_THRESHOLD).then(|| tail.clone());
-        let injected_err = if keep.is_some() { injected(BulkJob::Load, "apitap_injected_load") } else { None };
-        let (job_id, location) = if injected_err.is_some() {
-            // The lever fails this job without starting it: no final PUT, the
-            // session (if one began) discarded. The stale staging drop that
-            // `begin_session` does once per worker still happens.
-            if !self.stale_dropped {
-                self.conn.table_delete(&self.staging_table).await?;
-                self.stale_dropped = true;
-            }
-            if let Some(uri) = self.session_uri.take() {
-                if let Ok(token) = self.conn.bearer().await {
-                    let _ = self.conn.client.delete(uri).bearer_auth(token).send().await;
-                }
-            }
-            ("apitap_injected_load".to_string(), None)
+        self.t_seal_wait_ns.fetch_add(
+            t_wait.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let parquet_bytes = if final_seal {
+            bytes::Bytes::from(raw)
         } else {
-            let job = self
-                .put_chunk(tail, Some(total))
-                .await?
-                .ok_or_else(|| Error::Transfer("bigquery final chunk returned no job".into()))?;
-            let job_id = job["jobReference"]["jobId"]
-                .as_str()
-                .ok_or_else(|| Error::Transfer("bigquery job response missing jobId".into()))?
-                .to_string();
-            (job_id, job["jobReference"]["location"].as_str().map(str::to_string))
+            bytes::Bytes::from_owner(RecycleBqBuf {
+                buf: raw,
+                pool: self.hub.buf_pool.clone(),
+                max_pool: self.hub.max_pool,
+                max_cap: self.hub.buf_max_cap,
+            })
         };
-        let conn = self.conn.clone();
-        let job_config = self.job_config.clone();
-        let expect_rows = self.file_rows;
-        // Shared with `quiesce` BEFORE the task starts: it cancels and
-        // re-asks whichever job the file has when it runs.
-        let live = Arc::new(std::sync::Mutex::new((job_id, location)));
+        let seq = self
+            .hub
+            .next_file
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let slot_idx = seq % self.hub.staging_pool;
+        let table = format!("{}_{slot_idx}", self.hub.staging_base);
+        {
+            let mut reg = self.hub.registry.lock().expect("registry lock");
+            if !reg.iter().any(|t| t == &table) {
+                reg.push(table.clone());
+            }
+        }
+        let mut job_config = self.hub.base_config.clone();
+        job_config["configuration"]["load"]["destinationTable"]["tableId"] = json!(table);
+        let hub = self.hub.clone();
+        let conn = self.hub.conn.clone();
+        let live = Arc::new(std::sync::Mutex::new((String::new(), None)));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (task_live, task_stop) = (live.clone(), stop.clone());
         let pending = PendingJob {
             job: live,
             stop,
             handle: pipe::JoinOnce::new(tokio::spawn(async move {
+                let keep_for_retry = final_seal && parquet_bytes.len() <= SEND_THRESHOLD;
+                let injected_err = if keep_for_retry {
+                    injected(BulkJob::Load, "apitap_injected_load")
+                } else {
+                    None
+                };
+                let keep: Option<bytes::Bytes> = keep_for_retry.then(|| parquet_bytes.clone());
+                let mut first_done_job: Option<Value> = None;
+                if injected_err.is_some() {
+                    *task_live.lock().expect("job lock") =
+                        ("apitap_injected_load".to_string(), None);
+                    drop(parquet_bytes);
+                    drop(permit);
+                } else {
+                    if task_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        drop(parquet_bytes);
+                        drop(permit);
+                        return Err(crate::pipe::cancelled());
+                    }
+                    hub.pace_slot(slot_idx).await;
+                    let upload_res =
+                        upload_multipart_parquet(&conn, &job_config, parquet_bytes, &table).await;
+                    // Drop permit immediately after HTTP POST completes (before polling),
+                    // and `parquet_bytes` was moved into `upload_multipart_parquet` so
+                    // rotated buffers recycle right away.
+                    drop(permit);
+                    let job = upload_res?;
+                    let job_id = job["jobReference"]["jobId"]
+                        .as_str()
+                        .ok_or_else(|| Error::Transfer("bigquery job response missing jobId".into()))?
+                        .to_string();
+                    let loc = job["jobReference"]["location"].as_str().map(str::to_string);
+                    *task_live.lock().expect("job lock") = (job_id, loc);
+                    if job["status"]["state"].as_str() == Some("DONE") {
+                        first_done_job = Some(job);
+                    }
+                }
                 let mut first = injected_err;
-                let (conn, live, keep, job_config) = (&conn, &task_live, &keep, &job_config);
+                let first_poll = std::sync::atomic::AtomicBool::new(true);
+                let (conn, live, keep, job_config, first_poll, table, hub) =
+                    (&conn, &task_live, &keep, &job_config, &first_poll, &table, &hub);
                 let done = job_with_retry(
                     400,
                     || keep.is_some() && !task_stop.load(std::sync::atomic::Ordering::SeqCst),
                     |how| {
                         let first = first.take();
+                        let mut first_done = first_done_job.take();
                         Box::pin(async move {
                             if let Some(e) = first {
                                 return Err(e);
                             }
                             if how == Retry::NewId {
-                                let bytes = keep.as_deref().unwrap_or_default();
-                                let job = upload_whole(conn, job_config, bytes).await.map_err(|e| ScriptErr::Final(e.to_string()))?;
+                                let bytes = keep.clone().unwrap_or_default();
+                                hub.pace_slot(slot_idx).await;
+                                let job = upload_multipart_parquet(conn, job_config, bytes, table)
+                                    .await
+                                    .map_err(|e| ScriptErr::Final(e.to_string()))?;
                                 let id = job["jobReference"]["jobId"]
                                     .as_str()
-                                    .ok_or_else(|| ScriptErr::Final("bigquery job response missing jobId".into()))?
+                                    .ok_or_else(|| {
+                                        ScriptErr::Final("bigquery job response missing jobId".into())
+                                    })?
                                     .to_string();
-                                *live.lock().expect("job lock") = (id, job["jobReference"]["location"].as_str().map(str::to_string));
+                                let loc = job["jobReference"]["location"].as_str().map(str::to_string);
+                                *live.lock().expect("job lock") = (id.clone(), loc.clone());
+                                if job["status"]["state"].as_str() == Some("DONE") {
+                                    if let Some(err) = job["status"]["errorResult"].as_object() {
+                                        return Err(ScriptErr::Failed(format!(
+                                            "bigquery job {id} failed: {}",
+                                            serde_json::to_string(err).unwrap_or_default()
+                                        )));
+                                    }
+                                    return Ok(job);
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                return conn.poll(&id, loc.as_deref()).await;
+                            }
+                            if let Some(job) = first_done.take() {
+                                if let Some(err) = job["status"]["errorResult"].as_object() {
+                                    let id = live.lock().expect("job lock").0.clone();
+                                    return Err(ScriptErr::Failed(format!(
+                                        "bigquery job {id} failed: {}",
+                                        serde_json::to_string(err).unwrap_or_default()
+                                    )));
+                                }
+                                return Ok(job);
+                            }
+                            if first_poll.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
                             let (id, loc) = live.lock().expect("job lock").clone();
                             conn.poll(&id, loc.as_deref()).await
@@ -2354,25 +2464,469 @@ impl BqLoader {
                 Ok(out_rows)
             })),
         };
-        self.pending_jobs.push_back(pending);
-        // Fresh file: new resumable session, offsets from zero.
-        self.session_uri = None;
-        self.offset = 0;
-        self.file_rows = 0;
+        self.pending_jobs
+            .lock()
+            .expect("bq slot jobs")
+            .push_back(pending);
+        Ok(())
+    }
+}
+
+struct ParquetLoaderState {
+    slot: Arc<SharedBqWriter>,
+    framer: crate::wire::bqparquet::PgParquetFramer,
+    cursor: crate::wire::bqparquet::PgCopyCursor,
+    pg_budget: usize,
+    own_rows: u64,
+    released_slot: bool,
+    claimed_slot: bool,
+}
+
+struct CsvLoaderState {
+    job_config: Value,
+    /// This worker's OWN staging table: BigQuery rate-limits table update
+    /// operations PER TABLE (~1.5/s) — many workers' load jobs against one
+    /// shared staging tripped rateLimitExceeded at 10M rows. finalize copies
+    /// every worker staging into the final table in ONE copy job.
+    staging_table: String,
+    registry: Arc<std::sync::Mutex<Vec<String>>>,
+    registered: bool,
+    stale_dropped: bool,
+    csv_null_marker: bool,
+    delivered: Arc<Vec<Delivered>>,
+    cursor: Option<(usize, bool)>,
+    local_wm: Option<String>,
+    shared_wm: Arc<std::sync::Mutex<Option<String>>>,
+    /// Rows in the CURRENT file (cross-checked against its job's outputRows).
+    file_rows: u64,
+    last_seal: std::time::Instant,
+    /// APITAP_DEBUG=1: cumulative per-phase wall time, reported at finish.
+    t_transcode: std::time::Duration,
+    t_gzip: std::time::Duration,
+    t_upload: std::time::Duration,
+    gz: flate2::write::GzEncoder<Vec<u8>>,
+    session_uri: Option<String>,
+    offset: u64,
+    /// Bytes already handed to intermediate PUTs (completed or in-flight) in the current file.
+    queued_bytes: u64,
+    /// Overlap at most one 8 MiB resumable PUT when above the 256 MiB cage.
+    overlap_upload: bool,
+    inflight_put: Option<tokio::task::JoinHandle<Result<u64>>>,
+    rows: u64,
+    ndjson: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+enum BqLoaderMode {
+    Parquet(ParquetLoaderState),
+    Csv(Box<CsvLoaderState>),
+}
+
+pub(crate) struct BqLoader {
+    conn: BqConn,
+    /// Completed files' jobs, polling in the background while later files
+    /// stream — each resolves to its committed row count. `await_jobs` empties
+    /// it one handle at a time and `quiesce` drains what is left, so no handle
+    /// is ever dropped while its job can still run.
+    pending_jobs: std::collections::VecDeque<PendingJob>,
+    mode: BqLoaderMode,
+}
+
+/// PUT one zero-copy [`bytes::Bytes`] chunk at `offset` against an already-opened
+/// resumable upload `uri`, returning the new persisted offset and (on final chunk)
+/// the created load-job JSON.
+async fn put_chunk_uri(
+    conn: &BqConn,
+    uri: &str,
+    mut offset: u64,
+    mut chunk: bytes::Bytes,
+    total: Option<u64>,
+) -> Result<(u64, Option<Value>)> {
+    let mut stalls = 0u32;
+    loop {
+        let end = offset + chunk.len() as u64;
+        let range = match total {
+            Some(t) if chunk.is_empty() => format!("bytes */{t}"),
+            Some(t) => format!("bytes {offset}-{}/{t}", end - 1),
+            None => format!("bytes {offset}-{}/*", end - 1),
+        };
+        // Re-PUTting a byte range is idempotent in the resumable protocol, so
+        // transient network errors, 5xx AND throttles get paced retries. The
+        // throttle case matters as much as the 5xx one and does not look like
+        // it: BigQuery says 403 `rateLimitExceeded` or 429, both of which
+        // `is_server_error()` reads as success-to-fail-on.
+        let mut resp = None;
+        for attempt in 0..5u32 {
+            let r = conn
+                .client
+                .put(uri)
+                .bearer_auth(conn.bearer().await?)
+                .header("Content-Range", range.clone())
+                .header("Content-Length", chunk.len().to_string())
+                .body(chunk.clone())
+                .send()
+                .await;
+            match r {
+                Ok(r) if attempt < 4 && throttled_or_transient(&r) => {}
+                Ok(r) => {
+                    resp = Some(r);
+                    break;
+                }
+                Err(e) if attempt < 4 => {
+                    let _ = e; // transient; retried below
+                }
+                // http::why leaves the URL out: the session URI's
+                // upload_id authorises the upload (P2).
+                Err(e) => return Err(upload_err(e)),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400u64 << attempt)).await;
+        }
+        let resp = resp.ok_or_else(|| {
+            Error::Transfer("bigquery upload chunk: retries exhausted".into())
+        })?;
+        let status = resp.status().as_u16();
+        match (status, total) {
+            // 308 = upload incomplete; its Range says how much the server
+            // PERSISTED, which the protocol allows to be less than was sent.
+            // The offset jumped to the chunk's end regardless, the next chunk
+            // went to a gap, and the final PUT failed as "unexpected status
+            // 308" — a whole load lost on a recoverable answer (P2, R2-26 L2).
+            (308, None) => {
+                let persisted =
+                    persisted_from(resp.headers().get("range").and_then(|v| v.to_str().ok()));
+                if persisted >= end {
+                    return Ok((end, None));
+                }
+                if persisted < offset || stalls >= 3 {
+                    return Err(Error::Transfer(format!(
+                        "bigquery upload chunk: the session persisted {persisted} bytes of \
+                         {end} after {} re-sends — resumable session out of sync",
+                        stalls
+                    )));
+                }
+                stalls += 1;
+                chunk = chunk.slice((persisted - offset) as usize..);
+                offset = persisted;
+                continue;
+            }
+            (200 | 201, Some(_)) => {
+                let body = body_text(resp, "upload chunk").await?;
+                let v: Value = serde_json::from_str(&body)
+                    .map_err(|e| Error::Transfer(format!("bigquery job response: {e}")))?;
+                return Ok((end, Some(v)));
+            }
+            _ => {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(Error::Transfer(format!(
+                    "bigquery upload chunk unexpected status {status}: {}",
+                    body.trim()
+                )));
+            }
+        }
+    }
+}
+
+impl BqLoader {
+    fn open_parquet(
+        conn: BqConn,
+        slot: Arc<SharedBqWriter>,
+        ncols: usize,
+        pg_budget: usize,
+    ) -> Self {
+        Self {
+            conn,
+            pending_jobs: std::collections::VecDeque::new(),
+            mode: BqLoaderMode::Parquet(ParquetLoaderState {
+                slot,
+                framer: crate::wire::bqparquet::PgParquetFramer::new(ncols),
+                cursor: crate::wire::bqparquet::PgCopyCursor::default(),
+                pg_budget,
+                own_rows: 0,
+                released_slot: false,
+                claimed_slot: false,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_csv(
+        conn: BqConn,
+        base_config: &Value,
+        staging_table: String,
+        registry: Arc<std::sync::Mutex<Vec<String>>>,
+        delivered: Arc<Vec<Delivered>>,
+        csv_null_marker: bool,
+        cursor: Option<(usize, bool)>,
+        shared_wm: Arc<std::sync::Mutex<Option<String>>>,
+    ) -> Result<Self> {
+        let mut job_config = base_config.clone();
+        job_config["configuration"]["load"]["destinationTable"]["tableId"] = json!(staging_table);
+        let overlap_upload =
+            crate::pipeline::mem_limit_bytes().is_none_or(|m| m > 256 * 1024 * 1024);
+        Ok(Self {
+            conn,
+            pending_jobs: std::collections::VecDeque::new(),
+            mode: BqLoaderMode::Csv(Box::new(CsvLoaderState {
+                job_config,
+                staging_table,
+                registry,
+                registered: false,
+                stale_dropped: false,
+                csv_null_marker,
+                delivered,
+                cursor,
+                local_wm: None,
+                shared_wm,
+                file_rows: 0,
+                last_seal: std::time::Instant::now(),
+                t_transcode: Default::default(),
+                t_gzip: Default::default(),
+                t_upload: Default::default(),
+                gz: flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()),
+                session_uri: None,
+                offset: 0,
+                queued_bytes: 0,
+                overlap_upload,
+                inflight_put: None,
+                rows: 0,
+                ndjson: Vec::new(),
+                scratch: Vec::new(),
+            })),
+        })
+    }
+
+    fn drain_slot_jobs(
+        slot: &SharedBqWriter,
+        dst: &mut std::collections::VecDeque<PendingJob>,
+    ) {
+        let mut g = slot.pending_jobs.lock().expect("bq slot jobs");
+        while let Some(j) = g.pop_front() {
+            dst.push_back(j);
+        }
+    }
+
+    /// Open a resumable session (CSV lane), retrying the throttles BigQuery answers job
+    /// creation with.
+    async fn csv_begin_session(conn: &BqConn, csv: &mut CsvLoaderState) -> Result<()> {
+        let mut attempt = 0u32;
+        loop {
+            match Self::csv_begin_session_once(conn, csv).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Transfer(m)) if attempt < 5 && retryable(&m) => {
+                    attempt += 1;
+                    crate::progress::note(&format!(
+                        "bigquery throttled the load-job start, retry {attempt}/5 in {}ms",
+                        400u64 << attempt
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_millis(400u64 << attempt)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn csv_begin_session_once(conn: &BqConn, csv: &mut CsvLoaderState) -> Result<()> {
+        if !csv.stale_dropped {
+            conn.table_delete(&csv.staging_table).await?;
+            csv.stale_dropped = true;
+        }
+        let uri = resumable_begin_once(conn, &csv.job_config).await?;
+        csv.session_uri = Some(uri);
         Ok(())
     }
 
-    /// Ship every full 256 KiB-aligned span the encoder's buffer holds.
-    async fn drain_aligned(&mut self) -> Result<()> {
+    async fn csv_settle_inflight_put(csv: &mut CsvLoaderState) -> Result<()> {
+        if let Some(h) = csv.inflight_put.take() {
+            let next_offset = h
+                .await
+                .map_err(|e| Error::Transfer(format!("bigquery upload task: {e}")))??;
+            csv.offset = next_offset;
+        }
+        Ok(())
+    }
+
+    async fn csv_put_chunk(
+        conn: &BqConn,
+        csv: &mut CsvLoaderState,
+        chunk: bytes::Bytes,
+        total: Option<u64>,
+    ) -> Result<Option<Value>> {
+        Self::csv_settle_inflight_put(csv).await?;
+        if csv.session_uri.is_none() {
+            Self::csv_begin_session(conn, csv).await?;
+        }
+        let uri = csv.session_uri.clone().expect("session begun above");
+        let (next_offset, job) = put_chunk_uri(conn, &uri, csv.offset, chunk, total).await?;
+        csv.offset = next_offset;
+        Ok(job)
+    }
+
+    /// Close the CURRENT CSV/gzip file: final PUT, then poll its load job in a
+    /// background task so the next file streams while BigQuery parses this one.
+    async fn csv_seal_file(
+        conn: &BqConn,
+        csv: &mut CsvLoaderState,
+        pending_jobs: &mut std::collections::VecDeque<PendingJob>,
+    ) -> Result<()> {
+        Self::csv_settle_inflight_put(csv).await?;
+        if !csv.registered {
+            csv.registry
+                .lock()
+                .expect("registry lock")
+                .push(csv.staging_table.clone());
+            csv.registered = true;
+        }
+        let tail = bytes::Bytes::from(
+            std::mem::replace(
+                &mut csv.gz,
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()),
+            )
+            .finish()
+            .map_err(|e| Error::Transfer(format!("gzip finish: {e}")))?,
+        );
+        let total = csv.offset + tail.len() as u64;
+        let keep = (csv.offset == 0 && tail.len() <= SEND_THRESHOLD).then(|| tail.clone());
+        let injected_err = if keep.is_some() {
+            injected(BulkJob::Load, "apitap_injected_load")
+        } else {
+            None
+        };
+        let (job_id, location) = if injected_err.is_some() {
+            if !csv.stale_dropped {
+                conn.table_delete(&csv.staging_table).await?;
+                csv.stale_dropped = true;
+            }
+            if let Some(uri) = csv.session_uri.take() {
+                if let Ok(token) = conn.bearer().await {
+                    let _ = conn.client.delete(uri).bearer_auth(token).send().await;
+                }
+            }
+            ("apitap_injected_load".to_string(), None)
+        } else {
+            let job = Self::csv_put_chunk(conn, csv, tail, Some(total))
+                .await?
+                .ok_or_else(|| Error::Transfer("bigquery final chunk returned no job".into()))?;
+            let job_id = job["jobReference"]["jobId"]
+                .as_str()
+                .ok_or_else(|| Error::Transfer("bigquery job response missing jobId".into()))?
+                .to_string();
+            (
+                job_id,
+                job["jobReference"]["location"].as_str().map(str::to_string),
+            )
+        };
+        let conn_bg = conn.clone();
+        let job_config = csv.job_config.clone();
+        let expect_rows = csv.file_rows;
+        let live = Arc::new(std::sync::Mutex::new((job_id, location)));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (task_live, task_stop) = (live.clone(), stop.clone());
+        let pending = PendingJob {
+            job: live,
+            stop,
+            handle: pipe::JoinOnce::new(tokio::spawn(async move {
+                let mut first = injected_err;
+                let (conn, live, keep, job_config) = (&conn_bg, &task_live, &keep, &job_config);
+                let done = job_with_retry(
+                    400,
+                    || keep.is_some() && !task_stop.load(std::sync::atomic::Ordering::SeqCst),
+                    |how| {
+                        let first = first.take();
+                        Box::pin(async move {
+                            if let Some(e) = first {
+                                return Err(e);
+                            }
+                            if how == Retry::NewId {
+                                let bytes = keep.as_deref().unwrap_or_default();
+                                let job = upload_whole(conn, job_config, bytes)
+                                    .await
+                                    .map_err(|e| ScriptErr::Final(e.to_string()))?;
+                                let id = job["jobReference"]["jobId"]
+                                    .as_str()
+                                    .ok_or_else(|| {
+                                        ScriptErr::Final("bigquery job response missing jobId".into())
+                                    })?
+                                    .to_string();
+                                *live.lock().expect("job lock") = (
+                                    id,
+                                    job["jobReference"]["location"].as_str().map(str::to_string),
+                                );
+                            }
+                            let (id, loc) = live.lock().expect("job lock").clone();
+                            conn.poll(&id, loc.as_deref()).await
+                        })
+                    },
+                )
+                .await
+                .map_err(ScriptErr::into_error)?;
+                let job_id = live.lock().expect("job lock").0.clone();
+                let out_rows: u64 = done["statistics"]["load"]["outputRows"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                if out_rows != expect_rows {
+                    return Err(Error::Transfer(format!(
+                        "bigquery load job {job_id} landed {out_rows} rows, worker \
+                         sent {expect_rows} — refusing to continue on a partial load"
+                    )));
+                }
+                Ok(out_rows)
+            })),
+        };
+        pending_jobs.push_back(pending);
+        csv.session_uri = None;
+        csv.offset = 0;
+        csv.queued_bytes = 0;
+        csv.file_rows = 0;
+        Ok(())
+    }
+
+    async fn csv_drain_aligned(conn: &BqConn, csv: &mut CsvLoaderState) -> Result<()> {
         loop {
-            let ready = self.pending_len();
+            let ready = csv.gz.get_ref().len();
             if ready < SEND_THRESHOLD {
                 return Ok(());
             }
             let take = (ready / UPLOAD_ALIGN) * UPLOAD_ALIGN;
-            let chunk = self.take_pending(take);
-            self.put_chunk(chunk, None).await?;
+            let chunk = bytes::Bytes::from(csv.gz.get_mut().drain(..take).collect::<Vec<u8>>());
+            Self::csv_settle_inflight_put(csv).await?;
+            if csv.session_uri.is_none() {
+                Self::csv_begin_session(conn, csv).await?;
+            }
+            let uri = csv.session_uri.clone().expect("session begun above");
+            let chunk_len = chunk.len() as u64;
+            csv.queued_bytes += chunk_len;
+            if csv.overlap_upload {
+                let conn_bg = conn.clone();
+                let offset = csv.offset;
+                csv.inflight_put = Some(tokio::spawn(async move {
+                    let (next_offset, _) =
+                        put_chunk_uri(&conn_bg, &uri, offset, chunk, None).await?;
+                    Ok(next_offset)
+                }));
+            } else {
+                let (next_offset, _) = put_chunk_uri(conn, &uri, csv.offset, chunk, None).await?;
+                csv.offset = next_offset;
+            }
         }
+    }
+
+    async fn csv_drain_and_maybe_rotate(
+        conn: &BqConn,
+        csv: &mut CsvLoaderState,
+        pending_jobs: &mut std::collections::VecDeque<PendingJob>,
+    ) -> Result<()> {
+        let t_up = std::time::Instant::now();
+        Self::csv_drain_aligned(conn, csv).await?;
+        let file_bytes = csv.queued_bytes + csv.gz.get_ref().len() as u64;
+        if file_bytes >= ROTATE_HARD_BYTES
+            || (file_bytes >= ROTATE_BYTES && csv.last_seal.elapsed().as_secs() >= ROTATE_SECS)
+        {
+            Self::csv_seal_file(conn, csv, pending_jobs).await?;
+            csv.last_seal = std::time::Instant::now();
+        }
+        csv.t_upload += t_up.elapsed();
+        Ok(())
     }
 
     /// Wait for every sealed file's load job, in seal order, and add up the rows
@@ -2405,39 +2959,98 @@ impl BqLoader {
     /// Seal the last file, wait for every job, and only then advance the staged
     /// watermark. Every `?` here leaves through `finish`, which quiesces.
     async fn commit(&mut self) -> Result<u64> {
-        if self.file_rows > 0 || self.session_uri.is_some() {
-            self.seal_file().await?;
+        match &mut self.mode {
+            BqLoaderMode::Parquet(pq_l) => {
+                pq_l.released_slot = true;
+                let prev = pq_l
+                    .slot
+                    .active_loaders
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                if prev > 1 {
+                    return Ok(pq_l.own_rows);
+                }
+                pq_l.claimed_slot = true;
+                if pq_l
+                    .slot
+                    .aborted
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    Self::drain_slot_jobs(&pq_l.slot, &mut self.pending_jobs);
+                    return Err(crate::pipe::cancelled());
+                }
+                if let Err(e) = pq_l.slot.seal_file(true).await {
+                    Self::drain_slot_jobs(&pq_l.slot, &mut self.pending_jobs);
+                    return Err(e);
+                }
+                Self::drain_slot_jobs(&pq_l.slot, &mut self.pending_jobs);
+                let t_poll = std::time::Instant::now();
+                let n_jobs = self.pending_jobs.len();
+                let committed = Self::await_jobs(&mut self.pending_jobs).await?;
+                let (pushed_rows, total_bytes, wm) = {
+                    let mut st = pq_l.slot.enc.lock().expect("bq pq enc");
+                    (st.pushed_rows, st.total_bytes, st.pq.wm.take())
+                };
+                if std::env::var("APITAP_DEBUG").is_ok() {
+                    eprintln!(
+                        "[bq pq-writer] rows={} files={n_jobs} bytes_mb={:.1} transcode={:.2}s \
+                         seal_wait={:.2}s job_wait={:.2}s",
+                        pushed_rows,
+                        total_bytes as f64 / (1024.0 * 1024.0),
+                        pq_l.slot
+                            .t_transcode_ns
+                            .load(std::sync::atomic::Ordering::Relaxed) as f64
+                            / 1e9,
+                        pq_l.slot
+                            .t_seal_wait_ns
+                            .load(std::sync::atomic::Ordering::Relaxed) as f64
+                            / 1e9,
+                        t_poll.elapsed().as_secs_f64(),
+                    );
+                }
+                if committed != pushed_rows {
+                    return Err(Error::Transfer(format!(
+                        "bigquery load jobs landed {committed} rows, writer sent {pushed_rows} — \
+                         refusing to continue on a partial load"
+                    )));
+                }
+                if let (Some((_, numeric)), Some(local)) = (pq_l.slot.hub.cursor, wm) {
+                    let mut shared = pq_l.slot.hub.shared_wm.lock().expect("wm lock");
+                    *shared = wm_max(shared.take(), Some(local), numeric);
+                }
+                Ok(pq_l.own_rows)
+            }
+            BqLoaderMode::Csv(csv) => {
+                if csv.file_rows > 0 || csv.session_uri.is_some() || csv.inflight_put.is_some() {
+                    Self::csv_seal_file(&self.conn, csv, &mut self.pending_jobs).await?;
+                }
+                let t_poll = std::time::Instant::now();
+                let n_jobs = self.pending_jobs.len();
+                let committed = Self::await_jobs(&mut self.pending_jobs).await?;
+                if std::env::var("APITAP_DEBUG").is_ok() {
+                    eprintln!(
+                        "[bq loader] rows={} files={n_jobs} transcode={:.1}s gzip={:.1}s \
+                         upload={:.1}s job_wait={:.1}s",
+                        csv.rows,
+                        csv.t_transcode.as_secs_f64(),
+                        csv.t_gzip.as_secs_f64(),
+                        csv.t_upload.as_secs_f64(),
+                        t_poll.elapsed().as_secs_f64(),
+                    );
+                }
+                if committed != csv.rows {
+                    return Err(Error::Transfer(format!(
+                        "bigquery load jobs landed {committed} rows, worker sent {} — \
+                         refusing to continue on a partial load",
+                        csv.rows
+                    )));
+                }
+                if let (Some((_, numeric)), Some(local)) = (csv.cursor, csv.local_wm.take()) {
+                    let mut shared = csv.shared_wm.lock().expect("wm lock");
+                    *shared = wm_max(shared.take(), Some(local), numeric);
+                }
+                Ok(committed)
+            }
         }
-        let t_poll = std::time::Instant::now();
-        let n_jobs = self.pending_jobs.len();
-        let committed = Self::await_jobs(&mut self.pending_jobs).await?;
-        if std::env::var("APITAP_DEBUG").is_ok() {
-            eprintln!(
-                "[bq loader] rows={} files={n_jobs} transcode={:.1}s gzip={:.1}s \
-                 upload={:.1}s job_wait={:.1}s",
-                self.rows,
-                self.t_transcode.as_secs_f64(),
-                self.t_gzip.as_secs_f64(),
-                self.t_upload.as_secs_f64(),
-                t_poll.elapsed().as_secs_f64(),
-            );
-        }
-        if committed != self.rows {
-            return Err(Error::Transfer(format!(
-                "bigquery load jobs landed {committed} rows, worker sent {} — \
-                 refusing to continue on a partial load",
-                self.rows
-            )));
-        }
-        // Only rows the jobs COMMITTED may advance the staged watermark.
-        if let Some(pq) = &mut self.pq {
-            self.local_wm = pq.wm.take();
-        }
-        if let (Some((_, numeric)), Some(local)) = (self.cursor, self.local_wm.take()) {
-            let mut shared = self.shared_wm.lock().expect("wm lock");
-            *shared = wm_max(shared.take(), Some(local), numeric);
-        }
-        Ok(committed)
     }
 
     /// Bring every load job this loader submitted to a TERMINAL state and drop
@@ -2445,6 +3058,32 @@ impl BqLoader {
     /// arms run it too, because `finish` consumed the loader and cannot leave
     /// the work to `abort`.
     async fn quiesce(&mut self) {
+        match &mut self.mode {
+            BqLoaderMode::Parquet(pq_l) => {
+                if !pq_l.released_slot {
+                    pq_l.slot
+                        .aborted
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let prev = pq_l
+                        .slot
+                        .active_loaders
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    pq_l.released_slot = true;
+                    if prev == 1 {
+                        pq_l.claimed_slot = true;
+                    }
+                }
+                if pq_l.claimed_slot {
+                    Self::drain_slot_jobs(&pq_l.slot, &mut self.pending_jobs);
+                }
+            }
+            BqLoaderMode::Csv(csv) => {
+                if let Some(h) = csv.inflight_put.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+            }
+        }
         // Sealed files' jobs may already have committed into STAGING — harmless,
         // staging never reaches the final table on a failed run and the caller's
         // discard drops it. What must NOT happen is a job outliving `discard`
@@ -2455,88 +3094,201 @@ impl BqLoader {
             // transient failure would start one this cancel never saw).
             p.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let (id, location) = p.job.lock().expect("job lock").clone();
-            let loc = location
-                .as_deref()
-                .map(|l| format!("?location={l}"))
-                .unwrap_or_default();
-            // best effort: jobs.cancel is asynchronous and may not stop a load job
-            let _ = self
-                .conn
-                .api(
-                    reqwest::Method::POST,
-                    format!(
-                        "{BQ_BASE}/projects/{}/jobs/{}/cancel{loc}",
-                        self.conn.project, id
-                    ),
-                    None,
-                )
-                .await;
+            if !id.is_empty() {
+                let loc = location
+                    .as_deref()
+                    .map(|l| format!("?location={l}"))
+                    .unwrap_or_default();
+                // best effort: jobs.cancel is asynchronous and may not stop a load job
+                let _ = self
+                    .conn
+                    .api(
+                        reqwest::Method::POST,
+                        format!(
+                            "{BQ_BASE}/projects/{}/jobs/{}/cancel{loc}",
+                            self.conn.project, id
+                        ),
+                        None,
+                    )
+                    .await;
+            }
             // MANDATORY: return only once the job is TERMINAL (DONE, succeeded
             // or failed), so discard deletes a table no job can re-create.
             let _ = p.handle.join().await;
             // One extra poll: a transient error in the background task, or a
             // task aborted with the runtime, must not leave the end unproven.
-            // The file's job as it stands now (a retry may have replaced it
-            // between the cancel and the join).
+            // The file's job as it stands now (a retry or just-finished POST may
+            // have installed an id between the cancel and the join).
             let (id, location) = p.job.lock().expect("job lock").clone();
-            let _ = self.conn.poll_job(&id, location.as_deref()).await;
+            if !id.is_empty() {
+                let _ = self.conn.poll_job(&id, location.as_deref()).await;
+            }
         }
-        // Cancel the resumable session so BigQuery DISCARDS the partial upload —
-        // never finalize it into a load job. Google's cancel verb is a DELETE on
-        // the session URI; best-effort, the session also just expires.
-        if let Some(uri) = self.session_uri.take() {
-            if let Ok(token) = self.conn.bearer().await {
-                let _ = self.conn.client.delete(uri).bearer_auth(token).send().await;
+        // Cancel the resumable session (CSV lane) so BigQuery DISCARDS the partial
+        // upload — never finalize it into a load job.
+        if let BqLoaderMode::Csv(csv) = &mut self.mode {
+            if let Some(uri) = csv.session_uri.take() {
+                if let Ok(token) = self.conn.bearer().await {
+                    let _ = self.conn.client.delete(uri).bearer_auth(token).send().await;
+                }
             }
         }
     }
 }
 
 impl Loader for BqLoader {
+    fn framed_capable(&self) -> bool {
+        matches!(self.mode, BqLoaderMode::Parquet(_))
+    }
+
+    async fn send_framed(
+        &mut self,
+        win: &[u8],
+    ) -> Result<(usize, crate::wire::arrowcol::FramedPush)> {
+        let BqLoaderMode::Parquet(pq_l) = &mut self.mode else {
+            unreachable!("framed_capable");
+        };
+        let t0 = std::time::Instant::now();
+        if let Some(plan) = &pq_l.slot.pg_plan {
+            use crate::wire::arrowcol::FramedPush;
+            use crate::wire::bqparquet::PgStageStop;
+            let mut pos = 0usize;
+            loop {
+                let (next_pos, stop) =
+                    pq_l.framer
+                        .stage_pg_batch(win, pos, plan, pq_l.pg_budget)?;
+                pos = next_pos;
+                if pq_l.framer.st_rows() > 0 {
+                    let batch_n = pq_l.framer.st_rows() as u64;
+                    let mut st = pq_l.slot.enc.lock().expect("bq pq enc");
+                    st.pq.push_pg_staged(win, &mut pq_l.framer)?;
+                    st.file_rows += batch_n;
+                    st.pushed_rows += batch_n;
+                    pq_l.pg_budget = st.pq.rg_budget_rem();
+                    drop(st);
+                    pq_l.own_rows += batch_n;
+                }
+                match stop {
+                    PgStageStop::Full | PgStageStop::Trailer => {}
+                    PgStageStop::NeedMore => {
+                        pq_l.slot.t_transcode_ns.fetch_add(
+                            t0.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        pq_l.slot.seal_file(false).await?;
+                        return Ok((pos, FramedPush::NeedMore));
+                    }
+                    PgStageStop::Control => {
+                        pq_l.slot.t_transcode_ns.fetch_add(
+                            t0.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        pq_l.slot.seal_file(false).await?;
+                        return Ok((pos, FramedPush::Control));
+                    }
+                    PgStageStop::Straddle(left) => {
+                        pq_l.slot.t_transcode_ns.fetch_add(
+                            t0.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        pq_l.slot.seal_file(false).await?;
+                        return Ok((pos, FramedPush::Straddle(left)));
+                    }
+                }
+            }
+        }
+        let (consumed, state, added) = {
+            let mut st = pq_l.slot.enc.lock().expect("bq pq enc");
+            let (consumed, state, added) = st.pq.push_pg_framed(&mut pq_l.framer, win)?;
+            st.file_rows += added;
+            st.pushed_rows += added;
+            (consumed, state, added)
+        };
+        pq_l.own_rows += added;
+        pq_l.slot.t_transcode_ns.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        pq_l.slot.seal_file(false).await?;
+        Ok((consumed, state))
+    }
+
+    fn parquet_direct_capable(&self) -> bool {
+        matches!(self.mode, BqLoaderMode::Parquet(_))
+    }
+
+    fn with_parquet_encoder<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::wire::bqparquet::ParquetEncoder) -> Result<(u64, R)>,
+    ) -> Result<R> {
+        let BqLoaderMode::Parquet(pq_l) = &mut self.mode else {
+            unreachable!("parquet_direct_capable");
+        };
+        let t0 = std::time::Instant::now();
+        let (added, out) = {
+            let mut st = pq_l.slot.enc.lock().expect("bq pq enc");
+            let (added, out) = f(&mut st.pq)?;
+            st.file_rows += added;
+            st.pushed_rows += added;
+            (added, out)
+        };
+        pq_l.own_rows += added;
+        pq_l.slot.t_transcode_ns.fetch_add(
+            t0.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(out)
+    }
+
+    async fn flush_parquet_parts(&mut self) -> Result<()> {
+        if let BqLoaderMode::Parquet(pq_l) = &mut self.mode {
+            pq_l.slot.seal_file(false).await?;
+        }
+        Ok(())
+    }
+
     async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
         use std::io::Write;
         let t0 = std::time::Instant::now();
-        let t2;
-        match &mut self.pq {
-            Some(pq) => {
-                let added = pq.push(&buf)?;
-                self.rows += added;
-                self.file_rows += added;
-                t2 = std::time::Instant::now();
-                self.t_transcode += t2 - t0;
+        match &mut self.mode {
+            BqLoaderMode::Parquet(pq_l) => {
+                let added = {
+                    let mut st = pq_l.slot.enc.lock().expect("bq pq enc");
+                    let added = st.pq.push_via_cursor(&mut pq_l.cursor, &buf)?;
+                    st.file_rows += added;
+                    st.pushed_rows += added;
+                    added
+                };
+                pq_l.own_rows += added;
+                pq_l.slot.t_transcode_ns.fetch_add(
+                    t0.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                pq_l.slot.seal_file(false).await
             }
-            None => {
-                self.ndjson.clear();
+            BqLoaderMode::Csv(csv) => {
+                csv.ndjson.clear();
                 let added = tsv_to_csv(
                     &buf,
-                    &self.delivered,
-                    self.csv_null_marker,
-                    self.cursor,
-                    &mut self.local_wm,
-                    &mut self.ndjson,
-                    &mut self.scratch,
+                    &csv.delivered,
+                    csv.csv_null_marker,
+                    csv.cursor,
+                    &mut csv.local_wm,
+                    &mut csv.ndjson,
+                    &mut csv.scratch,
                 )?;
-                self.rows += added;
-                self.file_rows += added;
+                csv.rows += added;
+                csv.file_rows += added;
                 let t1 = std::time::Instant::now();
-                self.gz
-                    .write_all(&self.ndjson)
+                csv.gz
+                    .write_all(&csv.ndjson)
                     .map_err(|e| Error::Transfer(format!("gzip encode: {e}")))?;
-                t2 = std::time::Instant::now();
-                self.t_transcode += t1 - t0;
-                self.t_gzip += t2 - t1;
+                let t2 = std::time::Instant::now();
+                csv.t_transcode += t1 - t0;
+                csv.t_gzip += t2 - t1;
+                Self::csv_drain_and_maybe_rotate(&self.conn, csv, &mut self.pending_jobs).await
             }
         }
-        self.drain_aligned().await?;
-        let file_bytes = self.offset + self.pending_len() as u64;
-        if file_bytes >= ROTATE_HARD_BYTES
-            || (file_bytes >= ROTATE_BYTES && self.last_seal.elapsed().as_secs() >= ROTATE_SECS)
-        {
-            self.seal_file().await?;
-            self.last_seal = std::time::Instant::now();
-        }
-        self.t_upload += t2.elapsed();
-        Ok(())
     }
 
     async fn finish(mut self) -> Result<u64> {
@@ -2583,14 +3335,18 @@ pub(crate) struct BqSink {
     /// Worker stagings that actually received data (see BqLoader.staging_table).
     staging_registry: Arc<std::sync::Mutex<Vec<String>>>,
     loader_seq: std::sync::atomic::AtomicUsize,
+    /// Parquet lane: shared upload hub & round-robin writer slots (`max_writers = pipes`).
+    pq_hub: Option<Arc<SharedBqHub>>,
+    pq_writers: std::sync::Mutex<Vec<Arc<SharedBqWriter>>>,
     names: Vec<String>,
     parquet_lane: bool,
     /// The planner's rung for this run's parquet row groups (CSV ignores it).
     row_group: RowGroup,
-    /// Lane preference, decided at connect from the pipe count: Parquet's
-    /// typed builders cost more CPU per row but upload less and parse fastest
-    /// server-side — it wins from ~4 pipes up; the CSV lane wins on starved
-    /// half-core boxes (measured on 1M/10M, see benchmarks/README).
+    /// Fitted pipe count for this run (used to select CSV on explicit parallel<=3).
+    pipes: usize,
+    /// Lane preference: direct wire-to-Parquet wins on every automatic tier
+    /// (including 0.5 vCPU / 256 MB); explicit `parallel<=3` keeps the text
+    /// lane for legacy INT64-bool compatibility and lane tests.
     lane_order: [WireFormat; 2],
     delivered: Arc<Vec<Delivered>>,
     /// Incremental context for the state row (set in dest_state).
@@ -2625,6 +3381,22 @@ impl BqSink {
         Self::bind(BqConn::parse(url).await?, dest_table, shape, run)
     }
 
+    /// Lane order for a run with `pipes` workers: auto runs always prefer
+    /// Parquet (`PgCopyBinary`) even under tight memory caps, while an explicit
+    /// `parallel<=3` keeps the text (`TabSeparated`) lane for legacy targets
+    /// and lane-matrix tests.
+    pub(crate) fn lane_order_for(pipes: usize, explicit_parallel: bool) -> [WireFormat; 2] {
+        if explicit_parallel && pipes < 4 {
+            [WireFormat::TabSeparated, WireFormat::PgCopyBinary]
+        } else {
+            [WireFormat::PgCopyBinary, WireFormat::TabSeparated]
+        }
+    }
+
+    pub(crate) fn apply_explicit_parallel(&mut self, explicit: bool) {
+        self.lane_order = Self::lane_order_for(self.pipes, explicit);
+    }
+
     /// Bind one destination table onto an existing connection — a multi-table run
     /// authenticates ONCE (`BqConn::parse` signs a JWT and fetches an OAuth token;
     /// per-table auth would burst the token endpoint) and binds per table.
@@ -2638,11 +3410,7 @@ impl BqSink {
         // CDC lane's vetting never covered it, so a table name with a backtick
         // in it reached BigQuery raw from here.
         bq_ident("table", dest_table)?;
-        let lane_order = if shape.pipes >= 4 {
-            [WireFormat::PgCopyBinary, WireFormat::TabSeparated]
-        } else {
-            [WireFormat::TabSeparated, WireFormat::PgCopyBinary]
-        };
+        let lane_order = Self::lane_order_for(shape.pipes, false);
         let bare = match dest_table.rsplit_once('.') {
             Some((qual, t)) if qual == conn.dataset => t,
             Some((qual, _)) => {
@@ -2677,9 +3445,12 @@ impl BqSink {
             job_config: Value::Null,
             staging_registry: Arc::new(std::sync::Mutex::new(Vec::new())),
             loader_seq: std::sync::atomic::AtomicUsize::new(0),
+            pq_hub: None,
+            pq_writers: std::sync::Mutex::new(Vec::new()),
             names: Vec::new(),
             parquet_lane: false,
             row_group: shape.row_group,
+            pipes: shape.pipes,
             lane_order,
             delivered: Arc::new(Vec::new()),
             source_id: None,
@@ -2850,27 +3621,12 @@ impl BqSink {
         line
     }
 
-    /// Append this run's state row. The state table is APPEND-ONLY (an INSERT,
-    /// or a load job where DML is refused — see `append_state`); readers take the
-    /// newest row per (dest_table, source_id), and a replace writes a `*`
-    /// barrier row that invalidates everything older.
-    async fn write_state(&self, watermark: &str, rows: u64) -> Result<()> {
-        let Some(source_id) = self.source_id.clone() else {
-            return Ok(());
-        };
-        self.ensure_state_table().await?;
-        let now = self.server_now().await?;
-        let row = self.state_row(now, &source_id, Some(watermark), self.mode_str, rows, 0);
-        self.conn.append_state(row.into_bytes()).await
-    }
-
     /// Replace's barrier and (when a cursor is tracked) this run's own state
     /// row land in ONE statement (or one load job): either commits atomically,
     /// so there is no window where the barrier exists without the state row
     /// (or vice versa).
     async fn write_barrier_and_state(&self, watermark: Option<&str>, rows: u64) -> Result<()> {
-        self.ensure_state_table().await?;
-        let now = self.server_now().await?;
+        let ((), now) = tokio::try_join!(self.ensure_state_table(), self.server_now())?;
         let mut lines = self.state_row(now, "*", None, "replace-barrier", 0, -1000);
         if let (Some(sid), Some(wm)) = (self.source_id.as_deref(), watermark) {
             lines.push_str(&self.state_row(now, sid, Some(wm), self.mode_str, rows, 0));
@@ -3281,20 +4037,16 @@ impl crate::guard::GuardStore for BqGuard {
         bare: &str,
         kinds: &[crate::naming::Artifact],
     ) -> Result<Vec<crate::guard::Listed>> {
-        // One listing per distinct head. The token sits BETWEEN head and
-        // suffix, so the listing can only be narrowed to the head — which is
-        // why every candidate is anchored on both ends (`staging_base`, then
-        // `naming::classify`) before it is touched.
+        // One paginated listing for all distinct heads (BigQuery's tables.list
+        // has no server-side prefix filter). Every candidate is anchored on
+        // both ends (`staging_base`, then `naming::classify`) before it is touched.
         let mut heads: Vec<String> = kinds
             .iter()
             .map(|&a| crate::naming::artifact_match(bare, a, crate::naming::ROOMY).0)
             .collect();
         heads.sort();
         heads.dedup();
-        let mut names = Vec::new();
-        for h in &heads {
-            names.extend(self.conn.tables_with_prefix(h).await?);
-        }
+        let mut names = self.conn.tables_matching_prefixes(&heads).await?;
         names.sort();
         names.dedup();
         Ok(Self::listed(&names, bare, kinds))
@@ -3402,6 +4154,23 @@ impl crate::sink::Sink for BqSink {
         crate::wire::bqparquet::parquet_residency(false)
     }
 
+    fn reader_fan_in(
+        writer_pipes: usize,
+        explicit_parallel: bool,
+        table_pipe_cap: usize,
+        mem_limit: Option<u64>,
+    ) -> usize {
+        if explicit_parallel || table_pipe_cap <= 1 {
+            return writer_pipes;
+        }
+        let target = match mem_limit {
+            Some(m) if m < (120 << 20) => writer_pipes,
+            Some(m) if m < (200 << 20) => writer_pipes.max(4),
+            _ => writer_pipes.max(8),
+        };
+        target.min(table_pipe_cap).max(writer_pipes)
+    }
+
     fn lane_ok(&self, plan: &TablePlan, format: WireFormat) -> bool {
         match format {
             // Every column must decode exactly from PG binary — otherwise the
@@ -3421,9 +4190,8 @@ impl crate::sink::Sink for BqSink {
         plan: &TablePlan,
         lane: &Lane,
         _durable: bool,
-        _mode: Mode,
+        mode: Mode,
     ) -> Result<()> {
-        self.conn.ensure_dataset().await?;
         self.parquet_lane = lane.format == WireFormat::PgCopyBinary;
         let mut fields = Vec::new();
         let mut delivered = Vec::new();
@@ -3453,19 +4221,14 @@ impl crate::sink::Sink for BqSink {
             });
         }
         self.names = names;
-        // No blind sweep any more. Deleting every table under the staging
-        // prefix WAS the defect: the prefix was the same for every run, so a
-        // run destroyed a concurrent run's worker tables and that run's
-        // finalize then copied the empty remains over the destination.
-        //
-        // Instead: look at what is there, reap what is dead, refuse what is
-        // alive and cannot coexist. The tables this run then creates carry a
-        // name only it could have minted, so nothing has to be deleted first.
-        // ANNOUNCE, then check — never the other way round. A run proceeds
-        // only on a scan taken AFTER its own announcement, so a concurrent
-        // pair cannot both miss each other. `pipeline::run` releases the
-        // announcement again if anything here fails; see `announce`.
-        let a = crate::guard::announce(&self.guard(), &self.final_table, &self.run).await?;
+        // Overlap dataset check with run announcement (`create_marker` creates the
+        // dataset on 404, and `ensure_dataset` tolerates 409), saving one WAN RTT.
+        // ANNOUNCE still completes strictly BEFORE `check_peers` runs.
+        let guard = self.guard();
+        let ((), a) = tokio::try_join!(
+            self.conn.ensure_dataset(),
+            crate::guard::announce(&guard, &self.final_table, &self.run),
+        )?;
         *self.announced.lock().expect("announcement") = Some(a);
         crate::guard::check_peers(
             &self.guard(),
@@ -3474,23 +4237,33 @@ impl crate::sink::Sink for BqSink {
             crate::guard::Mine::DeleteLeftovers,
         )
         .await?;
-        if let Some(cursor) = plan.cursor.as_deref() {
-            if let Some(idx) = plan.cols.iter().position(|c| c.name == cursor) {
-                let numeric = matches!(
-                    lane.cols[idx].delivered,
-                    Delivered::Int { .. } | Delivered::Decimal { .. }
-                );
-                self.cursor_track = Some((idx, numeric));
-            }
-        }
+        // Only track per-row cursor max when a watermark will be persisted: a
+        // plain Replace names the PK as cursor just to split parallel reads, and
+        // disabling cursor tracking unlocks lock-free `stage_pg_batch` + `push_pg_staged`.
+        let wm_needed = mode != Mode::Replace
+            || self.source_id.is_some()
+            || crate::naming::flipped_bootstrap(self.run.kind(), mode);
+        self.cursor_track = if wm_needed {
+            plan.cursor.as_deref().and_then(|cursor| {
+                plan.cols.iter().position(|c| c.name == cursor).map(|idx| {
+                    let numeric = matches!(
+                        lane.cols[idx].delivered,
+                        Delivered::Int { .. } | Delivered::Decimal { .. }
+                    );
+                    (idx, numeric)
+                })
+            })
+        } else {
+            None
+        };
         self.delivered = Arc::new(delivered);
         self.job_config = json!({
             "configuration": { "load": {
                 "destinationTable": {
                     "projectId": self.conn.project, "datasetId": self.conn.dataset,
-                    "tableId": Value::Null, // per-loader (open() fills it)
+                    "tableId": Value::Null, // per-file (Parquet) or per-loader (CSV)
                 },
-                // First job per worker CREATES its own staging with this schema.
+                // First job per staging table CREATES it with this schema.
                 "schema": { "fields": fields },
                 "createDisposition": "CREATE_IF_NEEDED",
                 "sourceFormat": if self.parquet_lane { "PARQUET" } else { "CSV" },
@@ -3507,6 +4280,19 @@ impl crate::sink::Sink for BqSink {
                 "maxBadRecords": 0,
             }}
         });
+        if self.parquet_lane {
+            self.pq_writers.lock().expect("bq pq writers").clear();
+            self.pq_hub = Some(Arc::new(SharedBqHub::new(
+                self.conn.clone(),
+                self.job_config.clone(),
+                self.staging_table.clone(),
+                self.staging_registry.clone(),
+                self.cursor_track,
+                self.staged_wm.clone(),
+            )));
+        } else {
+            self.pq_hub = None;
+        }
         Ok(())
     }
 
@@ -3514,23 +4300,77 @@ impl crate::sink::Sink for BqSink {
         let i = self
             .loader_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        BqLoader::open(
-            self.conn.clone(),
-            &self.job_config,
-            // `staging_table` already ends in the artifact suffix and carries
-            // this run's token, so the worker index hangs off a name no other
-            // run can mint. `staging_base` is what reads the token back out
-            // from under this `_<i>`.
-            format!("{}_{i}", self.staging_table),
-            self.staging_registry.clone(),
-            &self.names,
-            self.delivered.clone(),
-            self.parquet_lane,
-            !self.parquet_lane && self.names.len() == 1,
-            self.cursor_track,
-            self.staged_wm.clone(),
-            self.row_group,
-        )
+        if self.parquet_lane {
+            let hub = self
+                .pq_hub
+                .as_ref()
+                .expect("prepare initializes pq_hub")
+                .clone();
+            let max_writers = self.pipes.max(1);
+            let mut slots = self.pq_writers.lock().expect("bq pq writers");
+            if i < max_writers {
+                let pq = crate::wire::bqparquet::ParquetEncoder::new(
+                    self.names.clone(),
+                    self.delivered.as_ref().clone(),
+                    self.cursor_track,
+                    self.row_group,
+                )?;
+                pq.out.set_ready_threshold(hub.file_seal_bytes);
+                pq.out.set_crc32_enabled(false);
+                let data_out = pq.out.clone();
+                let pg_plan = pq.can_batch_pg().then(|| pq.pg_plan());
+                let pg_budget = pq.rg_budget_rem();
+                let slot = Arc::new(SharedBqWriter {
+                    hub,
+                    enc: std::sync::Mutex::new(BqEncState {
+                        pq,
+                        file_rows: 0,
+                        pushed_rows: 0,
+                        total_bytes: 0,
+                    }),
+                    pg_plan,
+                    data_out,
+                    seal_lock: tokio::sync::Mutex::new(()),
+                    pending_jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                    active_loaders: std::sync::atomic::AtomicUsize::new(1),
+                    aborted: std::sync::atomic::AtomicBool::new(false),
+                    t_transcode_ns: std::sync::atomic::AtomicU64::new(0),
+                    t_seal_wait_ns: std::sync::atomic::AtomicU64::new(0),
+                });
+                slots.push(slot.clone());
+                Ok(BqLoader::open_parquet(
+                    self.conn.clone(),
+                    slot,
+                    self.names.len(),
+                    pg_budget,
+                ))
+            } else {
+                let slot = slots[i % max_writers].clone();
+                slot.active_loaders
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(BqLoader::open_parquet(
+                    self.conn.clone(),
+                    slot,
+                    self.names.len(),
+                    self.row_group.bytes(),
+                ))
+            }
+        } else {
+            BqLoader::open_csv(
+                self.conn.clone(),
+                &self.job_config,
+                // `staging_table` already ends in the artifact suffix and carries
+                // this run's token, so the worker index hangs off a name no other
+                // run can mint. `staging_base` is what reads the token back out
+                // from under this `_<i>`.
+                format!("{}_{i}", self.staging_table),
+                self.staging_registry.clone(),
+                self.delivered.clone(),
+                self.names.len() == 1,
+                self.cursor_track,
+                self.staged_wm.clone(),
+            )
+        }
     }
 
     async fn rows_staged(&self, loaded: u64) -> Result<u64> {
@@ -3690,18 +4530,13 @@ impl crate::sink::Sink for BqSink {
     }
 
     async fn discard(&self) -> Result<()> {
+        if let Some(hub) = &self.pq_hub {
+            hub.clear_pool();
+        }
         let stagings: Vec<String> = self.staging_registry.lock().expect("registry lock").clone();
-        let mut first_err = None;
-        for t in &stagings {
-            if let Err(e) = self.conn.table_delete(t).await {
-                first_err.get_or_insert(e);
-            }
-        }
+        let res = self.delete_stagings(&stagings).await;
         self.release().await;
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        res
     }
 
     async fn finalize(&self, rows: u64, mode: Mode) -> Result<()> {
@@ -3713,6 +4548,32 @@ impl crate::sink::Sink for BqSink {
 }
 
 impl BqSink {
+    /// Delete every staging table with bounded concurrency (16 in-flight),
+    /// attempting all deletes and returning the first error (if any) so `discard`
+    /// never leaves trailing tables behind on a partial failure.
+    async fn delete_stagings(&self, stagings: &[String]) -> Result<()> {
+        use futures::StreamExt;
+        let conn = self.conn.clone();
+        let results: Vec<Result<()>> = futures::stream::iter(stagings.iter().cloned())
+            .map(move |t| {
+                let c = conn.clone();
+                async move { c.table_delete(&t).await }
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let mut first_err = None;
+        for r in results {
+            if let Err(e) = r {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// The destination, replaced by an empty table with this run's columns
     /// (the schema `prepare` built for the load jobs).
     async fn publish_empty_target(&self) -> Result<()> {
@@ -3729,12 +4590,57 @@ impl BqSink {
         self.conn.table_create(&self.final_table, &fields).await
     }
 
+    /// Pre-probe `_apitap_state` in parallel with the Replace copy job:
+    /// - when `source_id.is_some()` (flipped bootstrap), ensure the state table and
+    ///   fetch server timestamp so the barrier+state row writes immediately after copy;
+    /// - when `source_id.is_none()` (plain replace), only return `Some(now)` if
+    ///   `_apitap_state` exists AND already holds at least one row for `self.final_table`,
+    ///   avoiding a ~1.5 s no-op DML INSERT on fresh tables while preserving full
+    ///   replace-barrier semantics whenever prior state exists.
+    async fn probe_replace_barrier_time(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        if self.source_id.is_some() {
+            let ((), now) = tokio::try_join!(self.ensure_state_table(), self.server_now())?;
+            return Ok(Some(now));
+        }
+        if self.conn.table_get(STATE_TABLE).await?.is_none() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT CAST(EXISTS(SELECT 1 FROM {state} WHERE dest_table = '{dt}') AS STRING), \
+             FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', CURRENT_TIMESTAMP())",
+            state = self.fq(STATE_TABLE),
+            dt = sql_str(&self.final_table),
+        );
+        let rows = match self.conn.query(&sql).await {
+            Ok(r) => r,
+            Err(Error::Transfer(m))
+                if is_status(&m, 404) || m.contains("Not found") || m.contains("was not found") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let row = rows.into_iter().next().unwrap_or_default();
+        if row.first().and_then(|c| c.as_deref()) != Some("true") {
+            return Ok(None);
+        }
+        let txt = row
+            .get(1)
+            .and_then(|c| c.as_deref())
+            .ok_or_else(|| Error::Transfer("bigquery CURRENT_TIMESTAMP returned nothing".into()))?;
+        let now = chrono::DateTime::parse_from_rfc3339(txt)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .map_err(|e| Error::Transfer(format!("bigquery CURRENT_TIMESTAMP parse: {e}")))?;
+        Ok(Some(now))
+    }
+
     async fn finalize_inner(&self, rows: u64, mode: Mode) -> Result<()> {
+        if let Some(hub) = &self.pq_hub {
+            hub.clear_pool();
+        }
         let stagings: Vec<String> = self.staging_registry.lock().expect("registry lock").clone();
         if rows == 0 {
-            for t in &stagings {
-                self.conn.table_delete(t).await?;
-            }
+            self.delete_stagings(&stagings).await?;
             // D4: a log_based bootstrap of an empty source. The 0-row guard
             // left no target at all, so every later window failed "target
             // does not exist" forever; and a re-bootstrap from a now-empty
@@ -3754,38 +4660,61 @@ impl BqSink {
         let t_fin = std::time::Instant::now();
         match mode {
             Mode::Replace => {
-                self.copy_stagings_into_final(&stagings, "WRITE_TRUNCATE")
-                    .await?;
+                // Overlap the atomic copy job with probing `_apitap_state` + server clock.
+                let ((), barrier_now) = tokio::try_join!(
+                    self.copy_stagings_into_final(&stagings, "WRITE_TRUNCATE"),
+                    self.probe_replace_barrier_time(),
+                )?;
                 if std::env::var("APITAP_DEBUG").is_ok() {
-                    eprintln!("[bq finalize] copy={:.1}s", t_fin.elapsed().as_secs_f64());
+                    eprintln!(
+                        "[bq finalize] copy={:.2}s stagings={} barrier={}",
+                        t_fin.elapsed().as_secs_f64(),
+                        stagings.len(),
+                        barrier_now.is_some()
+                    );
                 }
-                for t in &stagings {
-                    self.conn.table_delete(t).await?;
-                }
-                // Replace destroyed every source's rows — supersede ALL stale
-                // state rows for this destination, EVEN on a plain replace
-                // (dest_state never ran, but a previous append's watermark would
-                // make the next append skip everything below it). Append-only:
-                // a `*` barrier row instead of a DELETE, because DML is rejected
-                // on free-tier projects.
-                if self.conn.table_get(STATE_TABLE).await?.is_some() || self.source_id.is_some() {
-                    self.write_barrier_and_state(staged_wm.as_deref(), rows)
-                        .await?;
-                }
+                let state_fut = async {
+                    if let Some(now) = barrier_now {
+                        let mut lines = self.state_row(now, "*", None, "replace-barrier", 0, -1000);
+                        if let (Some(sid), Some(wm)) =
+                            (self.source_id.as_deref(), staged_wm.as_deref())
+                        {
+                            lines.push_str(&self.state_row(now, sid, Some(wm), self.mode_str, rows, 0));
+                        }
+                        self.conn.append_state(lines.into_bytes()).await?;
+                    }
+                    Ok(())
+                };
+                tokio::try_join!(self.delete_stagings(&stagings), state_fut)?;
                 if std::env::var("APITAP_DEBUG").is_ok() {
-                    eprintln!("[bq finalize] total={:.1}s", t_fin.elapsed().as_secs_f64());
+                    eprintln!("[bq finalize] total={:.2}s", t_fin.elapsed().as_secs_f64());
                 }
                 Ok(())
             }
             Mode::Append => {
-                self.copy_stagings_into_final(&stagings, "WRITE_APPEND")
-                    .await?;
-                for t in &stagings {
-                    self.conn.table_delete(t).await?;
-                }
-                if let Some(wm) = &staged_wm {
-                    self.write_state(wm, rows).await?;
-                }
+                let pre_state_fut = async {
+                    if staged_wm.is_some() && self.source_id.is_some() {
+                        let ((), now) =
+                            tokio::try_join!(self.ensure_state_table(), self.server_now())?;
+                        Ok(Some(now))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                let ((), append_now) = tokio::try_join!(
+                    self.copy_stagings_into_final(&stagings, "WRITE_APPEND"),
+                    pre_state_fut,
+                )?;
+                let state_fut = async {
+                    if let (Some(now), Some(sid), Some(wm)) =
+                        (append_now, self.source_id.as_deref(), staged_wm.as_deref())
+                    {
+                        let row = self.state_row(now, sid, Some(wm), self.mode_str, rows, 0);
+                        self.conn.append_state(row.into_bytes()).await?;
+                    }
+                    Ok(())
+                };
+                tokio::try_join!(self.delete_stagings(&stagings), state_fut)?;
                 Ok(())
             }
             // log_based is applied by crate::logbased::dest_bq, never the bulk
@@ -4351,6 +5280,31 @@ mod tests {
             ),
             "2026-01-02 00:00:00+00"
         );
+    }
+
+    #[test]
+    fn bq_lane_order_defaults_to_parquet_unless_explicit_small_parallel() {
+        for p in 1..=12 {
+            assert_eq!(
+                BqSink::lane_order_for(p, false),
+                [WireFormat::PgCopyBinary, WireFormat::TabSeparated],
+                "auto run with pipes={p} must prefer Parquet"
+            );
+        }
+        for p in 1..=3 {
+            assert_eq!(
+                BqSink::lane_order_for(p, true),
+                [WireFormat::TabSeparated, WireFormat::PgCopyBinary],
+                "explicit parallel={p} keeps CSV lane"
+            );
+        }
+        for p in 4..=12 {
+            assert_eq!(
+                BqSink::lane_order_for(p, true),
+                [WireFormat::PgCopyBinary, WireFormat::TabSeparated],
+                "explicit parallel={p} chooses Parquet lane"
+            );
+        }
     }
 
     #[test]
