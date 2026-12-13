@@ -239,6 +239,31 @@ struct EligibleMeta {
     k_shards: usize,
 }
 
+const PEEK_SLOT_HEADROOM: usize = 2;
+
+fn choose_peek_shards(free_slots: usize, wal_bytes: u64, forced: Option<usize>) -> Option<usize> {
+    let usable = free_slots.saturating_sub(PEEK_SLOT_HEADROOM);
+    if let Some(f) = forced {
+        if usable >= f {
+            Some(f)
+        } else if usable >= 4 && f >= 4 {
+            Some(4)
+        } else if usable >= 2 {
+            Some(2)
+        } else {
+            None
+        }
+    } else if usable >= 8 && wal_bytes >= (16 << 20) {
+        Some(8)
+    } else if usable >= 4 {
+        Some(4)
+    } else if usable >= 2 {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 async fn check_eligible(
     src: &PgPool,
     ctx: &TableCtx,
@@ -250,26 +275,7 @@ async fn check_eligible(
         return None;
     }
 
-    let free = meta.free_slots;
-    let k_shards = if let Some(forced) = env_peek_shards() {
-        if free >= forced + 1 {
-            forced
-        } else if free >= 5 && forced >= 4 {
-            4
-        } else if free >= 3 {
-            2
-        } else {
-            return None;
-        }
-    } else if free >= 9 && wal_bytes >= (16 << 20) {
-        8
-    } else if free >= 5 {
-        4
-    } else if free >= 3 {
-        2
-    } else {
-        return None;
-    };
+    let k_shards = choose_peek_shards(meta.free_slots, wal_bytes, env_peek_shards())?;
 
     Some(EligibleMeta {
         pk_col: meta.pk_col,
@@ -1231,5 +1237,19 @@ mod tests {
         assert!(override_active(true, false, false));
         assert!(override_active(false, true, false));
         assert!(override_active(false, false, true));
+    }
+
+    #[test]
+    fn choose_peek_shards_reserves_two_slot_headroom() {
+        // 3 free slots -> only 1 usable after 2-slot headroom -> refuse peek.
+        assert_eq!(choose_peek_shards(3, 32 << 20, None), None);
+        // 4 free slots -> 2 usable -> 2 shards (2 spare slots preserved).
+        assert_eq!(choose_peek_shards(4, 32 << 20, None), Some(2));
+        // 6 free slots -> 4 usable -> 4 shards.
+        assert_eq!(choose_peek_shards(6, 32 << 20, None), Some(4));
+        // 10 free slots -> 8 usable -> 8 shards on >=16 MiB WAL.
+        assert_eq!(choose_peek_shards(10, 16 << 20, None), Some(8));
+        // Forced 8 with only 6 free degrades safely to 4.
+        assert_eq!(choose_peek_shards(6, 32 << 20, Some(8)), Some(4));
     }
 }

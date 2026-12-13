@@ -778,7 +778,16 @@ pub(crate) async fn run_many(
         ));
     }
     if opts.slots_auto {
-        let n = auto_slots(tables.len());
+        let avail = if matches!(scheme(src_url), "postgres" | "postgresql") && tables.len() > 1 {
+            probe_pg_available_slots(src_url).await
+        } else {
+            None
+        };
+        let n = safe_auto_slots_for(
+            crate::pipeline::cpu_limit_cores().unwrap_or(1.0),
+            tables.len(),
+            avail,
+        );
         if n > 1 {
             return run_sloted(src_url, dst_url, tables, opts, n, started).await;
         }
@@ -2075,18 +2084,10 @@ async fn bootstrap_group(
             }
         }
     }
-    let pgsnap_marks = if !opts.changelog && ctxs.len() == 1 && matches!(dest, Dest::Ch(_)) {
-        crate::logbased::pgsnap::capture_bootstrap_marker(
-            src_url,
-            &snapshot,
-            ctxs[0].relid,
-            &ctxs[0].dest_table,
-            &ctxs[0].source_id,
-            lsn,
-        )
-        .await
+    let pgsnap_marks = if !opts.changelog && !ctxs.is_empty() && matches!(dest, Dest::Ch(_)) {
+        crate::logbased::pgsnap::capture_bootstrap_markers(src_url, &snapshot, ctxs, lsn).await
     } else {
-        None
+        HashMap::new()
     };
     ws.stop_replication().await.ok();
 
@@ -2113,7 +2114,7 @@ async fn bootstrap_group(
     // on the tenure's commit gate (every one updates the run's fence row).
     let fins: Vec<Result<()>> =
         futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
-            let extra = pgsnap_marks.clone();
+            let extra = pgsnap_marks.get(&c.relid).cloned();
             async move {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
                 let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
@@ -2357,8 +2358,17 @@ async fn drain_group(
     // reports a window fully committed (watch channel carries the last
     // committed end_lsn back) — never past unapplied WAL, exactly like the
     // serial loop, just off the clock.
+    let want_pgsnap_refresh =
+        !changelog && follow_secs().is_none() && matches!(tenure.dest(), Dest::Ch(_));
+    let pre_drain_xid = if want_pgsnap_refresh {
+        crate::logbased::pgsnap::capture_pre_drain_xid(src).await
+    } else {
+        None
+    };
+
     let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
     let (applied_tx, applied_rx) = tokio::sync::watch::channel::<u64>(wm);
+    let applied_rx_end = applied_rx.clone();
     let members: Vec<crate::logbased::dest_bq::Member> = ctxs
         .iter()
         .map(|c| {
@@ -2370,7 +2380,7 @@ async fn drain_group(
         })
         .collect();
     let apply = AbortOnDrop::spawn(apply_windows(
-        tenure,
+        tenure.clone(),
         Some(src.clone()),
         members,
         floors,
@@ -2401,7 +2411,17 @@ async fn drain_group(
     )
     .await;
     ws.stop_replication().await.ok();
-    Ok(drained?.into_iter().map(|r| (r, 1)).collect())
+    let rows = drained?;
+    let final_wm = *applied_rx_end.borrow();
+    if let Some((pre_xmin, pre_xmax)) = pre_drain_xid {
+        if final_wm > wm && cap.is_none() {
+            crate::logbased::pgsnap::refresh_markers_after_drain(
+                src, &tenure, ctxs, pre_xmin, pre_xmax, final_wm,
+            )
+            .await;
+        }
+    }
+    Ok(rows.into_iter().map(|r| (r, 1)).collect())
 }
 
 /// A spawned task that cannot outlive its owner: dropped before it was
@@ -3462,6 +3482,49 @@ fn auto_slots_for(cores: f64, tables: usize) -> usize {
     n.clamp(1, tables.min(8))
 }
 
+/// Cap `auto_slots_for` to Postgres's available replication slots while always
+/// reserving at least 2 spare slots for RDS/Cloud SQL replicas or other tools.
+fn safe_auto_slots_for(cores: f64, tables: usize, available_slots: Option<usize>) -> usize {
+    let base = auto_slots_for(cores, tables);
+    match available_slots {
+        Some(avail) => base.min(avail.saturating_sub(2).max(1)),
+        None => base,
+    }
+}
+
+/// Probe `(free_slots + inactive apitap_* slots)` on Postgres with a short 3 s
+/// timeout. Including inactive `apitap_*` slots keeps re-runs deterministic on
+/// the same slot count (never shrinking a previously bootstrapped group when
+/// its own idle slots are counted in `pg_replication_slots`).
+async fn probe_pg_available_slots(src_url: &str) -> Option<usize> {
+    let pool_url = crate::dialect::postgres::secure_url(src_url);
+    let pool = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        PgPoolOptions::new().max_connections(1).connect(&pool_url),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let row: Option<(i32, i32)> = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        sqlx::query_as(
+            "SELECT \
+               (current_setting('max_replication_slots')::int - count(*)::int), \
+               count(*) FILTER (WHERE slot_name LIKE 'apitap\\_%' AND NOT active)::int \
+             FROM pg_replication_slots",
+        )
+        .fetch_optional(&pool),
+    )
+    .await
+    .ok()?
+    .ok()
+    .flatten();
+    pool.close().await;
+    let (free, inactive_apitap) = row?;
+    Some((free.max(0) + inactive_apitap.max(0)) as usize)
+}
+
+#[allow(dead_code)]
 fn auto_slots(tables: usize) -> usize {
     auto_slots_for(crate::pipeline::cpu_limit_cores().unwrap_or(1.0), tables)
 }
@@ -3802,6 +3865,21 @@ mod tests {
         assert_eq!(auto_slots_for(0.1, 4), 1);
         assert_eq!(auto_slots_for(8.0, 3), 3);
         assert_eq!(auto_slots_for(2.0, 100), 8);
+    }
+
+    #[test]
+    fn safe_auto_slots_leaves_two_slot_headroom_for_small_rds() {
+        // Small RDS (max_replication_slots=5, 0 used) on a 2.0 vCPU worker (base=8):
+        // must clamp to 3 so 2 spare slots remain for RDS/Cloud SQL.
+        assert_eq!(safe_auto_slots_for(2.0, 10, Some(5)), 3);
+        // Tight RDS with only 2 available slots -> 1 slot (never 0, never exhausts).
+        assert_eq!(safe_auto_slots_for(2.0, 10, Some(2)), 1);
+        // Large PG with 16 available slots -> full base=8.
+        assert_eq!(safe_auto_slots_for(2.0, 10, Some(16)), 8);
+        // 0.5 vCPU (base=2) with 16 available -> still 2.
+        assert_eq!(safe_auto_slots_for(0.5, 10, Some(16)), 2);
+        // Probe failed (None) -> falls back to base.
+        assert_eq!(safe_auto_slots_for(0.5, 10, None), 2);
     }
 
     /// The parallel-apply switch: exactly "1" turns it on; anything else is
