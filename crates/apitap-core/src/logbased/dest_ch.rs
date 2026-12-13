@@ -5017,6 +5017,11 @@ mod store {
             self.s.ch.read_bytes(sql).await
         }
 
+        pub(crate) async fn read_raw_stream(&self, sql: &str) -> Result<reqwest::Response> {
+            self.s.note("read");
+            self.s.ch.read_stream(sql).await
+        }
+
         /// Prepare a fenced `RowBinary` insert statement once so multiple
         /// concurrent streams (`open_prepared_rb_stream` / `insert_prepared_rb`)
         /// can upload disjoint chunks in parallel under the same pin.

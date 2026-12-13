@@ -736,6 +736,49 @@ impl ChConn {
         }
     }
 
+    /// Execute a read-only SQL query and return the raw streaming HTTP response
+    /// so large RowBinary streams (e.g. sorted PK anti-diff) consume O(1) RAM.
+    pub(crate) async fn read_stream(&self, sql: &str) -> Result<reqwest::Response> {
+        const BACKOFF_MS: [u64; 3] = [500, 2000, 4500];
+        let mut attempt = 0usize;
+        loop {
+            let sent = self
+                .client
+                .post(&self.base)
+                .basic_auth(&self.user, Some(&self.password))
+                .query(&self.params("")[..4])
+                .query(&Self::PINNED)
+                .query(&[("readonly", "2")])
+                .body(sql.to_string())
+                .send()
+                .await;
+            if matches!(&sent, Err(e) if e.is_connect()) && attempt < BACKOFF_MS.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            let resp =
+                sent.map_err(|e| Error::Connect(format!("clickhouse: {}", crate::http::why(e))))?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            let body = resp.text().await.unwrap_or_default();
+            let is_proxy_5xx =
+                matches!(status.as_u16(), 502 | 503 | 504) && !body.contains("DB::Exception");
+            if is_proxy_5xx && attempt < BACKOFF_MS.len() {
+                tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt])).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(Error::Transfer(format!(
+                "clickhouse {status}: {}{}",
+                body.trim(),
+                readonly_hint(&body)
+            )));
+        }
+    }
+
     async fn exec_inner(
         &self,
         query: &str,

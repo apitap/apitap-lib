@@ -1,6 +1,6 @@
-//! PostgreSQL 15+ snapshot-pinned MVCC delta + bounded chunked 1-column PK
-//! anti-diff catch-up accelerator for single- and multi-table ClickHouse
-//! `ReplacingMergeTree(_apitap_ver, _apitap_deleted)` replica drains.
+//! PostgreSQL 15+ snapshot-pinned MVCC delta + O(1)-RAM two-pointer streaming
+//! 1-column PK anti-diff catch-up accelerator for single- and multi-table
+//! ClickHouse `ReplacingMergeTree(_apitap_ver, _apitap_deleted)` replica drains.
 //!
 //! When a large WAL backlog accumulates (`>= 16 MiB`), PostgreSQL's single-threaded
 //! `ReorderBuffer` decoding hits an irreducible server floor (~165K rows/s per core
@@ -8,15 +8,15 @@
 //! this module:
 //! 1. Exports ONE fresh consistent logical snapshot `(L_new, snap_name)` via
 //!    `CREATE_REPLICATION_SLOT "apitap_sn_..." TEMPORARY LOGICAL pgoutput EXPORT_SNAPSHOT`
-//!    (bounded by a 500 ms timeout so a long-running concurrent write tx falls
-//!    back immediately to standard WAL draining).
+//!    (bounded by a 2.5 s timeout so a genuinely hung write tx falls back cleanly
+//!    while surviving normal burst traffic).
 //! 2. Pins `max_lanes + 1` read-only `REPEATABLE READ` connections to
 //!    `SET TRANSACTION SNAPSHOT`, then drops the temporary slot immediately.
 //! 3. Validates strict MVCC + schema + filenode safety for EVERY table in `ctxs`
 //!    inside `snap_name` before touching ClickHouse or the anchor slot:
 //!    - PG >= 15, `relkind = 'r'`, matching `c.oid`, matching `relfilenode`
 //!      (any `TRUNCATE`, `VACUUM FULL`, or `CLUSTER` changes `relfilenode` and
-//!      falls back cleanly to WAL drain!), `reltuples <= 100_000_000`, `0` generated
+//!      falls back cleanly to WAL drain!), `reltuples <= 1_000_000_000`, `0` generated
 //!      columns, single NOT NULL INT2/INT4/INT8 PK, non-nullable ClickHouse PK,
 //!      no wraparound (`age(relfrozenxid) > age(xid32_wm)`, `age(xid32_wm) >= 0`,
 //!      `(xmax_new - xmin_wm) < 1_000_000_000`), and exact 1-to-1 PG/CH column
@@ -26,11 +26,14 @@
 //!      lanes (`WHERE pk >= lo AND pk <= hi AND age(xmin) >= 0 AND age(xmin) <= age(xid32_wm)`)
 //!      directly through `Transcoder::with_ver_suffix` into concurrent ClickHouse
 //!      `ChOwnedRbStream`s (`512 KiB` buffers).
-//!    - Concurrently runs a bounded chunked 1-column PK anti-diff across the
-//!      combined `[min(pg_min, ch_min), max(pg_max, ch_max)]` range (chunked to
-//!      `<= 1M` rows / `~16 MB` RAM per chunk, scaled by `budget_denom`), so
-//!      tables with 5M–50M+ rows stay strictly bounded inside a `256 MB` cage
-//!      while never missing a single DELETE tombstone at any PK boundary.
+//!    - Concurrently runs an **O(1)-RAM (~530 KiB) two-pointer streaming PK anti-diff**:
+//!      Postgres streams live PKs within ClickHouse's existing `[ch_min, ch_max]`
+//!      bounds via an index-only `ORDER BY pk ASC` `COPY BINARY` stream (skipping
+//!      100% of newly inserted PKs above `ch_max`!), while ClickHouse streams
+//!      `SELECT toInt64(pk) ... FINAL WHERE _apitap_deleted = 0 ORDER BY toInt64(pk) ASC
+//!      FORMAT RowBinary` chunk-by-chunk over HTTP. Because both streams are sorted,
+//!      a classic two-pointer merge finds every deleted PK in constant memory —
+//!      100% immune to arbitrary PK skew, 295M+ PK gaps, Snowflake IDs, or 100M+ rows.
 //! 5. Commits all tables' streams and tombstones, updates `_apitap_state`
 //!    atomically with 3 marks per table (`source_id`,
 //!    `server-identity:pgsnap-xid:{source_id}`,
@@ -56,9 +59,9 @@ use std::time::Duration;
 const DEFAULT_MIN_SNAP_WAL_BYTES: u64 = 16 << 20;
 const SNAP_LANES: usize = 4;
 const STREAM_CHUNK_BYTES: usize = 512 << 10;
-const MAX_SNAPSHOT_RELTUPLES: f64 = 100_000_000.0;
-const PK_ANTIDIFF_CHUNK_ROWS: usize = 1_000_000;
-const MAX_PK_ANTIDIFF_CHUNK_ROWS: usize = 2_500_000;
+const PK_STREAM_CHUNK_BYTES: usize = 256 << 10;
+const MAX_SNAPSHOT_RELTUPLES: f64 = 1_000_000_000.0;
+const EXPORT_SNAPSHOT_TIMEOUT_MS: u64 = 2_500;
 const MAX_PK_ANTIDIFF_TOTAL_DELETES: usize = 2_500_000;
 const DELETE_UPLOAD_BATCH_ROWS: usize = 500_000;
 const MAX_XID_SPAN: u64 = 1_000_000_000;
@@ -92,40 +95,6 @@ fn min_snap_wal_bytes() -> u64 {
 
 pub(crate) fn snap_lanes_for_budget(budget_denom: usize) -> usize {
     (SNAP_LANES / budget_denom.max(1)).clamp(1, SNAP_LANES)
-}
-
-pub(crate) fn pk_antidiff_chunk_rows_for_budget(budget_denom: usize) -> usize {
-    (PK_ANTIDIFF_CHUNK_ROWS / budget_denom.max(1)).clamp(250_000, PK_ANTIDIFF_CHUNK_ROWS)
-}
-
-/// Partition `[global_lo, global_hi]` into disjoint, contiguous inclusive PK
-/// sub-ranges targeting `<= chunk_rows` rows per chunk so large tables
-/// (5M–50M+ rows) run with constant `O(chunk_rows)` RAM inside a 256 MB cage.
-pub(crate) fn plan_pk_antidiff_chunks(
-    global_lo: i64,
-    global_hi: i64,
-    est_rows: u64,
-    chunk_rows: usize,
-) -> Vec<(i64, i64)> {
-    if global_lo > global_hi {
-        return Vec::new();
-    }
-    let span: i128 = (global_hi as i128) - (global_lo as i128) + 1;
-    let target = chunk_rows.max(1) as u64;
-    let by_rows = est_rows.div_ceil(target).clamp(1, 256) as usize;
-    let max_by_span = span.min(256) as usize;
-    let n_chunks = by_rows.min(max_by_span).max(1);
-    let mut out = Vec::with_capacity(n_chunks);
-    for k in 0..n_chunks {
-        let k_lo = (global_lo as i128) + (span * (k as i128)) / (n_chunks as i128);
-        let k_hi = if k + 1 == n_chunks {
-            global_hi as i128
-        } else {
-            (global_lo as i128) + (span * ((k + 1) as i128)) / (n_chunks as i128) - 1
-        };
-        out.push((k_lo as i64, k_hi as i64));
-    }
-    out
 }
 
 fn mint_tag() -> String {
@@ -210,13 +179,25 @@ pub(crate) async fn capture_bootstrap_markers(
     };
     let by_relid: HashMap<u32, &TableCtx> = ctxs.iter().map(|c| (c.relid, c)).collect();
     for r in &rows {
-        let Some(xmin_wm) = r.first().and_then(|v| v.as_deref()).and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(xmin_wm) = r
+            .first()
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
             continue;
         };
-        let Some(xmax_wm) = r.get(1).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(xmax_wm) = r
+            .get(1)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
             continue;
         };
-        let Some(oid_u32) = r.get(2).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(oid_u32) = r
+            .get(2)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
             continue;
         };
         let Some(filenode) = r
@@ -228,7 +209,11 @@ pub(crate) async fn capture_bootstrap_markers(
         else {
             continue;
         };
-        let Some(tup_stat) = r.get(4).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u64>().ok()) else {
+        let Some(tup_stat) = r
+            .get(4)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
             continue;
         };
         if xmin_wm == 0 {
@@ -300,7 +285,11 @@ pub(crate) async fn refresh_markers_after_drain(
         return;
     };
     for c in ctxs {
-        if c.pk_cols.len() != 1 || !ch_dest.store().insert_only_for(&c.dest_table, &c.pk_cols).await
+        if c.pk_cols.len() != 1
+            || !ch_dest
+                .store()
+                .insert_only_for(&c.dest_table, &c.pk_cols)
+                .await
         {
             return;
         }
@@ -376,7 +365,7 @@ impl PgCopyI64Parser {
         }
     }
 
-    fn feed(&mut self, chunk: &[u8], out: &mut Vec<i64>, cap: usize) -> Result<bool> {
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<i64>) -> Result<bool> {
         if self.trailer_seen || chunk.is_empty() {
             return Ok(true);
         }
@@ -444,9 +433,6 @@ impl PgCopyI64Parser {
                 self.buf[self.pos + 13],
             ]);
             self.pos += 14;
-            if out.len() >= cap {
-                return Ok(false);
-            }
             out.push(pk);
         }
 
@@ -462,6 +448,241 @@ impl PgCopyI64Parser {
         }
         Ok(true)
     }
+}
+
+/// Chunk-boundary-safe streaming decoder for ClickHouse RowBinary `Int64`
+/// (`SELECT toInt64(pk) ... ORDER BY toInt64(pk) ASC FORMAT RowBinary`).
+struct ChI64LeStreamDecoder {
+    carry: [u8; 8],
+    carry_len: usize,
+}
+
+impl ChI64LeStreamDecoder {
+    fn new() -> Self {
+        Self {
+            carry: [0u8; 8],
+            carry_len: 0,
+        }
+    }
+
+    fn feed(&mut self, mut chunk: &[u8], out: &mut Vec<i64>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.carry_len > 0 {
+            let need = 8 - self.carry_len;
+            let take = need.min(chunk.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&chunk[..take]);
+            self.carry_len += take;
+            chunk = &chunk[take..];
+            if self.carry_len == 8 {
+                out.push(i64::from_le_bytes(self.carry));
+                self.carry_len = 0;
+            }
+        }
+        let mut iter = chunk.chunks_exact(8);
+        for c in &mut iter {
+            out.push(i64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rem = iter.remainder();
+        if !rem.is_empty() {
+            self.carry[..rem.len()].copy_from_slice(rem);
+            self.carry_len = rem.len();
+        }
+    }
+
+    fn finish(&self) -> bool {
+        self.carry_len == 0
+    }
+}
+
+enum StreamItem {
+    Pk(i64),
+    Eof,
+    Fallback,
+}
+
+/// O(1)-RAM sorted PK stream from Postgres (`COPY (... ORDER BY pk ASC) TO STDOUT (FORMAT binary)`).
+struct PgSortedPkStream<'a> {
+    ws: &'a mut Walsender,
+    parser: PgCopyI64Parser,
+    raw_buf: Vec<u8>,
+    buf: Vec<i64>,
+    idx: usize,
+    prev: Option<i64>,
+    eof: bool,
+}
+
+impl<'a> PgSortedPkStream<'a> {
+    async fn start(ws: &'a mut Walsender, sql: &str) -> Result<Self> {
+        ws.copy_out_start(sql).await?;
+        Ok(Self {
+            ws,
+            parser: PgCopyI64Parser::new(),
+            raw_buf: Vec::with_capacity(PK_STREAM_CHUNK_BYTES),
+            buf: Vec::with_capacity(32_768),
+            idx: 0,
+            prev: None,
+            eof: false,
+        })
+    }
+
+    async fn next_pk(&mut self) -> Result<StreamItem> {
+        loop {
+            while self.idx < self.buf.len() {
+                let pk = self.buf[self.idx];
+                self.idx += 1;
+                if let Some(p) = self.prev {
+                    if pk < p {
+                        return Ok(StreamItem::Fallback);
+                    }
+                    if pk == p {
+                        continue;
+                    }
+                }
+                self.prev = Some(pk);
+                return Ok(StreamItem::Pk(pk));
+            }
+            if self.eof {
+                return Ok(if self.parser.trailer_seen {
+                    StreamItem::Eof
+                } else {
+                    StreamItem::Fallback
+                });
+            }
+            self.buf.clear();
+            self.idx = 0;
+            if self
+                .ws
+                .copy_out_next(&mut self.raw_buf, PK_STREAM_CHUNK_BYTES)
+                .await?
+            {
+                if crate::shutdown::requested() {
+                    return Ok(StreamItem::Fallback);
+                }
+                if !self.parser.feed(&self.raw_buf, &mut self.buf)? {
+                    return Ok(StreamItem::Fallback);
+                }
+            } else {
+                self.eof = true;
+            }
+        }
+    }
+
+    /// Consume any remaining COPY bytes so `self.ws` returns cleanly to
+    /// `ReadyForQuery` for the next table in a multi-table group.
+    async fn finish_drain(&mut self) -> Result<bool> {
+        while !self.eof {
+            if self
+                .ws
+                .copy_out_next(&mut self.raw_buf, PK_STREAM_CHUNK_BYTES)
+                .await?
+            {
+                if crate::shutdown::requested() {
+                    return Ok(false);
+                }
+                self.buf.clear();
+                if !self.parser.feed(&self.raw_buf, &mut self.buf)? {
+                    return Ok(false);
+                }
+            } else {
+                self.eof = true;
+            }
+        }
+        Ok(self.parser.trailer_seen)
+    }
+}
+
+/// O(1)-RAM sorted PK stream from ClickHouse (`ORDER BY toInt64(pk) ASC FORMAT RowBinary`).
+struct ChSortedPkStream {
+    resp: reqwest::Response,
+    dec: ChI64LeStreamDecoder,
+    buf: Vec<i64>,
+    idx: usize,
+    prev: Option<i64>,
+    eof: bool,
+}
+
+impl ChSortedPkStream {
+    fn new(resp: reqwest::Response) -> Self {
+        Self {
+            resp,
+            dec: ChI64LeStreamDecoder::new(),
+            buf: Vec::with_capacity(16_384),
+            idx: 0,
+            prev: None,
+            eof: false,
+        }
+    }
+
+    async fn next_pk(&mut self) -> Result<StreamItem> {
+        loop {
+            while self.idx < self.buf.len() {
+                let pk = self.buf[self.idx];
+                self.idx += 1;
+                if let Some(p) = self.prev {
+                    if pk < p {
+                        return Ok(StreamItem::Fallback);
+                    }
+                    if pk == p {
+                        continue;
+                    }
+                }
+                self.prev = Some(pk);
+                return Ok(StreamItem::Pk(pk));
+            }
+            if self.eof {
+                return Ok(if self.dec.finish() {
+                    StreamItem::Eof
+                } else {
+                    StreamItem::Fallback
+                });
+            }
+            self.buf.clear();
+            self.idx = 0;
+            match self
+                .resp
+                .chunk()
+                .await
+                .map_err(|e| Error::Transfer(format!("pgsnap: CH PK stream read: {e}")))?
+            {
+                Some(chunk) => {
+                    if crate::shutdown::requested() {
+                        return Ok(StreamItem::Fallback);
+                    }
+                    self.dec.feed(&chunk, &mut self.buf);
+                }
+                None => {
+                    self.eof = true;
+                }
+            }
+        }
+    }
+}
+
+/// Pure two-pointer merge over two sorted ascending PK slices returning every PK
+/// present in `ch_pks` and absent from `pg_pks` (the exact DELETE set).
+#[cfg(test)]
+fn diff_sorted_pk_slices(pg_pks: &[i64], ch_pks: &[i64]) -> Vec<i64> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while j < ch_pks.len() {
+        let c = ch_pks[j];
+        if j > 0 && ch_pks[j - 1] == c {
+            j += 1;
+            continue;
+        }
+        while i < pg_pks.len() && pg_pks[i] < c {
+            i += 1;
+        }
+        if i < pg_pks.len() && pg_pks[i] == c {
+            i += 1;
+        } else {
+            out.push(c);
+        }
+        j += 1;
+    }
+    out
 }
 
 async fn connect_pinned_reader(src_url: &str, snap_name: &str) -> Result<Walsender> {
@@ -507,10 +728,8 @@ struct TableSnapPlan {
     del_cols: Vec<String>,
     rb_types: Vec<(RbType, bool)>,
     upsert_ranges: Vec<(i64, i64)>,
-    antidiff_chunks: Vec<(i64, i64)>,
     pg_has_rows: bool,
-    ch_has_rows: bool,
-    est_rows_per_chunk: usize,
+    ch_bounds: Option<(i64, i64, u64)>,
 }
 
 async fn query_ch_pk_bounds(
@@ -544,11 +763,11 @@ async fn query_ch_pk_bounds(
     Ok(Some((lo, hi, cnt)))
 }
 
-/// Attempt snapshot-pinned multi-lane MVCC `COPY BINARY` delta + bounded
-/// chunked 1-col PK anti-diff catch-up into ClickHouse
+/// Attempt snapshot-pinned multi-lane MVCC `COPY BINARY` delta + O(1)-RAM
+/// two-pointer streaming 1-col PK anti-diff catch-up into ClickHouse
 /// `ReplacingMergeTree(_apitap_ver, _apitap_deleted)`.
-/// Supports both single-table and multi-table groups (`ctxs.len() >= 1`,
-/// `budget_denom >= 1`) and large tables (`> 2M` rows) inside `256 MB` RAM.
+/// Supports single- and multi-table groups (`ctxs.len() >= 1`, `budget_denom >= 1`),
+/// large tables up to `1B` rows, and arbitrary PK skew/gaps inside `256 MB` RAM.
 /// Returns `Ok(None)` cleanly before touching ClickHouse or the anchor slot on
 /// any ineligibility or fallback condition.
 #[allow(clippy::too_many_arguments)]
@@ -591,7 +810,6 @@ pub(crate) async fn try_snapshot_delta_drain(
     }
 
     let max_lanes = snap_lanes_for_budget(budget_denom);
-    let chunk_rows = pk_antidiff_chunk_rows_for_budget(budget_denom);
 
     for ctx in ctxs {
         if ctx.pk_cols.len() != 1 || ctx.qualified.split_once('.').is_none() {
@@ -692,7 +910,8 @@ pub(crate) async fn try_snapshot_delta_drain(
     }
 
     // Export ONE fresh consistent logical snapshot (L_new, snap_name) under a
-    // tight 500 ms timeout so any long-running open write tx falls back immediately.
+    // bounded 2.5 s timeout so normal burst traffic succeeds while any truly
+    // stuck long-running write tx still falls back cleanly.
     let mut ws_hold = match Walsender::connect(src_url).await {
         Ok(w) => w,
         Err(_) => return Ok(None),
@@ -711,7 +930,7 @@ pub(crate) async fn try_snapshot_delta_drain(
         "CREATE_REPLICATION_SLOT \"{tmp_slot}\" TEMPORARY LOGICAL pgoutput EXPORT_SNAPSHOT"
     );
     let slot_rows = match tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_millis(EXPORT_SNAPSHOT_TIMEOUT_MS),
         ws_hold.simple_query(&create_sql),
     )
     .await
@@ -930,21 +1149,6 @@ pub(crate) async fn try_snapshot_delta_drain(
             _ => return Ok(None),
         };
 
-        // Combined PK bounds covering both PG and ClickHouse live keys so
-        // deletes at the extreme low/high ends of the table are never missed.
-        let (antidiff_chunks, ch_has_rows, est_rows_per_chunk) = match pre.ch_bounds {
-            None => (Vec::new(), false, 0usize),
-            Some((ch_lo, ch_hi, ch_cnt)) => {
-                let global_lo = pg_min_pk.map_or(ch_lo, |p| p.min(ch_lo));
-                let global_hi = pg_max_pk.map_or(ch_hi, |p| p.max(ch_hi));
-                let est_rows = (reltuples.max(0.0) as u64).max(ch_cnt);
-                let chunks = plan_pk_antidiff_chunks(global_lo, global_hi, est_rows, chunk_rows);
-                let per_chunk = ((est_rows as usize) / chunks.len().max(1))
-                    .clamp(4096, MAX_PK_ANTIDIFF_CHUNK_ROWS);
-                (chunks, true, per_chunk)
-            }
-        };
-
         let up_cols = insert_only_cols(&pg_col_names);
         let del_cols = insert_only_cols(&ctx.pk_cols);
         let col_select_csv = pg_col_names
@@ -973,10 +1177,8 @@ pub(crate) async fn try_snapshot_delta_drain(
             del_cols,
             rb_types,
             upsert_ranges,
-            antidiff_chunks,
             pg_has_rows,
-            ch_has_rows,
-            est_rows_per_chunk,
+            ch_bounds: pre.ch_bounds,
         });
     }
 
@@ -984,7 +1186,6 @@ pub(crate) async fn try_snapshot_delta_drain(
     let mut per_table_reported: Vec<(u64, usize)> = vec![(0, 1); ctxs.len()];
     let mut total_upserted = 0u64;
     let mut total_deleted = 0u64;
-    let mut total_chunks = 0usize;
     let mut any_committed = false;
 
     {
@@ -1070,105 +1271,106 @@ pub(crate) async fn try_snapshot_delta_drain(
                     }
                 });
 
-            // Concurrent bounded chunked 1-column PK anti-diff: collects
-            // deleted PKs across disjoint chunks (constant O(chunk_rows) RAM)
-            // without writing any tombstone until all chunks AND upsert lanes
-            // succeed.
+            // Concurrent O(1)-RAM two-pointer streaming PK anti-diff:
+            // PG index-only scan restricted strictly to ClickHouse's existing
+            // `[ch_lo, ch_hi]` range (skipping all newly inserted PKs > ch_max!)
+            // merged in O(1) memory (~530 KiB) against ClickHouse's sorted PK stream.
             let antidiff_fut = async {
-                if !plan.ch_has_rows || plan.antidiff_chunks.is_empty() {
-                    return Ok::<Option<(Vec<i64>, usize)>, Error>(Some((Vec::new(), 0)));
-                }
-                let n_chunks = plan.antidiff_chunks.len();
-                let mut all_deleted: Vec<i64> = Vec::new();
-                for &(c_lo, c_hi) in &plan.antidiff_chunks {
-                    let ch_pk_sql = if n_chunks == 1 {
-                        format!(
-                            "SELECT toInt64({}) FROM {} FINAL WHERE `_apitap_deleted` = 0 FORMAT RowBinary",
-                            ch_ident(&plan.pk_col),
-                            ch_ident(&ctx.dest_table),
-                        )
-                    } else {
-                        format!(
-                            "SELECT toInt64({}) FROM {} FINAL \
-                             WHERE `_apitap_deleted` = 0 \
-                               AND toInt64({}) >= {c_lo} AND toInt64({}) <= {c_hi} \
-                             FORMAT RowBinary",
-                            ch_ident(&plan.pk_col),
-                            ch_ident(&ctx.dest_table),
-                            ch_ident(&plan.pk_col),
-                            ch_ident(&plan.pk_col),
-                        )
-                    };
-                    let pg_pk_sql = if n_chunks == 1 {
-                        format!(
-                            "COPY (SELECT ({})::bigint FROM ONLY {}) TO STDOUT (FORMAT binary)",
-                            plan.pk_ident, plan.qtable
-                        )
-                    } else {
-                        format!(
-                            "COPY (SELECT ({})::bigint FROM ONLY {} \
-                             WHERE {} >= {c_lo}::{} AND {} <= {c_hi}::{}) \
-                             TO STDOUT (FORMAT binary)",
-                            plan.pk_ident,
-                            plan.qtable,
-                            plan.pk_ident,
-                            plan.pg_pk_ty,
-                            plan.pk_ident,
-                            plan.pg_pk_ty,
-                        )
-                    };
+                let Some((ch_lo, ch_hi, _ch_cnt)) = plan.ch_bounds else {
+                    return Ok::<Option<Vec<i64>>, Error>(Some(Vec::new()));
+                };
+                let ch_pk_sql = format!(
+                    "SELECT toInt64({}) FROM {} FINAL WHERE `_apitap_deleted` = 0 \
+                     ORDER BY toInt64({}) ASC FORMAT RowBinary",
+                    ch_ident(&plan.pk_col),
+                    ch_ident(&ctx.dest_table),
+                    ch_ident(&plan.pk_col),
+                );
+                let ch_resp = u_ref.read_raw_stream(&ch_pk_sql).await?;
+                let mut ch_stream = ChSortedPkStream::new(ch_resp);
+                let mut deleted_pks: Vec<i64> = Vec::new();
 
-                    let pg_pks_fut = async {
-                        let mut pg_pks: Vec<i64> = Vec::with_capacity(plan.est_rows_per_chunk);
-                        if plan.pg_has_rows {
-                            conn_pk.copy_out_start(&pg_pk_sql).await?;
-                            let mut parser = PgCopyI64Parser::new();
-                            let mut raw_buf = Vec::with_capacity(STREAM_CHUNK_BYTES);
-                            while conn_pk
-                                .copy_out_next(&mut raw_buf, STREAM_CHUNK_BYTES)
-                                .await?
-                            {
-                                if crate::shutdown::requested() {
-                                    return Ok(None);
-                                }
-                                if !parser.feed(&raw_buf, &mut pg_pks, MAX_PK_ANTIDIFF_CHUNK_ROWS)?
-                                {
+                if !plan.pg_has_rows {
+                    // Entire table emptied in Postgres: every live CH PK is a DELETE.
+                    loop {
+                        match ch_stream.next_pk().await? {
+                            StreamItem::Pk(c) => {
+                                deleted_pks.push(c);
+                                if deleted_pks.len() > MAX_PK_ANTIDIFF_TOTAL_DELETES {
                                     return Ok(None);
                                 }
                             }
-                            if !parser.trailer_seen {
-                                return Ok(None);
-                            }
-                            pg_pks.sort_unstable();
-                        }
-                        Ok::<Option<Vec<i64>>, Error>(Some(pg_pks))
-                    };
-                    let ch_pks_fut = u_ref.read_raw_bytes(&ch_pk_sql);
-                    let (pg_pks_opt, ch_bytes) = tokio::try_join!(pg_pks_fut, ch_pks_fut)?;
-                    let Some(pg_pks) = pg_pks_opt else {
-                        return Ok(None);
-                    };
-                    if ch_bytes.len() % 8 != 0
-                        || (ch_bytes.len() / 8) > MAX_PK_ANTIDIFF_CHUNK_ROWS
-                    {
-                        return Ok(None);
-                    }
-                    for chunk in ch_bytes.chunks_exact(8) {
-                        let pk = i64::from_le_bytes(chunk.try_into().unwrap());
-                        if pg_pks.binary_search(&pk).is_err() {
-                            all_deleted.push(pk);
-                            if all_deleted.len() > MAX_PK_ANTIDIFF_TOTAL_DELETES {
-                                return Ok(None);
-                            }
+                            StreamItem::Eof => break,
+                            StreamItem::Fallback => return Ok(None),
                         }
                     }
-                    // Drop per-chunk buffers immediately so RSS stays flat across chunks.
-                    drop(pg_pks);
-                    drop(ch_bytes);
+                    return Ok(Some(deleted_pks));
                 }
-                all_deleted.sort_unstable();
-                all_deleted.dedup();
-                Ok(Some((all_deleted, n_chunks)))
+
+                let pg_pk_sql = format!(
+                    "COPY (SELECT ({})::bigint FROM ONLY {} \
+                     WHERE {} >= {ch_lo}::{} AND {} <= {ch_hi}::{} \
+                     ORDER BY {} ASC) TO STDOUT (FORMAT binary)",
+                    plan.pk_ident,
+                    plan.qtable,
+                    plan.pk_ident,
+                    plan.pg_pk_ty,
+                    plan.pk_ident,
+                    plan.pg_pk_ty,
+                    plan.pk_ident,
+                );
+                let mut pg_stream = PgSortedPkStream::start(&mut conn_pk, &pg_pk_sql).await?;
+
+                let mut ch_cur = match ch_stream.next_pk().await? {
+                    StreamItem::Pk(v) => Some(v),
+                    StreamItem::Eof => None,
+                    StreamItem::Fallback => return Ok(None),
+                };
+                let mut pg_cur = match pg_stream.next_pk().await? {
+                    StreamItem::Pk(v) => Some(v),
+                    StreamItem::Eof => None,
+                    StreamItem::Fallback => return Ok(None),
+                };
+
+                while let Some(c) = ch_cur {
+                    match pg_cur {
+                        Some(p) if p < c => {
+                            pg_cur = match pg_stream.next_pk().await? {
+                                StreamItem::Pk(v) => Some(v),
+                                StreamItem::Eof => None,
+                                StreamItem::Fallback => return Ok(None),
+                            };
+                        }
+                        Some(p) if p == c => {
+                            pg_cur = match pg_stream.next_pk().await? {
+                                StreamItem::Pk(v) => Some(v),
+                                StreamItem::Eof => None,
+                                StreamItem::Fallback => return Ok(None),
+                            };
+                            ch_cur = match ch_stream.next_pk().await? {
+                                StreamItem::Pk(v) => Some(v),
+                                StreamItem::Eof => None,
+                                StreamItem::Fallback => return Ok(None),
+                            };
+                        }
+                        _ => {
+                            // `pg_cur` is `None` or `> c`: `c` was deleted in Postgres.
+                            deleted_pks.push(c);
+                            if deleted_pks.len() > MAX_PK_ANTIDIFF_TOTAL_DELETES {
+                                return Ok(None);
+                            }
+                            ch_cur = match ch_stream.next_pk().await? {
+                                StreamItem::Pk(v) => Some(v),
+                                StreamItem::Eof => None,
+                                StreamItem::Fallback => return Ok(None),
+                            };
+                        }
+                    }
+                }
+                if !pg_stream.finish_drain().await? {
+                    return Ok(None);
+                }
+                Ok(Some(deleted_pks))
             };
 
             let (lanes_res, del_res) = tokio::try_join!(
@@ -1192,8 +1394,7 @@ pub(crate) async fn try_snapshot_delta_drain(
                 return Ok(None);
             }
 
-            let (deleted_pks, chunks_used) = del_res.unwrap();
-            total_chunks += chunks_used;
+            let deleted_pks = del_res.unwrap();
             let mut streams = Vec::with_capacity(n_lanes);
             let mut upserted_rows = 0u64;
             for (s_opt, rows) in lanes_res.into_iter().flatten() {
@@ -1273,7 +1474,7 @@ pub(crate) async fn try_snapshot_delta_drain(
 
     if std::env::var("APITAP_DEBUG").is_ok() {
         eprintln!(
-            "[log_based] pg_snap_delta: tables={} max_lanes={max_lanes} chunks={total_chunks} wal={} MiB upserted={total_upserted} deleted={total_deleted} reported={total_reported} lsn={}..{}",
+            "[log_based] pg_snap_delta: tables={} max_lanes={max_lanes} mode=streaming_2ptr wal={} MiB upserted={total_upserted} deleted={total_deleted} reported={total_reported} lsn={}..{}",
             ctxs.len(),
             wal_bytes >> 20,
             lsn_to_string(wm),
@@ -1300,40 +1501,54 @@ mod tests {
     }
 
     #[test]
-    fn pgsnap_supports_large_tables_above_2m_rows_via_chunked_antidiff() {
+    fn pgsnap_supports_large_tables_above_100m_rows_via_streaming_antidiff() {
         assert!(
-            MAX_SNAPSHOT_RELTUPLES >= 50_000_000.0,
-            "pgsnap must support tables > 2M rows via bounded chunked PK anti-diff, got {MAX_SNAPSHOT_RELTUPLES}"
+            MAX_SNAPSHOT_RELTUPLES >= 500_000_000.0,
+            "O(1) streaming anti-diff must support >= 500M rows, got {MAX_SNAPSHOT_RELTUPLES}"
         );
-    }
-
-    #[test]
-    fn plan_pk_antidiff_chunks_bounds_large_tables_and_preserves_full_coverage() {
-        // Small table (<= 1M rows): single chunk, zero extra queries.
-        let small = plan_pk_antidiff_chunks(1, 500_000, 500_000, 1_000_000);
-        assert_eq!(small, vec![(1, 500_000)]);
-
-        // 3.5M-row table at 1M/chunk: 4 disjoint, contiguous chunks covering [1, 3_500_000].
-        let large = plan_pk_antidiff_chunks(1, 3_500_000, 3_500_000, 1_000_000);
-        assert_eq!(large.len(), 4);
-        assert_eq!(large.first().unwrap().0, 1);
-        assert_eq!(large.last().unwrap().1, 3_500_000);
-        for w in large.windows(2) {
-            assert_eq!(w[0].1 + 1, w[1].0, "chunks must be contiguous with no gaps");
-        }
-
-        // Negative & extreme i64 PKs must never overflow.
-        let neg = plan_pk_antidiff_chunks(-5_000_000, 5_000_000, 10_000_000, 1_000_000);
-        assert_eq!(neg.len(), 10);
-        assert_eq!(neg.first().unwrap().0, -5_000_000);
-        assert_eq!(neg.last().unwrap().1, 5_000_000);
-
-        // Multi-slot budget scaling: 2 slot groups -> 2 lanes & 500K rows/chunk.
+        assert!(
+            EXPORT_SNAPSHOT_TIMEOUT_MS >= 2_000,
+            "EXPORT_SNAPSHOT timeout must tolerate burst write traffic"
+        );
         assert_eq!(snap_lanes_for_budget(1), 4);
         assert_eq!(snap_lanes_for_budget(2), 2);
         assert_eq!(snap_lanes_for_budget(4), 1);
-        assert_eq!(pk_antidiff_chunk_rows_for_budget(1), 1_000_000);
-        assert_eq!(pk_antidiff_chunk_rows_for_budget(2), 500_000);
-        assert_eq!(pk_antidiff_chunk_rows_for_budget(8), 250_000);
+    }
+
+    #[test]
+    fn ch_rowbinary_i64_stream_decoder_handles_arbitrary_chunk_splits() {
+        let expected: Vec<i64> = vec![-9_000_000_000_000, -1, 0, 1, 5_000_000, 300_000_001, i64::MAX];
+        let mut raw = Vec::with_capacity(expected.len() * 8);
+        for &v in &expected {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for step in [1usize, 3, 5, 7, 8, 13, 64] {
+            let mut dec = ChI64LeStreamDecoder::new();
+            let mut got = Vec::new();
+            for chunk in raw.chunks(step) {
+                dec.feed(chunk, &mut got);
+            }
+            assert!(dec.finish(), "step={step}");
+            assert_eq!(got, expected, "step={step}");
+        }
+        // Truncated trailing bytes MUST be detected by finish() == false.
+        let mut dec = ChI64LeStreamDecoder::new();
+        let mut got = Vec::new();
+        dec.feed(&raw[..raw.len() - 3], &mut got);
+        assert!(!dec.finish());
+    }
+
+    #[test]
+    fn two_pointer_sorted_pk_diff_handles_295m_pk_gaps_and_boundary_deletes() {
+        // ClickHouse has 1, 2, 5, 5_000_000, 300_000_001, 300_000_005 (295M gap + dup).
+        // Postgres deleted low boundary (1), middle (5), and high boundary (300_000_005),
+        // and inserted new keys (3, 300_000_002, 900_000_000).
+        let pg = vec![2, 3, 5_000_000, 300_000_001, 300_000_002, 900_000_000];
+        let ch = vec![1, 2, 5, 5, 5_000_000, 300_000_001, 300_000_005];
+        assert_eq!(diff_sorted_pk_slices(&pg, &ch), vec![1, 5, 300_000_005]);
+        // All rows deleted in Postgres:
+        assert_eq!(diff_sorted_pk_slices(&[], &[10, 20, 30]), vec![10, 20, 30]);
+        // No deletes (inserts only):
+        assert_eq!(diff_sorted_pk_slices(&[1, 2, 3, 4], &[1, 2]), Vec::<i64>::new());
     }
 }
