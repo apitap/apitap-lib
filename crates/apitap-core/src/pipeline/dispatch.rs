@@ -55,10 +55,16 @@ fn my_pg_parallel(cores: usize) -> usize {
 fn my_my_parallel(cores: usize) -> usize {
     (cores * 4).clamp(2, 16)
 }
-// BigQuery pipes: PG read + gzip (~fast level, light CPU) + upload; each is one
-// parallel load job. Upload bandwidth saturates quickly — more pipes past 8 just
-// shard the same uplink.
+// BigQuery pipes: writer slots (`SharedBqWriter` on RowGroup::Mib8/Mib24) fed by
+// `BqSink::reader_fan_in` (8 readers at 0.5c/256m -> 2 shared writers + 7 parallel
+// multipart uploaders; up to 4 writers + 12 multipart uploaders at 4c/1GB, avoiding
+// 8x24 MiB L3 cache thrashing across 4 physical vCPUs).
 fn to_bq_parallel(cores: usize) -> usize {
+    cores.clamp(2, 4)
+}
+// GCS/S3/Iceberg pipes: read + parquet-encode + object-store upload;
+// bandwidth saturates past ~8 pipes.
+fn to_gcs_parallel(cores: usize) -> usize {
     (cores * 2).clamp(2, 8)
 }
 // Google Sheets reads are one API stream; parallelism buys nothing.
@@ -103,10 +109,10 @@ const TO_BQ: Profile = Profile {
     span_mult: 6,
     table_pipe_cap: usize::MAX,
 };
-// GCS shares BigQuery's upload character: read + gzip/parquet-encode + upload,
+// GCS shares object-store upload character: read + gzip/parquet-encode + upload,
 // bandwidth saturates past ~8 pipes.
 const TO_GCS: Profile = Profile {
-    auto_parallel: to_bq_parallel,
+    auto_parallel: to_gcs_parallel,
     span_mult: 6,
     table_pipe_cap: usize::MAX,
 };
@@ -171,6 +177,9 @@ struct SinkCfg {
     /// BigQuery only: publish an empty destination on a 0-row Replace — a
     /// log_based bootstrap's load (D4, `TransferOptions::publish_empty`).
     publish_empty: bool,
+    /// True when the caller explicitly passed `parallel=N` (BigQuery keeps the
+    /// text/CSV lane on explicit `parallel<=3` for legacy INT64-bool / lane tests).
+    explicit_parallel: bool,
 }
 /// The run identity every bulk transfer mints, from the source ORIGIN.
 ///
@@ -422,6 +431,7 @@ impl DstScheme for BqTo {
     async fn connect(url: &str, dest_table: &str, cfg: &SinkCfg) -> Result<BqSink> {
         let mut s = BqSink::connect(url, dest_table, cfg.shape, &cfg.run).await?;
         s.publish_empty = cfg.publish_empty;
+        s.apply_explicit_parallel(cfg.explicit_parallel);
         Ok(s)
     }
     async fn shared(url: &str, _cfg: &SinkCfg) -> Result<BqConn> {
@@ -434,6 +444,7 @@ impl DstScheme for BqTo {
         let bare = table.rsplit_once('.').map_or(table, |(_, b)| b);
         let mut s = BqSink::bind(shared, bare, cfg.shape, &cfg.run)?;
         s.publish_empty = cfg.publish_empty;
+        s.apply_explicit_parallel(cfg.explicit_parallel);
         Ok(s)
     }
 }
@@ -486,9 +497,12 @@ async fn one<S: SrcScheme, D: DstScheme>(
             None => mint_run(opts.mode, src_url)?,
         },
         publish_empty: opts.publish_empty,
+        explicit_parallel: opts.parallel.is_some(),
     };
-    let src = S::connect(src_url, reader_pipes + 1).await?;
-    let sink = D::connect(dst_url, dest_table, &cfg).await?;
+    let (src, sink) = tokio::try_join!(
+        S::connect(src_url, reader_pipes + 1),
+        D::connect(dst_url, dest_table, &cfg),
+    )?;
     super::run(
         &src,
         sink,
@@ -528,6 +542,7 @@ async fn many<S: SrcScheme, D: DstScheme>(
         shape,
         run: mint_run(opts.mode, src_url)?,
         publish_empty: opts.publish_empty,
+        explicit_parallel: opts.parallel.is_some(),
     };
     let src = S::connect(src_url, budget + 8).await?;
     let jobs = jobs_for(&src, &sel, D::BARE_DEST).await?;

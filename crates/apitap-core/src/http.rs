@@ -112,6 +112,7 @@ fn builder(idle: Duration) -> reqwest::ClientBuilder {
     let mut b = reqwest::Client::builder()
         .connect_timeout(env_secs("APITAP_HTTP_CONNECT_TIMEOUT", CONNECT_SECS))
         .pool_idle_timeout(idle)
+        .tcp_nodelay(true)
         // The one deadline that asks the right question. Probes start after a
         // minute of silence, and the socket errors when nobody answers them —
         // a transfer that is merely slow keeps sending and is never probed.

@@ -997,15 +997,43 @@ const PART_BUF_CAP: usize = SEND_THRESHOLD + (4 << 20);
 /// stay lock-free on the hot staging loop.
 /// `.3` maintains an incremental `(crc32fast::Hasher, hashed_len)` over `.0` while
 /// the encoded pages are still L1/L2-hot so S3 `x-amz-checksum-crc32` skips a cold-DRAM pass.
+/// `.4` holds an optional ready-part byte threshold (`0` = [`SEND_THRESHOLD`]).
+/// `.5` disables incremental CRC32 hashing when the sink never reads CRC32 (e.g. BigQuery).
 #[derive(Clone, Default)]
 pub(crate) struct SharedBuf(
     pub(crate) Arc<Mutex<Vec<u8>>>,
     Arc<Mutex<Option<Vec<u8>>>>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<Mutex<(crc32fast::Hasher, usize)>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 impl SharedBuf {
+    #[inline(always)]
+    pub(crate) fn ready_threshold(&self) -> usize {
+        let t = self.4.load(std::sync::atomic::Ordering::Relaxed);
+        if t == 0 {
+            SEND_THRESHOLD
+        } else {
+            t
+        }
+    }
+
+    pub(crate) fn set_ready_threshold(&self, bytes: usize) {
+        self.4.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_crc32_enabled(&self, enabled: bool) {
+        self.5
+            .store(!enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn crc32_disabled(&self) -> bool {
+        self.5.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[inline]
     fn sync_crc_state(b: &[u8], c: &mut (crc32fast::Hasher, usize)) {
         if b.len() < c.1 {
@@ -1015,6 +1043,29 @@ impl SharedBuf {
             c.0.update(&b[c.1..]);
             c.1 = b.len();
         }
+    }
+
+    /// Run `f` with exclusive access to the output buffer and its optional
+    /// incremental CRC32 state (`None` when CRC32 tracking is disabled), syncing
+    /// the atomic length automatically on exit (including early `?` errors).
+    #[inline]
+    pub(crate) fn with_vec_opt_crc32<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<u8>, Option<&mut (crc32fast::Hasher, usize)>) -> R,
+    ) -> R {
+        if self.crc32_disabled() {
+            let mut g = self.0.lock().expect("parquet buf");
+            struct SyncLenOnly<'a>(&'a std::sync::atomic::AtomicUsize, &'a mut Vec<u8>);
+            impl Drop for SyncLenOnly<'_> {
+                fn drop(&mut self) {
+                    self.0
+                        .store(self.1.len(), std::sync::atomic::Ordering::Release);
+                }
+            }
+            let s = SyncLenOnly(&self.2, &mut g);
+            return f(s.1, None);
+        }
+        self.with_vec_crc32(|v, c| f(v, Some(c)))
     }
 
     /// Run `f` with exclusive access to the output buffer and its incremental
@@ -1048,7 +1099,7 @@ impl SharedBuf {
     /// lock-free byte-length hint and incremental CRC32 automatically on exit.
     #[inline]
     pub(crate) fn with_vec<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        self.with_vec_crc32(|v, _| f(v))
+        self.with_vec_opt_crc32(|v, _| f(v))
     }
 
     /// Take the buffer once it holds a full part's worth, swapping in a
@@ -1125,12 +1176,25 @@ impl SharedBuf {
 
     #[inline]
     pub(crate) fn has_ready(&self) -> bool {
-        self.2.load(std::sync::atomic::Ordering::Acquire) >= SEND_THRESHOLD
+        self.2.load(std::sync::atomic::Ordering::Acquire) >= self.ready_threshold()
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.2.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Take the full sealed Parquet file and swap in `replacement` so the next
+    /// file reuses a pre-allocated buffer with zero geometric reallocs or page faults.
+    pub(crate) fn take_file_recycled(&self, replacement: Vec<u8>) -> Vec<u8> {
+        let mut b = self.0.lock().expect("parquet buf");
+        if !self.crc32_disabled() {
+            let mut c = self.3.lock().expect("parquet crc32");
+            *c = (crc32fast::Hasher::new(), 0);
+        }
+        let taken = std::mem::replace(&mut *b, replacement);
+        self.2.store(0, std::sync::atomic::Ordering::Release);
+        taken
     }
 
     /// Take whatever is buffered, ready or not (a file's footer tail), and
@@ -3152,14 +3216,16 @@ impl ParquetEncoder {
         }
 
         if self.direct_mode {
-            self.out.with_vec_crc32(|out_vec, crc_state| -> Result<()> {
+            self.out.with_vec_opt_crc32(|out_vec, mut crc_state| -> Result<()> {
                 if nrows >= 4096 && out_vec.capacity() < PART_BUF_CAP {
                     out_vec.reserve(PART_BUF_CAP - out_vec.len());
                 }
                 if self.direct_off == 0 {
                     out_vec.extend_from_slice(b"PAR1");
-                    crc_state.0.update(b"PAR1");
-                    crc_state.1 += 4;
+                    if let Some(c) = crc_state.as_deref_mut() {
+                        c.0.update(b"PAR1");
+                        c.1 += 4;
+                    }
                     self.direct_off = 4;
                 }
                 let rg_file_off = self.direct_off as i64;
@@ -3187,7 +3253,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             } else {
                                 self.fast_scratch.write_plain_column_direct(
@@ -3201,7 +3267,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             }
                         }
@@ -3220,7 +3286,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             } else {
                                 self.fast_scratch.write_plain_column_direct(
@@ -3234,7 +3300,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             }
                         }
@@ -3253,7 +3319,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             } else {
                                 self.fast_scratch.write_plain_column_direct(
@@ -3267,7 +3333,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             }
                         }
@@ -3286,7 +3352,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             } else {
                                 self.fast_scratch.write_plain_column_direct(
@@ -3300,7 +3366,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             }
                         }
@@ -3317,7 +3383,7 @@ impl ParquetEncoder {
                                 nulls,
                                 st,
                                 &mut self.skip_snappy[i],
-                                Some(crc_state),
+                                crc_state.as_deref_mut(),
                             )?
                         }
                         ColBuf::DecFixed { col: c, .. } => {
@@ -3341,7 +3407,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             } else {
                                 self.fast_scratch.write_plain_column_direct(
@@ -3355,7 +3421,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             }
                         }
@@ -3374,7 +3440,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             } else {
                                 let st = stats_bytes(&descr, b.plain.min_max(), nulls);
@@ -3390,7 +3456,7 @@ impl ParquetEncoder {
                                     nulls,
                                     st,
                                     &mut self.skip_snappy[i],
-                                    Some(crc_state),
+                                    crc_state.as_deref_mut(),
                                 )?
                             }
                         }
