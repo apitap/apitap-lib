@@ -1879,15 +1879,65 @@ fn is_insert_only_shape(engine_full: &str, has_ver: bool, has_deleted: bool) -> 
         && has_deleted
 }
 
-/// The columns of `system.tables.sorting_key` (`tenant_id, id`, quoted or
-/// not). An expression (`toDate(ts)`) stays as written, so it never equals a
-/// key column.
+/// The columns of `system.tables.sorting_key` (`tenant_id, id`, `(id)`,
+/// `(tenant_id, id)`, quoted or not). An expression (`toDate(ts)`) stays as
+/// written, so it never equals a key column.
 fn sorting_cols(sorting_key: &str) -> Vec<String> {
-    sorting_key
-        .split(',')
-        .map(|c| c.trim().trim_matches('`').to_string())
-        .filter(|c| !c.is_empty())
-        .collect()
+    let mut s = sorting_key.trim();
+    // ClickHouse 26.x wraps sorting keys in outer parentheses ("(id)",
+    // "(tenant_id, id)") or renders an empty sorting key as "tuple()".
+    loop {
+        if s.eq_ignore_ascii_case("tuple()") {
+            return Vec::new();
+        }
+        let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+            break;
+        };
+        // Only unwrap when the opening '(' matches the final ')' so we never
+        // mangle "(a), (b)".
+        let mut depth: usize = 0;
+        let mut wraps_all = true;
+        for b in inner.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        wraps_all = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    let mut depth: usize = 0;
+    let mut start = 0;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let col = s[start..i].trim().trim_matches('`');
+                if !col.is_empty() {
+                    out.push(col.to_string());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim().trim_matches('`');
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
 }
 
 /// The column list an insert-only row is written with: the source columns
@@ -6080,6 +6130,31 @@ mod tests {
         assert!(!super::is_insert_only_shape(ours, true, false));
         assert!(!super::is_insert_only_shape(ours, false, true));
         assert!(!super::is_insert_only_shape("", true, true));
+    }
+
+    /// ClickHouse 26.x renders `system.tables.sorting_key` wrapped in outer
+    /// parentheses (`"(id)"`, `"(tenant_id, id)"`, or `"tuple()"`). Without
+    /// unwrapping balanced outer parens, insert-only detection compares
+    /// `["(id)"] != ["id"]` and silently falls back to delete-then-insert.
+    #[test]
+    fn sorting_cols_strips_clickhouse_26_outer_parens() {
+        assert_eq!(super::sorting_cols("id"), vec!["id"]);
+        assert_eq!(super::sorting_cols("(id)"), vec!["id"]);
+        assert_eq!(super::sorting_cols("(`id`)"), vec!["id"]);
+        assert_eq!(super::sorting_cols("((id))"), vec!["id"]);
+        assert_eq!(super::sorting_cols("(tenant_id, id)"), vec!["tenant_id", "id"]);
+        assert_eq!(super::sorting_cols("tenant_id, `id`"), vec!["tenant_id", "id"]);
+        assert_eq!(super::sorting_cols("tuple()"), Vec::<String>::new());
+        assert_eq!(super::sorting_cols(""), Vec::<String>::new());
+        // Expressions must stay intact so they never falsely match a PK column.
+        assert_eq!(
+            super::sorting_cols("(toYYYYMM(ts), id)"),
+            vec!["toYYYYMM(ts)", "id"]
+        );
+        assert_eq!(
+            super::sorting_cols("toDate(ts), id"),
+            vec!["toDate(ts)", "id"]
+        );
     }
 
     /// The insert-only row shape: columns end with the bookkeeping pair, and
