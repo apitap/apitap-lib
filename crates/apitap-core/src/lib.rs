@@ -438,6 +438,11 @@ pub struct TransferOptions {
     /// the target to exist and a re-bootstrap must not keep stale rows.
     #[doc(hidden)]
     pub publish_empty: bool,
+    /// Internal: BigQuery CDC bootstrap passes the PK clustering columns here
+    /// (without setting ClickHouse-only `order_by`) so the initial Load Job
+    /// creates clustered tables directly and skips the post-bootstrap CTAS.
+    #[doc(hidden)]
+    pub bq_cluster_by: Option<String>,
 }
 
 impl Default for TransferOptions {
@@ -459,6 +464,7 @@ impl Default for TransferOptions {
             order_by_per_table: std::collections::HashMap::new(),
             changelog: false,
             publish_empty: false,
+            bq_cluster_by: None,
         }
     }
 }
@@ -793,6 +799,12 @@ pub async fn transfer_schema(
         opts,
     )
     .await
+}
+
+/// Zero-cost BigQuery metadata probe (`__TABLES__`, 0 bytes billed) returning
+/// `(non_empty_tables, total_rows)` for live dashboard progress telemetry.
+pub async fn bq_live_table_stats(dst_url: &str, tables: &[String]) -> Result<(u64, u64)> {
+    sink::bigquery::live_table_stats(dst_url, tables).await
 }
 
 #[cfg(test)]

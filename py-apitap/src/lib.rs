@@ -259,6 +259,7 @@ fn transfer(
         slots,
         slots_auto,
         publish_empty: false,
+        bq_cluster_by: None,
     };
     let cdc = matches!(opts.mode, apitap_core::Mode::LogBased);
     let out = py.detach(|| {
@@ -339,6 +340,7 @@ fn transfer_many(
         slots,
         slots_auto,
         publish_empty: false,
+        bq_cluster_by: None,
     };
     let cdc = matches!(opts.mode, apitap_core::Mode::LogBased);
     let out = py.detach(|| {

@@ -3369,6 +3369,10 @@ pub(crate) struct BqSink {
     /// Unconstrained Postgres `numeric` columns an EXISTING target holds as
     /// FLOAT64 — what every release before 0.65.0 created. Read by `dest_state`.
     num_as_float: std::collections::HashSet<String>,
+    /// Requested BigQuery CLUSTER BY columns (from `order_by`, max 4, filtered
+    /// to clusterable column types in `prepare`). Applied natively on the Load
+    /// Job so `copy` creates clustered tables without a post-bootstrap CTAS.
+    cluster_by: Vec<String>,
 }
 
 impl BqSink {
@@ -3395,6 +3399,10 @@ impl BqSink {
 
     pub(crate) fn apply_explicit_parallel(&mut self, explicit: bool) {
         self.lane_order = Self::lane_order_for(self.pipes, explicit);
+    }
+
+    pub(crate) fn apply_cluster_by(&mut self, spec: Option<&str>) {
+        self.cluster_by = parse_bq_cluster_cols(spec);
     }
 
     /// Bind one destination table onto an existing connection — a multi-table run
@@ -3462,6 +3470,7 @@ impl BqSink {
             bool_as_int: std::collections::HashSet::new(),
             bytes_as_string: std::collections::HashSet::new(),
             num_as_float: std::collections::HashSet::new(),
+            cluster_by: Vec::new(),
         })
     }
 
@@ -4257,29 +4266,36 @@ impl crate::sink::Sink for BqSink {
             None
         };
         self.delivered = Arc::new(delivered);
-        self.job_config = json!({
-            "configuration": { "load": {
-                "destinationTable": {
-                    "projectId": self.conn.project, "datasetId": self.conn.dataset,
-                    "tableId": Value::Null, // per-file (Parquet) or per-loader (CSV)
-                },
-                // First job per staging table CREATES it with this schema.
-                "schema": { "fields": fields },
-                "createDisposition": "CREATE_IF_NEEDED",
-                "sourceFormat": if self.parquet_lane { "PARQUET" } else { "CSV" },
-                // CSV only: quoted fields may carry embedded newlines. A
-                // single-column table needs an explicit NULL marker — a NULL row
-                // would otherwise be a blank line, which CSV parsing drops.
-                "nullMarker": if !self.parquet_lane && plan.cols.len() == 1 {
-                    json!("\\N")
-                } else {
-                    Value::Null
-                },
-                "allowQuotedNewlines": !self.parquet_lane,
-                "writeDisposition": "WRITE_APPEND",
-                "maxBadRecords": 0,
-            }}
+        let cluster_fields = if mode == Mode::Replace {
+            resolve_bq_cluster_fields(&self.cluster_by, &fields)
+        } else {
+            Vec::new()
+        };
+        let mut load_cfg = json!({
+            "destinationTable": {
+                "projectId": self.conn.project, "datasetId": self.conn.dataset,
+                "tableId": Value::Null, // per-file (Parquet) or per-loader (CSV)
+            },
+            // First job per staging table CREATES it with this schema.
+            "schema": { "fields": fields },
+            "createDisposition": "CREATE_IF_NEEDED",
+            "sourceFormat": if self.parquet_lane { "PARQUET" } else { "CSV" },
+            // CSV only: quoted fields may carry embedded newlines. A
+            // single-column table needs an explicit NULL marker — a NULL row
+            // would otherwise be a blank line, which CSV parsing drops.
+            "nullMarker": if !self.parquet_lane && plan.cols.len() == 1 {
+                json!("\\N")
+            } else {
+                Value::Null
+            },
+            "allowQuotedNewlines": !self.parquet_lane,
+            "writeDisposition": "WRITE_APPEND",
+            "maxBadRecords": 0,
         });
+        if !cluster_fields.is_empty() {
+            load_cfg["clustering"] = json!({ "fields": cluster_fields });
+        }
+        self.job_config = json!({ "configuration": { "load": load_cfg } });
         if self.parquet_lane {
             self.pq_writers.lock().expect("bq pq writers").clear();
             self.pq_hub = Some(Arc::new(SharedBqHub::new(
@@ -5402,4 +5418,120 @@ mod guard_tests {
             "deleted by its raw name"
         );
     }
+
+    #[test]
+    fn bq_load_clustering_filters_types_and_caps_at_four() {
+        let fields = vec![
+            json!({"name": "id", "type": "INT64"}),
+            json!({"name": "score", "type": "FLOAT64"}),
+            json!({"name": "payload", "type": "JSON"}),
+            json!({"name": "tenant_id", "type": "INT64"}),
+            json!({"name": "region", "type": "STRING"}),
+            json!({"name": "created_at", "type": "TIMESTAMP"}),
+            json!({"name": "extra", "type": "STRING"}),
+        ];
+        let req = parse_bq_cluster_cols(Some("(`id`, score, payload, tenant_id, region, created_at, extra)"));
+        assert_eq!(
+            resolve_bq_cluster_fields(&req, &fields),
+            vec!["id", "tenant_id", "region", "created_at"]
+        );
+        let sql = build_bq_tables_stats_sql("my-proj", "my_ds", &["public.bq_heavy_001".into(), "bq_heavy_002".into()]).unwrap();
+        assert!(sql.contains("`my-proj.my_ds.__TABLES__`"));
+        assert!(sql.contains("'bq_heavy_001', 'bq_heavy_002'"));
+    }
+}
+
+fn parse_bq_cluster_cols(spec: Option<&str>) -> Vec<String> {
+    let Some(raw) = spec else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let col = part.trim().trim_matches('`').trim_matches('"').trim();
+        if !col.is_empty() && bq_ident("cluster column", col).is_ok() && !out.iter().any(|x| x == col) {
+            out.push(col.to_string());
+        }
+    }
+    out
+}
+
+fn bq_type_clusterable(ty: &str) -> bool {
+    matches!(
+        ty,
+        "STRING"
+            | "INT64"
+            | "NUMERIC"
+            | "BIGNUMERIC"
+            | "DATE"
+            | "DATETIME"
+            | "TIMESTAMP"
+            | "BOOL"
+            | "GEOGRAPHY"
+    ) || ty.starts_with("RANGE")
+}
+
+fn resolve_bq_cluster_fields(requested: &[String], fields: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for col in requested {
+        if out.len() >= 4 {
+            break;
+        }
+        let ok = fields.iter().any(|f| {
+            f["name"].as_str() == Some(col.as_str())
+                && f["type"].as_str().is_some_and(bq_type_clusterable)
+        });
+        if ok {
+            out.push(col.clone());
+        }
+    }
+    out
+}
+
+fn build_bq_tables_stats_sql(project: &str, dataset: &str, tables: &[String]) -> Option<String> {
+    let mut quoted = Vec::with_capacity(tables.len());
+    for t in tables {
+        let bare = t.rsplit_once('.').map_or(t.as_str(), |(_, b)| b);
+        if bare.is_empty() || bare.contains('\'') || bare.contains('`') || bare.contains('\\') {
+            continue;
+        }
+        quoted.push(format!("'{bare}'"));
+    }
+    if quoted.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "SELECT CAST(COUNTIF(row_count > 0) AS STRING), CAST(COALESCE(SUM(row_count), 0) AS STRING) \
+         FROM `{project}.{dataset}.__TABLES__` WHERE table_id IN ({})",
+        quoted.join(", ")
+    ))
+}
+
+/// Zero-cost metadata probe (`__TABLES__`, 0 bytes billed) returning
+/// `(non_empty_tables, total_rows)` for live progress telemetry during
+/// multi-table BigQuery bootstraps and CDC drains.
+pub async fn live_table_stats(dst_url: &str, tables: &[String]) -> Result<(u64, u64)> {
+    let conn = BqConn::parse(dst_url).await?;
+    let Some(sql) = build_bq_tables_stats_sql(&conn.project, &conn.dataset, tables) else {
+        return Ok((0, 0));
+    };
+    let rows = conn.query(&sql).await?;
+    let Some(first) = rows.first() else {
+        return Ok((0, 0));
+    };
+    let non_empty = first
+        .first()
+        .and_then(|v| v.as_deref())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_rows = first
+        .get(1)
+        .and_then(|v| v.as_deref())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    Ok((non_empty, total_rows))
 }

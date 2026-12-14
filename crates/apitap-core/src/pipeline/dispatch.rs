@@ -177,6 +177,8 @@ struct SinkCfg {
     /// BigQuery only: publish an empty destination on a 0-row Replace — a
     /// log_based bootstrap's load (D4, `TransferOptions::publish_empty`).
     publish_empty: bool,
+    /// BigQuery only: PK clustering columns for native Load Job clustering.
+    bq_cluster_by: Option<String>,
     /// True when the caller explicitly passed `parallel=N` (BigQuery keeps the
     /// text/CSV lane on explicit `parallel<=3` for legacy INT64-bool / lane tests).
     explicit_parallel: bool,
@@ -432,6 +434,7 @@ impl DstScheme for BqTo {
         let mut s = BqSink::connect(url, dest_table, cfg.shape, &cfg.run).await?;
         s.publish_empty = cfg.publish_empty;
         s.apply_explicit_parallel(cfg.explicit_parallel);
+        s.apply_cluster_by(cfg.bq_cluster_by.as_deref());
         Ok(s)
     }
     async fn shared(url: &str, _cfg: &SinkCfg) -> Result<BqConn> {
@@ -445,6 +448,7 @@ impl DstScheme for BqTo {
         let mut s = BqSink::bind(shared, bare, cfg.shape, &cfg.run)?;
         s.publish_empty = cfg.publish_empty;
         s.apply_explicit_parallel(cfg.explicit_parallel);
+        s.apply_cluster_by(cfg.bq_cluster_by.as_deref());
         Ok(s)
     }
 }
@@ -497,6 +501,7 @@ async fn one<S: SrcScheme, D: DstScheme>(
             None => mint_run(opts.mode, src_url)?,
         },
         publish_empty: opts.publish_empty,
+        bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
     };
     let (src, sink) = tokio::try_join!(
@@ -542,6 +547,7 @@ async fn many<S: SrcScheme, D: DstScheme>(
         shape,
         run: mint_run(opts.mode, src_url)?,
         publish_empty: opts.publish_empty,
+        bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
     };
     let src = S::connect(src_url, budget + 8).await?;

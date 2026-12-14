@@ -373,8 +373,28 @@ impl Dest {
         match self {
             Dest::Pg(_) | Dest::My(_) | Dest::Ice(_) => {}
             Dest::Ch(d) => d.tweak_bootstrap_opts(o2, pk_cols),
-            // An empty source still needs its target (D4).
-            Dest::Bq(_) => o2.publish_empty = true,
+            // An empty source still needs its target (D4). Pass up to 4 PK
+            // columns via `bq_cluster_by` (not ClickHouse-only `order_by`) so
+            // BigQuery's initial Load Job creates staging + final tables
+            // natively clustered on the PK, letting `cluster_target` skip its
+            // expensive post-bootstrap CTAS rewrite.
+            Dest::Bq(_) => {
+                o2.publish_empty = true;
+                if !o2.changelog
+                    && o2.bq_cluster_by.is_none()
+                    && std::env::var("APITAP_BQ_CLUSTER").as_deref() != Ok("0")
+                    && !pk_cols.is_empty()
+                {
+                    o2.bq_cluster_by = Some(
+                        pk_cols
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    );
+                }
+            }
         }
     }
 
@@ -600,7 +620,7 @@ impl Dest {
     /// server-side load jobs fan out, as they always have.
     fn bootstrap_lanes(&self) -> usize {
         match self {
-            Dest::Bq(_) => bq_apply_lanes(),
+            Dest::Bq(_) => bq_bootstrap_lanes(),
             _ => 1,
         }
     }
@@ -647,7 +667,49 @@ fn ch_apply_lanes(mem: Option<u64>, cpu: Option<f64>) -> usize {
     mem_bound.min(cpu_bound)
 }
 
-/// Concurrent BigQuery applies per window (also the group bootstrap's fan-out).
+/// Concurrent BigQuery full-table bootstrap loads.
+///
+/// Unlike incremental CDC windows (~12 MiB NDJSON each), each full-table
+/// BigQuery bootstrap runs `SharedBqHub` wire-to-Parquet multipart uploads
+/// (~80-120 MiB peak on wide JSONB tables). Running 8 concurrent loads inside
+/// a 256 MiB cage OOM-killed 100-table bootstraps; capping at 2 concurrent
+/// loads at <= 320 MiB (paired with `bootstrap_budget_denom` dividing the
+/// memory share by `concurrency`) overlaps BigQuery's ~3.5 s server-side job
+/// commit latency while keeping RSS well inside 256 MiB.
+fn bq_bootstrap_lanes_for_mem(mem: Option<u64>) -> usize {
+    const CAP: usize = 4;
+    match mem {
+        Some(m) if m <= (320 << 20) => 2,
+        Some(m) => ((m / (128 << 20)) as usize).clamp(2, CAP),
+        None => CAP,
+    }
+}
+
+fn bq_bootstrap_lanes() -> usize {
+    if let Ok(n) = std::env::var("APITAP_BQ_BOOTSTRAP_LANES")
+        .unwrap_or_default()
+        .parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    // Preserve backward compatibility when operators explicitly set APITAP_BQ_APPLY_LANES.
+    if let Ok(n) = std::env::var("APITAP_BQ_APPLY_LANES")
+        .unwrap_or_default()
+        .parse::<usize>()
+    {
+        return n.clamp(1, 16);
+    }
+    bq_bootstrap_lanes_for_mem(crate::pipeline::mem_limit_bytes())
+}
+
+/// Memory budget divisor for each concurrent `transfer_within` bootstrap load:
+/// every active bootstrap lane AND every sibling draining group shares the
+/// same container cgroup cap.
+fn bootstrap_budget_denom(concurrency: usize, draining: usize) -> usize {
+    concurrency.max(1).saturating_mul(1 + draining)
+}
+
+/// Concurrent BigQuery applies per window.
 /// Bounded by memory — each in-flight apply materializes its slice of the window
 /// as an NDJSON body — and capped at 8, past which the wall is BigQuery's own
 /// job scheduling and the transactions start contending. Lever:
@@ -2047,12 +2109,9 @@ async fn bootstrap_group(
             }
             dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
             let _turn = bootstrap_turn(dest).await;
-            // Read per table, after the turn: a sibling mid-drain when this
-            // group started is visible here, and this load shares the cage
-            // with it (D18 finding 1). A first run reads 0 — the siblings
-            // are waiting on the turn, not draining — so every load keeps
-            // the full single-table plan and nothing regresses.
-            let denom = 1 + draining_groups();
+            // Divide the container budget by BOTH concurrent bootstrap lanes
+            // (e.g. BigQuery's 2-table overlap) AND any sibling draining groups.
+            let denom = bootstrap_budget_denom(concurrency, draining_groups());
             let r = Box::pin(crate::transfer_within(
                 run,
                 pinned_url,
@@ -4122,5 +4181,17 @@ mod tests {
             ch.apply_lanes() > 1,
             "…while its window apply still overlaps"
         );
+    }
+
+    #[test]
+    fn bq_bootstrap_lanes_and_budget_denom_stay_bounded_in_256mb() {
+        assert_eq!(bq_bootstrap_lanes_for_mem(Some(256 << 20)), 2);
+        assert_eq!(bq_bootstrap_lanes_for_mem(Some(512 << 20)), 4);
+        assert_eq!(bq_bootstrap_lanes_for_mem(None), 4);
+        // Two concurrent BigQuery bootstrap tables must divide the cage budget by 2
+        // (and by 4 if one sibling slot group is concurrently draining).
+        assert_eq!(bootstrap_budget_denom(2, 0), 2);
+        assert_eq!(bootstrap_budget_denom(2, 1), 4);
+        assert_eq!(bootstrap_budget_denom(1, 0), 1);
     }
 }
