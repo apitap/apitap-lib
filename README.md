@@ -41,7 +41,7 @@
 
 <p align="center">
   <a href="https://apitap.dev">
-    <img width="1440" alt="apitap architecture: PostgreSQL, MySQL, ClickHouse, Sheets and GitHub through apitap-core (Rust, 0.5 vCPU / 256 MB) into Apache Iceberg, ClickHouse, BigQuery, S3, GCS and Polars" src=".github/assets/apitap-architecture.png" />
+    <img width="1440" alt="apitap architecture: PostgreSQL, MySQL, ClickHouse, Sheets and GitHub through apitap-core (Rust, 0.5 vCPU / 256 MB) into Apache Iceberg, ClickHouse, BigQuery, S3, GCS and Polars" src=".github/assets/apitap-architecture.svg" />
   </a>
 </p>
 
@@ -152,7 +152,7 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 
 <p align="center">
   <a href="https://apitap.dev/articles/weekend-to-3-73m-cdc-and-732m-rows-on-half-a-core">
-    <img width="1440" alt="apitap live production stress-test proof: 3.73M CDC rows/s peak and 731.97M rows in 5 minutes across 20 ClickHouse tables, plus BigQuery heavy 15-col JSONB CDC with 0 CTAS inside 0.5 vCPU / 256 MB" src=".github/assets/apitap-live-soak.png" />
+    <img width="1440" alt="apitap live production stress-test proof: 3.73M CDC rows/s peak and 731.97M rows in 5 minutes across 20 ClickHouse tables, plus BigQuery heavy 15-col JSONB CDC with 0 CTAS inside 0.5 vCPU / 256 MB" src=".github/assets/apitap-live-soak.svg" />
   </a>
 </p>
 

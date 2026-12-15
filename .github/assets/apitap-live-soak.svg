@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 530" width="1440" height="530" role="img" aria-label="apitap live production stress-test proof: 3.73M CDC rows/s peak, 731.97M rows in 5 minutes, and BigQuery heavy JSONB CDC with 0 CTAS inside 0.5 vCPU / 256 MB">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FDFBF8"/>
+      <stop offset="100%" stop-color="#F7F3EC"/>
+    </linearGradient>
+    <radialGradient id="warmGlow" cx="22%" cy="45%" r="48%">
+      <stop offset="0%" stop-color="#FB7A1E" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FB7A1E" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#1A1614" stroke-opacity="0.03" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="barEmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E2490B"/>
+      <stop offset="100%" stop-color="#FB7A1E"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="barBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1A62C4"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="barGreen" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#127B46"/>
+      <stop offset="100%" stop-color="#22A361"/>
+    </linearGradient>
+    <linearGradient id="shimmer" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-6%" y="-8%" width="112%" height="120%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#1A1614" flood-opacity="0.045"/>
+    </filter>
+    <clipPath id="clipBar1"><rect x="0" y="0" width="738" height="12" rx="6"/></clipPath>
+    <clipPath id="clipBar2"><rect x="0" y="0" width="604" height="12" rx="6"/></clipPath>
+    <clipPath id="clipBar3"><rect x="0" y="0" width="192" height="12" rx="6"/></clipPath>
+    <clipPath id="clipBq1"><rect x="0" y="0" width="358" height="12" rx="6"/></clipPath>
+    <clipPath id="clipBq2"><rect x="0" y="0" width="292" height="12" rx="6"/></clipPath>
+    <clipPath id="clipBq3"><rect x="0" y="0" width="234" height="12" rx="6"/></clipPath>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .pulse-ring {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: pulseRing 2.2s ease-out infinite;
+    }
+    @keyframes pulseRing {
+      0%   { transform: scale(1);   opacity: 0.75; }
+      75%  { transform: scale(2.4); opacity: 0; }
+      100% { transform: scale(2.4); opacity: 0; }
+    }
+    .sweep-fast { animation: sweepWide 2.6s ease-in-out infinite; }
+    .sweep-med  { animation: sweepWide 3.1s ease-in-out infinite; animation-delay: 0.5s; }
+    .sweep-bq1  { animation: sweepShort 3.0s ease-in-out infinite; animation-delay: 0.3s; }
+    .sweep-bq2  { animation: sweepShort 3.2s ease-in-out infinite; animation-delay: 0.9s; }
+    @keyframes sweepWide {
+      0%   { transform: translateX(-160px); }
+      100% { transform: translateX(800px); }
+    }
+    @keyframes sweepShort {
+      0%   { transform: translateX(-120px); }
+      100% { transform: translateX(420px); }
+    }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="1440" height="530" rx="18" fill="url(#bgGrad)"/>
+  <rect width="1440" height="530" rx="18" fill="url(#grid)"/>
+  <rect width="1440" height="530" rx="18" fill="url(#warmGlow)"/>
+
+  <!-- Header -->
+  <g transform="translate(42, 30)">
+    <text x="0" y="24" class="sans" font-size="19" font-weight="800" fill="#171311" letter-spacing="-0.3">Live Production Stress-Test Proof (v0.69.8 &amp; v0.69.9)</text>
+    <text x="486" y="24" class="sans" font-size="13" font-weight="500" fill="#6B615A">Real GCP Spot + Local NVMe runs · Zero env overrides · Strict container cgroup limits</text>
+
+    <!-- Live verified pill -->
+    <g transform="translate(1020, 4)">
+      <rect width="336" height="28" rx="14" fill="#EDFBF3" stroke="#BCEAD0"/>
+      <circle cx="18" cy="14" r="3.5" fill="#127B46" class="pulse-ring"/>
+      <circle cx="18" cy="14" r="3.5" fill="#127B46"/>
+      <text x="31" y="18" class="mono" font-size="11.5" font-weight="700" fill="#127B46">0 OOMKilled · 0 Restarts · 100% BIT-EXACT</text>
+    </g>
+
+    <line x1="0" y1="44" x2="1356" y2="44" stroke="#1A1614" stroke-opacity="0.08"/>
+  </g>
+
+  <!-- LEFT CARD: 5-Min ClickHouse Live CDC Soak (x=42, y=92, w=786, h=360) -->
+  <g transform="translate(42, 92)" filter="url(#cardShadow)">
+    <rect width="786" height="360" rx="16" fill="#FFFFFF" stroke="#E2490B" stroke-opacity="0.28"/>
+
+    <!-- Card header -->
+    <text x="24" y="31" class="mono" font-size="10.5" font-weight="700" fill="#D4470C" letter-spacing="1.0">GCP NVME · 5-MINUTE LIVE CDC SOAK (V0.69.8)</text>
+    <text x="24" y="54" class="sans" font-size="16.5" font-weight="800" fill="#171311">Postgres TLS + MySQL → ClickHouse (20 Tables)</text>
+    <text x="24" y="72" class="sans" font-size="12.2" fill="#6B615A">2× strict 0.5 vCPU / 256 MB cages · O(1)-RAM streaming anti-diff + zero-DELETE</text>
+
+    <!-- Big hero number -->
+    <text x="762" y="47" text-anchor="end" class="mono" font-size="27" font-weight="800" fill="#E2490B" letter-spacing="-0.8">3.73M/s</text>
+    <text x="762" y="65" text-anchor="end" class="sans" font-size="11" font-weight="600" fill="#6B615A">Combined Peak CDC</text>
+
+    <!-- Bar 1: Combined Peak -->
+    <g transform="translate(24, 98)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="800" fill="#171311">Combined Peak (PG TLS + MySQL)</text>
+      <text x="738" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#C93D06">3.73M rows/s (&gt;2.0M/s sustained)</text>
+      <g transform="translate(0, 8)">
+        <rect width="738" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="738" height="12" rx="6" fill="url(#barEmber)"/>
+        <g clip-path="url(#clipBar1)">
+          <rect width="140" height="12" fill="url(#shimmer)" class="sweep-fast"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- Bar 2: Postgres TLS -->
+    <g transform="translate(24, 142)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="600" fill="#3D3530"><tspan font-weight="800" fill="#171311">Postgres TLS CDC (v0.69.8)</tspan> · 10.6× peak vs v0.69.6</text>
+      <text x="738" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#C93D06">3.05M/s peak · 1.17M/s sustained</text>
+      <g transform="translate(0, 8)">
+        <rect width="738" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="604" height="12" rx="6" fill="url(#barEmber)"/>
+        <g clip-path="url(#clipBar2)">
+          <rect width="130" height="12" fill="url(#shimmer)" class="sweep-med"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- Bar 3: MySQL -->
+    <g transform="translate(24, 186)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="800" fill="#171311">MySQL Binlog CDC (v0.69.8)</text>
+      <text x="738" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#6B615A">969K rows/s peak</text>
+      <g transform="translate(0, 8)">
+        <rect width="738" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="192" height="12" rx="6" fill="url(#barAmber)"/>
+      </g>
+    </g>
+
+    <!-- Bar 4: Baseline -->
+    <g transform="translate(24, 230)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="600" fill="#5C534D">Postgres TLS baseline (v0.69.6 before streaming anti-diff)</text>
+      <text x="738" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#6B615A">279K rows/s</text>
+      <g transform="translate(0, 8)">
+        <rect width="738" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="56" height="12" rx="6" fill="#CFC7BE"/>
+      </g>
+    </g>
+
+    <!-- Divider -->
+    <line x1="24" y1="274" x2="762" y2="274" stroke="#1A1614" stroke-opacity="0.08"/>
+
+    <!-- 4 Stat Boxes -->
+    <g transform="translate(24, 288)">
+      <rect x="0" y="0" width="177" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="88" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#C93D06">731.97M</text>
+      <text x="88" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">Rows synced (5 min)</text>
+
+      <rect x="187" y="0" width="177" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="275" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#171311">14–73 MiB</text>
+      <text x="275" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">Postgres cage RAM</text>
+
+      <rect x="374" y="0" width="177" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="462" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#127B46">20 / 20</text>
+      <text x="462" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">Tables BIT-EXACT</text>
+
+      <rect x="561" y="0" width="177" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="649" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#127B46">0 OOM</text>
+      <text x="649" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">0 container restarts</text>
+    </g>
+  </g>
+
+  <!-- RIGHT CARD: BigQuery Heavy JSONB CDC (x=848, y=92, w=550, h=360) -->
+  <g transform="translate(848, 92)" filter="url(#cardShadow)">
+    <rect width="550" height="360" rx="16" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+
+    <text x="24" y="31" class="mono" font-size="10.5" font-weight="700" fill="#D4470C" letter-spacing="1.0">GCP BIGQUERY · HEAVY JSONB CDC (V0.69.9)</text>
+    <text x="24" y="54" class="sans" font-size="16.5" font-weight="800" fill="#171311">4 Heavy 15-Col JSONB Tables → BigQuery</text>
+    <text x="24" y="72" class="sans" font-size="12.2" fill="#6B615A">1.6M rows (389.6 MB) + 52K live CDC · --memory-swap=256m</text>
+
+    <!-- BQ Bar 1 -->
+    <g transform="translate(24, 110)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="600" fill="#3D3530"><tspan font-weight="800" fill="#171311">Bootstrap Peak RAM</tspan> (53.08 s · 1.6M rows)</text>
+      <text x="498" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#127B46">184.5 / 256 MiB</text>
+      <g transform="translate(0, 9)">
+        <rect width="498" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="358" height="12" rx="6" fill="url(#barBlue)"/>
+        <g clip-path="url(#clipBq1)">
+          <rect width="100" height="12" fill="url(#shimmer)" class="sweep-bq1"/>
+        </g>
+        <line x1="497" y1="0" x2="497" y2="12" stroke="#9E3219" stroke-opacity="0.55" stroke-width="2"/>
+      </g>
+    </g>
+
+    <!-- BQ Bar 2 -->
+    <g transform="translate(24, 162)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="600" fill="#3D3530"><tspan font-weight="800" fill="#171311">Live CDC Peak RAM</tspan> (48.93 s · 52K mutations)</text>
+      <text x="498" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#127B46">150.2 / 256 MiB</text>
+      <g transform="translate(0, 9)">
+        <rect width="498" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="292" height="12" rx="6" fill="url(#barGreen)"/>
+        <g clip-path="url(#clipBq2)">
+          <rect width="90" height="12" fill="url(#shimmer)" class="sweep-bq2"/>
+        </g>
+        <line x1="497" y1="0" x2="497" y2="12" stroke="#9E3219" stroke-opacity="0.55" stroke-width="2"/>
+      </g>
+    </g>
+
+    <!-- BQ Bar 3 -->
+    <g transform="translate(24, 214)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="600" fill="#3D3530"><tspan font-weight="800" fill="#171311">10M × 15 Bulk Load</tspan> (19.65 s · 4.06× speedup)</text>
+      <text x="498" y="0" text-anchor="end" class="mono" font-size="12.2" font-weight="700" fill="#6B615A">120.4 / 256 MiB</text>
+      <g transform="translate(0, 9)">
+        <rect width="498" height="12" rx="6" fill="#F4EFE8"/>
+        <rect width="234" height="12" rx="6" fill="url(#barAmber)"/>
+        <line x1="497" y1="0" x2="497" y2="12" stroke="#9E3219" stroke-opacity="0.55" stroke-width="2"/>
+      </g>
+    </g>
+
+    <!-- Divider -->
+    <line x1="24" y1="274" x2="526" y2="274" stroke="#1A1614" stroke-opacity="0.08"/>
+
+    <!-- 3 Stat Boxes -->
+    <g transform="translate(24, 288)">
+      <rect x="0" y="0" width="160" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="80" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#127B46">0 CTAS</text>
+      <text x="80" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">Native PK clustering</text>
+
+      <rect x="171" y="0" width="160" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="251" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#127B46">0 Bytes</text>
+      <text x="251" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">Billed parity polling</text>
+
+      <rect x="342" y="0" width="160" height="52" rx="9" fill="#FAF7F2" stroke="#1A1614" stroke-opacity="0.06"/>
+      <text x="422" y="23" text-anchor="middle" class="mono" font-size="14" font-weight="800" fill="#127B46">4 / 4</text>
+      <text x="422" y="40" text-anchor="middle" class="sans" font-size="10.8" fill="#6B615A">Tables BIT-EXACT</text>
+    </g>
+  </g>
+
+  <!-- Footer -->
+  <g transform="translate(42, 468)">
+    <rect width="1356" height="38" rx="11" fill="#FFFFFF" fill-opacity="0.88" stroke="#1A1614" stroke-opacity="0.09"/>
+    <text x="16" y="23" class="sans" font-size="12" fill="#59504A">Verified via ClickHouse <tspan class="mono" fill="#C93D06">&lt;table&gt;__current</tspan> auto-views and BigQuery <tspan class="mono" fill="#C93D06">__TABLES__</tspan> metadata + row-count/checksum parity.</text>
+    <text x="1340" y="23" text-anchor="end" class="sans" font-size="12" fill="#59504A"><tspan font-weight="700" fill="#171311">Full write-up:</tspan> apitap.dev/articles/weekend-to-3-73m-cdc-and-732m-rows-on-half-a-core</text>
+  </g>
+</svg>
