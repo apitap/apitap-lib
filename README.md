@@ -146,7 +146,17 @@ apitap stays fast on small machines for three straightforward reasons:
 
 ## Benchmarks
 
-Every result below was measured on the published PyPI wheel inside a strict **`--cpus=0.5 --memory=256m`** container and validated for exact row-count and checksum parity against the source.
+Every result below was measured on the published PyPI wheel inside strict **`--cpus=0.5 --memory=256m`** containers and validated for exact row-count and checksum parity against the source.
+
+### Live Production Stress-Test (`v0.69.8` & `v0.69.9`, GCP Spot + NVMe)
+
+<p align="center">
+  <a href="https://apitap.dev/articles/weekend-to-3-73m-cdc-and-732m-rows-on-half-a-core">
+    <img width="1440" alt="apitap live production stress-test proof: 3.73M CDC rows/s peak and 731.97M rows in 5 minutes across 20 ClickHouse tables, plus BigQuery heavy 15-col JSONB CDC with 0 CTAS inside 0.5 vCPU / 256 MB" src=".github/assets/apitap-live-soak.png" />
+  </a>
+</p>
+
+### Head-to-Head vs Rivals (`0.5 vCPU / 256 MB`)
 
 <p align="center">
   <img width="1440" alt="apitap benchmark comparison inside 0.5 vCPU / 256 MB across log-based CDC, Apache Iceberg bulk load, and 10M cross-DB SQL join" src=".github/assets/apitap-benchmarks.png" />
