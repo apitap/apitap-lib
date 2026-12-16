@@ -165,6 +165,7 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 | Workload (`0.5 vCPU / 256 MB`) | apitap | Peak RAM | Notes |
 |---|---:|---:|---|
 | **Postgres TLS + MySQL → ClickHouse CDC** *(5-min soak)* | **`3.73M rows/s` peak** | `14–73 MiB` | `731.9M` rows across 20 tables (`20/20` bit-exact, `0 OOM`) · [Read report](https://apitap.dev/articles/weekend-to-3-73m-cdc-and-732m-rows-on-half-a-core) |
+| **MySQL → Apache Iceberg CDC** *(1M × 15 wide)* | **`0.47 s`** (`2.12M/s`) | `55.5 MB` | `10/10` memory gate (`0 OOM`), `1.62M/s` over TLS; DuckDB, PyIceberg & `dlt` OOM or lack CDC |
 | **MySQL → ClickHouse CDC** *(1M × 15 wide)* | **`0.82 s`** (`1.22M/s`) | `61.6 MB` | `107×` faster than `ape-dts`; `ingestr` & Debezium OOM/fail |
 | **Postgres → ClickHouse CDC** *(1M × 15 wide)* | **`1.66 s`** (`602K/s`) | `61.2 MB` | `49×` vs `ape-dts`, `118×` vs `PeerDB`; `walshadow` & `dlt` OOM |
 | **Postgres → Apache Iceberg** *(10M × 15 wide)* | **`9.94 s`** (`1.01M/s`) | `119 MB` | `33×` faster than memory-capped DuckDB; PyIceberg & `dlt` OOM |
@@ -202,7 +203,7 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 | **PostgreSQL** (`postgres://`) | ✅ | ✅ | ✅ | ✅ / ✅ | ✅ | ✅ |
 | **MySQL / MariaDB** (`mysql://`) | ✅ | ✅ | ✅ | ✅ / — | ✅ | ✅ |
 | **ClickHouse** (`clickhouse://`) | ✅ | ✅ | ✅ | ✅ / — | ✅ *(dest)* | ✅ |
-| **Apache Iceberg** (`iceberg://`) | — | ✅ | ✅ | ✅ / ✅ | ✅ *(PG; MySQL soon)* | — |
+| **Apache Iceberg** (`iceberg://`) | — | ✅ | ✅ | ✅ / ✅ | ✅ *(PG, MySQL & MariaDB)* | — |
 | **Google BigQuery** (`bigquery://`) | — | ✅ | ✅ | ✅ / — | ✅ *(dest, 0 CTAS)* | — |
 | **S3 / MinIO / R2** (`s3://`) | — | ✅ | ✅ | — | — | — |
 | **Google Cloud Storage** (`gcs://`) | — | ✅ | ✅ | — | — | — |
@@ -293,8 +294,9 @@ apitap.sql(
 </details>
 
 <details>
-<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.69.9</code>)</strong></summary>
+<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.69.10</code>)</strong></summary>
 
+- **`v0.69.10`** — MySQL & MariaDB → Apache Iceberg `log_based` CDC: **2.11M–2.12M changes/s** (`0.472–0.474 s` median, best `2.23M/s`, `55.5–58.1 MB` peak, `1.62M/s` over TLS) on `1M × 15` wide mutations inside `0.5 vCPU / 256 MB` (`10/10` memory gate, `0 OOM`).
 - **`v0.69.9`** — Bounded-memory BigQuery multi-table CDC (`184.5 MiB` peak), native load-time PK clustering (`0` CTAS rewrites), and zero-byte-billed `__TABLES__` parity polling.
 - **`v0.69.8`** — O(1)-RAM (`~530 KiB`) Two-Pointer Streaming PK Anti-Diff (`pgsnap` up to 1B rows): **3.73M CDC rows/s peak** and **731.9M rows in 5 min** (`20/20` bit-exact, `0 OOM`).
 - **`v0.69.7`** — BigQuery `4.06×` speed round (`19.65 s` for 10M × 15) + adaptive chunked `pgsnap` Postgres CDC (`7.86×` faster).
@@ -312,7 +314,7 @@ apitap.sql(
 
 ## Roadmap
 
-- **In progress:** High-speed **MySQL → Apache Iceberg `log_based` CDC** inside `0.5 vCPU / 256 MB` and accelerated **Postgres → Iceberg CDC** on 100M+ row tables.
+- **In progress:** Pushing bulk **Postgres & MySQL → Apache Iceberg** past `1.5M rows/s` on 15-column wide tables inside `0.5 vCPU / 256 MB`, plus accelerated **Postgres → Iceberg CDC** on 100M+ row tables.
 - **Next:** Native **AWS S3 Tables & AWS Glue Iceberg REST (`SigV4` + vended credentials)** and **GCP BigLake Iceberg REST (`gs://` + OAuth2)**.
 - **Upcoming:** Managed SQL transformation studio and automated compaction telemetry in [apitap.dev/cloud](https://apitap.dev/cloud).
 

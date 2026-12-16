@@ -27,7 +27,7 @@ rm -rf pgo-data merged.profdata && mkdir -p pgo-data benchmarks/wheels && chmod 
 
 echo "== 1/3 instrumented build =="
 rm -f benchmarks/wheels/*.whl 2>/dev/null || true
-docker run --rm -v "$REPO":/io -v apitap-bench-cargo:/root/.cargo/registry \
+docker run --rm --cpus=4 --memory=6g -v "$REPO":/io -v apitap-bench-cargo:/root/.cargo/registry \
     -e RUSTFLAGS="-Cprofile-generate=/pgodata" \
     ghcr.io/pyo3/maturin build --release -m py-apitap/Cargo.toml -o benchmarks/wheels
 printf 'FROM python:3.12-slim\nCOPY *.whl /tmp/\nRUN pip install --no-cache-dir /tmp/*.whl pyarrow duckdb==1.5.5 polars\n' \
@@ -35,7 +35,7 @@ printf 'FROM python:3.12-slim\nCOPY *.whl /tmp/\nRUN pip install --no-cache-dir 
 
 echo "== 2/3 training (all routes, 1M) =="
 train() {
-    docker run --rm --network=host \
+    docker run --rm --network=host --cpus=4 --memory=2g \
         -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
         apitap-pgo:inst python -c "
 import apitap
@@ -286,6 +286,54 @@ apitap.transfer('$MY?ssl-mode=disabled', '$CH', table='pgo_cdc_ch_wide', mode='l
 docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_cdc_ch_wide;" >/dev/null 2>&1 || true
 docker exec apitap-bench-ch clickhouse-client -q "DROP TABLE IF EXISTS default.pgo_cdc_ch_wide SYNC; ALTER TABLE default._apitap_state DELETE WHERE dest_table = 'pgo_cdc_ch_wide' SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
 
+# 0.69.10: train MySQL -> Apache Iceberg log_based CDC (mysnap 0.5c plain/TLS + 4c + general binlog delta).
+curl -s -X POST -H 'Content-Type: application/json' -d '{"namespace":["pgotrain"]}' http://127.0.0.1:8181/v1/namespaces >/dev/null 2>&1 || true
+curl -s -X DELETE 'http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/pgo_my_ice_wide?purgeRequested=true' >/dev/null 2>&1 || true
+docker exec apitap-bench-my mysql -uroot -pbench -N -e \
+    "DROP TABLE IF EXISTS bench.pgo_my_ice_wide; \
+     CREATE TABLE bench.pgo_my_ice_wide ( \
+       id INT PRIMARY KEY, small_str VARCHAR(20), medium_str VARCHAR(100), large_str VARCHAR(500), \
+       tiny_int SMALLINT, regular_int INT, big_int BIGINT, float_val DOUBLE, decimal_val DECIMAL(18,4), \
+       bool_val TINYINT(1), date_val DATE, ts_val DATETIME(6), ts_tz_val DATETIME(6), \
+       json_val LONGTEXT, extra_text LONGTEXT \
+     ) DEFAULT CHARSET=utf8mb4; \
+     INSERT INTO bench.pgo_my_ice_wide \
+     SELECT id, small_str, medium_str, large_str, tiny_int, regular_int, big_int, \
+            float_val, decimal_val, bool_val, date_val, ts_val, ts_tz_val, \
+            CAST(json_val AS CHAR), extra_text \
+     FROM bench.bench_my_1m WHERE id <= 150000;"
+docker run --rm --network=host --cpus=4 --memory=1g \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$MY?ssl-mode=disabled', '$ICET', table='pgo_my_ice_wide', dest_table='pgo_my_ice_wide', mode='log_based')"
+docker exec apitap-bench-my mysql -uroot -pbench -N -e \
+    "UPDATE bench.pgo_my_ice_wide SET regular_int = regular_int + 1, big_int = big_int + 10, small_str = CONCAT('u0_', id % 1000) WHERE id <= 120000; \
+     UPDATE bench.pgo_my_ice_wide SET regular_int = regular_int + 1, big_int = big_int + 10, small_str = CONCAT('u1_', id % 1000) WHERE id <= 120000; \
+     DELETE FROM bench.pgo_my_ice_wide WHERE id > 140000;"
+docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$MY?ssl-mode=disabled', '$ICET', table='pgo_my_ice_wide', dest_table='pgo_my_ice_wide', mode='log_based')"
+docker exec apitap-bench-my mysql -uroot -pbench -N -e \
+    "UPDATE bench.pgo_my_ice_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 120000; \
+     UPDATE bench.pgo_my_ice_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 120000;"
+docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$MY', '$ICET', table='pgo_my_ice_wide', dest_table='pgo_my_ice_wide', mode='log_based')"
+docker exec apitap-bench-my mysql -uroot -pbench -N -e \
+    "UPDATE bench.pgo_my_ice_wide SET regular_int = regular_int + 1 WHERE id <= 5000;"
+docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    -e APITAP_MY_SNAP_CDC=0 apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$MY?ssl-mode=disabled', '$ICET', table='pgo_my_ice_wide', dest_table='pgo_my_ice_wide', mode='log_based')"
+curl -s -X DELETE 'http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/pgo_my_ice_wide?purgeRequested=true' >/dev/null 2>&1 || true
+docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_my_ice_wide;" >/dev/null 2>&1 || true
+
 # 0.67: apitap.sql() — star joins, semi-joins, staged plans (mem:// stages,
 # decorrelated subqueries, LEFT JOIN, COUNT DISTINCT) and the incremental
 # view's bootstrap + window are hot branches no transfer() runs. All 22 TPC-H
@@ -316,13 +364,13 @@ for ctr in apitap-bench-my apitap-bench-my-dst apitap-bench-my-gtid; do
 done
 
 echo "== 3/3 merge + optimized build =="
-docker run --rm -v "$REPO":/io --entrypoint /bin/bash ghcr.io/pyo3/maturin -c \
+docker run --rm --cpus=4 --memory=4g -v "$REPO":/io --entrypoint /bin/bash ghcr.io/pyo3/maturin -c \
     'rustup component add llvm-tools-preview >/dev/null 2>&1; \
      $(find /root/.rustup -name llvm-profdata | head -1) merge -o /io/merged.profdata /io/pgo-data/*.profraw && \
      rm -rf /io/pgo-data /io/target'
 find crates py-apitap vendor -name '*.rs' -exec touch {} +
 sudo -n rm -f benchmarks/wheels/*.whl 2>/dev/null || rm -f benchmarks/wheels/*.whl 2>/dev/null || true
-docker run --rm -v "$REPO":/io -v apitap-bench-cargo:/root/.cargo/registry \
+docker run --rm --cpus=4 --memory=6g -v "$REPO":/io -v apitap-bench-cargo:/root/.cargo/registry \
     -e RUSTFLAGS="-Cprofile-use=/io/merged.profdata" \
     ghcr.io/pyo3/maturin build --release -m py-apitap/Cargo.toml -o benchmarks/wheels
 echo "PGO wheel: $(ls benchmarks/wheels/*.whl)"
