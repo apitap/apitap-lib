@@ -336,7 +336,165 @@ def main_bq():
     print("✓ MySQL CDC into BigQuery: binary cells land BYTES as the source holds them (replica and changelog)")
 
 
+# ── Apache Iceberg ──────────────────────────────────────────────────────────
+# MySQL CDC into Iceberg: naive UTC TIMESTAMP, DATETIME, DECIMAL, TINYINT(1),
+# DOUBLE, TEXT (tabs/escapes/NULLs), PK rekey, TRUNCATE, text PK, zero-TIMESTAMP
+# refusal, and unsupported BIGINT UNSIGNED (Decimal(20,0)) PK refusal at bootstrap.
+# (The bulk parquet lane refuses BLOB/BINARY/BIT outright — same limit as
+# e2e_logbased_dests.py ice — while dest_ice.rs unit tests also cover raw Bytes.)
+TI, TIT, TIBK = "mycdc_ice_types", "mycdc_ice_txtpk", "mycdc_ice_u64pk"
+ICE_NS = "cdc_e2e"
+ICE_URL = (
+    f"iceberg://127.0.0.1:8181/{ICE_NS}?endpoint=http://127.0.0.1:9100"
+    "&access_key_id=bench&secret_access_key=benchbench"
+)
+MY_ICE_ROW = {
+    TI: "CONCAT_WS('|', id, IFNULL(flag, 'N'), "
+        "IFNULL(DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s.%f'), 'N'), "
+        "IFNULL(DATE_FORMAT(dt, '%Y-%m-%d %H:%i:%s.%f'), 'N'), "
+        "IFNULL(CAST(d18 AS CHAR), 'N'), IFNULL(HEX(t), 'N'))",
+    TIT: "CONCAT_WS('|', k, v)",
+}
+
+
+def main_ice():
+    import json
+    import urllib.error
+    import urllib.request
+    import duckdb
+
+    duck = duckdb.connect()
+    duck.execute("INSTALL iceberg; LOAD iceberg;")
+    duck.execute(
+        "SET TimeZone='UTC'; SET s3_endpoint='127.0.0.1:9100'; SET s3_use_ssl=false; "
+        "SET s3_url_style='path'; SET s3_access_key_id='bench'; "
+        "SET s3_secret_access_key='benchbench'; SET s3_region='us-east-1';"
+    )
+
+    def ice_url(tbl):
+        return f"http://127.0.0.1:8181/v1/namespaces/{ICE_NS}/tables/{tbl}"
+
+    def ice_meta(tbl):
+        with urllib.request.urlopen(ice_url(tbl)) as r:
+            return json.load(r)
+
+    def ice_drop(tbl):
+        req = urllib.request.Request(ice_url(tbl) + "?purgeRequested=true", method="DELETE")
+        try:
+            urllib.request.urlopen(req).read()
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+
+    def ice_wipe():
+        for t in (TI, TIT, TIBK):
+            my(f"DROP TABLE IF EXISTS {t}")
+            ice_drop(t)
+
+    def ice_agree(tbl, stage):
+        s = sorted(my(f"SELECT {MY_ICE_ROW[tbl]} FROM {tbl}").splitlines())
+        loc = ice_meta(tbl)["metadata-location"]
+        if tbl == TI:
+            q = (
+                "SELECT concat_ws('|', cast(id as varchar), "
+                "coalesce(cast(flag as varchar), 'N'), "
+                "coalesce(strftime(ts AT TIME ZONE 'UTC', '%Y-%m-%d %H:%M:%S.%f'), 'N'), "
+                "coalesce(strftime(dt, '%Y-%m-%d %H:%M:%S.%f'), 'N'), "
+                "coalesce(cast(d18 as varchar), 'N'), "
+                "coalesce(upper(hex(encode(t))), 'N')) "
+                f"FROM iceberg_scan('{loc}')"
+            )
+        else:
+            q = f"SELECT concat_ws('|', k, cast(v as varchar)) FROM iceberg_scan('{loc}')"
+        d = sorted(r[0] for r in duck.execute(q).fetchall())
+        if s != d:
+            only_s = sorted(set(s) - set(d))[:5]
+            only_d = sorted(set(d) - set(s))[:5]
+            raise AssertionError(
+                f"{tbl} {stage}: source {len(s)} rows vs Iceberg {len(d)}\n"
+                f"  source only: {only_s}\n  Iceberg only: {only_d}"
+            )
+        h = hashlib.sha256("\n".join(s).encode()).hexdigest()[:12]
+        print(f"  {tbl} {stage}: {len(s)} rows, digest {h} on both sides", flush=True)
+
+    ice_wipe()
+    try:
+        my(
+            f"CREATE TABLE {TI} (id int PRIMARY KEY, flag tinyint(1), "
+            f"ts timestamp(6) NULL, dt datetime(6), d18 decimal(18,4), t text)"
+        )
+        my(
+            f"INSERT INTO {TI} SELECT n, n % 2, "
+            f"'2024-01-02 03:04:05.5' + INTERVAL n HOUR, '2024-07-01 12:00:00', 100.2500 + n, CONCAT('row ', n) "
+            f"FROM (SELECT 1 n UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6) s"
+        )
+        my(f"CREATE TABLE {TIT} (k varchar(64) PRIMARY KEY, v int)")
+        my(f"INSERT INTO {TIT} VALUES ('alpha', 1), ('beta', 2), ('gamma', 3)")
+
+        for t in (TI, TIT):
+            drain(t, ICE_URL)
+            ice_agree(t, "after bootstrap")
+
+        # Naive UTC TIMESTAMP without +00, DATETIME, DECIMAL, PK rekey, DELETE, NULLs, escapes.
+        my(
+            f"INSERT INTO {TI} VALUES "
+            f"(10, 0, '2024-06-02 03:04:05.5', '2024-01-02 03:04:05', -0.0005, 'nul'), "
+            f"(11, 1, '2024-12-31 23:59:59.999999', NULL, 99999999.9999, 'esc\\\\101'), "
+            f"(12, 1, '2024-03-31 01:30:00', '2024-03-31 03:30:00', 0.0000, 'tabs\\there'), "
+            f"(13, NULL, NULL, NULL, NULL, NULL)"
+        )
+        my(f"UPDATE {TI} SET flag = 1, ts = '2024-10-27 00:30:00', d18 = -123.4500 WHERE id = 2")
+        my(f"UPDATE {TI} SET id = 102, t = 'rekeyed' WHERE id = 3")
+        my(f"DELETE FROM {TI} WHERE id = 4")
+        my(f"UPDATE {TIT} SET v = 20 WHERE k = 'beta'")
+        my(f"UPDATE {TIT} SET k = 'gamma_new', v = 30 WHERE k = 'gamma'")
+        my(f"DELETE FROM {TIT} WHERE k = 'alpha'")
+        my(f"INSERT INTO {TIT} VALUES ('delta', 40)")
+
+        for t in (TI, TIT):
+            drain(t, ICE_URL)
+            ice_agree(t, "after drain 1")
+
+        # Second drain + idle 0-row drain.
+        my(f"UPDATE {TI} SET flag = 0, ts = ts + INTERVAL 1 SECOND WHERE id IN (1, 10, 11)")
+        my(f"DELETE FROM {TI} WHERE id = 12")
+        drain(TI, ICE_URL)
+        ice_agree(TI, "after drain 2")
+        idle = drain(TI, ICE_URL)
+        assert idle.rows == 0, f"expected idle 0 rows, got {idle.rows}"
+        ice_agree(TI, "after idle drain")
+
+        # Zero TIMESTAMP refusal (must name 0000-00-00 and never land as 1970).
+        my(f"SET sql_mode = ''; INSERT INTO {TI} (id, ts) VALUES (20, '0000-00-00 00:00:00')")
+        try:
+            drain(TI, ICE_URL)
+            raise AssertionError("a zero TIMESTAMP must not land in Iceberg as a real instant")
+        except RuntimeError as e:
+            assert "0000-00-00" in str(e), f"the refusal must name the zero value: {e}"
+        my(f"DELETE FROM {TI} WHERE id = 20")
+        drain(TI, ICE_URL)
+        ice_agree(TI, "after zero TIMESTAMP refused and deleted")
+
+        # TRUNCATE + post-truncate insert.
+        my(f"TRUNCATE TABLE {TI}")
+        my(f"INSERT INTO {TI} (id, flag, ts, d18, t) VALUES (1, 1, '2025-05-06 07:08:09.123456', 42.1250, 'post-trunc')")
+        drain(TI, ICE_URL)
+        ice_agree(TI, "after TRUNCATE")
+
+        # Unsupported BIGINT UNSIGNED (Iceberg Decimal(20,0)) primary key refused cleanly at bootstrap.
+        my(f"CREATE TABLE {TIBK} (k bigint unsigned PRIMARY KEY, v int)")
+        my(f"INSERT INTO {TIBK} VALUES (1, 10)")
+        try:
+            drain(TIBK, ICE_URL)
+            raise AssertionError("a BIGINT UNSIGNED (Decimal) PK must be refused on Iceberg log_based")
+        except (ValueError, RuntimeError) as e:
+            assert "primary key" in str(e).lower(), f"expected PK refusal, got: {e}"
+    finally:
+        ice_wipe()
+    print("✓ MySQL CDC into Iceberg: UTC instants, decimals, text PK, zero-TIMESTAMP refusal, and TRUNCATE land exact")
+
+
 if __name__ == "__main__":
     dest = sys.argv[1:]
-    assert dest in (["pg"], ["ch"], ["bq"]), "usage: e2e_my_cdc_dests.py pg|ch|bq"
-    {"pg": main_pg, "ch": main_ch, "bq": main_bq}[dest[0]]()
+    assert dest in (["pg"], ["ch"], ["bq"], ["ice"]), "usage: e2e_my_cdc_dests.py pg|ch|bq|ice"
+    {"pg": main_pg, "ch": main_ch, "bq": main_bq, "ice": main_ice}[dest[0]]()

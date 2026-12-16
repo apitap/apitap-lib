@@ -96,35 +96,70 @@ pub(crate) async fn resolve(
         // own spelling is the one the binlog uses. The state identity
         // (`source_id`) keeps the user's spelling, so nothing moves on disk.
         let allow_fk = std::env::var("APITAP_MY_ALLOW_FK_CASCADE").is_ok_and(|v| v == "1");
-        let canon_fut = sqlx::query_as::<_, (String, String)>(
-            "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR) FROM information_schema.tables \
-             WHERE table_schema = ? AND table_name = ?",
-        )
-        .bind(&db)
-        .bind(&bare)
-        .fetch_optional(pool);
         let schema_fut = fetch_schema(pool, &db, &bare);
-        let fk_fut = async {
+        let meta_fut = async {
             if allow_fk {
-                Ok(Vec::new())
-            } else {
-                sqlx::query_as::<_, (String, String, String, String)>(
-                    "SELECT CAST(constraint_name AS CHAR), CAST(referenced_table_name AS CHAR), \
-                            CAST(delete_rule AS CHAR), CAST(update_rule AS CHAR) \
-                     FROM information_schema.referential_constraints \
-                     WHERE constraint_schema = ? AND table_name = ? \
-                       AND (delete_rule IN ('CASCADE', 'SET NULL', 'SET DEFAULT') \
-                         OR update_rule IN ('CASCADE', 'SET NULL', 'SET DEFAULT'))",
+                let c = sqlx::query_as::<_, (String, String)>(
+                    "SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR) \
+                     FROM information_schema.tables \
+                     WHERE table_schema = ? AND table_name = ?",
                 )
                 .bind(&db)
                 .bind(&bare)
-                .fetch_all(pool)
+                .fetch_optional(pool)
                 .await
+                .map_err(|e| Error::Transfer(format!("log_based: resolve {db}.{bare}: {e}")))?;
+                Ok::<(Option<(String, String)>, Option<(String, String, String, String)>), Error>((
+                    c, None,
+                ))
+            } else {
+                let row = sqlx::query_as::<
+                    _,
+                    (
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                        Option<String>,
+                    ),
+                >(
+                    "SELECT \
+                       CAST(t.table_schema AS CHAR), \
+                       CAST(t.table_name AS CHAR), \
+                       CAST(fk.constraint_name AS CHAR), \
+                       CAST(fk.referenced_table_name AS CHAR), \
+                       CAST(fk.delete_rule AS CHAR), \
+                       CAST(fk.update_rule AS CHAR) \
+                     FROM (SELECT 1) AS d \
+                     LEFT JOIN information_schema.tables AS t \
+                       ON t.table_schema = ? AND t.table_name = ? \
+                     LEFT JOIN information_schema.referential_constraints AS fk \
+                       ON fk.constraint_schema = ? AND fk.table_name = ? \
+                      AND (fk.delete_rule IN ('CASCADE', 'SET NULL', 'SET DEFAULT') \
+                        OR fk.update_rule IN ('CASCADE', 'SET NULL', 'SET DEFAULT')) \
+                     LIMIT 1",
+                )
+                .bind(&db)
+                .bind(&bare)
+                .bind(&db)
+                .bind(&bare)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| Error::Transfer(format!("log_based: resolve {db}.{bare}: {e}")))?;
+                let canon = match (row.0, row.1) {
+                    (Some(s), Some(n)) => Some((s, n)),
+                    _ => None,
+                };
+                let fk = match (row.2, row.3, row.4, row.5) {
+                    (Some(cn), Some(rt), Some(dr), Some(ur)) => Some((cn, rt, dr, ur)),
+                    _ => None,
+                };
+                Ok((canon, fk))
             }
         };
-        let (canon_res, schema_res, fk_res) = tokio::join!(canon_fut, schema_fut, fk_fut);
-        let canonical = canon_res
-            .map_err(|e| Error::Transfer(format!("log_based: resolve {db}.{bare}: {e}")))?;
+        let (schema_res, meta_res) = tokio::join!(schema_fut, meta_fut);
+        let (canonical, first_fk) = meta_res?;
         let qualified = match &canonical {
             Some((d, b)) => format!("{d}.{b}"),
             None => format!("{db}.{bare}"),
@@ -143,9 +178,7 @@ pub(crate) async fn resolve(
                  need an identity. Add a PK first."
             )));
         }
-        let fks = fk_res
-            .map_err(|e| Error::Transfer(format!("log_based: foreign keys of {qualified}: {e}")))?;
-        if let Some((name, parent, del, upd)) = fks.first() {
+        if let Some((name, parent, del, upd)) = first_fk {
             return Err(Error::InvalidInput(format!(
                 "log_based: {qualified} is the child of foreign key {name} (ON DELETE {del}, \
                  ON UPDATE {upd}) on {parent}: InnoDB applies those actions to {qualified} without \
@@ -230,7 +263,7 @@ pub(crate) async fn control_pool(src_url: &str) -> Result<MySqlPool> {
     // by declining on the server's behalf.
     let url = crate::dialect::mysql::secure_url(src_url);
     MySqlPoolOptions::new()
-        .max_connections(4)
+        .max_connections(1)
         .connect(&url)
         .await
         // Diagnosed against the user's URL, like the bulk lane's connect: the

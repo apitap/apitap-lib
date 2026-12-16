@@ -502,6 +502,7 @@ mod tests {
             key: vec![true, false, false, false],
             unsigned: vec![false; 4],
             labels: vec![None; 4],
+            cols: Vec::new(),
         };
         let keys = vec!["k2".to_string(), "id".to_string()];
         let l = Layout::from_mysql("bench.t", &sc, &keys).expect("layout");

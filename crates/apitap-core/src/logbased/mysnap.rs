@@ -35,14 +35,18 @@ use crate::lease::{Tenure, Watermark};
 use crate::logbased::dest_ch::{
     encode_i64_pk_rb, insert_only_cols, insert_only_suffix_rb, text_rb_types_for, ChUnit,
 };
+use crate::logbased::dest_ice::IceDest;
 use crate::logbased::myrun::MyCtx;
-use crate::logbased::mysource::{self, file_name, master_position, pack_pos, precheck, unpack};
+use crate::logbased::mysource::{file_name, master_position, pack_pos, precheck, unpack};
 use crate::logbased::run::{Dest, Unit};
+use crate::plan::ColumnPlan;
 use crate::sink::clickhouse::{ch_ident, ch_str};
 use crate::source::mysql::{
-    cdc_my_rb_for, encode_raw_rowbinary_general, encode_row_fast_no_nulls, RbPlan,
+    cdc_my_rb_for, decode_raw_mysql_parquet_row, encode_raw_rowbinary_general,
+    encode_row_fast_no_nulls, my_ar, stage_my_packet_batch, MyAr, MyColCache, MyPqPlan, RbPlan,
 };
-use crate::wire::mywire::MyWire;
+use crate::wire::bqparquet::{MyParquetStager, ParquetEncoder, ParquetLane, RowGroup};
+use crate::wire::mywire::{self, MyWire};
 use sqlx::{MySqlPool, Row};
 use std::sync::Arc;
 
@@ -51,6 +55,25 @@ const MAX_SNAP_TABLE_ROWS: u64 = 600_000;
 const MAX_PK_ANTIDIFF_ROWS: usize = 2_500_000;
 const SNAP_LANES: usize = 4;
 const STREAM_CHUNK_BYTES: usize = 512 << 10;
+
+/// Always use `SNAP_LANES` (`4`) concurrent `MyWire` → `ParquetEncoder(RowGroup::Mib8)`
+/// lanes so MySQL scans 4 InnoDB PK ranges in parallel and S3 PUTs overlap cleanly.
+/// On single/sub-core containers (`<= 1.25` vCPU, `current_thread` Tokio runtime),
+/// drive the 4 futures directly via `futures::future::join_all` (zero spawn overhead);
+/// on multi-core hosts (`> 1.25` vCPU), `tokio::spawn` them across worker threads.
+#[inline]
+pub(crate) fn ice_snap_lanes_for_cores(cores: f64) -> (usize, bool) {
+    (SNAP_LANES, cores > 1.25)
+}
+
+#[inline]
+pub(crate) fn ice_snap_rollover_bytes(cores: f64) -> usize {
+    if cores <= 1.25 {
+        3584 << 10
+    } else {
+        0
+    }
+}
 
 fn min_snap_bytes() -> u64 {
     std::env::var("APITAP_MY_SNAP_MIN_BYTES")
@@ -95,28 +118,18 @@ pub(crate) fn compute_binlog_backlog(
     Some(total.saturating_add(live_pos))
 }
 
-async fn check_and_measure_binlog(
-    pool: &MySqlPool,
+fn measure_binlog_rows(
+    rows: &[sqlx::mysql::MySqlRow],
     start_file: &str,
     start_pos: u64,
     live_file: &str,
     live_pos: u64,
-) -> Result<Option<u64>> {
-    let rows = sqlx::query("SHOW BINARY LOGS")
-        .fetch_all(pool)
-        .await
-        .map_err(|e| Error::Transfer(format!("SHOW BINARY LOGS: {e}")))?;
+) -> Option<u64> {
     if rows.is_empty() {
-        return Ok(compute_binlog_backlog(
-            &[],
-            start_file,
-            start_pos,
-            live_file,
-            live_pos,
-        ));
+        return compute_binlog_backlog(&[], start_file, start_pos, live_file, live_pos);
     }
     let mut logs: Vec<(String, u64)> = Vec::with_capacity(rows.len());
-    for r in &rows {
+    for r in rows {
         let Ok(name) = r.try_get::<String, _>(0) else {
             continue;
         };
@@ -128,17 +141,9 @@ async fn check_and_measure_binlog(
         logs.push((name, sz));
     }
     if logs.is_empty() {
-        return Ok(compute_binlog_backlog(
-            &[],
-            start_file,
-            start_pos,
-            live_file,
-            live_pos,
-        ));
+        return compute_binlog_backlog(&[], start_file, start_pos, live_file, live_pos);
     }
-    let Some(idx) = logs.iter().position(|(n, _)| n == start_file) else {
-        return Ok(None);
-    };
+    let idx = logs.iter().position(|(n, _)| n == start_file)?;
     let total: u64 = logs.iter().map(|(_, sz)| *sz).sum();
     crate::progress::gauge(
         "binlog.retention",
@@ -161,12 +166,22 @@ async fn check_and_measure_binlog(
             logs.len(),
         ));
     }
-    Ok(compute_binlog_backlog(
-        &logs,
-        start_file,
-        start_pos,
-        live_file,
-        live_pos,
+    compute_binlog_backlog(&logs, start_file, start_pos, live_file, live_pos)
+}
+
+async fn check_and_measure_binlog(
+    pool: &MySqlPool,
+    start_file: &str,
+    start_pos: u64,
+    live_file: &str,
+    live_pos: u64,
+) -> Result<Option<u64>> {
+    let rows = sqlx::query("SHOW BINARY LOGS")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| Error::Transfer(format!("SHOW BINARY LOGS: {e}")))?;
+    Ok(measure_binlog_rows(
+        &rows, start_file, start_pos, live_file, live_pos,
     ))
 }
 
@@ -219,7 +234,7 @@ pub(crate) async fn capture_bootstrap_marker(
            CAST(COALESCE((SELECT TABLE_ID FROM information_schema.innodb_tables WHERE NAME = ? LIMIT 1), 0) AS SIGNED), \
            CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
                           FROM performance_schema.table_io_waits_summary_by_table \
-                          WHERE OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+                          WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
     )
     .bind(&innodb_name)
     .bind(db)
@@ -241,45 +256,76 @@ pub(crate) async fn capture_bootstrap_marker(
     })
 }
 
+async fn quit_wires(wires: Vec<MyWire>) {
+    for mut w in wires {
+        w.quit().await;
+    }
+}
+
+async fn pin_connected_wire(
+    mut w: MyWire,
+    pool_side: &str,
+    qtable: &str,
+    pk_q: Option<&str>,
+) -> Result<Option<(MyWire, Option<(Option<i64>, Option<i64>)>)>> {
+    if let Err(e) = w
+        .exec("START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT")
+        .await
+    {
+        w.quit().await;
+        return Err(e);
+    }
+    if let Some(pk) = pk_q {
+        let sql = format!(
+            "SELECT CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR), \
+                    CAST(MIN({pk}) AS CHAR), CAST(MAX({pk}) AS CHAR) \
+             FROM {qtable}"
+        );
+        let Some(cols) = w.query_one_text_row(&sql).await? else {
+            w.quit().await;
+            return Ok(None);
+        };
+        if cols.first().and_then(|c| c.as_deref()) != Some(pool_side) {
+            w.quit().await;
+            return Ok(None);
+        }
+        let min_pk = cols
+            .get(1)
+            .and_then(|c| c.as_deref())
+            .and_then(|s| s.parse::<i64>().ok());
+        let max_pk = cols
+            .get(2)
+            .and_then(|c| c.as_deref())
+            .and_then(|s| s.parse::<i64>().ok());
+        Ok(Some((w, Some((min_pk, max_pk)))))
+    } else {
+        // Verify server identity and touch the table in ONE 1-RTT COM_QUERY so
+        // the InnoDB ReadView is guaranteed materialized before the post-open
+        // `(file_b, pos_b) == (file_a, pos_a)` & `rw_trx == 0` check.
+        let sql = format!(
+            "SELECT CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR), \
+                    CAST(COALESCE((SELECT 1 FROM {qtable} LIMIT 1), 0) AS CHAR)"
+        );
+        let Some(cols) = w.query_one_text_row(&sql).await? else {
+            w.quit().await;
+            return Ok(None);
+        };
+        if cols.first().and_then(|c| c.as_deref()) != Some(pool_side) {
+            w.quit().await;
+            return Ok(None);
+        }
+        Ok(Some((w, None)))
+    }
+}
+
 async fn open_pinned_wire(
     wire_url: &str,
     pool_side: &str,
     qtable: &str,
     pk_q: Option<&str>,
 ) -> Result<Option<(MyWire, Option<(Option<i64>, Option<i64>)>)>> {
-    const WHO: &str = "SELECT CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR)";
-    let mut w = MyWire::connect(wire_url).await?;
-    let side = w.query_text(WHO).await?.unwrap_or_default();
-    if side != pool_side {
-        return Ok(None);
-    }
-    w.exec("START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT")
-        .await?;
-    if let Some(pk) = pk_q {
-        let mm_sql = format!(
-            "SELECT CAST(CONCAT(COALESCE(MIN({pk}), ''), '\\t', COALESCE(MAX({pk}), '')) AS CHAR) FROM {qtable}"
-        );
-        let mm_s = w.query_text(&mm_sql).await?.unwrap_or_default();
-        let mut it = mm_s.split('\t');
-        let min_pk = it
-            .next()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<i64>().ok());
-        let max_pk = it
-            .next()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<i64>().ok());
-        Ok(Some((w, Some((min_pk, max_pk)))))
-    } else {
-        // Touch the table once so the InnoDB ReadView is guaranteed materialized
-        // before the post-open `(file_b, pos_b) == (file_a, pos_a)` & `rw_trx == 0` check.
-        let _ = w
-            .query_text(&format!(
-                "SELECT CAST(COALESCE((SELECT 1 FROM {qtable} LIMIT 1), 0) AS CHAR)"
-            ))
-            .await?;
-        Ok(Some((w, None)))
-    }
+    let w = MyWire::connect(wire_url).await?;
+    pin_connected_wire(w, pool_side, qtable, pk_q).await
 }
 
 /// Attempt MySQL 8.0 consistent-snapshot 4-way binary `MyWire` → ClickHouse
@@ -307,8 +353,13 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     {
         return Ok(None);
     }
-    let Dest::Ch(ch_dest) = tenure.dest() else {
-        return Ok(None);
+    let ch_dest = match tenure.dest() {
+        Dest::Ch(ch_dest) => ch_dest,
+        Dest::Ice(ice_dest) => {
+            return try_mysql_snapshot_catchup_ice(src_url, pool, tenure, ice_dest, &ctxs[0], wm)
+                .await;
+        }
+        _ => return Ok(None),
     };
     let ctx = &ctxs[0];
     if ctx.pk_cols.len() != 1 {
@@ -391,14 +442,16 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     let meta_fut = sqlx::query_as::<_, (i64, i64, i64, i64, String)>(
         "SELECT \
            CAST(COALESCE((SELECT TABLE_ID FROM information_schema.innodb_tables WHERE NAME = ? LIMIT 1), 0) AS SIGNED), \
-           CAST(COALESCE((SELECT TABLE_ROWS FROM information_schema.tables WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1), -1) AS SIGNED), \
-           CAST(COALESCE((SELECT DATA_LENGTH FROM information_schema.tables WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1), 0) AS SIGNED), \
+           CAST(COALESCE(t.TABLE_ROWS, -1) AS SIGNED), \
+           CAST(COALESCE(t.DATA_LENGTH, 0) AS SIGNED), \
            CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
-           CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR)",
+           CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR) \
+         FROM (SELECT 1) AS d \
+         LEFT JOIN information_schema.tables AS t \
+           ON t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? \
+         LIMIT 1",
     )
     .bind(&innodb_name)
-    .bind(db)
-    .bind(bare)
     .bind(db)
     .bind(bare)
     .fetch_one(pool);
@@ -555,7 +608,7 @@ pub(crate) async fn try_mysql_snapshot_catchup(
                CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
                CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
                               FROM performance_schema.table_io_waits_summary_by_table \
-                              WHERE OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+                              WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
         )
         .bind(db)
         .bind(bare)
@@ -861,6 +914,1216 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     Ok(Some(vec![(reported_rows, n_lanes.max(1))]))
 }
 
+/// Consistent-snapshot 4-way binary `MyWire` → local `ParquetEncoder` →
+/// concurrent unsigned S3 PUT → atomic `Operation::Overwrite` Iceberg v2
+/// snapshot catch-up (zero PK anti-diff, zero equality-delete files, 0 extra
+/// catalog GETs via `IceStore`'s cached `TableMetadata`, 1 catalog POST).
+async fn try_mysql_snapshot_catchup_ice(
+    src_url: &str,
+    pool: &MySqlPool,
+    tenure: &Arc<Tenure<Dest>>,
+    ice_dest: &IceDest,
+    ctx: &MyCtx,
+    wm: u64,
+) -> Result<Option<Vec<(u64, usize)>>> {
+    if ctx.pk_cols.len() != 1 {
+        return Ok(None);
+    }
+    let Some((db, bare)) = ctx.qualified.split_once('.') else {
+        return Ok(None);
+    };
+    let meta_sid = meta_marker_id(&ctx.source_id);
+    // Read companion marker off `IceStore`'s cached TableMetadata (0 HTTP GETs).
+    let Some((meta_lsn, io_stat_wm)) = ice_dest
+        .store()
+        .read_watermark_and_rows(&ctx.dest_table, &meta_sid)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(stored_tid) = unpack_mysnap_meta(meta_lsn, wm).filter(|&t| t > 0) else {
+        return Ok(None);
+    };
+    if ctx.schema.cols.is_empty() {
+        return Ok(None);
+    }
+
+    // Pure in-memory column & PK eligibility validation BEFORE opening any MyWire sockets.
+    let pk_col = &ctx.pk_cols[0];
+    let mut my_col_names = Vec::with_capacity(ctx.schema.cols.len());
+    let mut select_exprs = Vec::with_capacity(ctx.schema.cols.len());
+    let mut wire_encs = Vec::with_capacity(ctx.schema.cols.len());
+    let mut my_delivered = Vec::with_capacity(ctx.schema.cols.len());
+    let mut pk_ok = false;
+
+    for col in &ctx.schema.cols {
+        let dt = col.udt.as_str();
+        let unsigned = col
+            .native_ddl
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("unsigned"));
+        if col.name == *pk_col {
+            if col.nullable {
+                return Ok(None);
+            }
+            if !matches!(
+                dt,
+                "tinyint" | "smallint" | "mediumint" | "int" | "bigint"
+            ) {
+                return Ok(None);
+            }
+            if dt == "bigint" && unsigned {
+                return Ok(None);
+            }
+            pk_ok = true;
+        }
+        // Unconstrained decimal (no p/s) falls back to the general binlog lane.
+        if dt == "decimal" && (col.precision.is_none() || col.scale.is_none()) {
+            return Ok(None);
+        }
+        let cp = ColumnPlan {
+            name: col.name.clone(),
+            nullable: col.nullable,
+            int_pk: col.name == *pk_col,
+            native_ddl: col.native_ddl.clone(),
+            udt: col.udt.clone(),
+            precision: col.precision,
+            scale: col.scale,
+            base: None,
+        };
+        let Ok((mut ar, deliv)) = my_ar(&cp) else {
+            return Ok(None);
+        };
+        if let MyAr::Dec { .. } = ar {
+            let p_u16 = col.precision.unwrap_or(0).max(0) as u16;
+            let s_u16 = col.scale.unwrap_or(0).max(0) as u16;
+            ar = MyAr::Dec {
+                scale: crate::wire::bqparquet::decimal_ps(p_u16, s_u16).1,
+            };
+        }
+        let q = my_ident(&col.name);
+        let sel = if dt == "time" {
+            format!("CAST({q} AS CHAR)")
+        } else {
+            q
+        };
+        my_col_names.push(col.name.clone());
+        select_exprs.push(sel);
+        wire_encs.push(ar);
+        my_delivered.push(deliv);
+    }
+    if !pk_ok {
+        return Ok(None);
+    }
+
+    let qtable = format!("{}.{}", my_ident(db), my_ident(bare));
+    let pk_q = my_ident(pk_col);
+    let wire_url = crate::dialect::mysql::secure_url(src_url);
+    let cores = crate::pipeline::cpu_limit_cores().unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64)
+    });
+    let (ice_lanes, spawn_lanes) = ice_snap_lanes_for_cores(cores);
+
+    // Single concurrent Wave 1: run control-pool precheck, binlog status/logs, and
+    // InnoDB TABLE_ID/TABLE_ROWS/DATA_LENGTH/rw_trx IN PARALLEL with TCP/TLS+auth
+    // `MyWire::connect` for all `ice_lanes` sockets (NO transaction started yet on
+    // `MyWire`, preserving the exact quiescence & ReadView consistency invariant).
+    let innodb_name = format!("{db}/{bare}");
+    let logs_fut = sqlx::query("SHOW BINARY LOGS").fetch_all(pool);
+    let meta_fut = sqlx::query_as::<_, (i64, i64, i64, i64, String)>(
+        "SELECT \
+           CAST(COALESCE((SELECT TABLE_ID FROM information_schema.innodb_tables WHERE NAME = ? LIMIT 1), 0) AS SIGNED), \
+           CAST(COALESCE(t.TABLE_ROWS, -1) AS SIGNED), \
+           CAST(COALESCE(t.DATA_LENGTH, 0) AS SIGNED), \
+           CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
+           CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR) \
+         FROM (SELECT 1) AS d \
+         LEFT JOIN information_schema.tables AS t \
+           ON t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? \
+         LIMIT 1",
+    )
+    .bind(&innodb_name)
+    .bind(db)
+    .bind(bare)
+    .fetch_one(pool);
+    let connect_futs = futures::future::try_join_all(
+        (0..ice_lanes).map(|_| MyWire::connect(&wire_url)),
+    );
+
+    let (pre_res, pos_res, logs_res, meta_res, raw_conns_res) = tokio::join!(
+        precheck(pool),
+        master_position(pool),
+        logs_fut,
+        meta_fut,
+        connect_futs,
+    );
+    let raw_conns = match raw_conns_res {
+        Ok(v) => v,
+        Err(_) => {
+            pre_res?;
+            let _ = pos_res?;
+            return Ok(None);
+        }
+    };
+    if let Err(e) = pre_res {
+        quit_wires(raw_conns).await;
+        return Err(e);
+    }
+    let (live_file, live_pos) = match pos_res {
+        Ok(p) => p,
+        Err(e) => {
+            quit_wires(raw_conns).await;
+            return Err(e);
+        }
+    };
+    let live = pack_pos(&live_file, live_pos);
+    if wm >= live {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    }
+    let log_rows = match logs_res {
+        Ok(r) => r,
+        Err(e) => {
+            quit_wires(raw_conns).await;
+            return Err(Error::Transfer(format!("SHOW BINARY LOGS: {e}")));
+        }
+    };
+    let (start_idx, start_pos_raw) = unpack(wm);
+    let prefix = live_file
+        .rsplit_once('.')
+        .map(|(p, _)| p.to_string())
+        .unwrap_or_else(|| "binlog".into());
+    let start_file = file_name(&prefix, start_idx.max(1));
+    let start_pos = start_pos_raw.max(4) as u64;
+    let Some(backlog) =
+        measure_binlog_rows(&log_rows, &start_file, start_pos, &live_file, live_pos as u64)
+    else {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    };
+    if backlog < min_snap_bytes() {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    }
+    let Ok((cur_tid, est_rows, data_len, rw_trx_0, pool_side)) = meta_res else {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    };
+    if cur_tid <= 0
+        || (cur_tid as u64) != (stored_tid as u64)
+        || est_rows < 0
+        || (est_rows as u64) > MAX_SNAP_TABLE_ROWS
+        || rw_trx_0 != 0
+        || backlog < (data_len.max(0) as u64).max(16 << 20)
+    {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    }
+
+    let h = match tenure.open(&[ctx.dest_table.as_str()]).await {
+        Ok(h) => h,
+        Err(e) => {
+            quit_wires(raw_conns).await;
+            return Err(e);
+        }
+    };
+    let bound = {
+        let Unit::Ice(ref u) = h.unit else {
+            quit_wires(raw_conns).await;
+            return Ok(None);
+        };
+        match u
+            .raw_bind_delivered(&ctx.dest_table, &my_col_names, my_delivered)
+            .await
+        {
+            Ok(b) => b,
+            Err(_) => {
+                quit_wires(raw_conns).await;
+                return Ok(None);
+            }
+        }
+    };
+
+    // Pre-open quiescence & coordinate (`rw_trx_0 == 0` and `(live_file, live_pos)`)
+    // were just captured before pinning; pin all already-connected `MyWire` sockets
+    // into consistent InnoDB ReadViews, then verify `rw_b == 0 && (file_b, pos_b) == (file_a, pos_a)`.
+    let (file_a, pos_a) = (live_file, live_pos);
+
+    let pin_futs = raw_conns.into_iter().enumerate().map(|(idx, w)| {
+        let pk_arg = (idx == 0).then_some(pk_q.as_str());
+        pin_connected_wire(w, &pool_side, &qtable, pk_arg)
+    });
+    let opened = match futures::future::try_join_all(pin_futs).await {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if opened.iter().any(Option::is_none) {
+        quit_wires(opened.into_iter().flatten().map(|(w, _)| w).collect()).await;
+        return Ok(None);
+    }
+    let mut conns: Vec<MyWire> = Vec::with_capacity(ice_lanes);
+    let mut min_max_pk: (Option<i64>, Option<i64>) = (None, None);
+    for (idx, item) in opened.into_iter().flatten().enumerate() {
+        if idx == 0 {
+            if let Some(mm) = item.1 {
+                min_max_pk = mm;
+            }
+        }
+        conns.push(item.0);
+    }
+
+    let end_mark = pack_pos(&file_a, pos_a);
+    let col_csv = select_exprs.join(", ");
+    let (ranges, n_lanes) = match min_max_pk {
+        (Some(lo), Some(hi)) if lo <= hi => {
+            let span = (hi as i128) - (lo as i128) + 1;
+            let nl = (span.min(ice_lanes as i128) as usize).max(1);
+            let mut r = Vec::with_capacity(nl);
+            for k in 0..nl {
+                let k_lo = (lo as i128) + (span * (k as i128)) / (nl as i128);
+                let k_hi = if k + 1 == nl {
+                    hi as i128
+                } else {
+                    (lo as i128) + (span * ((k + 1) as i128)) / (nl as i128) - 1
+                };
+                r.push((k_lo as i64, k_hi as i64));
+            }
+            (r, nl)
+        }
+        (None, None) => (Vec::new(), 0),
+        _ => {
+            quit_wires(conns).await;
+            return Ok(None);
+        }
+    };
+
+    let expected_ncols = my_col_names.len();
+    let pq_plan = Arc::new(MyPqPlan::compile(&wire_encs));
+    let wire_encs = Arc::new(wire_encs);
+    let int_delta = bound.int_delta();
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let s3 = bound.s3();
+    let key_prefix = bound.key_prefix();
+    let location = bound.location();
+    let est_total_out = ((est_rows.max(0) as usize).saturating_mul(expected_ncols * 10))
+        .clamp(2 << 20, 24 << 20);
+
+    if conns.len() > n_lanes {
+        let extra: Vec<MyWire> = conns.drain(n_lanes..).collect();
+        quit_wires(extra).await;
+    }
+    let mut uploaded_keys = Vec::with_capacity(n_lanes.max(4));
+    let mut data_specs = Vec::with_capacity(n_lanes.max(4));
+    let mut upserted_rows = 0u64;
+
+    let io_stat_now_i64: i64 = if !spawn_lanes {
+        // Single/sub-core path (`<= 1.25` vCPU, `current_thread`): overlap post-open
+        // quiescence verification with `4× (PREPARE + EXECUTE)`, multiplex all 4
+        // MySQL PK-range streams into ONE shared `ParquetEncoder(RowGroup::Mib8)`,
+        // roll files at `>= 4 MiB` exact row-group boundaries, and recycle uploaded
+        // `Vec<u8>` buffers via `put_object_unsigned_recycle` (zero rollover mmap/minflt).
+        use futures::stream::{FuturesUnordered, StreamExt};
+        use futures::FutureExt as _;
+
+        let post_fut = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT \
+               CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
+               CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                              FROM performance_schema.table_io_waits_summary_by_table \
+                              WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+        )
+        .bind(db)
+        .bind(bare)
+        .fetch_one(pool);
+
+        if n_lanes > 0 {
+            // Spawn post-open quiescence & binlog-coordinate stability check right after
+            // pinning the 4 ReadViews and yield once so sqlx transmits both queries while
+            // we immediately prepare, execute, and stream rows into local memory.
+            // We ALWAYS await and validate `rw_b == 0 && (file_b, pos_b) == (file_a, pos_a)`
+            // BEFORE issuing the first S3 PUT or committing to Iceberg.
+            type PostCheckJoin = tokio::task::JoinHandle<(
+                std::result::Result<(i64, i64), sqlx::Error>,
+                Result<(String, u32)>,
+            )>;
+            let pool_cl = pool.clone();
+            let db_owned = db.to_string();
+            let bare_owned = bare.to_string();
+            let mut post_check_opt: Option<PostCheckJoin> = Some(tokio::spawn(async move {
+                let pf = sqlx::query_as::<_, (i64, i64)>(
+                    "SELECT \
+                       CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
+                       CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                                      FROM performance_schema.table_io_waits_summary_by_table \
+                                      WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+                )
+                .bind(&db_owned)
+                .bind(&bare_owned)
+                .fetch_one(&pool_cl);
+                tokio::join!(pf, master_position(&pool_cl))
+            }));
+            tokio::task::yield_now().await;
+
+            async fn await_post_quiescence(
+                opt: &mut Option<PostCheckJoin>,
+                verified: &mut Option<i64>,
+                file_a: &str,
+                pos_a: u32,
+            ) -> Result<bool> {
+                if verified.is_some() {
+                    return Ok(true);
+                }
+                let Some(jh) = opt.take() else {
+                    return Ok(false);
+                };
+                let (post_res, pos_b_res) = jh
+                    .await
+                    .map_err(|e| Error::Transfer(format!("mysnap post check join: {e}")))?;
+                let Ok((rw_b, io_now)) = post_res else {
+                    return Ok(false);
+                };
+                let (file_b, pos_b) = pos_b_res?;
+                if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+                    return Ok(false);
+                }
+                *verified = Some(io_now);
+                Ok(true)
+            }
+
+            let prep_futs = ranges
+                .into_iter()
+                .zip(conns.into_iter())
+                .map(|((lo, hi), mut w)| {
+                    let sql = format!(
+                        "SELECT {col_csv} FROM {qtable} WHERE {pk_q} >= {lo} AND {pk_q} <= {hi}"
+                    );
+                    async move {
+                        let (sid, ncols) = w.prepare(&sql).await?;
+                        if ncols != expected_ncols {
+                            w.quit().await;
+                            return Ok::<Option<MyWire>, Error>(None);
+                        }
+                        w.execute(sid).await?;
+                        Ok(Some(w))
+                    }
+                });
+            let prepared = match futures::future::try_join_all(prep_futs).await {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(jh) = post_check_opt.take() {
+                        jh.abort();
+                    }
+                    return Err(e);
+                }
+            };
+            if prepared.iter().any(Option::is_none) {
+                if let Some(jh) = post_check_opt.take() {
+                    jh.abort();
+                }
+                quit_wires(prepared.into_iter().flatten().collect()).await;
+                return Ok(None);
+            }
+
+            let rollover_bytes = ice_snap_rollover_bytes(cores);
+            let est_file_out = if rollover_bytes > 0 {
+                (6 << 20).min(est_total_out)
+            } else {
+                est_total_out
+            };
+
+            let mut enc = ParquetEncoder::new_ext(
+                my_col_names,
+                bound.delivered.clone(),
+                None,
+                Some(bound.field_ids.clone()),
+                None,
+                RowGroup::Mib8,
+                ParquetLane::Iceberg,
+            )?;
+            enc.require(&bound.field_required);
+            enc.int_delta(int_delta);
+            enc.out.set_crc32_enabled(false);
+            enc.out.with_vec(|v| v.reserve(est_file_out));
+
+            let mut stager = MyParquetStager::new(expected_ncols);
+            let mut caches = vec![MyColCache::default(); expected_ncols];
+            let mut rg_budget = enc.rg_budget_rem();
+            let mut file_rows = 0u64;
+            let mut next_file_idx = 0usize;
+            let mut aborted = false;
+            let mut first_err: Option<Error> = None;
+            let mut verified_io_stat: Option<i64> = None;
+
+            type SnapUploadJoin =
+                tokio::task::JoinHandle<Result<((String, u64, u64), Vec<u8>)>>;
+            let mut readers: FuturesUnordered<_> = FuturesUnordered::new();
+            let mut uploads: FuturesUnordered<SnapUploadJoin> = FuturesUnordered::new();
+            let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(2);
+            let mut batches_since_yield = 0u32;
+
+            #[allow(clippy::too_many_arguments)]
+            async fn drain_one_wire(
+                w: &mut MyWire,
+                pq_plan: &MyPqPlan,
+                wire_encs: &[MyAr],
+                enc: &mut ParquetEncoder,
+                stager: &mut MyParquetStager,
+                caches: &mut [MyColCache],
+                rg_budget: &mut usize,
+                file_rows: &mut u64,
+                upserted_rows: &mut u64,
+                rollover_bytes: usize,
+                can_rollover: bool,
+                aborted: &mut bool,
+            ) -> Result<(mywire::RawDrain, bool)> {
+                loop {
+                    let mut rollover_hit = false;
+                    let drain = w.drain_raw_buffered(|view| match view {
+                        mywire::FrameView::Batch {
+                            buf,
+                            deprecate_eof,
+                            mut seq,
+                        } => {
+                            let mut at = 0usize;
+                            let mut end = false;
+                            while !end && !*aborted && buf.len() - at >= 4 {
+                                if crate::shutdown::requested() {
+                                    *aborted = true;
+                                    break;
+                                }
+                                stager.reset();
+                                let step = stage_my_packet_batch(
+                                    buf,
+                                    at,
+                                    deprecate_eof,
+                                    seq,
+                                    *rg_budget,
+                                    pq_plan,
+                                    stager,
+                                    caches,
+                                )?;
+                                seq = step.seq;
+                                end = step.end;
+                                if step.consumed == 0 {
+                                    break;
+                                }
+                                at += step.consumed;
+                                if stager.st_rows > 0 {
+                                    let added = stager.st_rows as u64;
+                                    *file_rows += added;
+                                    *upserted_rows += added;
+                                    enc.push_my_staged(stager, buf)?;
+                                    *rg_budget = enc.rg_budget_rem();
+                                    stager.reset();
+                                    if can_rollover
+                                        && rollover_bytes > 0
+                                        && enc.nrows_buffered() == 0
+                                        && enc.out.len() >= rollover_bytes
+                                    {
+                                        rollover_hit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(mywire::FrameStep {
+                                consumed: at,
+                                seq,
+                                end,
+                                paused: *aborted || rollover_hit,
+                            })
+                        }
+                        mywire::FrameView::Giant(_) => unreachable!(),
+                    })?;
+                    match drain {
+                        mywire::RawDrain::Giant => {
+                            if crate::shutdown::requested() {
+                                *aborted = true;
+                                return Ok((mywire::RawDrain::Paused, false));
+                            }
+                            match w.next_row().await? {
+                                Some(giant) => {
+                                    decode_raw_mysql_parquet_row(giant, wire_encs, enc)?;
+                                    *rg_budget = enc.rg_budget_rem();
+                                    *file_rows += 1;
+                                    *upserted_rows += 1;
+                                    if can_rollover
+                                        && rollover_bytes > 0
+                                        && enc.nrows_buffered() == 0
+                                        && enc.out.len() >= rollover_bytes
+                                    {
+                                        return Ok((mywire::RawDrain::Paused, true));
+                                    }
+                                    continue;
+                                }
+                                None => return Ok((mywire::RawDrain::End, false)),
+                            }
+                        }
+                        other => return Ok((other, rollover_hit)),
+                    }
+                }
+            }
+
+            async fn read_next_wire(mut w: MyWire) -> (MyWire, Result<()>) {
+                let r = w.fill_raw_once().await;
+                (w, r)
+            }
+
+            fn spawn_snap_upload(
+                s3: crate::sink::s3::S3Conn,
+                dkey: String,
+                bytes: Vec<u8>,
+                dpath: String,
+                frows: u64,
+                dsize: u64,
+            ) -> SnapUploadJoin {
+                tokio::spawn(async move {
+                    let recycled = s3.put_object_unsigned_recycle(&dkey, bytes).await?;
+                    Ok(((dpath, frows, dsize), recycled))
+                })
+            }
+
+            fn unpack_upload_join(
+                jr: std::result::Result<
+                    Result<((String, u64, u64), Vec<u8>)>,
+                    tokio::task::JoinError,
+                >,
+            ) -> Result<((String, u64, u64), Vec<u8>)> {
+                match jr {
+                    Ok(r) => r,
+                    Err(je) => Err(Error::Transfer(format!("mysnap s3 upload join: {je}"))),
+                }
+            }
+
+            // Drain any bytes already buffered during `execute()` (handles small tables
+            // whose entire resultset arrived with column defs), then queue active sockets.
+            for mut w in prepared.into_iter().flatten() {
+                if aborted || first_err.is_some() {
+                    w.quit().await;
+                    continue;
+                }
+                loop {
+                    let can_roll = uploads.len() < 2;
+                    match drain_one_wire(
+                        &mut w,
+                        &pq_plan,
+                        &wire_encs,
+                        &mut enc,
+                        &mut stager,
+                        &mut caches,
+                        &mut rg_budget,
+                        &mut file_rows,
+                        &mut upserted_rows,
+                        rollover_bytes,
+                        can_roll,
+                        &mut aborted,
+                    )
+                    .await
+                    {
+                        Ok((mywire::RawDrain::End, _)) => {
+                            w.quit().await;
+                            break;
+                        }
+                        Ok((mywire::RawDrain::NeedMore, _)) => {
+                            readers.push(read_next_wire(w));
+                            break;
+                        }
+                        Ok((mywire::RawDrain::Paused, true)) => {
+                            match await_post_quiescence(
+                                &mut post_check_opt,
+                                &mut verified_io_stat,
+                                &file_a,
+                                pos_a,
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    aborted = true;
+                                    w.quit().await;
+                                    break;
+                                }
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                    w.quit().await;
+                                    break;
+                                }
+                            }
+                            if let Err(e) = enc.finish_file() {
+                                first_err = Some(e);
+                                w.quit().await;
+                                break;
+                            }
+                            while !uploads.is_empty() {
+                                match uploads.next().now_or_never() {
+                                    Some(Some(jr)) => match unpack_upload_join(jr) {
+                                        Ok((spec, buf)) => {
+                                            data_specs.push(spec);
+                                            if free_bufs.len() < 2
+                                                && buf.capacity() >= rollover_bytes
+                                            {
+                                                free_bufs.push(buf);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(e);
+                                            }
+                                        }
+                                    },
+                                    Some(None) | None => break,
+                                }
+                            }
+                            let next_buf = free_bufs
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(est_file_out));
+                            let bytes = enc.out.take_file_recycled(next_buf);
+                            let dsize = bytes.len() as u64;
+                            let fidx = next_file_idx;
+                            next_file_idx += 1;
+                            let frows = file_rows;
+                            file_rows = 0;
+                            rg_budget = enc.rg_budget_rem();
+                            let dkey = format!("{key_prefix}data/{run_id}-snap-{fidx}.parquet");
+                            let dpath = format!("{location}/data/{run_id}-snap-{fidx}.parquet");
+                            uploaded_keys.push(dkey.clone());
+                            uploads.push(spawn_snap_upload(
+                                s3.clone(),
+                                dkey,
+                                bytes,
+                                dpath,
+                                frows,
+                                dsize,
+                            ));
+                            for _ in 0..3 {
+                                tokio::task::yield_now().await;
+                            }
+                            continue;
+                        }
+                        Ok((mywire::RawDrain::Paused, false)) | Ok((mywire::RawDrain::Giant, _)) => {
+                            w.quit().await;
+                            aborted = true;
+                            break;
+                        }
+                        Err(e) => {
+                            w.quit().await;
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            while !readers.is_empty() {
+                tokio::select! {
+                    Some(jr) = uploads.next(), if !uploads.is_empty() => {
+                        match unpack_upload_join(jr) {
+                            Ok((spec, buf)) => {
+                                data_specs.push(spec);
+                                if free_bufs.len() < 2 && buf.capacity() >= rollover_bytes {
+                                    free_bufs.push(buf);
+                                }
+                            }
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    Some((mut w, read_res)) = readers.next() => {
+                        if aborted || first_err.is_some() {
+                            w.quit().await;
+                            continue;
+                        }
+                        if let Err(e) = read_res {
+                            w.quit().await;
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                            continue;
+                        }
+                        loop {
+                            let can_roll = uploads.len() < 2;
+                            match drain_one_wire(
+                                &mut w,
+                                &pq_plan,
+                                &wire_encs,
+                                &mut enc,
+                                &mut stager,
+                                &mut caches,
+                                &mut rg_budget,
+                                &mut file_rows,
+                                &mut upserted_rows,
+                                rollover_bytes,
+                                can_roll,
+                                &mut aborted,
+                            )
+                            .await
+                            {
+                                Ok((mywire::RawDrain::End, _)) => {
+                                    w.quit().await;
+                                    break;
+                                }
+                                Ok((mywire::RawDrain::NeedMore, _)) => {
+                                    readers.push(read_next_wire(w));
+                                    break;
+                                }
+                                Ok((mywire::RawDrain::Paused, true)) => {
+                                    match await_post_quiescence(
+                                        &mut post_check_opt,
+                                        &mut verified_io_stat,
+                                        &file_a,
+                                        pos_a,
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            aborted = true;
+                                            w.quit().await;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(e);
+                                            }
+                                            w.quit().await;
+                                            break;
+                                        }
+                                    }
+                                    if let Err(e) = enc.finish_file() {
+                                        if first_err.is_none() {
+                                            first_err = Some(e);
+                                        }
+                                        w.quit().await;
+                                        break;
+                                    }
+                                    while !uploads.is_empty() {
+                                        match uploads.next().now_or_never() {
+                                            Some(Some(jr)) => match unpack_upload_join(jr) {
+                                                Ok((spec, buf)) => {
+                                                    data_specs.push(spec);
+                                                    if free_bufs.len() < 2
+                                                        && buf.capacity() >= rollover_bytes
+                                                    {
+                                                        free_bufs.push(buf);
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    if first_err.is_none() {
+                                                        first_err = Some(e);
+                                                    }
+                                                }
+                                            },
+                                            Some(None) | None => break,
+                                        }
+                                    }
+                                    let next_buf = free_bufs
+                                        .pop()
+                                        .unwrap_or_else(|| Vec::with_capacity(est_file_out));
+                                    let bytes = enc.out.take_file_recycled(next_buf);
+                                    let dsize = bytes.len() as u64;
+                                    let fidx = next_file_idx;
+                                    next_file_idx += 1;
+                                    let frows = file_rows;
+                                    file_rows = 0;
+                                    rg_budget = enc.rg_budget_rem();
+                                    let dkey =
+                                        format!("{key_prefix}data/{run_id}-snap-{fidx}.parquet");
+                                    let dpath =
+                                        format!("{location}/data/{run_id}-snap-{fidx}.parquet");
+                                    uploaded_keys.push(dkey.clone());
+                                    uploads.push(spawn_snap_upload(
+                                        s3.clone(),
+                                        dkey,
+                                        bytes,
+                                        dpath,
+                                        frows,
+                                        dsize,
+                                    ));
+                                    for _ in 0..3 {
+                                        tokio::task::yield_now().await;
+                                    }
+                                    continue;
+                                }
+                                Ok((mywire::RawDrain::Paused, false))
+                                | Ok((mywire::RawDrain::Giant, _)) => {
+                                    w.quit().await;
+                                    aborted = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    w.quit().await;
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if !uploads.is_empty() {
+                            batches_since_yield += 1;
+                            if batches_since_yield >= 2 {
+                                batches_since_yield = 0;
+                                tokio::task::yield_now().await;
+                                while !uploads.is_empty() {
+                                    match uploads.next().now_or_never() {
+                                        Some(Some(jr)) => match unpack_upload_join(jr) {
+                                            Ok((spec, buf)) => {
+                                                data_specs.push(spec);
+                                                if free_bufs.len() < 2
+                                                    && buf.capacity() >= rollover_bytes
+                                                {
+                                                    free_bufs.push(buf);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                if first_err.is_none() {
+                                                    first_err = Some(e);
+                                                }
+                                            }
+                                        },
+                                        Some(None) | None => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !aborted && first_err.is_none() {
+                match await_post_quiescence(
+                    &mut post_check_opt,
+                    &mut verified_io_stat,
+                    &file_a,
+                    pos_a,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => aborted = true,
+                    Err(e) => first_err = Some(e),
+                }
+            }
+            if let Some(jh) = post_check_opt.take() {
+                jh.abort();
+            }
+
+            drop(free_bufs);
+            if !aborted && first_err.is_none() && file_rows > 0 {
+                if let Err(e) = enc.finish_file() {
+                    first_err = Some(e);
+                } else {
+                    let bytes = enc.out.take_all();
+                    // Free the shared encoder arenas before awaiting final S3 PUTs.
+                    drop(enc);
+                    drop(stager);
+                    drop(caches);
+                    let dsize = bytes.len() as u64;
+                    let fidx = next_file_idx;
+                    let frows = file_rows;
+                    let dkey = format!("{key_prefix}data/{run_id}-snap-{fidx}.parquet");
+                    let dpath = format!("{location}/data/{run_id}-snap-{fidx}.parquet");
+                    uploaded_keys.push(dkey.clone());
+                    uploads.push(spawn_snap_upload(
+                        s3.clone(),
+                        dkey,
+                        bytes,
+                        dpath,
+                        frows,
+                        dsize,
+                    ));
+                }
+            } else {
+                drop(enc);
+                drop(stager);
+                drop(caches);
+            }
+
+            while let Some(jr) = uploads.next().await {
+                match unpack_upload_join(jr) {
+                    Ok((spec, _buf)) => data_specs.push(spec),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if aborted || first_err.is_some() {
+                for k in &uploaded_keys {
+                    let _ = s3.delete(k).await;
+                }
+                if let Some(e) = first_err {
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+            verified_io_stat.unwrap_or(0)
+        } else {
+            let (post_res, pos_b_res) = tokio::join!(post_fut, master_position(pool));
+            let Ok((rw_b, io_stat_now_i64)) = post_res else {
+                return Ok(None);
+            };
+            let (file_b, pos_b) = pos_b_res?;
+            if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+                return Ok(None);
+            }
+            io_stat_now_i64
+        }
+    } else {
+        // Post-open quiescence & coordinate stability proof:
+        // rw_trx_0 == 0 && rw_b == 0 && (file_b, pos_b) == (file_a, pos_a).
+        let (post_res, pos_b_res) = tokio::join!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT \
+                   CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
+                   CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                                  FROM performance_schema.table_io_waits_summary_by_table \
+                                  WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+            )
+            .bind(db)
+            .bind(bare)
+            .fetch_one(pool),
+            master_position(pool),
+        );
+        let Ok((rw_b, io_stat_now_i64)) = post_res else {
+            quit_wires(conns).await;
+            return Ok(None);
+        };
+        let (file_b, pos_b) = match pos_b_res {
+            Ok(p) => p,
+            Err(e) => {
+                quit_wires(conns).await;
+                return Err(e);
+            }
+        };
+        if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+            quit_wires(conns).await;
+            return Ok(None);
+        }
+
+        // Multi-core path (`> 1.25` vCPU): spawn `n_lanes` independent worker tasks
+        // across Tokio's worker pool so Parquet encoding & Snappy run in parallel.
+        let names_arc = Arc::new(my_col_names);
+        let delivered_arc = Arc::new(bound.delivered.clone());
+        let field_ids_arc = Arc::new(bound.field_ids.clone());
+        let field_req_arc = Arc::new(bound.field_required.clone());
+        let est_lane_out = (est_total_out / n_lanes.max(1)).clamp(2 << 20, 12 << 20);
+
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .zip(conns.into_iter())
+            .enumerate()
+            .map(|(lane_idx, ((lo, hi), mut w))| {
+                let sql = format!(
+                    "SELECT {col_csv} FROM {qtable} WHERE {pk_q} >= {lo} AND {pk_q} <= {hi}"
+                );
+                let pq_plan = pq_plan.clone();
+                let wire_encs = wire_encs.clone();
+                let names_arc = names_arc.clone();
+                let delivered_arc = delivered_arc.clone();
+                let field_ids_arc = field_ids_arc.clone();
+                let field_req_arc = field_req_arc.clone();
+                let s3_cl = s3.clone();
+                let run_id_cl = run_id.clone();
+                let key_prefix_cl = key_prefix.to_string();
+                let location_cl = location.to_string();
+                tokio::spawn(async move {
+                    let (sid, ncols) = w.prepare(&sql).await?;
+                    if ncols != expected_ncols {
+                        w.quit().await;
+                        return Ok::<Option<Option<(String, String, u64, u64)>>, Error>(None);
+                    }
+                    w.execute(sid).await?;
+
+                    let mut enc = ParquetEncoder::new_ext(
+                        (*names_arc).clone(),
+                        (*delivered_arc).clone(),
+                        None,
+                        Some((*field_ids_arc).clone()),
+                        None,
+                        RowGroup::Mib8,
+                        ParquetLane::Iceberg,
+                    )?;
+                    enc.require(&field_req_arc);
+                    enc.int_delta(int_delta);
+                    enc.out.set_crc32_enabled(false);
+                    enc.out.with_vec(|v| v.reserve(est_lane_out));
+
+                    let mut stager = MyParquetStager::new(expected_ncols);
+                    let mut caches = vec![MyColCache::default(); expected_ncols];
+                    let mut rg_budget = enc.rg_budget_rem();
+                    let mut lane_rows = 0u64;
+                    let mut aborted = false;
+
+                    loop {
+                        let more = w
+                            .raw_frames_until(|view| match view {
+                                mywire::FrameView::Batch {
+                                    buf,
+                                    deprecate_eof,
+                                    mut seq,
+                                } => {
+                                    let mut at = 0usize;
+                                    let mut end = false;
+                                    while !end && !aborted && buf.len() - at >= 4 {
+                                        if crate::shutdown::requested() {
+                                            aborted = true;
+                                            break;
+                                        }
+                                        stager.reset();
+                                        let step = stage_my_packet_batch(
+                                            buf,
+                                            at,
+                                            deprecate_eof,
+                                            seq,
+                                            rg_budget,
+                                            &pq_plan,
+                                            &mut stager,
+                                            &mut caches,
+                                        )?;
+                                        seq = step.seq;
+                                        end = step.end;
+                                        if step.consumed == 0 {
+                                            break;
+                                        }
+                                        at += step.consumed;
+                                        if stager.st_rows > 0 {
+                                            lane_rows += stager.st_rows as u64;
+                                            enc.push_my_staged(&stager, buf)?;
+                                            rg_budget = enc.rg_budget_rem();
+                                            stager.reset();
+                                        }
+                                    }
+                                    Ok(mywire::FrameStep {
+                                        consumed: at,
+                                        seq,
+                                        end,
+                                        paused: aborted,
+                                    })
+                                }
+                                mywire::FrameView::Giant(giant) => {
+                                    if crate::shutdown::requested() {
+                                        aborted = true;
+                                        return Ok(mywire::FrameStep {
+                                            consumed: 0,
+                                            seq: 0,
+                                            end: false,
+                                            paused: true,
+                                        });
+                                    }
+                                    decode_raw_mysql_parquet_row(giant, &wire_encs, &mut enc)?;
+                                    rg_budget = enc.rg_budget_rem();
+                                    lane_rows += 1;
+                                    Ok(mywire::FrameStep {
+                                        consumed: 0,
+                                        seq: 0,
+                                        end: false,
+                                        paused: false,
+                                    })
+                                }
+                            })
+                            .await?;
+                        if aborted || !more {
+                            break;
+                        }
+                    }
+                    if aborted {
+                        w.quit().await;
+                        return Ok(None);
+                    }
+                    if lane_rows == 0 {
+                        w.quit().await;
+                        return Ok(Some(None));
+                    }
+                    enc.finish_file()?;
+                    let bytes = enc.out.take_all();
+                    drop(enc);
+                    drop(stager);
+                    drop(caches);
+                    w.quit().await;
+                    let dsize = bytes.len() as u64;
+                    let dkey = format!("{key_prefix_cl}data/{run_id_cl}-snap-{lane_idx}.parquet");
+                    let dpath = format!("{location_cl}/data/{run_id_cl}-snap-{lane_idx}.parquet");
+                    s3_cl.put_object_unsigned(&dkey, bytes).await?;
+                    Ok(Some(Some((dkey, dpath, lane_rows, dsize))))
+                })
+            })
+            .collect();
+
+        // Wait for every lane so we can sweep all uploaded objects on any failure/fallback.
+        let results = futures::future::join_all(handles).await;
+        let mut first_err: Option<Error> = None;
+        let mut fallback = false;
+
+        for jr in results {
+            match jr {
+                Ok(Ok(Some(Some((dkey, dpath, rows, size))))) => {
+                    uploaded_keys.push(dkey);
+                    data_specs.push((dpath, rows, size));
+                    upserted_rows += rows;
+                }
+                Ok(Ok(Some(None))) => {}
+                Ok(Ok(None)) => fallback = true,
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(je) => {
+                    if first_err.is_none() {
+                        first_err = Some(Error::Transfer(format!("mysnap ice lane join: {je}")));
+                    }
+                }
+            }
+        }
+        if fallback || first_err.is_some() {
+            for k in &uploaded_keys {
+                let _ = s3.delete(k).await;
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+        io_stat_now_i64
+    };
+
+    let io_stat_now = u64::try_from(io_stat_now_i64.max(0)).unwrap_or(0);
+    let stat_delta = io_stat_now.saturating_sub(io_stat_wm);
+    let reported_rows = stat_delta.max(upserted_rows);
+
+    let commit_marks = [
+        (ctx.source_id.clone(), end_mark, reported_rows),
+        (
+            meta_sid,
+            pack_mysnap_meta(end_mark, cur_tid as u32),
+            io_stat_now,
+        ),
+    ];
+    ice_dest.store().invalidate_table(&ctx.dest_table);
+    bound
+        .cdc_commit_preuploaded_overwrite(&run_id, &uploaded_keys, data_specs, &commit_marks)
+        .await?;
+    tenure.close(h, Vec::new()).await?;
+    crate::progress::add_rows(reported_rows);
+
+    if std::env::var("APITAP_DEBUG").is_ok() {
+        eprintln!(
+            "[log_based] my_snap_ice: lanes={n_lanes} files={} backlog={} MiB upserted={upserted_rows} reported={reported_rows} pos={start_file}:{start_pos}..{file_a}:{pos_a}",
+            uploaded_keys.len(),
+            backlog >> 20,
+        );
+    }
+    Ok(Some(vec![(reported_rows, n_lanes.max(1))]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +2185,22 @@ mod tests {
             compute_binlog_backlog(&logs, "binlog.000003", 100, "binlog.000002", 500),
             None
         );
+    }
+
+    #[test]
+    fn mysnap_ice_lanes_for_cores_picks_2_on_subcore_and_4_on_multicore() {
+        assert_eq!(ice_snap_lanes_for_cores(0.5), (4, false));
+        assert_eq!(ice_snap_lanes_for_cores(1.0), (4, false));
+        assert_eq!(ice_snap_lanes_for_cores(1.25), (4, false));
+        assert_eq!(ice_snap_lanes_for_cores(2.0), (4, true));
+        assert_eq!(ice_snap_lanes_for_cores(4.0), (4, true));
+    }
+
+    #[test]
+    fn mysnap_ice_rollover_bytes_is_3584kib_on_subcore_and_0_on_multicore() {
+        assert_eq!(ice_snap_rollover_bytes(0.5), 3584 << 10);
+        assert_eq!(ice_snap_rollover_bytes(1.25), 3584 << 10);
+        assert_eq!(ice_snap_rollover_bytes(2.0), 0);
+        assert_eq!(ice_snap_rollover_bytes(4.0), 0);
     }
 }

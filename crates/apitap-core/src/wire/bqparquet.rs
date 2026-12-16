@@ -2301,6 +2301,7 @@ pub(crate) struct ParquetEncoder {
     /// the fallback stays 0.
     pub(crate) thaws: (u64, u64),
     row_groups: u64,
+    total_row_groups: u64,
     /// Merge only (round I F1): the rows AT the running cursor max — their
     /// count and an order-independent hash (wrapping sum of each raw COPY
     /// tuple's MD5), so an idle merge that re-reads exactly the stored
@@ -2497,7 +2498,7 @@ impl ParquetEncoder {
             defs,
             nrows: 0,
             ones: Vec::new(),
-            buf: Vec::with_capacity(FRAME_BUF),
+            buf: Vec::new(),
             pos: 0,
             header_done: false,
             finished: false,
@@ -2510,11 +2511,12 @@ impl ParquetEncoder {
             wire_rg_bytes: 0,
             key_file,
             required: Vec::new(),
-            scratch: Vec::with_capacity(WRITE_BATCH),
+            scratch: Vec::new(),
             scratch_fixed: Vec::new(),
             fast_scratch: FastPageScratch::new_snappy()?,
             thaws: (0, 0),
             row_groups: 0,
+            total_row_groups: 0,
             tie_on: false,
             tie: (0, 0),
             tie_pending: Vec::new(),
@@ -2558,6 +2560,11 @@ impl ParquetEncoder {
         let res_rem = self.rg_bytes.saturating_sub(self.group_bytes);
         let wire_rem = self.wire_rg_cap().saturating_sub(self.wire_rg_bytes);
         res_rem.min(wire_rem)
+    }
+
+    #[inline]
+    pub(crate) fn nrows_buffered(&self) -> usize {
+        self.nrows
     }
 
     #[inline]
@@ -2740,7 +2747,12 @@ impl ParquetEncoder {
             if self.finished && used < input.len() {
                 return trailing(input.len() - used);
             }
-            self.buf.extend_from_slice(&input[used..]);
+            if used < input.len() {
+                if self.buf.capacity() == 0 {
+                    self.buf.reserve(64 << 10);
+                }
+                self.buf.extend_from_slice(&input[used..]);
+            }
         }
         Ok(rows)
     }
@@ -2979,7 +2991,7 @@ impl ParquetEncoder {
         }
         let prev_rows = self.nrows;
         self.nrows += 1;
-        if self.row_groups > 0 && (prev_rows >> 11) != (self.nrows >> 11) {
+        if self.total_row_groups > 0 && (prev_rows >> 11) != (self.nrows >> 11) {
             self.check_mid_group_dict_spills();
         }
         if self.tie_on {
@@ -3059,7 +3071,7 @@ impl ParquetEncoder {
         }
         let prev_rows = self.nrows;
         self.nrows += 1;
-        if self.row_groups > 0 && (prev_rows >> 11) != (self.nrows >> 11) {
+        if self.total_row_groups > 0 && (prev_rows >> 11) != (self.nrows >> 11) {
             self.check_mid_group_dict_spills();
         }
         let wire_cap = self.wire_rg_cap();
@@ -3080,7 +3092,7 @@ impl ParquetEncoder {
     /// converts buffered dictionary IDs back to `PLAIN` in L1 cache and adjusts
     /// `self.group_bytes` by the exact resident byte delta so `T4b` stays exact.
     fn check_mid_group_dict_spills(&mut self) {
-        if self.row_groups == 0 || !matches!(self.dict_mode, DictMode::Adaptive { .. }) {
+        if self.total_row_groups == 0 || !matches!(self.dict_mode, DictMode::Adaptive { .. }) {
             return;
         }
         for i in 0..self.cols.len() {
@@ -3108,7 +3120,7 @@ impl ParquetEncoder {
         }
         self.write_row_group()?;
         if matches!(self.dict_mode, DictMode::Adaptive { .. }) {
-            let is_first = self.row_groups == 0;
+            let is_first = self.total_row_groups == 0;
             for i in 0..self.cols.len() {
                 if matches!(self.cols[i], ColBuf::Bytes(_)) {
                     self.thaws.0 += 1;
@@ -3122,7 +3134,7 @@ impl ParquetEncoder {
                     self.cols[i].enable_inline_dict();
                 } else if self.cols[i].dict_overflowed_group() {
                     self.dict_spill_streak[i] = self.dict_spill_streak[i].saturating_add(1);
-                    let strike_limit = if self.row_groups < 16 { 2 } else { 6 };
+                    let strike_limit = if self.total_row_groups < 16 { 2 } else { 6 };
                     if self.dict_spill_streak[i] >= strike_limit {
                         if let Some(d) = self.dict.as_mut() {
                             d[i] = false;
@@ -3144,10 +3156,11 @@ impl ParquetEncoder {
             }
         }
         self.row_groups += 1;
+        self.total_row_groups += 1;
         // Re-probe Snappy compressibility early at RG #2 (after any atypical updated
         // prefix rows) and periodically every 8 RGs so transient early distributions
         // never lock Snappy on/off permanently for hundreds of row groups.
-        if self.row_groups == 2 || (self.row_groups & 7) == 0 {
+        if self.total_row_groups == 2 || (self.total_row_groups & 7) == 0 {
             self.skip_snappy.fill(None);
             if let Some(k) = &mut self.key_file {
                 k.skip_snappy = None;
@@ -3182,7 +3195,7 @@ impl ParquetEncoder {
 
         // Pre-populate inline dictionaries on Row Group #0 for adaptive dictionary columns
         // before opening the row group borrow (reused by KeyFile as well if key_col is dict).
-        if self.row_groups == 0 && matches!(self.dict_mode, DictMode::Adaptive { .. }) {
+        if self.total_row_groups == 0 && matches!(self.dict_mode, DictMode::Adaptive { .. }) {
             for (i, c) in self.cols.iter_mut().enumerate() {
                 if !dict_flags[i] || matches!(self.dict_mode, DictMode::Always) {
                     continue;
@@ -3217,7 +3230,7 @@ impl ParquetEncoder {
 
         if self.direct_mode {
             self.out.with_vec_opt_crc32(|out_vec, mut crc_state| -> Result<()> {
-                if nrows >= 4096 && out_vec.capacity() < PART_BUF_CAP {
+                if nrows >= 4096 && out_vec.capacity() < (4 << 20) {
                     out_vec.reserve(PART_BUF_CAP - out_vec.len());
                 }
                 if self.direct_off == 0 {
@@ -5038,7 +5051,7 @@ impl ParquetEncoder {
         self.group_bytes += group_add;
         self.wire_rg_bytes += wire_add;
         self.nrows += n;
-        if self.row_groups > 0 && (row0 >> 11) != (self.nrows >> 11) {
+        if self.total_row_groups > 0 && (row0 >> 11) != (self.nrows >> 11) {
             self.check_mid_group_dict_spills();
         }
         framer.st_rows = 0;
@@ -5378,7 +5391,7 @@ impl ParquetEncoder {
         self.group_bytes += group_add;
         self.wire_rg_bytes += wire_add;
         self.nrows += n;
-        if self.row_groups > 0 && (row0 >> 11) != (self.nrows >> 11) {
+        if self.total_row_groups > 0 && (row0 >> 11) != (self.nrows >> 11) {
             self.check_mid_group_dict_spills();
         }
         if self.group_bytes >= self.rg_bytes
@@ -5610,7 +5623,7 @@ impl ParquetEncoder {
     pub(crate) fn finish_direct_row(&mut self) -> Result<()> {
         let prev = self.nrows;
         self.nrows += 1;
-        if self.row_groups > 0 && (prev >> 11) != (self.nrows >> 11) {
+        if self.total_row_groups > 0 && (prev >> 11) != (self.nrows >> 11) {
             self.check_mid_group_dict_spills();
         }
         if self.group_bytes >= self.rg_bytes
@@ -7889,6 +7902,63 @@ mod e2_tests {
         assert_eq!(part2.len(), tail_1.len() + tail_2.len());
         assert_eq!(crc_2, crate::sink::s3::crc32_b64(crc32fast::hash(&part2)));
         assert_eq!(buf.len(), 0);
+    }
+
+    #[test]
+    fn finish_file_preserves_presized_6mib_buffer_and_skip_snappy_across_rollovers() {
+        let mut enc = ParquetEncoder::new_ext(
+            vec!["id".into(), "rnd".into()],
+            vec![
+                Delivered::Int {
+                    bytes: 8,
+                    unsigned: false,
+                },
+                Delivered::Float64,
+            ],
+            None,
+            Some(vec![1, 2]),
+            None,
+            RowGroup::Mib8,
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+        enc.out.set_crc32_enabled(false);
+        enc.out.with_vec(|v| v.reserve_exact(6 << 20));
+        let cap0 = enc.out.with_vec(|v| v.capacity());
+        assert!(cap0 >= (6 << 20) && cap0 < PART_BUF_CAP, "cap0={cap0}");
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for file_idx in 0..3 {
+            for rg_idx in 0..2 {
+                for r in 0..5_000i64 {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let f = f64::from_bits(
+                        0x3FF0_0000_0000_0000 | (rng & 0x000F_FFFF_FFFF_FFFF),
+                    );
+                    enc.push_direct_i64(0, file_idx * 20_000 + rg_idx * 5_000 + r)
+                        .unwrap();
+                    enc.push_direct_f64(1, f).unwrap();
+                    enc.finish_direct_row().unwrap();
+                }
+                enc.flush_row_group().unwrap();
+            }
+            enc.finish_file().unwrap();
+            let cap_after = enc.out.with_vec(|v| v.capacity());
+            assert_eq!(
+                cap_after, cap0,
+                "file {file_idx}: pre-sized 6 MiB output buffer grew to {cap_after} (cap0={cap0})"
+            );
+            if file_idx >= 1 {
+                assert_eq!(
+                    enc.skip_snappy[1],
+                    Some(true),
+                    "file {file_idx}: skip_snappy hint was wiped across rollover"
+                );
+            }
+            let _taken = enc.out.take_file_recycled(Vec::with_capacity(6 << 20));
+        }
     }
 }
 

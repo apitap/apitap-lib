@@ -256,8 +256,8 @@ fn my_pg(c: &ColumnPlan) -> Result<(PgEnc, Delivered)> {
 /// How to decode a MySQL binary-protocol cell STRAIGHT into an Arrow column
 /// builder — the read path's direct lane ([`MySqlSource::run_arrow_read`]).
 /// No intermediate COPY stream: one dispatch and at most one copy per cell.
-#[derive(Clone, Copy)]
-enum MyAr {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MyAr {
     I8,
     U8,
     I16,
@@ -286,7 +286,7 @@ enum MyAr {
 /// (direct-Arrow decoder, delivery) for one MySQL column. Deliveries MIRROR
 /// [`my_pg`] exactly (asserted by test) — the read schema must not depend on
 /// which lane runs.
-fn my_ar(c: &ColumnPlan) -> Result<(MyAr, Delivered)> {
+pub(crate) fn my_ar(c: &ColumnPlan) -> Result<(MyAr, Delivered)> {
     let unsigned = c.native_ddl.as_deref().unwrap_or("").contains("unsigned");
     let int = |bytes: u8| Delivered::Int {
         bytes,
@@ -3295,7 +3295,7 @@ where
 }
 
 #[derive(Clone, Copy, Default)]
-struct MyColCache {
+pub(crate) struct MyColCache {
     last_len: u8,
     last_w0: u64,
     last_w1: u64,
@@ -3340,14 +3340,14 @@ enum MyPqOp {
     DateTime(usize),
 }
 
-struct MyPqPlan {
+pub(crate) struct MyPqPlan {
     encs: Vec<MyAr>,
     ops: Vec<MyPqOp>,
     bm_len: usize,
 }
 
 impl MyPqPlan {
-    fn compile(wire: &[MyAr]) -> Self {
+    pub(crate) fn compile(wire: &[MyAr]) -> Self {
         let is_i64_bits = |a: MyAr| matches!(a, MyAr::I64 | MyAr::F64);
         let is_str = |a: MyAr| matches!(a, MyAr::Str | MyAr::Bin);
         let mut ops = Vec::with_capacity(wire.len());
@@ -3580,10 +3580,10 @@ fn stage_my_dec(
     stage_my_dec_wide(b, scale, i, k, stager)
 }
 
-struct MyStageBatchStep {
-    consumed: usize,
-    seq: u8,
-    end: bool,
+pub(crate) struct MyStageBatchStep {
+    pub(crate) consumed: usize,
+    pub(crate) seq: u8,
+    pub(crate) end: bool,
 }
 
 /// Stage up to `MY_ST_K` binary-protocol MySQL row packets (or until `rg_budget` / `EOF` /
@@ -3591,7 +3591,7 @@ struct MyStageBatchStep {
 /// specialized loop for the 15-column OLTP shape `[I32Str3Fixed2488(0), DecBoolDateDt2Str2]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn stage_my_packet_batch(
+pub(crate) fn stage_my_packet_batch(
     buf: &[u8],
     start_at: usize,
     deprecate_eof: bool,
@@ -4242,7 +4242,7 @@ fn stage_my_row_with_nulls(
 /// no `0x01` jsonb copy, no intermediate `out: Vec<u8>`).
 #[cold]
 #[inline(never)]
-fn decode_raw_mysql_parquet_row(
+pub(crate) fn decode_raw_mysql_parquet_row(
     p: &[u8],
     encs: &[MyAr],
     pq: &mut crate::wire::bqparquet::ParquetEncoder,

@@ -345,6 +345,19 @@ impl IcebergConn {
         if r.status().as_u16() == 404 {
             return Ok(None);
         }
+        if r.status().is_success() {
+            #[derive(serde::Deserialize)]
+            struct LoadTableResp {
+                metadata: TableMetadata,
+            }
+            let bytes = r.bytes().await.map_err(|e| {
+                Error::Transfer(format!("iceberg catalog load table: {}", crate::http::why(e)))
+            })?;
+            let parsed: LoadTableResp = serde_json::from_slice(&bytes).map_err(|e| {
+                Error::Transfer(format!("iceberg: table metadata didn't parse: {e}"))
+            })?;
+            return Ok(Some(parsed.metadata));
+        }
         let v = Self::body_ok(r, "load table").await?;
         let meta: TableMetadata = serde_json::from_value(v["metadata"].clone())
             .map_err(|e| Error::Transfer(format!("iceberg: table metadata didn't parse: {e}")))?;
@@ -419,11 +432,25 @@ impl IcebergConn {
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
     ) -> Result<CommitTry> {
-        let body = serde_json::json!({
-            "identifier": {"namespace": [self.namespace], "name": table},
-            "requirements": requirements,
-            "updates": updates,
-        });
+        #[derive(serde::Serialize)]
+        struct CommitIdent<'a> {
+            namespace: [&'a str; 1],
+            name: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct CommitTableReq<'a> {
+            identifier: CommitIdent<'a>,
+            requirements: &'a [TableRequirement],
+            updates: &'a [TableUpdate],
+        }
+        let body = CommitTableReq {
+            identifier: CommitIdent {
+                namespace: [&self.namespace],
+                name: table,
+            },
+            requirements,
+            updates,
+        };
         let r = match self
             .req(
                 reqwest::Method::POST,
@@ -973,6 +1000,13 @@ fn cur_prop_for(source_id: &str) -> String {
     format!("apitap.watermark-cursor.{source_id}")
 }
 
+/// Companion property recording the row/IO counter for a CDC watermark —
+/// prefixed with `apitap.watermark-` so replace and state-contract clears
+/// sweep it automatically alongside the watermark and cursor properties.
+fn rows_prop_for(source_id: &str) -> String {
+    format!("apitap.watermark-rows.{source_id}")
+}
+
 /// F1: the boundary rows a merge's watermark was written with, as
 /// `<count>:<hash hex>` (rows at the watermark value; wrapping sum of each
 /// raw COPY tuple's MD5).
@@ -1027,11 +1061,12 @@ fn storage_for(conn: &IcebergConn, meta: &TableMetadata) -> Result<(S3Conn, Stri
     } else {
         format!("{key}/")
     };
-    let s3 = S3Conn::from_parts(
+    let s3 = S3Conn::from_parts_with_client(
         bucket,
         conn.s3_endpoint.clone(),
         conn.region.clone(),
         conn.creds.clone(),
+        conn.http.clone(),
     )?;
     Ok((s3, location, key_prefix))
 }
@@ -2034,6 +2069,7 @@ impl IcebergSink {
                         k.starts_with("apitap.watermark.")
                             || k.starts_with("apitap.watermark-cursor.")
                             || k.starts_with("apitap.watermark-tie.")
+                            || k.starts_with("apitap.watermark-rows.")
                     })
                     // A flipped bootstrap sets its own keys below; removing
                     // and setting one key in a single commit is not ordered.
@@ -2397,6 +2433,37 @@ fn state_row_of(
     ))
 }
 
+pub(crate) async fn cdc_load_table(
+    conn: &IcebergConn,
+    table: &str,
+) -> Result<Option<TableMetadata>> {
+    conn.load_table(table).await
+}
+
+pub(crate) fn cdc_state_from_meta(
+    meta: &TableMetadata,
+    source_id: &str,
+) -> Option<crate::naming::StateRow> {
+    state_row_of(meta.properties(), source_id)
+}
+
+pub(crate) fn cdc_watermark_and_rows_from_meta(
+    meta: &TableMetadata,
+    source_id: &str,
+) -> Option<(u64, u64)> {
+    let props = meta.properties();
+    if props.get(&cur_prop_for(source_id)).map(String::as_str) != Some(CDC_CURSOR) {
+        return None;
+    }
+    let wm = props.get(&wm_prop_for(source_id))?.trim().parse::<u64>().ok()?;
+    let rows = props
+        .get(&rows_prop_for(source_id))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((wm, rows))
+}
+
+#[allow(dead_code)]
 pub(crate) async fn cdc_read_state(
     conn: &IcebergConn,
     table: &str,
@@ -2420,10 +2487,14 @@ pub(crate) async fn cdc_clear_watermark(
     let Some(meta) = conn.load_table(table).await? else {
         return Ok(());
     };
-    let removals: Vec<String> = [wm_prop_for(source_id), cur_prop_for(source_id)]
-        .into_iter()
-        .filter(|k| meta.properties().contains_key(k))
-        .collect();
+    let removals: Vec<String> = [
+        wm_prop_for(source_id),
+        cur_prop_for(source_id),
+        rows_prop_for(source_id),
+    ]
+    .into_iter()
+    .filter(|k| meta.properties().contains_key(k))
+    .collect();
     if removals.is_empty() {
         return Ok(());
     }
@@ -2445,23 +2516,34 @@ pub(crate) async fn cdc_clear_watermark(
     }
 }
 
-pub(crate) async fn cdc_set_watermark(
+/// Batched props-only watermark commit for one Iceberg table — collapses
+/// bootstrap's `(main, mysnap-meta)` or multi-source marks into ONE catalog POST.
+pub(crate) async fn cdc_set_watermarks(
     conn: &IcebergConn,
     table: &str,
-    source_id: &str,
-    lsn: u64,
+    cached: Option<TableMetadata>,
+    marks: &[(String, u64, u64)],
 ) -> Result<()> {
-    let meta = conn.load_table(table).await?.ok_or_else(|| {
-        Error::Transfer(format!(
-            "log_based: iceberg table '{table}' is GONE — dropped mid-run? \
-             The next run re-bootstraps with a full load"
-        ))
-    })?;
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let meta = match cached {
+        Some(m) => m,
+        None => conn.load_table(table).await?.ok_or_else(|| {
+            Error::Transfer(format!(
+                "log_based: iceberg table '{table}' is GONE — dropped mid-run? \
+                 The next run re-bootstraps with a full load"
+            ))
+        })?,
+    };
+    let mut prop_updates = HashMap::with_capacity(marks.len() * 3);
+    for (source_id, lsn, rows) in marks {
+        prop_updates.insert(wm_prop_for(source_id), lsn.to_string());
+        prop_updates.insert(cur_prop_for(source_id), CDC_CURSOR.to_string());
+        prop_updates.insert(rows_prop_for(source_id), rows.to_string());
+    }
     let updates = vec![TableUpdate::SetProperties {
-        updates: HashMap::from([
-            (wm_prop_for(source_id), lsn.to_string()),
-            (cur_prop_for(source_id), CDC_CURSOR.to_string()),
-        ]),
+        updates: prop_updates,
     }];
     let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
     match conn.commit_table(table, &requirements, &updates).await? {
@@ -2478,6 +2560,16 @@ pub(crate) async fn cdc_set_watermark(
         // answer. Fail loudly; the caller's next run retries the stamp.
         CommitTry::Unknown(e) => Err(e),
     }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn cdc_set_watermark(
+    conn: &IcebergConn,
+    table: &str,
+    source_id: &str,
+    lsn: u64,
+) -> Result<()> {
+    cdc_set_watermarks(conn, table, None, &[(source_id.to_string(), lsn, 0)]).await
 }
 
 /// The source relation oid a CDC table was bootstrapped from (N7) — on
@@ -2573,18 +2665,46 @@ pub(crate) struct CdcBound {
     pub(crate) field_required: Vec<bool>,
 }
 
-pub(crate) async fn cdc_bind(
+/// Map an Iceberg primitive field type back to its canonical [`Delivered`] for
+/// non-OID sources (MySQL/MariaDB binlog, where `wal_oids` are all `0`).
+/// Bijective with [`ice_type`] so [`conform_ids`] agrees on every column.
+fn ice_field_delivered(col: &str, ty: &IceType) -> Result<Delivered> {
+    match ty {
+        IceType::Primitive(PrimitiveType::Boolean) => Ok(Delivered::Bool),
+        IceType::Primitive(PrimitiveType::Long) => Ok(Delivered::Int {
+            bytes: 8,
+            unsigned: false,
+        }),
+        IceType::Primitive(PrimitiveType::Float) => Ok(Delivered::Float32),
+        IceType::Primitive(PrimitiveType::Double) => Ok(Delivered::Float64),
+        IceType::Primitive(PrimitiveType::Decimal { precision, scale }) => {
+            Ok(Delivered::Decimal {
+                p: *precision as u16,
+                s: *scale as u16,
+            })
+        }
+        IceType::Primitive(PrimitiveType::Date) => Ok(Delivered::Date),
+        IceType::Primitive(PrimitiveType::Timestamp) => Ok(Delivered::DateTime { utc: false }),
+        IceType::Primitive(PrimitiveType::Timestamptz) => Ok(Delivered::DateTime { utc: true }),
+        IceType::Primitive(PrimitiveType::String) => Ok(Delivered::Text),
+        IceType::Primitive(PrimitiveType::Binary) => Ok(Delivered::Bytes),
+        other => Err(Error::InvalidInput(format!(
+            "log_based: column '{col}' has iceberg type {other} which cannot ride \
+             the iceberg parquet CDC lane — drop the table or align the schema"
+        ))),
+    }
+}
+
+/// Bind an already-loaded [`TableMetadata`] to the stream's column layout without
+/// an extra catalog GET. `wal_oids[i] == 0` derives [`Delivered`] from the
+/// table's Iceberg schema (MySQL/MariaDB binlog lane).
+pub(crate) fn cdc_bind_from_meta(
     conn: &IcebergConn,
     table: &str,
+    meta: TableMetadata,
     wal_cols: &[String],
     wal_oids: &[u32],
 ) -> Result<CdcBound> {
-    let meta = conn.load_table(table).await?.ok_or_else(|| {
-        Error::Transfer(format!(
-            "log_based: iceberg table '{table}' has a watermark but is GONE — \
-             dropped? The state went with it; the next run re-bootstraps"
-        ))
-    })?;
     if !meta.default_partition_spec().is_unpartitioned() {
         return Err(Error::InvalidInput(format!(
             "log_based: iceberg table '{table}' is partitioned — the log_based \
@@ -2596,6 +2716,20 @@ pub(crate) async fn cdc_bind(
         .iter()
         .zip(wal_oids.iter())
         .map(|(n, &oid)| {
+            if oid == 0 {
+                let f = schema
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .find(|f| &f.name == n)
+                    .ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "iceberg: destination table has no column '{n}' — schema drift; \
+                             drop the table or align it"
+                        ))
+                    })?;
+                return ice_field_delivered(n, f.field_type.as_ref());
+            }
             if oid == NUMERIC_OID {
                 return match schema
                     .as_struct()
@@ -2642,6 +2776,53 @@ pub(crate) async fn cdc_bind(
     })
 }
 
+/// Bind an already-loaded [`TableMetadata`] against an explicit `delivered`
+/// vector (used by `mysnap` to verify exact 1-to-1 MySQL→Iceberg schema match).
+pub(crate) fn cdc_bind_delivered_from_meta(
+    conn: &IcebergConn,
+    table: &str,
+    meta: TableMetadata,
+    cols: &[String],
+    delivered: Vec<Delivered>,
+) -> Result<CdcBound> {
+    if !meta.default_partition_spec().is_unpartitioned() {
+        return Err(Error::InvalidInput(format!(
+            "log_based: iceberg table '{table}' is partitioned — the log_based \
+             apply writes unpartitioned tables only (same as merge)"
+        )));
+    }
+    let (field_ids, field_required) = conform_ids(&meta, cols, &delivered)?;
+    let (s3, location, key_prefix) = storage_for(conn, &meta)?;
+    Ok(CdcBound {
+        conn: conn.clone(),
+        table: table.to_string(),
+        meta,
+        s3,
+        location,
+        key_prefix,
+        names: cols.to_vec(),
+        delivered,
+        field_ids,
+        field_required,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn cdc_bind(
+    conn: &IcebergConn,
+    table: &str,
+    wal_cols: &[String],
+    wal_oids: &[u32],
+) -> Result<CdcBound> {
+    let meta = conn.load_table(table).await?.ok_or_else(|| {
+        Error::Transfer(format!(
+            "log_based: iceberg table '{table}' has a watermark but is GONE — \
+             dropped? The state went with it; the next run re-bootstraps"
+        ))
+    })?;
+    cdc_bind_from_meta(conn, table, meta, wal_cols, wal_oids)
+}
+
 /// One collapsed window, rendered: the data-file bytes plus the delete-key
 /// set (exactly one of `delete_ints`/`delete_texts` is populated — the PK's
 /// type picks the arm, like the merge path's streamed key companion).
@@ -2655,8 +2836,24 @@ pub(crate) struct CdcWindow {
 }
 
 impl CdcBound {
+    pub(crate) fn s3(&self) -> &S3Conn {
+        &self.s3
+    }
+
+    pub(crate) fn location(&self) -> &str {
+        &self.location
+    }
+
+    pub(crate) fn key_prefix(&self) -> &str {
+        &self.key_prefix
+    }
+
+    pub(crate) fn int_delta(&self) -> bool {
+        self.conn.int_delta
+    }
+
     /// ONE snapshot carries the window's data file, its equality-delete file
-    /// and the LSN watermark — the same all-or-nothing story as the Postgres
+    /// and the LSN watermark(s) — the same all-or-nothing story as the Postgres
     /// dest's single transaction. Same-snapshot data is exempt from its own
     /// deletes (sequence inheritance), which is exactly the upsert we need.
     /// A WAL TRUNCATE starts the manifest list fresh (no carry-over).
@@ -2665,6 +2862,8 @@ impl CdcBound {
         source_id: &str,
         pk_idx: usize,
         w: CdcWindow,
+        rows: u64,
+        extra_marks: &[(String, u64, u64)],
     ) -> Result<()> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let mut uploaded: Vec<String> = Vec::new();
@@ -2672,7 +2871,16 @@ impl CdcBound {
         // is Unknown, never a reason to delete what that attempt references.
         let mut ambiguous = false;
         let r = match self
-            .cdc_commit_inner(source_id, pk_idx, w, &run_id, &mut uploaded, &mut ambiguous)
+            .cdc_commit_inner(
+                source_id,
+                pk_idx,
+                w,
+                rows,
+                extra_marks,
+                &run_id,
+                &mut uploaded,
+                &mut ambiguous,
+            )
             .await
         {
             Err(e) if ambiguous => Ok(CommitEnd::Unknown(e)),
@@ -2695,11 +2903,280 @@ impl CdcBound {
         }
     }
 
+    /// Atomic `Operation::Overwrite` snapshot for consistent-snapshot catch-up
+    /// (`mysnap`): references ONLY the newly pre-uploaded Parquet data files
+    /// (zero carry-over manifests, zero equality-delete files) and commits all
+    /// watermark properties in ONE REST catalog POST.
+    pub(crate) async fn cdc_commit_preuploaded_overwrite(
+        &self,
+        run_id: &str,
+        uploaded_keys: &[String],
+        data_specs: Vec<(String, u64, u64)>,
+        marks: &[(String, u64, u64)],
+    ) -> Result<()> {
+        let mut ambiguous = false;
+        let r = match self
+            .cdc_commit_preuploaded_overwrite_inner(run_id, data_specs, marks, &mut ambiguous)
+            .await
+        {
+            Err(e) if ambiguous => Ok(CommitEnd::Unknown(e)),
+            other => other,
+        };
+        match r {
+            Ok(CommitEnd::Done) => Ok(()),
+            Ok(CommitEnd::Unknown(e)) => Err(e),
+            Err(e) => {
+                for k in uploaded_keys {
+                    let _ = self.s3.delete(k).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn cdc_commit_preuploaded_overwrite_inner(
+        &self,
+        run_id: &str,
+        data_specs: Vec<(String, u64, u64)>,
+        marks: &[(String, u64, u64)],
+        ambiguous: &mut bool,
+    ) -> Result<CommitEnd> {
+        let mut data_files = Vec::with_capacity(data_specs.len());
+        let mut added_rows = 0u64;
+        let mut added_bytes = 0u64;
+        let pval = partition_value(self.meta.default_partition_spec());
+        for (dpath, drows, dsize) in data_specs {
+            let df = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(dpath)
+                .file_format(DataFileFormat::Parquet)
+                .partition(pval.clone())
+                .record_count(drows)
+                .file_size_in_bytes(dsize)
+                .build()
+                .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
+            data_files.push(df);
+            added_rows += drows;
+            added_bytes += dsize;
+        }
+
+        let schema = self.meta.current_schema().clone();
+        let pspec = self.meta.default_partition_spec().as_ref().clone();
+        let (schema_id0, spec_id0) = (
+            self.meta.current_schema_id(),
+            self.meta.default_partition_spec_id(),
+        );
+        let mut meta = self.meta.clone();
+        let mut tried: Vec<i64> = Vec::new();
+        for attempt in 0..3u32 {
+            if meta.current_schema_id() != schema_id0
+                || meta.default_partition_spec_id() != spec_id0
+            {
+                let e = Error::Transfer(format!(
+                    "iceberg: the table's schema or partition spec changed during this load \
+                     (schema {} -> {}, spec {} -> {}); its files were written for the old one, \
+                     so nothing is committed. Re-run against the new schema.",
+                    schema_id0,
+                    meta.current_schema_id(),
+                    spec_id0,
+                    meta.default_partition_spec_id()
+                ));
+                if *ambiguous {
+                    return Ok(CommitEnd::Unknown(e));
+                }
+                return Err(e);
+            }
+            let io = FileIO::new_with_memory();
+            let mut written: Vec<String> = Vec::new();
+            let snapshot_id = fresh_snapshot_id(&meta);
+            tried.push(snapshot_id);
+            let seq = meta.next_sequence_number();
+            let parent = meta.current_snapshot_id();
+
+            let mut manifests: Vec<ManifestFile> = Vec::with_capacity(1);
+            let mut manifest_upload: Option<(String, Vec<u8>)> = None;
+            if !data_files.is_empty() {
+                let (mut mf, bytes) = write_manifest_avro(
+                    &io,
+                    schema.clone(),
+                    pspec.clone(),
+                    snapshot_id,
+                    false,
+                    &data_files,
+                    &format!("memory://{run_id}-m0-a{attempt}.avro"),
+                )
+                .await?;
+                let key = format!("{}metadata/{run_id}-a{attempt}-m0.avro", self.key_prefix);
+                mf.manifest_path =
+                    format!("{}/metadata/{run_id}-a{attempt}-m0.avro", self.location);
+                manifests.push(mf);
+                written.push(key.clone());
+                manifest_upload = Some((key, bytes));
+            }
+
+            let list_buf = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut lw = ManifestListWriter::v2(
+                    Box::new(SharedWrite(list_buf.clone())),
+                    snapshot_id,
+                    parent,
+                    seq,
+                );
+                lw.add_manifests(manifests.into_iter())
+                    .map_err(|e| Error::Transfer(format!("iceberg manifest list: {e}")))?;
+                lw.close()
+                    .await
+                    .map_err(|e| Error::Transfer(format!("iceberg manifest list: {e}")))?;
+            }
+            let list_key = format!(
+                "{}metadata/snap-{snapshot_id}-{attempt}-{run_id}.avro",
+                self.key_prefix
+            );
+            let list_path = format!(
+                "{}/metadata/snap-{snapshot_id}-{attempt}-{run_id}.avro",
+                self.location
+            );
+            let list_bytes = std::mem::take(&mut *list_buf.lock().expect("list buf"));
+            written.push(list_key.clone());
+            if let Some((mkey, mbytes)) = manifest_upload {
+                tokio::try_join!(
+                    self.s3.put_object_unsigned(&mkey, mbytes),
+                    self.s3.put_object_unsigned(&list_key, list_bytes),
+                )?;
+            } else {
+                self.s3.put_object_unsigned(&list_key, list_bytes).await?;
+            }
+
+            let props = HashMap::from([
+                ("added-data-files".to_string(), data_files.len().to_string()),
+                ("added-records".to_string(), added_rows.to_string()),
+                ("added-files-size".to_string(), added_bytes.to_string()),
+            ]);
+            let snapshot = Snapshot::builder()
+                .with_manifest_list(list_path)
+                .with_snapshot_id(snapshot_id)
+                .with_parent_snapshot_id(parent)
+                .with_sequence_number(seq)
+                .with_summary(Summary {
+                    operation: Operation::Overwrite,
+                    additional_properties: props,
+                })
+                .with_schema_id(meta.current_schema_id())
+                .with_timestamp_ms(snapshot_ts(&meta))
+                .build();
+
+            let mut prop_updates = HashMap::with_capacity(marks.len() * 3);
+            for (sid, lsn, rows) in marks {
+                prop_updates.insert(wm_prop_for(sid), lsn.to_string());
+                prop_updates.insert(cur_prop_for(sid), CDC_CURSOR.to_string());
+                prop_updates.insert(rows_prop_for(sid), rows.to_string());
+            }
+            let updates = vec![
+                TableUpdate::AddSnapshot { snapshot },
+                TableUpdate::SetSnapshotRef {
+                    ref_name: MAIN_BRANCH.to_string(),
+                    reference: SnapshotReference::new(
+                        snapshot_id,
+                        SnapshotRetention::branch(None, None, None),
+                    ),
+                },
+                TableUpdate::SetProperties {
+                    updates: prop_updates,
+                },
+            ];
+            let requirements = vec![
+                TableRequirement::UuidMatch { uuid: meta.uuid() },
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: schema_id0,
+                },
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: spec_id0,
+                },
+                TableRequirement::RefSnapshotIdMatch {
+                    r#ref: MAIN_BRANCH.to_string(),
+                    snapshot_id: parent,
+                },
+            ];
+            let commit_try = match self
+                .conn
+                .commit_table(&self.table, &requirements, &updates)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                    if *ambiguous {
+                        return Ok(CommitEnd::Unknown(e));
+                    }
+                    return Err(e);
+                }
+            };
+            match commit_try {
+                CommitTry::Done => return Ok(CommitEnd::Done),
+                CommitTry::Conflict => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                }
+                CommitTry::Unknown(e) => {
+                    let fresh = match self.conn.load_table(&self.table).await {
+                        Ok(Some(t)) => t,
+                        Ok(None) => {
+                            return Ok(CommitEnd::Unknown(Error::Transfer(
+                                "iceberg: table vanished after an ambiguous commit".into(),
+                            )))
+                        }
+                        Err(re) => return Ok(CommitEnd::Unknown(re)),
+                    };
+                    if tried.iter().any(|id| snapshot_landed(&fresh, *id)) {
+                        return Ok(CommitEnd::Done);
+                    }
+                    *ambiguous = true;
+                    if attempt == 2 {
+                        return Ok(CommitEnd::Unknown(e));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250u64 << attempt)).await;
+                    meta = fresh;
+                    continue;
+                }
+            }
+            meta = match self.conn.load_table(&self.table).await {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    return Ok(CommitEnd::Unknown(Error::Transfer(
+                        "iceberg: table vanished mid-commit".into(),
+                    )))
+                }
+                Err(re) => return Ok(CommitEnd::Unknown(re)),
+            };
+            if tried.iter().any(|id| snapshot_landed(&meta, *id)) {
+                return Ok(CommitEnd::Done);
+            }
+        }
+        if *ambiguous {
+            return Ok(CommitEnd::Unknown(Error::Transfer(
+                "iceberg: commit conflicted 3 times (after an ambiguous attempt) — \
+                 another writer is racing this table; a re-run settles it"
+                    .into(),
+            )));
+        }
+        Err(Error::Transfer(
+            "iceberg: commit conflicted 3 times — another writer is racing this \
+             table; re-run the transfer"
+                .into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn cdc_commit_inner(
         &self,
         source_id: &str,
         pk_idx: usize,
         w: CdcWindow,
+        rows: u64,
+        extra_marks: &[(String, u64, u64)],
         run_id: &str,
         uploaded: &mut Vec<String>,
         ambiguous: &mut bool,
@@ -2931,6 +3408,15 @@ impl CdcBound {
                 .with_timestamp_ms(snapshot_ts(&meta))
                 .build();
 
+            let mut prop_updates = HashMap::with_capacity((1 + extra_marks.len()) * 3);
+            prop_updates.insert(wm_prop_for(source_id), end_lsn.to_string());
+            prop_updates.insert(cur_prop_for(source_id), CDC_CURSOR.to_string());
+            prop_updates.insert(rows_prop_for(source_id), rows.to_string());
+            for (sid, lsn, r) in extra_marks {
+                prop_updates.insert(wm_prop_for(sid), lsn.to_string());
+                prop_updates.insert(cur_prop_for(sid), CDC_CURSOR.to_string());
+                prop_updates.insert(rows_prop_for(sid), r.to_string());
+            }
             let updates = vec![
                 TableUpdate::AddSnapshot { snapshot },
                 TableUpdate::SetSnapshotRef {
@@ -2943,10 +3429,7 @@ impl CdcBound {
                 // Watermark state rides the SAME commit — data and LSN move
                 // together or not at all.
                 TableUpdate::SetProperties {
-                    updates: HashMap::from([
-                        (wm_prop_for(source_id), end_lsn.to_string()),
-                        (cur_prop_for(source_id), CDC_CURSOR.to_string()),
-                    ]),
+                    updates: prop_updates,
                 },
             ];
             let requirements = vec![
@@ -3714,5 +4197,34 @@ mod tests {
                 .is_empty()
         );
         assert!(delete_data_files(&files, Mode::Replace, None, &Struct::empty()).is_err());
+    }
+
+    #[test]
+    fn ice_field_delivered_bijective_with_ice_type_and_rows_prop_contract() {
+        let cases = [
+            Delivered::Bool,
+            Delivered::Int {
+                bytes: 8,
+                unsigned: false,
+            },
+            Delivered::Float32,
+            Delivered::Float64,
+            Delivered::Decimal { p: 18, s: 4 },
+            Delivered::Decimal { p: 38, s: 18 },
+            Delivered::Date,
+            Delivered::DateTime { utc: false },
+            Delivered::DateTime { utc: true },
+            Delivered::Text,
+            Delivered::Bytes,
+        ];
+        for d in cases {
+            let it = ice_type(&d);
+            let back = ice_field_delivered("c", &it).unwrap();
+            assert_eq!(ice_type(&back), it, "roundtrip for {d:?}");
+        }
+        // `rows_prop_for` MUST start with `apitap.watermark` so state clears
+        // and replace property sweeps remove it automatically.
+        let rp = rows_prop_for("server-identity:mysnap-meta:src1");
+        assert!(rp.starts_with("apitap.watermark-rows."), "rp={rp}");
     }
 }

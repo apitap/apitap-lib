@@ -82,9 +82,40 @@ impl IceDest {
     /// The bootstrap's replace just created the table (and cleared every
     /// apitap watermark property): nothing to add, and no snapshot — the data
     /// is already committed. The unit's close stamps the slot's LSN. Refused
-    /// here if the key cannot be an equality delete's.
-    pub(crate) fn bootstrap_finish(&self, pk_cols: &[String]) -> Result<()> {
-        single_pk(pk_cols).map(|_| ())
+    /// here if the key cannot be an equality delete's (single column, integer
+    /// or text/uuid).
+    pub(crate) async fn bootstrap_finish(
+        &self,
+        dest_table: &str,
+        pk_cols: &[String],
+    ) -> Result<()> {
+        let pk = single_pk(pk_cols)?;
+        // Drop any pre-bootstrap `None` cached before Mode::Replace created
+        // the table, then load once (warming the cache for `close_unit`'s
+        // watermark commit).
+        self.store.invalidate_table(dest_table);
+        if let Some(meta) = self.store.load_table_cached(dest_table).await? {
+            use iceberg::spec::{PrimitiveType, Type as IceType};
+            if let Some(f) = meta
+                .current_schema()
+                .as_struct()
+                .fields()
+                .iter()
+                .find(|f| f.name == pk)
+            {
+                if !matches!(
+                    f.field_type.as_ref(),
+                    IceType::Primitive(PrimitiveType::Long | PrimitiveType::String)
+                ) {
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: primary key '{pk}' has iceberg type {} — iceberg \
+                         equality deletes support integer, text/varchar and uuid keys",
+                        f.field_type
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Render one collapsed window for one table and stage it in the unit,
@@ -99,7 +130,7 @@ impl IceDest {
         binary: bool,
         id: &WindowId,
         source_id: &str,
-        src: &Source<'_>,
+        src: Option<&Source<'_>>,
     ) -> Result<(u64, Watermark)> {
         apply_unit(u, dest_table, qualified_src, w, binary, id, source_id, src).await
     }
@@ -119,7 +150,7 @@ async fn apply_unit(
     binary: bool,
     id: &WindowId,
     source_id: &str,
-    src: &Source<'_>,
+    src: Option<&Source<'_>>,
 ) -> Result<(u64, Watermark)> {
     let set = |rows: u64| Watermark::Set {
         table: dest_table.to_string(),
@@ -136,18 +167,33 @@ async fn apply_unit(
     let pk = single_pk(l.key_cols())?;
     let pk_i = l.key_idx()[0];
     let pk_oid = oids[pk_i];
-    let key_int = match pk_oid {
-        20 | 21 | 23 => true,
-        25 | 1043 | 2950 => false,
-        other => {
-            return Err(Error::InvalidInput(format!(
-                "log_based: primary key '{pk}' has type oid {other} — iceberg \
-                 equality deletes support integer, text/varchar and uuid keys"
-            )))
-        }
-    };
+    let is_mysql = oids.iter().all(|&o| o == 0);
 
     let bound = u.bind(dest_table, wal_cols, oids).await?;
+
+    let key_int = if pk_oid == 0 {
+        match &bound.delivered()[pk_i] {
+            Delivered::Int { .. } => true,
+            Delivered::Text | Delivered::Uuid => false,
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "log_based: primary key '{pk}' ({other:?}) cannot be an iceberg \
+                     equality-delete key — integer, text/varchar and uuid keys are supported"
+                )))
+            }
+        }
+    } else {
+        match pk_oid {
+            20 | 21 | 23 => true,
+            25 | 1043 | 2950 => false,
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "log_based: primary key '{pk}' has type oid {other} — iceberg \
+                     equality deletes support integer, text/varchar and uuid keys"
+                )))
+            }
+        }
+    };
 
     // Fast path (`c.residue.is_empty()` — 99.99% of windows): `Collapser::finish`
     // already resolved every surviving row into `c.upserts` (each key once) and
@@ -213,7 +259,7 @@ async fn apply_unit(
                     for (cell, d) in row.views().zip(bound.delivered().iter()) {
                         match cell {
                             Cellv::Null => pgc::null_field(&mut chunk),
-                            Cellv::Text(t) => encode_cell(t, d, &mut chunk)?,
+                            Cellv::Text(t) => encode_cell(t, d, is_mysql, &mut chunk)?,
                             Cellv::UnchangedToast => {
                                 return Err(Error::Transfer(
                                     "log_based: unchanged-TOAST cell reached the encode \
@@ -255,6 +301,11 @@ async fn apply_unit(
         } else {
             w
         };
+        let src = src.ok_or_else(|| {
+            Error::Transfer(
+                "log_based: unchanged-TOAST residue requires a Postgres source pool".into(),
+            )
+        })?;
         let mut r = resolve_window(w_text);
         src.refetch_masked(&mut r, qualified_src, pk, wal_cols, oids)
             .await?;
@@ -300,7 +351,7 @@ async fn apply_unit(
                 for (cell, d) in row.iter().zip(bound.delivered().iter()) {
                     match cell {
                         Cell::Null => pgc::null_field(&mut chunk),
-                        Cell::Text(t) => encode_cell(t, d, &mut chunk)?,
+                        Cell::Text(t) => encode_cell(t, d, is_mysql, &mut chunk)?,
                         Cell::UnchangedToast => {
                             return Err(Error::Transfer(
                                 "log_based: unchanged-TOAST cell reached the encode \
@@ -358,9 +409,11 @@ async fn apply_unit(
 
 // ── cell encoding ───────────────────────────────────────────────────────────
 
-/// One WAL text cell as a typed PgCopyBinary field — the github_api encoder's
-/// vocabulary, driven by the delivered type instead of the extractor.
-fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
+/// One WAL/binlog cell as a typed PgCopyBinary field — driven by the delivered
+/// type instead of the extractor. When `is_mysql` is true, `Delivered::Bytes`
+/// arrives as raw bytes (not Postgres `\x`-hex), `Delivered::DateTime { utc: true }`
+/// arrives as naive UTC text without `+00`, and `Delivered::Bool` accepts `"1"`/`"0"`.
+fn encode_cell(t: &[u8], d: &Delivered, is_mysql: bool, out: &mut Vec<u8>) -> Result<()> {
     match d {
         Delivered::Int { .. } => {
             let v: i64 = parse_int_key(t).or_else(|_| {
@@ -378,10 +431,12 @@ fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
             let v: f64 = text(t)?.parse().map_err(|_| bad_cell(t, "float8"))?;
             pgc::field(&v.to_be_bytes(), out);
         }
-        // WAL renders t/f; a source refetch's ::text renders true/false.
+        // PG WAL renders t/f, PG refetch renders true/false, MySQL binlog renders 1/0.
         Delivered::Bool => match t {
             b"t" | b"true" => pgc::field(&[1], out),
             b"f" | b"false" => pgc::field(&[0], out),
+            b"1" if is_mysql => pgc::field(&[1], out),
+            b"0" if is_mysql => pgc::field(&[0], out),
             _ => return Err(bad_cell(t, "bool")),
         },
         Delivered::Decimal { .. } => pgc::numeric_field_from_str(text(t)?, out)?,
@@ -399,7 +454,20 @@ fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
             pgc::field(&(unix_days - pgc::PG_EPOCH_DAYS).to_be_bytes(), out);
         }
         Delivered::DateTime { utc } => {
-            let s = if *utc { strip_utc_offset(t)? } else { t };
+            let s = if *utc {
+                if is_mysql {
+                    // MySQL binlog emits TIMESTAMP as naive UTC text without +00;
+                    // strip an explicit UTC offset only if one is present.
+                    t.strip_suffix(b"+00:00")
+                        .or_else(|| t.strip_suffix(b"+00"))
+                        .or_else(|| t.strip_suffix(b"Z"))
+                        .unwrap_or(t)
+                } else {
+                    strip_utc_offset(t)?
+                }
+            } else {
+                t
+            };
             let unix_us = if let Some(us) = parse_iso_ts_micros(s) {
                 us
             } else {
@@ -416,7 +484,13 @@ fn encode_cell(t: &[u8], d: &Delivered, out: &mut Vec<u8>) -> Result<()> {
         }
         Delivered::Json => pgc::jsonb_field(t, out),
         Delivered::Text => pgc::field(t, out),
-        Delivered::Bytes => pgc::field(&decode_bytea(t)?, out),
+        Delivered::Bytes => {
+            if is_mysql {
+                pgc::field(t, out);
+            } else {
+                pgc::field(&decode_bytea(t)?, out);
+            }
+        }
     }
     Ok(())
 }
@@ -676,9 +750,11 @@ mod store {
     use crate::lease::{Fence, LeaseStore, Watermark};
     use crate::plan::Delivered;
     use crate::sink::iceberg::{
-        cdc_bind, cdc_clear_watermark, cdc_read_state, cdc_set_watermark, CdcBound, CdcWindow,
-        IcebergConn,
+        cdc_bind_delivered_from_meta, cdc_bind_from_meta, cdc_clear_watermark, cdc_load_table,
+        cdc_set_watermarks, cdc_state_from_meta, cdc_watermark_and_rows_from_meta, CdcBound,
+        CdcWindow, IcebergConn,
     };
+    use iceberg::spec::TableMetadata;
     use std::collections::HashMap;
 
     /// The one `Unguarded` store. Its lease side is bookkeeping with no I/O:
@@ -693,6 +769,10 @@ mod store {
         /// When each (table, source) last had its watermark stamped while it
         /// had no traffic — see `close_unit`.
         idle_stamped: std::sync::Mutex<HashMap<(String, String), std::time::Instant>>,
+        /// Per-table `TableMetadata` cache keyed by bare table name so
+        /// `server-identity`, `source_id`, `mysnap-meta`, and `cdc_bind` share
+        /// ONE catalog GET per drain. Invalidated on every commit/clear.
+        meta_cache: std::sync::Mutex<HashMap<String, Option<TableMetadata>>>,
     }
 
     /// How often an idle member's watermark property is re-stamped. Every
@@ -740,16 +820,48 @@ mod store {
             self.s.conn.int_delta
         }
 
-        /// Load the table and conform it to the window's columns (a read).
+        /// Load the table and conform it to the window's columns (reusing the
+        /// store's per-table `TableMetadata` cache when warm).
         pub(crate) async fn bind(
             &self,
             dest_table: &str,
             wal_cols: &[String],
             oids: &[u32],
         ) -> Result<Bound> {
-            cdc_bind(&self.s.conn, bare(dest_table), wal_cols, oids)
-                .await
-                .map(Bound)
+            let t = bare(dest_table);
+            let meta = self
+                .s
+                .load_table_cached(dest_table)
+                .await?
+                .ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "log_based: iceberg table '{t}' has a watermark but is GONE — \
+                         dropped? The state went with it; the next run re-bootstraps"
+                    ))
+                })?;
+            cdc_bind_from_meta(&self.s.conn, t, meta, wal_cols, oids).map(Bound)
+        }
+
+        /// Bind the cached `TableMetadata` against explicit `(cols, delivered)`
+        /// for consistent-snapshot catch-up (`mysnap`).
+        pub(crate) async fn raw_bind_delivered(
+            &self,
+            dest_table: &str,
+            cols: &[String],
+            delivered: Vec<Delivered>,
+        ) -> Result<CdcBound> {
+            let t = bare(dest_table);
+            let meta = self
+                .s
+                .load_table_cached(dest_table)
+                .await?
+                .ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "log_based: iceberg table '{t}' has a watermark but is GONE — \
+                         dropped? The state went with it; the next run re-bootstraps"
+                    ))
+                })?;
+            cdc_bind_delivered_from_meta(&self.s.conn, t, meta, cols, delivered)
         }
 
         /// Hold a rendered window for the close, which commits it and its
@@ -828,7 +940,31 @@ mod store {
                 conn: IcebergConn::parse(url).await?,
                 opened: Default::default(),
                 idle_stamped: Default::default(),
+                meta_cache: Default::default(),
             })
+        }
+
+        pub(crate) async fn load_table_cached(
+            &self,
+            dest_table: &str,
+        ) -> Result<Option<TableMetadata>> {
+            let k = bare(dest_table);
+            if let Some(hit) = self.meta_cache.lock().expect("meta cache").get(k).cloned() {
+                return Ok(hit);
+            }
+            let loaded = cdc_load_table(&self.conn, k).await?;
+            self.meta_cache
+                .lock()
+                .expect("meta cache")
+                .insert(k.to_string(), loaded.clone());
+            Ok(loaded)
+        }
+
+        pub(crate) fn invalidate_table(&self, dest_table: &str) {
+            self.meta_cache
+                .lock()
+                .expect("meta cache")
+                .remove(bare(dest_table));
         }
 
         pub(crate) async fn read_state(
@@ -836,7 +972,21 @@ mod store {
             dest_table: &str,
             source_id: &str,
         ) -> Result<Option<crate::naming::StateRow>> {
-            cdc_read_state(&self.conn, bare(dest_table), source_id).await
+            let Some(meta) = self.load_table_cached(dest_table).await? else {
+                return Ok(None);
+            };
+            Ok(cdc_state_from_meta(&meta, source_id))
+        }
+
+        pub(crate) async fn read_watermark_and_rows(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+        ) -> Result<Option<(u64, u64)>> {
+            let Some(meta) = self.load_table_cached(dest_table).await? else {
+                return Ok(None);
+            };
+            Ok(cdc_watermark_and_rows_from_meta(&meta, source_id))
         }
 
         /// The source relation oid this table was bootstrapped from (N7).
@@ -854,6 +1004,7 @@ mod store {
             source_id: &str,
             relid: u32,
         ) -> Result<()> {
+            self.invalidate_table(dest_table);
             crate::sink::iceberg::cdc_set_source_rel(&self.conn, bare(dest_table), source_id, relid)
                 .await
         }
@@ -928,15 +1079,59 @@ mod store {
                 })?),
                 None => None,
             };
+            // Fold any sibling `Watermark::Set` marks for the staged table into
+            // the staged snapshot commit so data + all marks land in ONE POST.
+            let mut consumed = vec![false; marks.len()];
+            let mut staged_extras: Vec<(String, u64, u64)> = Vec::new();
+            if let (Some(s), Some(car_i)) = (&staged, at) {
+                let staged_bare = bare(&s.table);
+                for (i, m) in marks.iter().enumerate() {
+                    if i == car_i {
+                        continue;
+                    }
+                    if let Watermark::Set {
+                        table,
+                        source_id,
+                        lsn,
+                        rows,
+                    } = m
+                    {
+                        if bare(table) == staged_bare {
+                            staged_extras.push((source_id.clone(), *lsn, *rows));
+                            consumed[i] = true;
+                        }
+                    }
+                }
+            }
+
+            // Collect pending props-only `Watermark::Set` marks per table so
+            // bootstrap's `[main_wm, mysnap_meta]` lands in ONE catalog POST.
+            let mut pending_sets: Vec<(String, Vec<(String, String, u64, u64)>)> = Vec::new();
+            let flush_sets = |pending: &mut Vec<(String, Vec<(String, String, u64, u64)>)>| {
+                std::mem::take(pending)
+            };
+
             for (i, m) in marks.into_iter().enumerate() {
+                if consumed[i] {
+                    continue;
+                }
                 match m {
-                    Watermark::Set { source_id, lsn, .. } if Some(i) == at => {
+                    Watermark::Set {
+                        table,
+                        source_id,
+                        lsn,
+                        rows,
+                    } if Some(i) == at => {
+                        for (bt, batch) in flush_sets(&mut pending_sets) {
+                            self.commit_set_batch(&bt, batch).await?;
+                        }
                         let Staged {
                             bound,
                             pk_idx,
                             window,
                             ..
                         } = staged.take().expect("the carried window");
+                        self.invalidate_table(&table);
                         // The watermark is the mark's, like every other
                         // destination's: the body only rendered the window.
                         bound
@@ -947,8 +1142,10 @@ mod store {
                                     end_lsn: lsn,
                                     ..window
                                 },
+                                rows,
+                                &staged_extras,
                             )
-                            .await?
+                            .await?;
                     }
                     Watermark::Set {
                         table,
@@ -965,18 +1162,56 @@ mod store {
                                 .get(&key)
                                 .is_none_or(|at| at.elapsed() >= IDLE_STAMP_EVERY);
                         if due {
-                            cdc_set_watermark(&self.conn, bare(&table), &source_id, lsn).await?;
-                            let mut stamped = self.idle_stamped.lock().expect("idle stamps");
-                            if rows > 0 {
-                                stamped.remove(&key);
+                            let bt = bare(&table).to_string();
+                            if let Some((_, batch)) =
+                                pending_sets.iter_mut().find(|(t, _)| *t == bt)
+                            {
+                                batch.push((table, source_id, lsn, rows));
                             } else {
-                                stamped.insert(key, std::time::Instant::now());
+                                pending_sets.push((bt, vec![(table, source_id, lsn, rows)]));
                             }
                         }
                     }
                     Watermark::Clear { table, source_id } => {
-                        cdc_clear_watermark(&self.conn, bare(&table), &source_id).await?
+                        for (bt, batch) in flush_sets(&mut pending_sets) {
+                            self.commit_set_batch(&bt, batch).await?;
+                        }
+                        self.invalidate_table(&table);
+                        cdc_clear_watermark(&self.conn, bare(&table), &source_id).await?;
                     }
+                }
+            }
+            for (bt, batch) in flush_sets(&mut pending_sets) {
+                self.commit_set_batch(&bt, batch).await?;
+            }
+            Ok(())
+        }
+    }
+
+    impl IceStore {
+        async fn commit_set_batch(
+            &self,
+            bare_table: &str,
+            batch: Vec<(String, String, u64, u64)>,
+        ) -> Result<()> {
+            let cached = self
+                .meta_cache
+                .lock()
+                .expect("meta cache")
+                .remove(bare_table)
+                .flatten();
+            let args: Vec<(String, u64, u64)> = batch
+                .iter()
+                .map(|(_, sid, lsn, rows)| (sid.clone(), *lsn, *rows))
+                .collect();
+            cdc_set_watermarks(&self.conn, bare_table, cached, &args).await?;
+            let mut stamped = self.idle_stamped.lock().expect("idle stamps");
+            for (table, source_id, _, rows) in batch {
+                let key = (table, source_id);
+                if rows > 0 {
+                    stamped.remove(&key);
+                } else {
+                    stamped.insert(key, std::time::Instant::now());
                 }
             }
             Ok(())
@@ -1034,7 +1269,7 @@ mod tests {
         pgc::tuple_start(row.len(), &mut buf);
         for (cell, d) in row.iter().zip(delivered.iter()) {
             let Cell::Text(v) = cell else { panic!() };
-            encode_cell(v, d, &mut buf).unwrap();
+            encode_cell(v, d, false, &mut buf).unwrap();
         }
         pgc::trailer(&mut buf);
         assert_eq!(enc.push(&buf).unwrap(), 1);
@@ -1062,25 +1297,26 @@ mod tests {
     fn refetch_dialect_and_garbage_are_handled() {
         // A refetched bool comes back as true/false, the WAL form as t/f.
         let mut out = Vec::new();
-        encode_cell(b"true", &Delivered::Bool, &mut out).unwrap();
-        encode_cell(b"f", &Delivered::Bool, &mut out).unwrap();
+        encode_cell(b"true", &Delivered::Bool, false, &mut out).unwrap();
+        encode_cell(b"f", &Delivered::Bool, false, &mut out).unwrap();
         assert_eq!(
             out,
             [&1i32.to_be_bytes()[..], &[1], &1i32.to_be_bytes(), &[0]].concat()
         );
-        assert!(encode_cell(b"yes", &Delivered::Bool, &mut Vec::new()).is_err());
+        assert!(encode_cell(b"yes", &Delivered::Bool, false, &mut Vec::new()).is_err());
         assert!(encode_cell(
             b"abc",
             &Delivered::Int {
                 bytes: 8,
                 unsigned: false
             },
+            false,
             &mut Vec::new()
         )
         .is_err());
         // bytea rides \x-hex from both the WAL and the forced refetch form.
         let mut b = Vec::new();
-        encode_cell(b"\\x4869", &Delivered::Bytes, &mut b).unwrap();
+        encode_cell(b"\\x4869", &Delivered::Bytes, false, &mut b).unwrap();
         assert_eq!(b, [&2i32.to_be_bytes()[..], b"Hi"].concat());
         assert_eq!(parse_int_key(b"-7").unwrap(), -7);
         assert!(parse_int_key(b"7; DROP").is_err());
@@ -1239,5 +1475,59 @@ mod tests {
         enc_copy.finish_file().unwrap();
         let b_copy = enc_copy.out.take_all();
         assert_eq!(b_direct, b_copy);
+    }
+
+    #[test]
+    fn mysql_binlog_cells_roundtrip_raw_bytes_utc_ts_bool_and_zero_refusal() {
+        // MySQL binlog ships BLOB/BINARY/VARBINARY/BIT as raw bytes (not \x-hex),
+        // TIMESTAMP as naive UTC text without +00, and TINYINT/BOOL as 1/0.
+        let mut raw_out = Vec::new();
+        let hostile = [0x00u8, 0xFF, 0xC3, 0x28];
+        encode_cell(&hostile, &Delivered::Bytes, true, &mut raw_out).unwrap();
+        assert_eq!(raw_out, [&4i32.to_be_bytes()[..], &hostile].concat());
+
+        // Literal `\101` must stay 4 literal bytes, never escape-decoded.
+        let mut esc_out = Vec::new();
+        encode_cell(b"\\101", &Delivered::Bytes, true, &mut esc_out).unwrap();
+        assert_eq!(esc_out, [&4i32.to_be_bytes()[..], b"\\101"].concat());
+
+        // Naive UTC TIMESTAMP (no +00 suffix) must encode identically to PG's +00 form.
+        let mut my_ts = Vec::new();
+        let mut pg_ts = Vec::new();
+        encode_cell(
+            b"2024-06-02 03:04:05.500000",
+            &Delivered::DateTime { utc: true },
+            true,
+            &mut my_ts,
+        )
+        .unwrap();
+        encode_cell(
+            b"2024-06-02 03:04:05.500000+00",
+            &Delivered::DateTime { utc: true },
+            false,
+            &mut pg_ts,
+        )
+        .unwrap();
+        assert_eq!(my_ts, pg_ts);
+
+        // Zero MySQL TIMESTAMP must be refused loudly naming 0000-00-00.
+        let zero_err = encode_cell(
+            b"0000-00-00 00:00:00",
+            &Delivered::DateTime { utc: true },
+            true,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(zero_err.contains("0000-00-00"), "err={zero_err}");
+
+        // MySQL Bool accepts 1/0.
+        let mut my_bool = Vec::new();
+        encode_cell(b"1", &Delivered::Bool, true, &mut my_bool).unwrap();
+        encode_cell(b"0", &Delivered::Bool, true, &mut my_bool).unwrap();
+        assert_eq!(
+            my_bool,
+            [&1i32.to_be_bytes()[..], &[1], &1i32.to_be_bytes(), &[0]].concat()
+        );
     }
 }

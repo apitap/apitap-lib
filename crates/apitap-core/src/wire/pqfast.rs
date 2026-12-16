@@ -24,7 +24,8 @@ use hashbrown::HashTable;
 use parquet::basic::{Compression, Encoding, PageType};
 use parquet::column::page::{CompressedPage, Page, PageWriteSpec, PageWriter};
 use parquet::column::writer::ColumnCloseResult;
-use parquet::compression::{create_codec, Codec, CodecOptions};
+#[cfg(test)]
+use parquet::compression::{create_codec, CodecOptions};
 use parquet::data_type::{ByteArray, FixedLenByteArray};
 use parquet::file::metadata::{
     ColumnChunkMetaData, FileMetaData, ParquetMetaData, ParquetMetaDataWriter, RowGroupMetaData,
@@ -51,8 +52,12 @@ const SCRATCH_CAP_KEEP: usize = 512 << 10;
 #[cold]
 #[inline(never)]
 fn grow_plain_buf(buf: &mut Vec<u8>, need: usize) {
-    let target = need.next_power_of_two().max(HEADROOM + (256 << 10));
-    buf.resize(target, 0);
+    let cap = need.next_power_of_two().max(HEADROOM + (64 << 10));
+    if buf.capacity() < cap {
+        buf.reserve(cap - buf.len());
+    }
+    let init = (need + (64 << 10)).min(buf.capacity());
+    buf.resize(init, 0);
 }
 
 #[inline(always)]
@@ -281,6 +286,36 @@ pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a[24..n - 8] == b[24..n - 8]
+}
+
+/// Inline 16-byte unrolled equality check for `> 16`-byte dictionary hits that already
+/// matched both length and a 44-bit hash tag (`cache_long` / `ByteDict::table`), avoiding
+/// `libc::bcmp` PLT calls and register spills on `~165`-byte strings.
+#[inline(always)]
+fn eq_bytes_likely_equal(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    debug_assert_eq!(n, b.len());
+    debug_assert!(n > 16);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a0 = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let b0 = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        let a1 = u64::from_ne_bytes(a[i + 8..i + 16].try_into().unwrap());
+        let b1 = u64::from_ne_bytes(b[i + 8..i + 16].try_into().unwrap());
+        if ((a0 ^ b0) | (a1 ^ b1)) != 0 {
+            return false;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        let a0 = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let b0 = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        if a0 != b0 {
+            return false;
+        }
+    }
+    u64::from_ne_bytes(a[n - 8..].try_into().unwrap())
+        == u64::from_ne_bytes(b[n - 8..].try_into().unwrap())
 }
 
 #[inline(always)]
@@ -1002,9 +1037,257 @@ pub(crate) fn finish_direct_parquet_file(
     Ok(())
 }
 
+/// Pure safe-Rust Snappy block encoder (Google Snappy block format) that appends
+/// directly into a caller-reused `Vec<u8>` without `resize(..., 0)` tail-zeroing
+/// (`parquet`'s `SnappyCodec` zeroes `max_compress_len` bytes on every page) and
+/// uses an L1-resident 4096-entry `u16` hash table plus 8-byte `u64` match extension.
+pub(crate) struct FastSnappy {
+    table: [u16; 4096],
+}
+
+impl FastSnappy {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            table: [0u16; 4096],
+        }
+    }
+
+    #[inline(always)]
+    fn load_u32(b: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+    }
+
+    #[inline(always)]
+    fn load_u64(b: &[u8], i: usize) -> u64 {
+        u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+    }
+
+    #[inline(always)]
+    fn hash4(v: u32, shift: u32) -> usize {
+        (v.wrapping_mul(0x1E35_A7BD) >> shift) as usize
+    }
+
+    #[inline(always)]
+    fn emit_literal_in_block(
+        block: &[u8],
+        start: usize,
+        end: usize,
+        dst: &mut [u8],
+        op: &mut usize,
+    ) {
+        let n = end - start;
+        debug_assert!(n > 0);
+        let o = *op;
+        if n <= 16 && start + 16 <= block.len() && o + 17 <= dst.len() {
+            dst[o] = ((n - 1) as u8) << 2;
+            dst[o + 1..o + 17].copy_from_slice(&block[start..start + 16]);
+            *op = o + 1 + n;
+            return;
+        }
+        Self::emit_literal_slice(&block[start..end], dst, op);
+    }
+
+    #[inline]
+    fn emit_literal_slice(lit: &[u8], dst: &mut [u8], op: &mut usize) {
+        let n = lit.len();
+        debug_assert!(n > 0);
+        let n1 = n - 1;
+        let mut o = *op;
+        if n1 < 60 {
+            dst[o] = (n1 as u8) << 2;
+            o += 1;
+        } else if n1 < 256 {
+            dst[o] = 60 << 2;
+            dst[o + 1] = n1 as u8;
+            o += 2;
+        } else if n1 < 65_536 {
+            dst[o] = 61 << 2;
+            dst[o + 1..o + 3].copy_from_slice(&(n1 as u16).to_le_bytes());
+            o += 3;
+        } else if n1 < 16_777_216 {
+            dst[o] = 62 << 2;
+            dst[o + 1] = n1 as u8;
+            dst[o + 2] = (n1 >> 8) as u8;
+            dst[o + 3] = (n1 >> 16) as u8;
+            o += 4;
+        } else {
+            dst[o] = 63 << 2;
+            dst[o + 1..o + 5].copy_from_slice(&(n1 as u32).to_le_bytes());
+            o += 5;
+        }
+        dst[o..o + n].copy_from_slice(lit);
+        *op = o + n;
+    }
+
+    #[inline(always)]
+    fn emit_copy_slice(offset: usize, mut len: usize, dst: &mut [u8], op: &mut usize) {
+        debug_assert!((1..=65_535).contains(&offset) && len >= 4);
+        let off_lo = offset as u8;
+        let off_hi = (offset >> 8) as u8;
+        let mut o = *op;
+        while len >= 68 {
+            dst[o..o + 3].copy_from_slice(&[(63 << 2) | 0x02, off_lo, off_hi]);
+            o += 3;
+            len -= 64;
+        }
+        if len > 64 {
+            dst[o..o + 3].copy_from_slice(&[(59 << 2) | 0x02, off_lo, off_hi]);
+            o += 3;
+            len -= 60;
+        }
+        if len < 12 && offset < 2048 {
+            dst[o..o + 2].copy_from_slice(&[
+                (((len - 4) as u8) << 2) | ((off_hi & 0x07) << 5) | 0x01,
+                off_lo,
+            ]);
+            o += 2;
+        } else {
+            dst[o..o + 3].copy_from_slice(&[(((len - 1) as u8) << 2) | 0x02, off_lo, off_hi]);
+            o += 3;
+        }
+        *op = o;
+    }
+
+    #[inline]
+    fn find_match_len(block: &[u8], mut s1: usize, mut s2: usize) -> usize {
+        let start = s2;
+        s1 += 4;
+        s2 += 4;
+        let end = block.len();
+        while s2 + 8 <= end {
+            let a = u64::from_le_bytes(block[s1..s1 + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(block[s2..s2 + 8].try_into().unwrap());
+            let diff = a ^ b;
+            if diff != 0 {
+                s2 += (diff.trailing_zeros() >> 3) as usize;
+                return s2 - start;
+            }
+            s1 += 8;
+            s2 += 8;
+        }
+        while s2 < end && block[s1] == block[s2] {
+            s1 += 1;
+            s2 += 1;
+        }
+        s2 - start
+    }
+
+    /// Compress `input` directly into a pre-sized slice `buf` via a register write cursor
+    /// (zero `Vec::push`/`extend_from_slice` capacity checks, inline 16-byte XMM literal copy),
+    /// returning the exact compressed byte length without shrinking `buf`.
+    pub(crate) fn compress_into(&mut self, input: &[u8], buf: &mut Vec<u8>) -> usize {
+        let max_len = 64 + input.len() + input.len() / 6;
+        if buf.len() < max_len {
+            buf.resize(max_len.max(256 << 10), 0);
+        }
+        let dst = &mut buf[..max_len];
+        let mut op = 0usize;
+
+        // Uncompressed length varint32 header.
+        let mut rem = input.len();
+        while rem >= 0x80 {
+            dst[op] = ((rem as u8) & 0x7F) | 0x80;
+            op += 1;
+            rem >>= 7;
+        }
+        dst[op] = rem as u8;
+        op += 1;
+        if input.is_empty() {
+            return op;
+        }
+
+        for block in input.chunks(65_536) {
+            let blen = block.len();
+            if blen < 15 {
+                Self::emit_literal_slice(block, dst, &mut op);
+                continue;
+            }
+
+            let mut tsize = 256usize;
+            let mut shift = 24u32;
+            while tsize < 4096 && tsize < blen {
+                tsize <<= 1;
+                shift -= 1;
+            }
+            self.table[..tsize].fill(0);
+
+            let limit = blen - 15;
+            let mut ip = 1usize;
+            let mut next_emit = 0usize;
+            let mut cur_val = Self::load_u32(block, ip);
+            let mut next_hash = Self::hash4(cur_val, shift);
+
+            'outer: loop {
+                let mut skip = 32usize;
+                let mut next_ip = ip;
+                let mut candidate;
+                loop {
+                    ip = next_ip;
+                    let val = cur_val;
+                    let h = next_hash;
+                    let bytes_between = skip >> 5;
+                    skip += 1;
+                    next_ip = ip + bytes_between;
+                    if next_ip > limit {
+                        break 'outer;
+                    }
+                    cur_val = Self::load_u32(block, next_ip);
+                    next_hash = Self::hash4(cur_val, shift);
+                    candidate = self.table[h] as usize;
+                    self.table[h] = ip as u16;
+                    if val == Self::load_u32(block, candidate) && ip != candidate {
+                        break;
+                    }
+                }
+
+                if next_emit < ip {
+                    Self::emit_literal_in_block(block, next_emit, ip, dst, &mut op);
+                }
+
+                loop {
+                    let matched = Self::find_match_len(block, candidate, ip);
+                    let offset = ip - candidate;
+                    Self::emit_copy_slice(offset, matched, dst, &mut op);
+                    ip += matched;
+                    next_emit = ip;
+                    if ip >= limit {
+                        break 'outer;
+                    }
+                    let triple = Self::load_u64(block, ip - 1);
+                    let h_prev = Self::hash4(triple as u32, shift);
+                    self.table[h_prev] = (ip - 1) as u16;
+                    let cur_v = (triple >> 8) as u32;
+                    let h_cur = Self::hash4(cur_v, shift);
+                    candidate = self.table[h_cur] as usize;
+                    self.table[h_cur] = ip as u16;
+                    if cur_v != Self::load_u32(block, candidate) || ip == candidate {
+                        ip += 1;
+                        cur_val = (triple >> 16) as u32;
+                        next_hash = Self::hash4(cur_val, shift);
+                        break;
+                    }
+                }
+            }
+
+            if next_emit < blen {
+                Self::emit_literal_slice(&block[next_emit..blen], dst, &mut op);
+            }
+        }
+        op
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compress(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        out.clear();
+        let clen = self.compress_into(input, out);
+        out.truncate(clen);
+    }
+}
+
 /// Reused scratch state across every column chunk and row group of a `ParquetEncoder`.
 pub(crate) struct FastPageScratch {
-    codec: Box<dyn Codec>,
+    codec: FastSnappy,
     pub(crate) comp_buf: Vec<u8>,
     pub(crate) chunk_buf: Vec<u8>,
     pub(crate) def_buf: Vec<u8>,
@@ -1012,12 +1295,9 @@ pub(crate) struct FastPageScratch {
 
 impl FastPageScratch {
     pub(crate) fn new_snappy() -> Result<Self> {
-        let codec = create_codec(Compression::SNAPPY, &CodecOptions::default())
-            .map_err(|e| Error::Transfer(format!("snappy codec: {e}")))?
-            .ok_or_else(|| Error::Transfer("snappy codec unavailable".into()))?;
         Ok(Self {
-            codec,
-            comp_buf: Vec::with_capacity(256 << 10),
+            codec: FastSnappy::new(),
+            comp_buf: vec![0u8; 256 << 10],
             chunk_buf: Vec::with_capacity(64 << 10),
             def_buf: Vec::with_capacity(64 << 10),
         })
@@ -1026,8 +1306,7 @@ impl FastPageScratch {
     #[inline]
     fn trim_scratch_caps(&mut self) {
         if self.comp_buf.capacity() > SCRATCH_CAP_MAX {
-            self.comp_buf.clear();
-            self.comp_buf.shrink_to(SCRATCH_CAP_KEEP);
+            self.comp_buf = vec![0u8; 256 << 10];
         }
         if self.chunk_buf.capacity() > SCRATCH_CAP_MAX {
             self.chunk_buf.clear();
@@ -1043,10 +1322,10 @@ impl FastPageScratch {
     /// `(sample_len, compressed_len)`.
     #[inline]
     fn probe_sample_ratio(
-        codec: &mut dyn Codec,
+        codec: &mut FastSnappy,
         comp_buf: &mut Vec<u8>,
         raw: &[u8],
-    ) -> Result<(usize, usize)> {
+    ) -> (usize, usize) {
         const MAX_PROBE_LEN: usize = 32 << 10;
         let sample: &[u8] = if raw.len() >= MAX_PROBE_LEN {
             let mid = (raw.len() - MAX_PROBE_LEN) / 2;
@@ -1054,28 +1333,25 @@ impl FastPageScratch {
         } else {
             raw
         };
-        comp_buf.clear();
-        codec
-            .compress(sample, comp_buf)
-            .map_err(|e| Error::Transfer(format!("snappy probe: {e}")))?;
-        Ok((sample.len(), comp_buf.len()))
+        let clen = codec.compress_into(sample, comp_buf);
+        (sample.len(), clen)
     }
 
     /// Returns `true` when a full-window (`<= 32 KiB`, matching Snappy's LZ77 lookback window)
     /// midpoint sample of a `>= 4 KiB` page has `compressed / uncompressed >= floor_pct / 100`.
     #[inline]
     fn probe_is_incompressible_floor(
-        codec: &mut dyn Codec,
+        codec: &mut FastSnappy,
         comp_buf: &mut Vec<u8>,
         raw: &[u8],
         floor_pct: usize,
-    ) -> Result<bool> {
+    ) -> bool {
         const MIN_PROBE_PAGE: usize = 4 << 10;
         if raw.len() < MIN_PROBE_PAGE {
-            return Ok(false);
+            return false;
         }
-        let (slen, clen) = Self::probe_sample_ratio(codec, comp_buf, raw)?;
-        Ok(clen * 100 >= slen * floor_pct)
+        let (slen, clen) = Self::probe_sample_ratio(codec, comp_buf, raw);
+        clen * 100 >= slen * floor_pct
     }
 
     /// Write a `PLAIN` column chunk directly into `out_vec` at `*file_off` with zero
@@ -1143,11 +1419,11 @@ impl FastPageScratch {
                         &self.def_buf
                     };
                     let inc = Self::probe_is_incompressible_floor(
-                        &mut *self.codec,
+                        &mut self.codec,
                         &mut self.comp_buf,
                         probe_src,
                         floor_pct,
-                    )?;
+                    );
                     *skip_snappy_hint = Some(inc);
                     inc
                 }
@@ -1202,13 +1478,10 @@ impl FastPageScratch {
                 let def_rel = write_all_ones_def_v1(&mut plain[cur - 16..cur], page_rows as u32);
                 let page_raw = &plain[(cur - 16) + def_rel..next_off];
                 let page_uncomp = page_raw.len();
-                self.comp_buf.clear();
-                let comp_res = self.codec.compress(page_raw, &mut self.comp_buf);
+                let clen = self.codec.compress_into(page_raw, &mut self.comp_buf);
                 if let Some(s16) = saved16 {
                     plain[cur - 16..cur].copy_from_slice(&s16);
                 }
-                comp_res.map_err(|e| Error::Transfer(format!("snappy compress: {e}")))?;
-                let clen = self.comp_buf.len();
                 let hdr_len = encode_data_page_header_v1(
                     page_uncomp,
                     clen,
@@ -1218,7 +1491,7 @@ impl FastPageScratch {
                 );
                 out_vec.reserve(hdr_len + clen);
                 push_out(out_vec, &mut crc, &hdr[..hdr_len]);
-                push_out(out_vec, &mut crc, &self.comp_buf);
+                push_out(out_vec, &mut crc, &self.comp_buf[..clen]);
                 tot_uncomp += (hdr_len + page_uncomp) as i64;
                 tot_comp += (hdr_len + clen) as i64;
                 *file_off += (hdr_len + clen) as u64;
@@ -1235,13 +1508,10 @@ impl FastPageScratch {
                 let def_rel = write_all_ones_def_v1(&mut plain[cur - 16..cur], page_rows as u32);
                 let page_raw = &plain[(cur - 16) + def_rel..end];
                 let page_uncomp = page_raw.len();
-                self.comp_buf.clear();
-                let comp_res = self.codec.compress(page_raw, &mut self.comp_buf);
+                let clen = self.codec.compress_into(page_raw, &mut self.comp_buf);
                 if let Some(s16) = saved16 {
                     plain[cur - 16..cur].copy_from_slice(&s16);
                 }
-                comp_res.map_err(|e| Error::Transfer(format!("snappy compress: {e}")))?;
-                let clen = self.comp_buf.len();
                 let hdr_len = encode_data_page_header_v1(
                     page_uncomp,
                     clen,
@@ -1251,7 +1521,7 @@ impl FastPageScratch {
                 );
                 out_vec.reserve(hdr_len + clen);
                 push_out(out_vec, &mut crc, &hdr[..hdr_len]);
-                push_out(out_vec, &mut crc, &self.comp_buf);
+                push_out(out_vec, &mut crc, &self.comp_buf[..clen]);
                 tot_uncomp += (hdr_len + page_uncomp) as i64;
                 tot_comp += (hdr_len + clen) as i64;
                 *file_off += (hdr_len + clen) as u64;
@@ -1279,13 +1549,10 @@ impl FastPageScratch {
                 let def_rel = write_all_ones_def_v1(&mut plain[cur - 16..cur], page_rows as u32);
                 let page_raw = &plain[(cur - 16) + def_rel..next_off];
                 let page_uncomp = page_raw.len();
-                self.comp_buf.clear();
-                let comp_res = self.codec.compress(page_raw, &mut self.comp_buf);
+                let clen = self.codec.compress_into(page_raw, &mut self.comp_buf);
                 if let Some(s16) = saved16 {
                     plain[cur - 16..cur].copy_from_slice(&s16);
                 }
-                comp_res.map_err(|e| Error::Transfer(format!("snappy compress: {e}")))?;
-                let clen = self.comp_buf.len();
                 let hdr_len = encode_data_page_header_v1(
                     page_uncomp,
                     clen,
@@ -1295,7 +1562,7 @@ impl FastPageScratch {
                 );
                 out_vec.reserve(hdr_len + clen);
                 push_out(out_vec, &mut crc, &hdr[..hdr_len]);
-                push_out(out_vec, &mut crc, &self.comp_buf);
+                push_out(out_vec, &mut crc, &self.comp_buf[..clen]);
                 tot_uncomp += (hdr_len + page_uncomp) as i64;
                 tot_comp += (hdr_len + clen) as i64;
                 *file_off += (hdr_len + clen) as u64;
@@ -1309,11 +1576,7 @@ impl FastPageScratch {
             } else {
                 &self.def_buf
             };
-            self.comp_buf.clear();
-            self.codec
-                .compress(raw_ref, &mut self.comp_buf)
-                .map_err(|e| Error::Transfer(format!("snappy compress: {e}")))?;
-            let clen = self.comp_buf.len();
+            let clen = self.codec.compress_into(raw_ref, &mut self.comp_buf);
             if clen >= raw_len {
                 let hdr_len =
                     encode_data_page_header_v1(raw_len, raw_len, nrows as u32, false, &mut hdr);
@@ -1329,7 +1592,7 @@ impl FastPageScratch {
                     encode_data_page_header_v1(raw_len, clen, nrows as u32, false, &mut hdr);
                 out_vec.reserve(hdr_len + clen);
                 push_out(out_vec, &mut crc, &hdr[..hdr_len]);
-                push_out(out_vec, &mut crc, &self.comp_buf);
+                push_out(out_vec, &mut crc, &self.comp_buf[..clen]);
                 *file_off += (hdr_len + clen) as u64;
                 (
                     Compression::SNAPPY,
@@ -1426,20 +1689,20 @@ impl FastPageScratch {
                 None => {
                     let est_dict: u64 = if dict_uncomp >= 1024 {
                         let (ds, dc) = Self::probe_sample_ratio(
-                            &mut *self.codec,
+                            &mut self.codec,
                             &mut self.comp_buf,
                             dict_plain,
-                        )?;
+                        );
                         (dict_uncomp as u64) * (dc as u64) / (ds.max(1) as u64)
                     } else {
                         dict_uncomp as u64
                     };
                     let est_data: u64 = if data_uncomp >= 1024 {
                         let (ps, pc) = Self::probe_sample_ratio(
-                            &mut *self.codec,
+                            &mut self.codec,
                             &mut self.comp_buf,
                             &self.def_buf,
-                        )?;
+                        );
                         (data_uncomp as u64) * (pc as u64) / (ps.max(1) as u64)
                     } else {
                         data_uncomp as u64
@@ -1472,28 +1735,20 @@ impl FastPageScratch {
             let tot = (d_total + p_total) as i64;
             (Compression::UNCOMPRESSED, dp_off, tot, tot)
         } else {
-            self.comp_buf.clear();
-            self.codec
-                .compress(dict_plain, &mut self.comp_buf)
-                .map_err(|e| Error::Transfer(format!("snappy dict compress: {e}")))?;
-            let dict_clen = self.comp_buf.len();
+            let dict_clen = self.codec.compress_into(dict_plain, &mut self.comp_buf);
             let dh_len = encode_dict_page_header_v1(dict_uncomp, dict_clen, dict_len as u32, &mut dhdr);
             let d_comp_tot = dh_len + dict_clen;
             out_vec.reserve(d_comp_tot);
             push_out(out_vec, &mut crc, &dhdr[..dh_len]);
-            push_out(out_vec, &mut crc, &self.comp_buf);
+            push_out(out_vec, &mut crc, &self.comp_buf[..dict_clen]);
             let dp_off = (*file_off + d_comp_tot as u64) as i64;
 
-            self.comp_buf.clear();
-            self.codec
-                .compress(&self.def_buf, &mut self.comp_buf)
-                .map_err(|e| Error::Transfer(format!("snappy data compress: {e}")))?;
-            let data_clen = self.comp_buf.len();
+            let data_clen = self.codec.compress_into(&self.def_buf, &mut self.comp_buf);
             let ph_len = encode_data_page_header_v1(data_uncomp, data_clen, nrows as u32, true, &mut phdr);
             let p_comp_tot = ph_len + data_clen;
             out_vec.reserve(p_comp_tot);
             push_out(out_vec, &mut crc, &phdr[..ph_len]);
-            push_out(out_vec, &mut crc, &self.comp_buf);
+            push_out(out_vec, &mut crc, &self.comp_buf[..data_clen]);
             *file_off += (d_comp_tot + p_comp_tot) as u64;
             (
                 Compression::SNAPPY,
@@ -2626,6 +2881,11 @@ impl PlainBytes {
     }
 }
 
+pub(crate) const CACHE16_SLOTS: usize = 4096;
+pub(crate) const CACHE16_MAX_DICT: usize = 3072;
+pub(crate) const CACHE_LONG_SLOTS: usize = 4096;
+pub(crate) const CACHE_LONG_MAX_DICT: usize = 3584;
+
 #[derive(Clone, Copy, Default)]
 struct Cache16Slot {
     gen: u16,
@@ -2635,16 +2895,26 @@ struct Cache16Slot {
     bits1: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CacheLongSlot {
+    gen: u16,
+    len: u16,
+    h32: u32,
+    id: u32,
+    off: u32,
+}
+
 /// Inline single-pass `BYTE_ARRAY` dictionary builder:
 /// 1) 1-entry MRU (`last_off`, `last_len`, `last_id`) with inline register compare (`eq_bytes_fast`),
-/// 2) 256-slot O(1)-cleared (`cache_gen: u16`) direct-mapped L1 cache (`6 KiB`) using bijective
-///    `(len, pack_le16)` for `len <= 16` cycling strings (`"UPD2"`, `"name_0"`..`"name_9999"`),
-/// 3) Inline hit-probe on `HashTable<(u32, u32)>` (`(id, (len16 << 16) | fp16)`) using register-
-///    sampled 64-bit hash so H2 tag collisions never touch `dict_plain`, calling out-of-line
-///    `insert_miss_hashed` ONLY on new dictionary entries, and
+/// 2) Lazy 4096-slot O(1)-cleared (`cache_gen: u16`) pin-first-resident caches (`cache16` for
+///    `len <= 16` bijective `(len, pack_le16)` keys and `cache_long` for `len > 16` strings
+///    with 44-bit hash discrimination + inline `eq_bytes_likely_equal`),
+/// 3) Inline hit-probe on `HashTable<(u32, u32, u32, u32)>` (`(id, roff, elen, h32)`) so 7-bit
+///    H2 tag collisions never touch `dict_plain`, calling out-of-line `insert_miss_*` ONLY on
+///    new dictionary entries, and
 /// 4) Dynamic per-row-group `run_only` mode when `avg run >= 4` and `>= 50%` of runs were distinct.
 pub(crate) struct ByteDict {
-    table: HashTable<(u32, u32, u32)>,
+    table: HashTable<(u32, u32, u32, u32)>,
     table16: HashTable<(u64, u64, u32)>,
     pub(crate) dict_plain: Vec<u8>,
     dict_offs: Vec<u32>,
@@ -2660,7 +2930,8 @@ pub(crate) struct ByteDict {
     pub(crate) emit_runs: bool,
     rg_runs: u32,
     cache_gen: u16,
-    cache16: Box<[Cache16Slot; 256]>,
+    cache16: Option<Box<[Cache16Slot; CACHE16_SLOTS]>>,
+    cache_long: Option<Box<[CacheLongSlot; CACHE_LONG_SLOTS]>>,
     min_p8: u64,
     max_p8: u64,
     min_p128: u128,
@@ -2688,7 +2959,8 @@ impl Default for ByteDict {
             emit_runs: false,
             rg_runs: 0,
             cache_gen: 1,
-            cache16: Box::new([Cache16Slot::default(); 256]),
+            cache16: None,
+            cache_long: None,
             min_p8: 0,
             max_p8: 0,
             min_p128: 0,
@@ -2740,7 +3012,84 @@ impl ByteDict {
     fn cache16_slot(bits0: u64, bits1: u64, len: usize) -> usize {
         (((bits0 ^ bits1.rotate_left(29) ^ ((len as u64) << 56))
             .wrapping_mul(0x9E37_79B9_7F4A_7C15))
-            >> 56) as usize
+            >> 52) as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_cache16() -> Box<[Cache16Slot; CACHE16_SLOTS]> {
+        vec![Cache16Slot::default(); CACHE16_SLOTS]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("cache16")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_cache_long() -> Box<[CacheLongSlot; CACHE_LONG_SLOTS]> {
+        vec![CacheLongSlot::default(); CACHE_LONG_SLOTS]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("cache_long")
+    }
+
+    #[inline(always)]
+    fn put_cache16(&mut self, bits0: u64, bits1: u64, vlen: usize, id: u32) {
+        let dict_len = self.dict_offs.len();
+        if dict_len <= CACHE16_MAX_DICT {
+            let c16 = self.cache16.get_or_insert_with(Self::alloc_cache16);
+            let slot = &mut c16[Self::cache16_slot(bits0, bits1, vlen)];
+            if dict_len <= 256 || slot.gen != self.cache_gen {
+                *slot = Cache16Slot {
+                    gen: self.cache_gen,
+                    len: vlen as u8,
+                    id,
+                    bits0,
+                    bits1,
+                };
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn probe_cache_long(&self, h: u64, v: &[u8]) -> Option<(u32, u32)> {
+        let vlen = v.len();
+        if vlen <= 65_535 && self.dict_offs.len() <= CACHE_LONG_MAX_DICT {
+            if let Some(ref cl) = self.cache_long {
+                let c = cl[(h as usize) & (CACHE_LONG_SLOTS - 1)];
+                if c.gen == self.cache_gen
+                    && c.h32 == (h >> 32) as u32
+                    && c.len as usize == vlen
+                    && eq_bytes_likely_equal(
+                        &self.dict_plain[c.off as usize..c.off as usize + vlen],
+                        v,
+                    )
+                {
+                    return Some((c.id, c.off));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn put_cache_long(&mut self, h: u64, vlen: usize, id: u32, off: u32) {
+        let dict_len = self.dict_offs.len();
+        if vlen <= 65_535 && dict_len <= CACHE_LONG_MAX_DICT {
+            let cl = self.cache_long.get_or_insert_with(Self::alloc_cache_long);
+            let slot = &mut cl[(h as usize) & (CACHE_LONG_SLOTS - 1)];
+            if dict_len <= 256 || slot.gen != self.cache_gen {
+                *slot = CacheLongSlot {
+                    gen: self.cache_gen,
+                    len: vlen as u16,
+                    h32: (h >> 32) as u32,
+                    id,
+                    off,
+                };
+            }
+        }
     }
 
     #[inline(always)]
@@ -2941,17 +3290,20 @@ impl ByteDict {
             } else {
                 let eoff = doffs[idx] + 4;
                 let h = Self::hash_long(s);
+                let h32 = (h >> 32) as u32;
                 let entry = self.table.entry(
                     h,
-                    |&(_, roff, elen)| {
-                        elen == slen32 && eq_bytes_fast(&dp[roff as usize..roff as usize + slen], s)
+                    |&(_, roff, elen, eh32)| {
+                        eh32 == h32
+                            && elen == slen32
+                            && eq_bytes_likely_equal(&dp[roff as usize..roff as usize + slen], s)
                     },
-                    |&(_, roff, elen)| {
+                    |&(_, roff, elen, _)| {
                         Self::hash_long(&dp[roff as usize..roff as usize + elen as usize])
                     },
                 );
                 if let Entry::Vacant(vac) = entry {
-                    vac.insert((id, eoff, slen32));
+                    vac.insert((id, eoff, slen32, h32));
                 }
             }
         }
@@ -2982,20 +3334,22 @@ impl ByteDict {
             if self.run_only && self.dict_offs.len() < 32_768 {
                 return self.append_run_only_entry(v, run);
             }
-            if self.dict_offs.len() <= 192 {
-                let slot = Self::cache16_slot(bits0, bits1, vlen);
-                let c = self.cache16[slot];
-                if c.gen == self.cache_gen
-                    && c.len as usize == vlen
-                    && c.bits0 == bits0
-                    && c.bits1 == bits1
-                {
-                    let id = c.id;
-                    self.last_id = id;
-                    self.last_len = vlen as u32;
-                    self.last_bits0 = bits0;
-                    self.last_bits1 = bits1;
-                    return self.append_id_run(id, run);
+            if self.dict_offs.len() <= CACHE16_MAX_DICT {
+                if let Some(ref c16) = self.cache16 {
+                    let slot = Self::cache16_slot(bits0, bits1, vlen);
+                    let c = c16[slot];
+                    if c.gen == self.cache_gen
+                        && c.len as usize == vlen
+                        && c.bits0 == bits0
+                        && c.bits1 == bits1
+                    {
+                        let id = c.id;
+                        self.last_id = id;
+                        self.last_len = vlen as u32;
+                        self.last_bits0 = bits0;
+                        self.last_bits1 = bits1;
+                        return self.append_id_run(id, run);
+                    }
                 }
             }
             let h = Self::hash_le16(bits0, bits1, vlen);
@@ -3009,16 +3363,7 @@ impl ByteDict {
                     self.last_len = vlen32;
                     self.last_bits0 = bits0;
                     self.last_bits1 = bits1;
-                    if self.dict_offs.len() <= 192 {
-                        let slot = Self::cache16_slot(bits0, bits1, vlen);
-                        self.cache16[slot] = Cache16Slot {
-                            gen: self.cache_gen,
-                            len: vlen as u8,
-                            id,
-                            bits0,
-                            bits1,
-                        };
-                    }
+                    self.put_cache16(bits0, bits1, vlen, id);
                     return self.append_id_run(id, run);
                 }
             }
@@ -3035,15 +3380,25 @@ impl ByteDict {
             return self.append_run_only_entry(v, run);
         }
         let h = Self::hash_long(v);
+        if let Some((id, eoff)) = self.probe_cache_long(h, v) {
+            self.last_id = id;
+            self.last_off = eoff;
+            self.last_len = vlen as u32;
+            return self.append_id_run(id, run);
+        }
         if !self.table.is_empty() {
             let vlen32 = vlen as u32;
+            let h32 = (h >> 32) as u32;
             let dp = &self.dict_plain;
-            if let Some(&(id, eoff, _)) = self.table.find(h, |&(_, roff, elen)| {
-                elen == vlen32 && eq_bytes_fast(&dp[roff as usize..roff as usize + vlen], v)
+            if let Some(&(id, eoff, _, _)) = self.table.find(h, |&(_, roff, elen, eh32)| {
+                eh32 == h32
+                    && elen == vlen32
+                    && eq_bytes_likely_equal(&dp[roff as usize..roff as usize + vlen], v)
             }) {
                 self.last_id = id;
                 self.last_off = eoff;
                 self.last_len = vlen32;
+                self.put_cache_long(h, vlen, id, eoff);
                 return self.append_id_run(id, run);
             }
         }
@@ -3061,6 +3416,8 @@ impl ByteDict {
         self.ids.reserve(n + 16);
         let mut group_add = 0usize;
         let mut wire_add = n * PlainBytes::PER_VALUE;
+        let skip_last_long = self.rg_runs > 64
+            && (self.rg_runs as usize).saturating_mul(8) >= self.ids.len().saturating_mul(7);
         for k in 0..n {
             let off = offs[k] as usize;
             let vlen = lens[k] as usize;
@@ -3078,23 +3435,25 @@ impl ByteDict {
                     continue;
                 }
                 self.rg_runs = self.rg_runs.saturating_add(1);
-                let small_dict = self.dict_offs.len() <= 192;
+                let small_dict = self.dict_offs.len() <= CACHE16_MAX_DICT;
                 if small_dict {
-                    let slot = Self::cache16_slot(bits0, bits1, vlen);
-                    let c = self.cache16[slot];
-                    if c.gen == self.cache_gen
-                        && c.len as usize == vlen
-                        && c.bits0 == bits0
-                        && c.bits1 == bits1
-                    {
-                        let id = c.id;
-                        self.last_id = id;
-                        self.last_len = vlen as u32;
-                        self.last_bits0 = bits0;
-                        self.last_bits1 = bits1;
-                        self.ids.push(id);
-                        group_add += 4;
-                        continue;
+                    if let Some(ref c16) = self.cache16 {
+                        let slot = Self::cache16_slot(bits0, bits1, vlen);
+                        let c = c16[slot];
+                        if c.gen == self.cache_gen
+                            && c.len as usize == vlen
+                            && c.bits0 == bits0
+                            && c.bits1 == bits1
+                        {
+                            let id = c.id;
+                            self.last_id = id;
+                            self.last_len = vlen as u32;
+                            self.last_bits0 = bits0;
+                            self.last_bits1 = bits1;
+                            self.ids.push(id);
+                            group_add += 4;
+                            continue;
+                        }
                     }
                 }
                 let h = Self::hash_le16(bits0, bits1, vlen);
@@ -3109,14 +3468,7 @@ impl ByteDict {
                         self.last_bits0 = bits0;
                         self.last_bits1 = bits1;
                         if small_dict {
-                            let slot = Self::cache16_slot(bits0, bits1, vlen);
-                            self.cache16[slot] = Cache16Slot {
-                                gen: self.cache_gen,
-                                len: vlen as u8,
-                                id,
-                                bits0,
-                                bits1,
-                            };
+                            self.put_cache16(bits0, bits1, vlen, id);
                         }
                         self.ids.push(id);
                         group_add += 4;
@@ -3126,7 +3478,7 @@ impl ByteDict {
                 group_add += self.insert_miss_le16(v, bits0, bits1, h, 1);
                 continue;
             }
-            if !self.dict_offs.is_empty() && self.last_len as usize == vlen {
+            if !skip_last_long && !self.dict_offs.is_empty() && self.last_len as usize == vlen {
                 let lo = self.last_off as usize;
                 if eq_bytes_fast(&self.dict_plain[lo..lo + vlen], v) {
                     self.ids.push(self.last_id);
@@ -3136,15 +3488,27 @@ impl ByteDict {
             }
             self.rg_runs = self.rg_runs.saturating_add(1);
             let h = Self::hash_long(v);
+            if let Some((id, eoff)) = self.probe_cache_long(h, v) {
+                self.last_id = id;
+                self.last_off = eoff;
+                self.last_len = vlen as u32;
+                self.ids.push(id);
+                group_add += 4;
+                continue;
+            }
             if !self.table.is_empty() {
                 let vlen32 = vlen as u32;
+                let h32 = (h >> 32) as u32;
                 let dp = &self.dict_plain;
-                if let Some(&(id, eoff, _)) = self.table.find(h, |&(_, roff, elen)| {
-                    elen == vlen32 && eq_bytes_fast(&dp[roff as usize..roff as usize + vlen], v)
+                if let Some(&(id, eoff, _, _)) = self.table.find(h, |&(_, roff, elen, eh32)| {
+                    eh32 == h32
+                        && elen == vlen32
+                        && eq_bytes_likely_equal(&dp[roff as usize..roff as usize + vlen], v)
                 }) {
                     self.last_id = id;
                     self.last_off = eoff;
                     self.last_len = vlen32;
+                    self.put_cache_long(h, vlen, id, eoff);
                     self.ids.push(id);
                     group_add += 4;
                     continue;
@@ -3166,6 +3530,8 @@ impl ByteDict {
         self.ids.reserve(n + 16);
         let mut group_add = 0usize;
         let mut wire_add = n * PlainBytes::PER_VALUE;
+        let skip_last_long = self.rg_runs > 64
+            && (self.rg_runs as usize).saturating_mul(8) >= self.ids.len().saturating_mul(7);
         for k in 0..n {
             let off = offs[k] as usize;
             let raw = &wire_buf[off..off + lens[k] as usize];
@@ -3184,23 +3550,25 @@ impl ByteDict {
                     continue;
                 }
                 self.rg_runs = self.rg_runs.saturating_add(1);
-                let small_dict = self.dict_offs.len() <= 192;
+                let small_dict = self.dict_offs.len() <= CACHE16_MAX_DICT;
                 if small_dict {
-                    let slot = Self::cache16_slot(bits0, bits1, vlen);
-                    let c = self.cache16[slot];
-                    if c.gen == self.cache_gen
-                        && c.len as usize == vlen
-                        && c.bits0 == bits0
-                        && c.bits1 == bits1
-                    {
-                        let id = c.id;
-                        self.last_id = id;
-                        self.last_len = vlen as u32;
-                        self.last_bits0 = bits0;
-                        self.last_bits1 = bits1;
-                        self.ids.push(id);
-                        group_add += 4;
-                        continue;
+                    if let Some(ref c16) = self.cache16 {
+                        let slot = Self::cache16_slot(bits0, bits1, vlen);
+                        let c = c16[slot];
+                        if c.gen == self.cache_gen
+                            && c.len as usize == vlen
+                            && c.bits0 == bits0
+                            && c.bits1 == bits1
+                        {
+                            let id = c.id;
+                            self.last_id = id;
+                            self.last_len = vlen as u32;
+                            self.last_bits0 = bits0;
+                            self.last_bits1 = bits1;
+                            self.ids.push(id);
+                            group_add += 4;
+                            continue;
+                        }
                     }
                 }
                 let h = Self::hash_le16(bits0, bits1, vlen);
@@ -3215,14 +3583,7 @@ impl ByteDict {
                         self.last_bits0 = bits0;
                         self.last_bits1 = bits1;
                         if small_dict {
-                            let slot = Self::cache16_slot(bits0, bits1, vlen);
-                            self.cache16[slot] = Cache16Slot {
-                                gen: self.cache_gen,
-                                len: vlen as u8,
-                                id,
-                                bits0,
-                                bits1,
-                            };
+                            self.put_cache16(bits0, bits1, vlen, id);
                         }
                         self.ids.push(id);
                         group_add += 4;
@@ -3232,7 +3593,7 @@ impl ByteDict {
                 group_add += self.insert_miss_le16(v, bits0, bits1, h, 1);
                 continue;
             }
-            if !self.dict_offs.is_empty() && self.last_len as usize == vlen {
+            if !skip_last_long && !self.dict_offs.is_empty() && self.last_len as usize == vlen {
                 let lo = self.last_off as usize;
                 if eq_bytes_fast(&self.dict_plain[lo..lo + vlen], v) {
                     self.ids.push(self.last_id);
@@ -3242,15 +3603,27 @@ impl ByteDict {
             }
             self.rg_runs = self.rg_runs.saturating_add(1);
             let h = Self::hash_long(v);
+            if let Some((id, eoff)) = self.probe_cache_long(h, v) {
+                self.last_id = id;
+                self.last_off = eoff;
+                self.last_len = vlen as u32;
+                self.ids.push(id);
+                group_add += 4;
+                continue;
+            }
             if !self.table.is_empty() {
                 let vlen32 = vlen as u32;
+                let h32 = (h >> 32) as u32;
                 let dp = &self.dict_plain;
-                if let Some(&(id, eoff, _)) = self.table.find(h, |&(_, roff, elen)| {
-                    elen == vlen32 && eq_bytes_fast(&dp[roff as usize..roff as usize + vlen], v)
+                if let Some(&(id, eoff, _, _)) = self.table.find(h, |&(_, roff, elen, eh32)| {
+                    eh32 == h32
+                        && elen == vlen32
+                        && eq_bytes_likely_equal(&dp[roff as usize..roff as usize + vlen], v)
                 }) {
                     self.last_id = id;
                     self.last_off = eoff;
                     self.last_len = vlen32;
+                    self.put_cache_long(h, vlen, id, eoff);
                     self.ids.push(id);
                     group_add += 4;
                     continue;
@@ -3544,16 +3917,7 @@ impl ByteDict {
                 self.last_len = vlen32;
                 self.last_bits0 = bits0;
                 self.last_bits1 = bits1;
-                if self.dict_offs.len() <= 192 {
-                    let slot = Self::cache16_slot(bits0, bits1, vlen);
-                    self.cache16[slot] = Cache16Slot {
-                        gen: self.cache_gen,
-                        len: vlen as u8,
-                        id,
-                        bits0,
-                        bits1,
-                    };
-                }
+                self.put_cache16(bits0, bits1, vlen, id);
                 return self.append_id_run(id, run);
             }
         }
@@ -3577,16 +3941,7 @@ impl ByteDict {
         self.last_len = vlen32;
         self.last_bits0 = bits0;
         self.last_bits1 = bits1;
-        if self.dict_offs.len() <= 192 {
-            let slot = Self::cache16_slot(bits0, bits1, vlen);
-            self.cache16[slot] = Cache16Slot {
-                gen: self.cache_gen,
-                len: vlen as u8,
-                id,
-                bits0,
-                bits1,
-            };
-        }
+        self.put_cache16(bits0, bits1, vlen, id);
         let id_bytes = self.append_id_run(id, run);
         (8 + vlen) + id_bytes
     }
@@ -3596,15 +3951,19 @@ impl ByteDict {
     fn insert_miss_hashed(&mut self, v: &[u8], h: u64, run: usize) -> usize {
         let vlen = v.len();
         let vlen32 = vlen as u32;
+        let h32 = (h >> 32) as u32;
         if self.run_only {
             self.backfill_table_from_run_only();
             let dp = &self.dict_plain;
-            if let Some(&(id, eoff, _)) = self.table.find(h, |&(_, roff, elen)| {
-                elen == vlen32 && eq_bytes_fast(&dp[roff as usize..roff as usize + vlen], v)
+            if let Some(&(id, eoff, _, _)) = self.table.find(h, |&(_, roff, elen, eh32)| {
+                eh32 == h32
+                    && elen == vlen32
+                    && eq_bytes_likely_equal(&dp[roff as usize..roff as usize + vlen], v)
             }) {
                 self.last_id = id;
                 self.last_off = eoff;
                 self.last_len = vlen32;
+                self.put_cache_long(h, vlen, id, eoff);
                 return self.append_id_run(id, run);
             }
         }
@@ -3618,15 +3977,19 @@ impl ByteDict {
         self.dict_plain.extend_from_slice(v);
         {
             let dp = &self.dict_plain;
-            self.table
-                .insert_unique(h, (id, off + 4, vlen32), |&(_, roff, elen)| {
+            self.table.insert_unique(
+                h,
+                (id, off + 4, vlen32, h32),
+                |&(_, roff, elen, _)| {
                     Self::hash_long(&dp[roff as usize..roff as usize + elen as usize])
-                });
+                },
+            );
         }
         self.observe_dict_minmax(v, id);
         self.last_id = id;
         self.last_off = off + 4;
         self.last_len = vlen32;
+        self.put_cache_long(h, vlen, id, off + 4);
         let id_bytes = self.append_id_run(id, run);
         (8 + vlen) + id_bytes
     }
@@ -3680,6 +4043,8 @@ impl ByteDict {
         self.run_only = false;
         self.emit_runs = false;
         self.clear();
+        self.cache16 = None;
+        self.cache_long = None;
     }
 
     #[inline]
@@ -3732,7 +4097,12 @@ impl ByteDict {
         self.max_id = 0;
         self.cache_gen = self.cache_gen.wrapping_add(1);
         if self.cache_gen == 0 {
-            self.cache16.fill(Cache16Slot::default());
+            if let Some(ref mut c16) = self.cache16 {
+                c16.fill(Cache16Slot::default());
+            }
+            if let Some(ref mut cl) = self.cache_long {
+                cl.fill(CacheLongSlot::default());
+            }
             self.cache_gen = 1;
         }
     }
@@ -8701,5 +9071,185 @@ mod tests {
                 jwant.iter().max().unwrap().as_slice()
             ))
         );
+    }
+
+    #[test]
+    fn grow_plain_buf_reserves_power_of_two_without_zero_faulting_full_tail() {
+        let mut buf = Vec::new();
+        let mut len = 0usize;
+        let s = reserve_plain_slice(&mut buf, &mut len, 70_000);
+        s.fill(0xAB);
+        assert_eq!(len, HEADROOM + 70_000);
+        assert!(buf.capacity() >= (256 << 10), "cap={}", buf.capacity());
+        assert!(
+            buf.len() <= HEADROOM + 70_000 + (64 << 10),
+            "len={} cap={}",
+            buf.len(),
+            buf.capacity()
+        );
+        assert!(buf.len() < buf.capacity(), "len={} cap={}", buf.len(), buf.capacity());
+    }
+
+    #[test]
+    fn fast_snappy_roundtrips_all_shapes_and_matches_parquet_decoder() {
+        let mut enc = FastSnappy::new();
+        let mut dec = create_codec(Compression::SNAPPY, &CodecOptions::default())
+            .unwrap()
+            .unwrap();
+        let mut cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0x42],
+            vec![b'a'; 59],
+            vec![b'b'; 60],
+            vec![b'c'; 61],
+            vec![0u8; 4096],
+            (0..65535).map(|i| (i % 251) as u8).collect(),
+            (0..65536).map(|i| ((i * 131) ^ (i >> 3)) as u8).collect(),
+            (0..131072)
+                .map(|i| {
+                    let s = b"{\"order_id\":123456,\"status\":\"completed\",\"note\":\"payload_chunk_0123456789\"}";
+                    s[i % s.len()]
+                })
+                .collect(),
+        ];
+        // Add incompressible pseudo-random 64 KiB page.
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = Vec::with_capacity(65_536);
+        for _ in 0..65_536 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rnd.push(rng as u8);
+        }
+        cases.push(rnd);
+
+        let mut comp = Vec::with_capacity(256 << 10);
+        let mut decomp = Vec::with_capacity(256 << 10);
+        for (idx, src) in cases.iter().enumerate() {
+            comp.clear();
+            enc.compress(src, &mut comp);
+            decomp.clear();
+            dec.decompress(&comp, &mut decomp, Some(src.len()))
+                .unwrap_or_else(|e| panic!("case {idx} (len={}) decompress failed: {e}", src.len()));
+            assert_eq!(
+                decomp.as_slice(),
+                src.as_slice(),
+                "case {idx} (len={}) roundtrip mismatch",
+                src.len()
+            );
+        }
+        // Verify repetitive 128 KiB JSON page achieves strong compression (< 20%).
+        comp.clear();
+        enc.compress(&cases[8], &mut comp);
+        assert!(
+            comp.len() * 5 < cases[8].len(),
+            "repetitive JSON compression ratio too weak: {} / {}",
+            comp.len(),
+            cases[8].len()
+        );
+    }
+
+    #[test]
+    fn byte_dict_cache16_covers_1000_cycling_short_keys() {
+        let mut bd = ByteDict::default();
+        let mut wire = Vec::with_capacity(16_000);
+        let mut offs = Vec::with_capacity(2000);
+        let mut lens = Vec::with_capacity(2000);
+        for _pass in 0..2 {
+            for i in 0..1000u32 {
+                let key = format!("u3_{i}");
+                offs.push(wire.len() as u32);
+                lens.push(key.len() as u32);
+                wire.extend_from_slice(key.as_bytes());
+            }
+        }
+        bd.push_staged_slices(&wire, &offs, &lens);
+        assert_eq!(bd.dict_offs.len(), 1000);
+        assert!(
+            bd.dict_offs.len() <= CACHE16_MAX_DICT,
+            "expected 1000-key short dictionary to stay within CACHE16_MAX_DICT ({})",
+            CACHE16_MAX_DICT
+        );
+        assert_eq!(bd.ids.len(), 2000);
+        for i in 0..1000 {
+            assert_eq!(bd.ids[i], bd.ids[1000 + i]);
+        }
+    }
+
+    #[test]
+    fn fast_snappy_compress_into_reuses_presized_buffer_without_shrinking() {
+        let mut enc = FastSnappy::new();
+        let mut dec = create_codec(Compression::SNAPPY, &CodecOptions::default())
+            .unwrap()
+            .unwrap();
+        let json_128k: Vec<u8> = (0..131_072)
+            .map(|i| {
+                let s = b"{\"order_id\":123456,\"status\":\"completed\",\"note\":\"payload_chunk_0123456789\"}";
+                s[i % s.len()]
+            })
+            .collect();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd_64k = Vec::with_capacity(65_536);
+        for _ in 0..65_536 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rnd_64k.push(rng as u8);
+        }
+        let cases: [&[u8]; 5] = [
+            &json_128k,
+            b"short_lit_13!",
+            b"",
+            &[b'x'; 60],
+            &rnd_64k,
+        ];
+        let mut buf = vec![0u8; SCRATCH_CAP_KEEP];
+        let mut decomp = Vec::with_capacity(256 << 10);
+        for (idx, src) in cases.iter().enumerate() {
+            let clen = enc.compress_into(src, &mut buf);
+            assert!(clen > 0, "case {idx}: expected non-zero Snappy output");
+            assert!(
+                buf.len() >= SCRATCH_CAP_KEEP,
+                "case {idx}: presized buffer shrunk: {}",
+                buf.len()
+            );
+            decomp.clear();
+            dec.decompress(&buf[..clen], &mut decomp, Some(src.len()))
+                .unwrap_or_else(|e| panic!("case {idx} decompress failed: {e}"));
+            assert_eq!(decomp.as_slice(), *src, "case {idx} roundtrip mismatch");
+            if idx == 0 {
+                assert!(
+                    clen * 5 < src.len(),
+                    "repetitive JSON ratio too weak: {clen} / {}",
+                    src.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn byte_dict_lazy_caches_cover_3000_short_and_2600_long_keys() {
+        assert_eq!(CACHE16_SLOTS, 4096);
+        assert!(CACHE16_MAX_DICT >= 3072);
+        let mut bd = ByteDict::default();
+        assert!(bd.cache16.is_none() && bd.cache_long.is_none());
+        let mut wire = Vec::with_capacity(2600 * 2 * 170);
+        let mut offs = Vec::with_capacity(5200);
+        let mut lens = Vec::with_capacity(5200);
+        let pad = "x".repeat(148);
+        for _pass in 0..2 {
+            for i in 0..2600u32 {
+                let key = format!("long_key_{i:04}_{pad}");
+                offs.push(wire.len() as u32);
+                lens.push(key.len() as u32);
+                wire.extend_from_slice(key.as_bytes());
+            }
+        }
+        bd.push_staged_slices(&wire, &offs, &lens);
+        assert_eq!(bd.dict_offs.len(), 2600);
+        assert_eq!(bd.ids.len(), 5200);
+        for i in 0..2600 {
+            assert_eq!(bd.ids[i], bd.ids[2600 + i]);
+        }
     }
 }

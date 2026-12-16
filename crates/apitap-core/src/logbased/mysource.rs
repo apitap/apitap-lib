@@ -72,9 +72,17 @@ fn rows_table_id(body: &[u8]) -> Result<u64> {
 
 /// Current coordinates + the binlog file prefix, from the control pool.
 pub(crate) async fn master_position(pool: &sqlx::MySqlPool) -> Result<(String, u32)> {
-    // 8.4 renamed the statement; try the modern spelling first so the
-    // 8.4 path never hits the removed one (see the known-hang note).
-    for sql in ["SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"] {
+    // 8.4 renamed the statement; try the modern spelling first unless a prior
+    // call in this process already saw MySQL 8.0 / MariaDB accept SHOW MASTER
+    // STATUS, while always falling back to the alternate spelling on syntax
+    // error so mixed servers in one process stay supported.
+    static MASTER_POS_HINT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let order: [(&str, u8); 2] = if MASTER_POS_HINT.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+        [("SHOW MASTER STATUS", 2), ("SHOW BINARY LOG STATUS", 1)]
+    } else {
+        [("SHOW BINARY LOG STATUS", 1), ("SHOW MASTER STATUS", 2)]
+    };
+    for (sql, hint) in order {
         // Only the first two columns (File, Position) are ours. The rest of
         // the row differs per server — MySQL 5.6+ appends Executed_Gtid_Set,
         // MariaDB stops at Binlog_Ignore_DB — and binding all five turned a
@@ -84,6 +92,7 @@ pub(crate) async fn master_position(pool: &sqlx::MySqlPool) -> Result<(String, u
             .await
         {
             Ok(r) => {
+                MASTER_POS_HINT.store(hint, std::sync::atomic::Ordering::Relaxed);
                 let pos = pos_u32(&r.0, r.1)?;
                 return Ok((r.0, pos));
             }
@@ -471,10 +480,20 @@ pub(crate) async fn fetch_schema(
     db: &str,
     table: &str,
 ) -> Result<TableSchema> {
-    let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<i64>,
+    )> = sqlx::query_as(
         "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_KEY AS CHAR), \
          CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR), \
-         CAST(CHARACTER_SET_NAME AS CHAR) \
+         CAST(CHARACTER_SET_NAME AS CHAR), CAST(IS_NULLABLE AS CHAR), \
+         CAST(NUMERIC_PRECISION AS SIGNED), CAST(NUMERIC_SCALE AS SIGNED) \
          FROM information_schema.columns \
          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
     )
@@ -555,6 +574,19 @@ pub(crate) async fn fetch_schema(
         // threw the labels away, which is why a CDC update wrote "3" where the
         // bulk load had written 'shipped'.
         labels: rows.iter().map(|r| enum_set_labels(&r.2)).collect(),
+        cols: rows
+            .iter()
+            .map(|r| crate::plan::ColumnPlan {
+                name: r.0.clone(),
+                nullable: r.5 == "YES",
+                int_pk: r.1 == "PRI",
+                native_ddl: Some(r.2.clone()),
+                udt: r.3.to_ascii_lowercase(),
+                precision: r.6.map(|v| v as i32),
+                scale: r.7.map(|v| v as i32),
+                base: None,
+            })
+            .collect(),
     })
 }
 

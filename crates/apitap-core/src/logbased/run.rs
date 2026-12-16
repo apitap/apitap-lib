@@ -443,7 +443,7 @@ impl Dest {
             (Dest::Pg(d), Unit::Pg(u), false) => d.bootstrap_finish(u, dest_table, pk_cols).await?,
             (Dest::Ch(d), Unit::Ch(u), false) => d.bootstrap_finish(u, dest_table).await?,
             (Dest::My(d), Unit::My(u), false) => d.bootstrap_finish(u, dest_table, pk_cols).await?,
-            (Dest::Ice(d), Unit::Ice(_), false) => d.bootstrap_finish(pk_cols)?,
+            (Dest::Ice(d), Unit::Ice(_), false) => d.bootstrap_finish(dest_table, pk_cols).await?,
             (Dest::Bq(d), Unit::Bq(u), false) => {
                 d.bootstrap_finish(u, dest_table, pk_cols, rows).await?
             }
@@ -499,11 +499,7 @@ impl Dest {
                 d.apply(u, dest_table, w, &o.id, source_id).await
             }
             (Dest::Ice(d), Unit::Ice(u), Slice::Replica(w)) => {
-                let src = src.ok_or_else(|| {
-                    Error::InvalidInput(
-                        "log_based: iceberg needs a Postgres source in this release".into(),
-                    )
-                })?;
+                let src_wrap = src.map(Source);
                 d.apply(
                     u,
                     dest_table,
@@ -512,7 +508,7 @@ impl Dest {
                     o.binary,
                     &o.id,
                     source_id,
-                    &Source(src),
+                    src_wrap.as_ref(),
                 )
                 .await
             }
@@ -1448,39 +1444,34 @@ async fn run_group_mysql(
 ) -> Result<Vec<(u64, usize)>> {
     use crate::logbased::myrun;
 
-    let (dest, pool) = if dst_url
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("iceberg")
-    {
-        let dest = std::sync::Arc::new(Dest::connect(dst_url).await?);
-        if matches!(*dest, Dest::Ice(_)) {
-            return Err(Error::InvalidInput(
-                "log_based: mysql → iceberg needs a Postgres source — postgres, \
-                 clickhouse, mysql and bigquery destinations work from MySQL today"
-                    .into(),
-            ));
-        }
-        let pool = myrun::control_pool(src_url).await?;
-        (dest, pool)
-    } else {
-        let (dest_raw, pool) =
-            tokio::try_join!(Dest::connect(dst_url), myrun::control_pool(src_url))?;
-        let dest = std::sync::Arc::new(dest_raw);
-        if matches!(*dest, Dest::Ice(_)) {
-            return Err(Error::InvalidInput(
-                "log_based: mysql → iceberg needs a Postgres source — postgres, \
-                 clickhouse, mysql and bigquery destinations work from MySQL today"
-                    .into(),
-            ));
-        }
-        (dest, pool)
-    };
+    let (dest_raw, pool) =
+        tokio::try_join!(Dest::connect(dst_url), myrun::control_pool(src_url))?;
+    let dest = std::sync::Arc::new(dest_raw);
     let default_db = url_database(src_url);
     let single = tables.len() == 1;
-    let (ctxs, server) = tokio::try_join!(
+    let ice_prefetch_table = if single {
+        if let Dest::Ice(_) = dest.as_ref() {
+            Some(
+                opts.dest_table
+                    .as_deref()
+                    .unwrap_or(tables[0].as_str())
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (ctxs, server, _) = tokio::try_join!(
         myrun::resolve(&pool, &default_db, tables, single, opts),
         mysource::server_identity(&pool),
+        async {
+            if let (Dest::Ice(ice), Some(t)) = (dest.as_ref(), ice_prefetch_table.as_deref()) {
+                let _ = ice.store().load_table_cached(t).await;
+            }
+            Ok::<(), Error>(())
+        },
     )?;
 
     // Which server do the stored coordinates belong to?
@@ -1627,8 +1618,10 @@ async fn run_group_mysql(
                     dest.validate_changelog_ddl(&c.dest_table, pb, ob).await?;
                 }
             }
-            let mysnap_mark =
-                if !opts.changelog && ctxs.len() == 1 && matches!(dest.as_ref(), Dest::Ch(_)) {
+            let mysnap_mark = if !opts.changelog
+                && ctxs.len() == 1
+                && matches!(dest.as_ref(), Dest::Ch(_) | Dest::Ice(_))
+            {
                     crate::logbased::mysnap::capture_bootstrap_marker(
                         &pool,
                         &ctxs[0].qualified,
