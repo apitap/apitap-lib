@@ -322,6 +322,18 @@ impl S3Conn {
         region: String,
         creds: AwsCreds,
     ) -> Result<Self> {
+        Self::from_parts_with_client(bucket, endpoint, region, creds, crate::http::client())
+    }
+
+    /// Variant of [`Self::from_parts`] reusing an existing `reqwest::Client` on
+    /// the active Tokio runtime (avoiding duplicate TLS root-cert / pool init).
+    pub(crate) fn from_parts_with_client(
+        bucket: String,
+        endpoint: Option<String>,
+        region: String,
+        creds: AwsCreds,
+        client: reqwest::Client,
+    ) -> Result<Self> {
         let (endpoint, host, path_style) = match endpoint {
             Some(e) => {
                 let e = e.trim_end_matches('/').to_string();
@@ -344,7 +356,7 @@ impl S3Conn {
             }
         };
         Ok(Self {
-            client: crate::http::client(),
+            client,
             creds,
             bucket,
             prefix: String::new(),
@@ -374,6 +386,23 @@ impl S3Conn {
             .request(reqwest::Method::PUT, &uri, &[], body, UNSIGNED_PAYLOAD, &[])
             .await?;
         Self::check(r, "put object").await.map(|_| ())
+    }
+
+    /// Variant of [`Self::put_object_unsigned`] that recycles the underlying `Vec<u8>`
+    /// allocation once the HTTP PUT completes so consecutive Parquet file rollovers
+    /// reuse warm, already-faulted pages in 100% safe Rust.
+    pub(crate) async fn put_object_unsigned_recycle(
+        &self,
+        object: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let uri = self.uri_for(object);
+        let b = bytes::Bytes::from(body);
+        let r = self
+            .request_bytes(reqwest::Method::PUT, &uri, &[], &b, UNSIGNED_PAYLOAD, &[])
+            .await?;
+        Self::check(r, "put object").await?;
+        Ok(try_recycle_bytes_vec(b))
     }
 
     /// Whole-object GET (manifest lists are KBs; never used for data files).
@@ -489,11 +518,12 @@ impl S3Conn {
         content_sha256: &str,
         extra_amz: &[(&str, String)],
     ) -> Result<reqwest::Response> {
+        let b = bytes::Bytes::from(body);
         self.request_bytes(
             method,
             object_uri,
             query,
-            bytes::Bytes::from(body),
+            &b,
             content_sha256,
             extra_amz,
         )
@@ -505,7 +535,7 @@ impl S3Conn {
         method: reqwest::Method,
         object_uri: &str,
         query: &[(String, String)],
-        body: bytes::Bytes,
+        body: &bytes::Bytes,
         content_sha256: &str,
         extra_amz: &[(&str, String)],
     ) -> Result<reqwest::Response> {
@@ -681,7 +711,7 @@ impl S3Conn {
                 reqwest::Method::PUT,
                 &uri,
                 &q,
-                bytes,
+                &bytes,
                 UNSIGNED_PAYLOAD,
                 extra_amz,
             )
@@ -1852,6 +1882,20 @@ impl crate::sink::Loader for S3Loader {
     }
 }
 
+/// Safe-Rust zero-copy recycling of a uniquely owned `bytes::Bytes` back into its
+/// original `Vec<u8>` capacity so repeated S3 PUT rollovers reuse already-faulted pages.
+#[inline]
+pub(crate) fn try_recycle_bytes_vec(b: bytes::Bytes) -> Vec<u8> {
+    match b.try_into_mut() {
+        Ok(bm) => {
+            let mut v = Vec::<u8>::from(bm);
+            v.clear();
+            v
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2050,5 +2094,20 @@ mod tests {
             format!("{root}{}/", a.token()),
             format!("{root}{}/", b.token())
         );
+    }
+
+    #[test]
+    fn try_recycle_bytes_vec_recovers_exact_allocation_after_clones_drop() {
+        let mut orig = Vec::with_capacity(6 << 20);
+        orig.extend_from_slice(&[0x5Au8; 4096]);
+        let ptr = orig.as_ptr();
+        let cap = orig.capacity();
+        let b = bytes::Bytes::from(orig);
+        let cloned = b.clone();
+        drop(cloned);
+        let recycled = try_recycle_bytes_vec(b);
+        assert!(recycled.is_empty());
+        assert_eq!(recycled.capacity(), cap);
+        assert_eq!(recycled.as_ptr(), ptr);
     }
 }

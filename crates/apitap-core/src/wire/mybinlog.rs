@@ -184,6 +184,9 @@ pub(crate) struct TableSchema {
     /// every other type. The binlog sends an index or a bitmask, so these are
     /// the only way to write the value the bulk load would have written.
     pub labels: Vec<Option<std::sync::Arc<Vec<String>>>>,
+    /// Full column metadata from `information_schema.columns` so snapshot
+    /// catch-up paths avoid a duplicate catalog round-trip.
+    pub cols: Vec<crate::plan::ColumnPlan>,
 }
 
 /// Decoder state across one replication session: the table-id map plus the
@@ -3171,6 +3174,7 @@ mod tests {
                 key: vec![true],
                 unsigned: vec![false],
                 labels: vec![None],
+                cols: Vec::new(),
             },
         );
         let ev = RowsEvent {

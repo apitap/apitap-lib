@@ -98,6 +98,19 @@ pub(crate) struct FrameStep {
     pub paused: bool,
 }
 
+/// Outcome of synchronously draining already-buffered binary MySQL frames in [`MyWire`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawDrain {
+    /// Resultset terminator (`EOF` / `OK`) reached.
+    End,
+    /// Complete packets consumed; call [`MyWire::fill_raw_once`] to read more socket bytes.
+    NeedMore,
+    /// Next packet header has payload length `0xFF_FFFF` (>= 16 MiB); call [`MyWire::next_row`].
+    Giant,
+    /// Handler returned `paused: true` (e.g. shutdown or rollover boundary).
+    Paused,
+}
+
 /// Result of one buffered binlog read on [`MyWire::next_binlog_event_in`].
 pub(crate) enum BinlogRead {
     Event(bytes::Bytes),
@@ -644,11 +657,13 @@ impl MyWire {
             }
             crate::rcvbuf::EnvBuf::Autotune => {}
             crate::rcvbuf::EnvBuf::Unset => {
-                if std::fs::read_to_string("/proc/sys/net/core/rmem_max")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .is_some_and(|m| m >= (2 << 20))
-                {
+                static RMEM_2M_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *RMEM_2M_OK.get_or_init(|| {
+                    std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .is_some_and(|m| m >= (2 << 20))
+                }) {
                     let _ = socket2::SockRef::from(&tcp).set_recv_buffer_size(2 << 20);
                 }
             }
@@ -728,7 +743,11 @@ impl MyWire {
 
         let mut me = Self {
             io,
-            rd_buf: bytes::BytesMut::with_capacity(if use_tls { 64 << 10 } else { 1 << 20 }),
+            rd_buf: bytes::BytesMut::with_capacity(if use_tls {
+                64 << 10
+            } else {
+                (512 + 64) << 10
+            }),
             bulk_short_read: false,
             is_tls: use_tls,
             tls_buf: if use_tls {
@@ -1126,6 +1145,77 @@ impl MyWire {
         Ok(out_pos)
     }
 
+    /// Execute a 1-RTT text `COM_QUERY` (`0x03`) and return the columns of the
+    /// first row (`None` inside the `Vec` for SQL `NULL`, `Ok(None)` if 0 rows),
+    /// draining through the trailing EOF/OK packet so the socket stays aligned.
+    pub(crate) async fn query_one_text_row(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<Vec<Option<String>>>> {
+        self.seq = 0;
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03);
+        cmd.extend_from_slice(sql.as_bytes());
+        self.write_packet(&cmd).await?;
+
+        let deprecate_eof = self.deprecate_eof;
+        let p = self.read_packet().await?;
+        match p.first() {
+            Some(0xFF) => return Err(parse_err(&p[1..])),
+            Some(0x00) => return Ok(None),
+            None => return Err(desync("empty COM_QUERY response")),
+            _ => {}
+        }
+        let (ncols, _) = lenenc(p)?;
+        let ncols = ncols as usize;
+        for _ in 0..ncols {
+            self.read_packet().await?;
+        }
+        if !deprecate_eof {
+            self.read_packet().await?;
+        }
+
+        let mut first_row: Option<Vec<Option<String>>> = None;
+        loop {
+            let row = self.read_packet().await?;
+            match row.first() {
+                Some(0xFF) => return Err(parse_err(&row[1..])),
+                Some(0xFE) if (deprecate_eof && row.len() < 0xFF_FFFF) || row.len() <= 9 => {
+                    break;
+                }
+                _ => {
+                    if first_row.is_none() {
+                        let mut cols = Vec::with_capacity(ncols);
+                        let mut o = 0usize;
+                        for _ in 0..ncols {
+                            if o >= row.len() {
+                                return Err(desync("short text row"));
+                            }
+                            if row[o] == 0xFB {
+                                o += 1;
+                                cols.push(None);
+                            } else {
+                                let (n, w) = lenenc(&row[o..])?;
+                                let start = o + w;
+                                let end = start + n as usize;
+                                if end > row.len() {
+                                    return Err(desync("truncated text cell"));
+                                }
+                                let s = std::str::from_utf8(&row[start..end])
+                                    .map_err(|_| desync("non-utf8 text cell"))?
+                                    .to_string();
+                                cols.push(Some(s));
+                                o = end;
+                            }
+                        }
+                        first_row = Some(cols);
+                    }
+                }
+            }
+        }
+        Ok(first_row)
+    }
+
     /// COM_STMT_PREPARE → (statement id, column count).
     pub(crate) async fn prepare(&mut self, sql: &str) -> Result<(u32, usize)> {
         self.seq = 0;
@@ -1263,6 +1353,185 @@ impl MyWire {
             }
         })
         .await
+    }
+
+    /// Synchronously hand already-buffered wire bytes to `handler(FrameView::Batch { .. })`
+    /// without performing any socket I/O. Pairs with [`Self::fill_raw_once`] so multiple
+    /// concurrent `MyWire` streams can multiplex into one shared encoder via `FuturesUnordered`.
+    pub(crate) fn drain_raw_buffered(
+        &mut self,
+        mut handler: impl FnMut(FrameView<'_>) -> Result<FrameStep>,
+    ) -> Result<RawDrain> {
+        use bytes::Buf as _;
+        if self.is_tls {
+            if !self.rd_buf.is_empty() {
+                if self.tls_pos > 0 {
+                    self.tls_buf.copy_within(self.tls_pos..self.tls_len, 0);
+                    self.tls_len -= self.tls_pos;
+                    self.tls_pos = 0;
+                }
+                let need = self.tls_len + self.rd_buf.len();
+                if self.tls_buf.len() < need {
+                    self.tls_buf.resize(need.max(256 << 10), 0);
+                }
+                self.tls_buf[self.tls_len..need].copy_from_slice(&self.rd_buf);
+                self.tls_len = need;
+                self.rd_buf.clear();
+            }
+            if self.tls_pos < self.tls_len {
+                let step = handler(FrameView::Batch {
+                    buf: &self.tls_buf[self.tls_pos..self.tls_len],
+                    deprecate_eof: self.deprecate_eof,
+                    seq: self.seq,
+                })?;
+                self.seq = step.seq;
+                if step.consumed > 0 {
+                    self.tls_pos += step.consumed;
+                    if self.tls_pos == self.tls_len {
+                        self.tls_pos = 0;
+                        self.tls_len = 0;
+                    }
+                }
+                if step.end {
+                    return Ok(RawDrain::End);
+                }
+                if step.paused {
+                    return Ok(RawDrain::Paused);
+                }
+                let rem = self.tls_len - self.tls_pos;
+                if rem >= 4 {
+                    let p0 = self.tls_pos;
+                    let len = u32::from_le_bytes([
+                        self.tls_buf[p0],
+                        self.tls_buf[p0 + 1],
+                        self.tls_buf[p0 + 2],
+                        0,
+                    ]) as usize;
+                    if len >= 0xFF_FFFF {
+                        return Ok(RawDrain::Giant);
+                    }
+                }
+            }
+            return Ok(RawDrain::NeedMore);
+        }
+
+        if !self.rd_buf.is_empty() {
+            let step = handler(FrameView::Batch {
+                buf: &self.rd_buf[..],
+                deprecate_eof: self.deprecate_eof,
+                seq: self.seq,
+            })?;
+            self.seq = step.seq;
+            if step.consumed > 0 {
+                self.rd_buf.advance(step.consumed);
+            }
+            if step.end {
+                return Ok(RawDrain::End);
+            }
+            if step.paused {
+                return Ok(RawDrain::Paused);
+            }
+            if self.rd_buf.len() >= 4 {
+                let len = u32::from_le_bytes([
+                    self.rd_buf[0],
+                    self.rd_buf[1],
+                    self.rd_buf[2],
+                    0,
+                ]) as usize;
+                if len >= 0xFF_FFFF {
+                    return Ok(RawDrain::Giant);
+                }
+            }
+        }
+        Ok(RawDrain::NeedMore)
+    }
+
+    /// Perform one async socket read into the wire buffer (`256 KiB` spare so
+    /// unique `BytesMut` reclaims in-place without allocating 4× 1 MiB `mmap`s).
+    pub(crate) async fn fill_raw_once(&mut self) -> Result<()> {
+        if self.is_tls {
+            if self.tls_pos > 0 {
+                self.tls_buf.copy_within(self.tls_pos..self.tls_len, 0);
+                self.tls_len -= self.tls_pos;
+                self.tls_pos = 0;
+            }
+            let need_cap = if self.tls_len >= 4 {
+                let len = u32::from_le_bytes([
+                    self.tls_buf[0],
+                    self.tls_buf[1],
+                    self.tls_buf[2],
+                    0,
+                ]) as usize;
+                (4 + len).max(self.tls_len + (64 << 10)).max(256 << 10)
+            } else {
+                (self.tls_len + (256 << 10)).max(256 << 10)
+            };
+            if self.tls_buf.len() < need_cap {
+                self.tls_buf.resize(need_cap, 0);
+            }
+            let first = self
+                .io
+                .read(&mut self.tls_buf[self.tls_len..])
+                .await
+                .map_err(io_err)?;
+            if first == 0 {
+                return Err(io_err(std::io::Error::from(
+                    std::io::ErrorKind::UnexpectedEof,
+                )));
+            }
+            self.tls_len += first;
+            let mut total = first;
+            while total < (256 << 10) && self.tls_len < self.tls_buf.len() {
+                use futures::FutureExt as _;
+                match self
+                    .io
+                    .read(&mut self.tls_buf[self.tls_len..])
+                    .now_or_never()
+                {
+                    Some(Ok(0)) | None => break,
+                    Some(Ok(more)) => {
+                        self.tls_len += more;
+                        total += more;
+                    }
+                    Some(Err(e)) => return Err(io_err(e)),
+                }
+            }
+            return Ok(());
+        }
+
+        const PLAIN_CHUNK: usize = 512 << 10;
+        let min_spare = if self.rd_buf.len() >= 4 {
+            let len = u32::from_le_bytes([
+                self.rd_buf[0],
+                self.rd_buf[1],
+                self.rd_buf[2],
+                0,
+            ]) as usize;
+            (4 + len).saturating_sub(self.rd_buf.len()).max(PLAIN_CHUNK)
+        } else {
+            PLAIN_CHUNK
+        };
+        if self.rd_buf.capacity() - self.rd_buf.len() < min_spare {
+            self.rd_buf.reserve(min_spare);
+        }
+        let first = self.io.read_buf(&mut self.rd_buf).await.map_err(io_err)?;
+        if first == 0 {
+            return Err(io_err(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        // Coalesce immediately-readable socket bytes up to `PLAIN_CHUNK` so
+        // `FuturesUnordered` + `epoll_wait` + 15-col staging fire ~4x less often.
+        let mut total = first;
+        while total < PLAIN_CHUNK && self.rd_buf.len() < self.rd_buf.capacity() {
+            use futures::FutureExt as _;
+            match self.io.read_buf(&mut self.rd_buf).now_or_never() {
+                Some(Ok(0)) | None => break,
+                Some(Ok(more)) => total += more,
+                Some(Err(e)) => return Err(io_err(e)),
+            }
+        }
+        Ok(())
     }
 
     /// Zero-copy packet-window driver: hands the contiguous `&self.rd_buf[..]`
