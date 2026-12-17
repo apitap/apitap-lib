@@ -168,7 +168,7 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 | **MySQL → Apache Iceberg CDC** *(1M × 15 wide)* | **`0.47 s`** (`2.12M/s`) | `55.5 MB` | `10/10` memory gate (`0 OOM`), `1.62M/s` over TLS; DuckDB, PyIceberg & `dlt` OOM or lack CDC |
 | **MySQL → ClickHouse CDC** *(1M × 15 wide)* | **`0.82 s`** (`1.22M/s`) | `61.6 MB` | `107×` faster than `ape-dts`; `ingestr` & Debezium OOM/fail |
 | **Postgres → ClickHouse CDC** *(1M × 15 wide)* | **`1.66 s`** (`602K/s`) | `61.2 MB` | `49×` vs `ape-dts`, `118×` vs `PeerDB`; `walshadow` & `dlt` OOM |
-| **Postgres → Apache Iceberg** *(10M × 15 wide)* | **`9.94 s`** (`1.01M/s`) | `119 MB` | `33×` faster than memory-capped DuckDB; PyIceberg & `dlt` OOM |
+| **Postgres → Apache Iceberg** *(10M × 15 wide)* | **`9.94–12.61 s`** (`0.79M–1.01M/s`) | `111–119 MB` | `6.5–15.7×` faster than `DuckDB 2.0.1`, `ingestr v1.1.103` & `PyIceberg` even at `512 MB–1 GB`; all rivals OOM/timeout at `256 MB` |
 | **Postgres → BigQuery** *(10M × 15 bulk / 4-table JSONB CDC)* | **`19.65 s`** / **`53.08 s`** | `120` / `184 MB` | Free load jobs; native load-time PK clustering (`0` CTAS rewrites) |
 | **Cross-DB SQL (`5M PG × 5M MySQL` join)** | **`2.96 s`** | `69.5 MB` | `7.0×` faster than DuckDB; 22Q TPC-H SF=1.0 in `31.94 s` (`155 MB`) |
 
@@ -182,7 +182,7 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 | **MySQL → ClickHouse** *(10M × 15 OLTP)* | `5.53 s` (`1.81M rows/s`) | `75.0 MB` | — |
 | **MySQL → ClickHouse** *(11.8M × 15 wide, 4.86 GB)* | `18.23 s` (`31.93 s` TLS) | `82.5 MB` | `mysql \| clickhouse-client` `249.8 s` (`13.7×`) · `ingestr` `384.6 s` (`21.1×`) · `Sling` `1,038.9 s` (`57×`) |
 | **MySQL → ClickHouse** *(100 tables × 1M, 41.3 GB)* | `2m 43s` (one call) | `82.0 MB` | — |
-| **MySQL → Apache Iceberg** *(11.8M × 15 wide)* | `18.85–19.94 s` | `144.3 MB` | DuckDB, PyIceberg + ConnectorX, `ingestr`, `dlt` all OOM at `256 MB` |
+| **MySQL → Apache Iceberg** *(11.8M × 15 wide)* | `17.86–18.24 s` (`25.59 s` TLS) | `137–140 MB` | `DuckDB 2.0.1`, `ingestr v1.1.103`, `PyIceberg + ConnectorX`, `dlt 1.33.0` all OOM/timeout at `256 MB` (`9.9–10.2×` slower even at `512 MB–1 GB`) |
 | **Postgres → ClickHouse** *(232M rows, 101 GB)* | `8m 57s` (`30.3 s` on 3 hosts) | `170.8 MB` | `ingestr` & `dlt + pyarrow` OOM in ~21 s |
 | **Live CDC Cross-DB SQL View** *(300K mutations)* | `0.55–0.59 s` | `70.2 MB` | Incremental WAL/binlog view, zero staging DB |
 | **Polars Streaming (`read().lazy()`)** *(50M rows)* | `9.9 s` | `~180 MB` | `ADBC` `45.2 s` · `polars + connectorx` OOM |

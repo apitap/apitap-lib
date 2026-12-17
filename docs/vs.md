@@ -29,6 +29,17 @@ REST endpoints row by row.
 A 232M-row / 101 GB table completes in 8m57s inside the 256 MB container
 (peak RSS 170.8 MB). It still completes under a **44 MB** cap.
 
+## Full load into Apache Iceberg (`0.5 vCPU / 256 MB` + memory ladder)
+
+Same host, latest PyPI releases, strict `--cpus=0.5` container (`--memory-swap` equal to `--memory`), every passing leg verified bit-exact by independent DuckDB `2.0.1` `iceberg_scan`, every rival tuned for `256 MB` before running ([full tables and disclosures](../benchmarks/iceberg-showdown.md)):
+
+| route (`0.5 vCPU`) | apitap (`256 MB`, 8 pipes, default) | DuckDB `2.0.1` (tuned) | ingestr `v1.1.103` (tuned) | PyIceberg `0.12.0` + ADBC `1.13.0` | PyIceberg `0.12.0` + ConnectorX `0.4.6` | dlt `1.33.0` (tuned) |
+|---|---|---|---|---|---|---|
+| **Postgres `10M × 15` → Iceberg** | **12.61 s** (`111 MB` peak) | OOM @256M · **84.5 s** @512M (`6.7×`) | OOM @256M/512M · **118.4 s** @1G (`9.4×`) | OOM @256M · **150.2 s** @512M (`11.9×`) | OOM @256M · **197.8 s** @512M (`15.7×`) | TIMEOUT `> 600 s` |
+| **MySQL `11.8M × 15` → Iceberg** | **17.86 s** (`137 MB` peak) | OOM @256M · **177.1 s** @512M (`9.9×`) | OOM @256M/512M · **179.3 s** @1G (`10.0×`) | *(no MySQL wheel)* | OOM @256M, 512M & 1G | TIMEOUT `> 600 s` |
+
+On `1M × 15` at `0.5 vCPU / 256 MB`, `PyIceberg + ADBC` (calibrated down to `batch=25k`) is the only rival to finish Postgres (`23.28 s` vs `apitap` **`2.39 s`**, `9.7×` slower); on MySQL `1M × 15`, `apitap` finishes in **`2.24 s`** (`111 MB`) while all four rivals OOM at `256 MB`.
+
 ## CDC catch-up, one 650K-event replication window, all row-matched
 
 | tool | uncapped | 0.5 vCPU / 256 MB |

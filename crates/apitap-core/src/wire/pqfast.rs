@@ -288,34 +288,49 @@ pub(crate) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     a[24..n - 8] == b[24..n - 8]
 }
 
-/// Inline 16-byte unrolled equality check for `> 16`-byte dictionary hits that already
-/// matched both length and a 44-bit hash tag (`cache_long` / `ByteDict::table`), avoiding
-/// `libc::bcmp` PLT calls and register spills on `~165`-byte strings.
+/// Loop-free inline `u64` equality check for `17..=64`-byte dictionary hits and
+/// `first/last u64` + AVX2 slice equality for `> 64`-byte hits that already matched
+/// both length and a 44-bit hash tag (`cache_long` / `ByteDict::table`).
 #[inline(always)]
 fn eq_bytes_likely_equal(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
     debug_assert_eq!(n, b.len());
     debug_assert!(n > 16);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let a0 = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
-        let b0 = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        let a1 = u64::from_ne_bytes(a[i + 8..i + 16].try_into().unwrap());
-        let b1 = u64::from_ne_bytes(b[i + 8..i + 16].try_into().unwrap());
-        if ((a0 ^ b0) | (a1 ^ b1)) != 0 {
+    let a0 = u64::from_ne_bytes(a[..8].try_into().unwrap());
+    let b0 = u64::from_ne_bytes(b[..8].try_into().unwrap());
+    let al = u64::from_ne_bytes(a[n - 8..].try_into().unwrap());
+    let bl = u64::from_ne_bytes(b[n - 8..].try_into().unwrap());
+    if ((a0 ^ b0) | (al ^ bl)) != 0 {
+        return false;
+    }
+    if n <= 64 {
+        let a1 = u64::from_ne_bytes(a[8..16].try_into().unwrap());
+        let b1 = u64::from_ne_bytes(b[8..16].try_into().unwrap());
+        let a2 = u64::from_ne_bytes(a[n - 16..n - 8].try_into().unwrap());
+        let b2 = u64::from_ne_bytes(b[n - 16..n - 8].try_into().unwrap());
+        if ((a1 ^ b1) | (a2 ^ b2)) != 0 {
             return false;
         }
-        i += 16;
-    }
-    if i + 8 <= n {
-        let a0 = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
-        let b0 = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        if a0 != b0 {
+        if n <= 32 {
+            return true;
+        }
+        let a3 = u64::from_ne_bytes(a[16..24].try_into().unwrap());
+        let b3 = u64::from_ne_bytes(b[16..24].try_into().unwrap());
+        let a4 = u64::from_ne_bytes(a[n - 24..n - 16].try_into().unwrap());
+        let b4 = u64::from_ne_bytes(b[n - 24..n - 16].try_into().unwrap());
+        if ((a3 ^ b3) | (a4 ^ b4)) != 0 {
             return false;
         }
+        if n <= 48 {
+            return true;
+        }
+        let a5 = u64::from_ne_bytes(a[24..32].try_into().unwrap());
+        let b5 = u64::from_ne_bytes(b[24..32].try_into().unwrap());
+        let a6 = u64::from_ne_bytes(a[n - 32..n - 24].try_into().unwrap());
+        let b6 = u64::from_ne_bytes(b[n - 32..n - 24].try_into().unwrap());
+        return ((a5 ^ b5) | (a6 ^ b6)) == 0;
     }
-    u64::from_ne_bytes(a[n - 8..].try_into().unwrap())
-        == u64::from_ne_bytes(b[n - 8..].try_into().unwrap())
+    a[8..n - 8] == b[8..n - 8]
 }
 
 #[inline(always)]
@@ -1085,6 +1100,18 @@ impl FastSnappy {
             *op = o + 1 + n;
             return;
         }
+        if n <= 32 && start + 32 <= block.len() && o + 33 <= dst.len() {
+            dst[o] = ((n - 1) as u8) << 2;
+            dst[o + 1..o + 33].copy_from_slice(&block[start..start + 32]);
+            *op = o + 1 + n;
+            return;
+        }
+        if n <= 60 && start + 64 <= block.len() && o + 65 <= dst.len() {
+            dst[o] = ((n - 1) as u8) << 2;
+            dst[o + 1..o + 65].copy_from_slice(&block[start..start + 64]);
+            *op = o + 1 + n;
+            return;
+        }
         Self::emit_literal_slice(&block[start..end], dst, op);
     }
 
@@ -1126,6 +1153,59 @@ impl FastSnappy {
         let off_lo = offset as u8;
         let off_hi = (offset >> 8) as u8;
         let mut o = *op;
+        if len <= 64 && o + 3 <= dst.len() {
+            let out = &mut dst[o..o + 3];
+            if len < 12 && offset < 2048 {
+                out[0] = (((len - 4) as u8) << 2) | ((off_hi & 0x07) << 5) | 0x01;
+                out[1] = off_lo;
+                *op = o + 2;
+            } else {
+                out[0] = (((len - 1) as u8) << 2) | 0x02;
+                out[1] = off_lo;
+                out[2] = off_hi;
+                *op = o + 3;
+            }
+            return;
+        }
+        if len <= 192 && o + 12 <= dst.len() {
+            let out = &mut dst[o..o + 12];
+            let mut w = 0usize;
+            if len >= 132 {
+                out[0] = (63 << 2) | 0x02;
+                out[1] = off_lo;
+                out[2] = off_hi;
+                out[3] = (63 << 2) | 0x02;
+                out[4] = off_lo;
+                out[5] = off_hi;
+                w = 6;
+                len -= 128;
+            } else if len >= 68 {
+                out[0] = (63 << 2) | 0x02;
+                out[1] = off_lo;
+                out[2] = off_hi;
+                w = 3;
+                len -= 64;
+            }
+            if len > 64 {
+                out[w] = (59 << 2) | 0x02;
+                out[w + 1] = off_lo;
+                out[w + 2] = off_hi;
+                w += 3;
+                len -= 60;
+            }
+            if len < 12 && offset < 2048 {
+                out[w] = (((len - 4) as u8) << 2) | ((off_hi & 0x07) << 5) | 0x01;
+                out[w + 1] = off_lo;
+                w += 2;
+            } else {
+                out[w] = (((len - 1) as u8) << 2) | 0x02;
+                out[w + 1] = off_lo;
+                out[w + 2] = off_hi;
+                w += 3;
+            }
+            *op = o + w;
+            return;
+        }
         while len >= 68 {
             dst[o..o + 3].copy_from_slice(&[(63 << 2) | 0x02, off_lo, off_hi]);
             o += 3;
@@ -1149,39 +1229,235 @@ impl FastSnappy {
         *op = o;
     }
 
-    #[inline]
-    fn find_match_len(block: &[u8], mut s1: usize, mut s2: usize) -> usize {
-        let start = s2;
-        s1 += 4;
-        s2 += 4;
+    #[inline(always)]
+    fn find_match_len(block: &[u8], s1_base: usize, s2_base: usize) -> usize {
+        if s1_base >= s2_base {
+            return 4;
+        }
+        let s1 = s1_base + 4;
+        let s2 = s2_base + 4;
         let end = block.len();
-        while s2 + 8 <= end {
-            let a = u64::from_le_bytes(block[s1..s1 + 8].try_into().unwrap());
-            let b = u64::from_le_bytes(block[s2..s2 + 8].try_into().unwrap());
-            let diff = a ^ b;
-            if diff != 0 {
-                s2 += (diff.trailing_zeros() >> 3) as usize;
-                return s2 - start;
+        let mut done = 0usize;
+        if s2 + 8 <= end {
+            let d0 = Self::load_u64(block, s1) ^ Self::load_u64(block, s2);
+            if d0 != 0 {
+                return 4 + (d0.trailing_zeros() >> 3) as usize;
             }
-            s1 += 8;
-            s2 += 8;
+            done = 8;
+            if s2 + 16 <= end {
+                let d1 = Self::load_u64(block, s1 + 8) ^ Self::load_u64(block, s2 + 8);
+                if d1 != 0 {
+                    return 12 + (d1.trailing_zeros() >> 3) as usize;
+                }
+                done = 16;
+            }
         }
-        while s2 < end && block[s1] == block[s2] {
-            s1 += 1;
-            s2 += 1;
+        let max_rem = end.saturating_sub(s2 + done);
+        let a_all = &block[s1 + done..s1 + done + max_rem];
+        let b_all = &block[s2 + done..s2 + done + max_rem];
+        let mut i = 0usize;
+        while i + 32 <= max_rem {
+            let a = &a_all[i..i + 32];
+            let b = &b_all[i..i + 32];
+            let d0 = u64::from_le_bytes(a[0..8].try_into().unwrap())
+                ^ u64::from_le_bytes(b[0..8].try_into().unwrap());
+            if d0 != 0 {
+                return 4 + done + i + (d0.trailing_zeros() >> 3) as usize;
+            }
+            let d1 = u64::from_le_bytes(a[8..16].try_into().unwrap())
+                ^ u64::from_le_bytes(b[8..16].try_into().unwrap());
+            if d1 != 0 {
+                return 4 + done + i + 8 + (d1.trailing_zeros() >> 3) as usize;
+            }
+            let d2 = u64::from_le_bytes(a[16..24].try_into().unwrap())
+                ^ u64::from_le_bytes(b[16..24].try_into().unwrap());
+            if d2 != 0 {
+                return 4 + done + i + 16 + (d2.trailing_zeros() >> 3) as usize;
+            }
+            let d3 = u64::from_le_bytes(a[24..32].try_into().unwrap())
+                ^ u64::from_le_bytes(b[24..32].try_into().unwrap());
+            if d3 != 0 {
+                return 4 + done + i + 24 + (d3.trailing_zeros() >> 3) as usize;
+            }
+            i += 32;
         }
-        s2 - start
+        while i + 8 <= max_rem {
+            let diff = u64::from_le_bytes(a_all[i..i + 8].try_into().unwrap())
+                ^ u64::from_le_bytes(b_all[i..i + 8].try_into().unwrap());
+            if diff != 0 {
+                return 4 + done + i + (diff.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+        while i < max_rem && a_all[i] == b_all[i] {
+            i += 1;
+        }
+        4 + done + i
     }
 
-    /// Compress `input` directly into a pre-sized slice `buf` via a register write cursor
-    /// (zero `Vec::push`/`extend_from_slice` capacity checks, inline 16-byte XMM literal copy),
-    /// returning the exact compressed byte length without shrinking `buf`.
-    pub(crate) fn compress_into(&mut self, input: &[u8], buf: &mut Vec<u8>) -> usize {
-        let max_len = 64 + input.len() + input.len() / 6;
-        if buf.len() < max_len {
-            buf.resize(max_len.max(256 << 10), 0);
+    /// Specialized 4096-entry L1d bulk block compressor (`blen >= 4096`):
+    /// compile-time constant `SHIFT = 20` makes `hash4` statically `< 4096`, eliminating
+    /// every `table[h]` bounds check and variable shift in the inner LZ77 loop.
+    #[inline(always)]
+    fn compress_block_4k(table: &mut [u16; 4096], block: &[u8], dst: &mut [u8], op: &mut usize) {
+        const SHIFT: u32 = 20;
+        let blen = block.len();
+        let block = &block[..blen];
+        table.fill(0);
+        let limit = blen - 15;
+        let mut ip = 1usize;
+        let mut next_emit = 0usize;
+        let mut cur_val = Self::load_u32(block, ip);
+        let mut next_hash = (cur_val.wrapping_mul(0x1e35a7bd) >> SHIFT) as usize;
+
+        'outer: loop {
+            let mut skip = 32usize;
+            let mut next_ip = ip;
+            let mut candidate;
+            loop {
+                ip = next_ip;
+                let val = cur_val;
+                let h = next_hash;
+                let bytes_between = skip >> 5;
+                skip += 1;
+                next_ip = ip + bytes_between;
+                if next_ip > limit {
+                    break 'outer;
+                }
+                cur_val = Self::load_u32(block, next_ip);
+                next_hash = (cur_val.wrapping_mul(0x1e35a7bd) >> SHIFT) as usize;
+                candidate = (table[h] as usize).min(limit);
+                table[h] = ip as u16;
+                if candidate < ip && val == Self::load_u32(block, candidate) {
+                    break;
+                }
+            }
+
+            if next_emit < ip {
+                Self::emit_literal_in_block(block, next_emit, ip, dst, op);
+            }
+
+            loop {
+                let matched = Self::find_match_len(block, candidate, ip);
+                let offset = ip - candidate;
+                Self::emit_copy_slice(offset, matched, dst, op);
+                ip += matched;
+                next_emit = ip;
+                if ip >= limit {
+                    break 'outer;
+                }
+                let triple = Self::load_u64(block, ip - 1);
+                let h_prev = ((triple as u32).wrapping_mul(0x1e35a7bd) >> SHIFT) as usize;
+                table[h_prev] = (ip - 1) as u16;
+                let cur_v = (triple >> 8) as u32;
+                let h_cur = (cur_v.wrapping_mul(0x1e35a7bd) >> SHIFT) as usize;
+                candidate = (table[h_cur] as usize).min(limit);
+                table[h_cur] = ip as u16;
+                if candidate >= ip || cur_v != Self::load_u32(block, candidate) {
+                    ip += 1;
+                    if ip >= limit {
+                        break 'outer;
+                    }
+                    cur_val = (triple >> 16) as u32;
+                    next_hash = (cur_val.wrapping_mul(0x1e35a7bd) >> SHIFT) as usize;
+                    break;
+                }
+            }
         }
-        let dst = &mut buf[..max_len];
+
+        if next_emit < blen {
+            Self::emit_literal_slice(&block[next_emit..blen], dst, op);
+        }
+    }
+
+    #[inline(never)]
+    fn compress_block_small(table: &mut [u16; 4096], block: &[u8], dst: &mut [u8], op: &mut usize) {
+        let blen = block.len();
+        let mut tsize = 256usize;
+        let mut shift = 24u32;
+        while tsize < 4096 && (tsize << 1) <= blen {
+            tsize <<= 1;
+            shift -= 1;
+        }
+        table[..tsize].fill(0);
+
+        let limit = blen - 15;
+        let mut ip = 1usize;
+        let mut next_emit = 0usize;
+        let mut cur_val = Self::load_u32(block, ip);
+        let mut next_hash = Self::hash4(cur_val, shift);
+
+        'outer: loop {
+            let mut skip = 32usize;
+            let mut next_ip = ip;
+            let mut candidate;
+            loop {
+                ip = next_ip;
+                let val = cur_val;
+                let h = next_hash;
+                let bytes_between = (skip >> 5) + (skip.saturating_sub(36) >> 2);
+                skip += 1;
+                next_ip = ip + bytes_between;
+                if next_ip > limit {
+                    break 'outer;
+                }
+                cur_val = Self::load_u32(block, next_ip);
+                next_hash = Self::hash4(cur_val, shift);
+                candidate = table[h] as usize;
+                table[h] = ip as u16;
+                if candidate < ip && val == Self::load_u32(block, candidate) {
+                    break;
+                }
+            }
+
+            if next_emit < ip {
+                Self::emit_literal_in_block(block, next_emit, ip, dst, op);
+            }
+
+            loop {
+                let matched = Self::find_match_len(block, candidate, ip);
+                let offset = ip - candidate;
+                Self::emit_copy_slice(offset, matched, dst, op);
+                ip += matched;
+                next_emit = ip;
+                if ip >= limit {
+                    break 'outer;
+                }
+                let triple = Self::load_u64(block, ip - 1);
+                let h_prev = Self::hash4(triple as u32, shift);
+                table[h_prev] = (ip - 1) as u16;
+                let cur_v = (triple >> 8) as u32;
+                let h_cur = Self::hash4(cur_v, shift);
+                candidate = table[h_cur] as usize;
+                table[h_cur] = ip as u16;
+                if candidate >= ip || cur_v != Self::load_u32(block, candidate) {
+                    ip += 1;
+                    if ip >= limit {
+                        break 'outer;
+                    }
+                    cur_val = (triple >> 16) as u32;
+                    next_hash = Self::hash4(cur_val, shift);
+                    break;
+                }
+            }
+        }
+
+        if next_emit < blen {
+            Self::emit_literal_slice(&block[next_emit..blen], dst, op);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn max_compress_len(input_len: usize) -> usize {
+        64 + input_len + input_len / 6
+    }
+
+    /// Compress `input` directly into a caller-provided destination slice `dst`
+    /// (`dst.len() >= Self::max_compress_len(input.len())`), returning the exact
+    /// compressed byte length.
+    #[inline]
+    pub(crate) fn compress_into_slice(&mut self, input: &[u8], dst: &mut [u8]) -> usize {
+        debug_assert!(dst.len() >= Self::max_compress_len(input.len()));
         let mut op = 0usize;
 
         // Uncompressed length varint32 header.
@@ -1203,78 +1479,24 @@ impl FastSnappy {
                 Self::emit_literal_slice(block, dst, &mut op);
                 continue;
             }
-
-            let mut tsize = 256usize;
-            let mut shift = 24u32;
-            while tsize < 4096 && tsize < blen {
-                tsize <<= 1;
-                shift -= 1;
-            }
-            self.table[..tsize].fill(0);
-
-            let limit = blen - 15;
-            let mut ip = 1usize;
-            let mut next_emit = 0usize;
-            let mut cur_val = Self::load_u32(block, ip);
-            let mut next_hash = Self::hash4(cur_val, shift);
-
-            'outer: loop {
-                let mut skip = 32usize;
-                let mut next_ip = ip;
-                let mut candidate;
-                loop {
-                    ip = next_ip;
-                    let val = cur_val;
-                    let h = next_hash;
-                    let bytes_between = skip >> 5;
-                    skip += 1;
-                    next_ip = ip + bytes_between;
-                    if next_ip > limit {
-                        break 'outer;
-                    }
-                    cur_val = Self::load_u32(block, next_ip);
-                    next_hash = Self::hash4(cur_val, shift);
-                    candidate = self.table[h] as usize;
-                    self.table[h] = ip as u16;
-                    if val == Self::load_u32(block, candidate) && ip != candidate {
-                        break;
-                    }
-                }
-
-                if next_emit < ip {
-                    Self::emit_literal_in_block(block, next_emit, ip, dst, &mut op);
-                }
-
-                loop {
-                    let matched = Self::find_match_len(block, candidate, ip);
-                    let offset = ip - candidate;
-                    Self::emit_copy_slice(offset, matched, dst, &mut op);
-                    ip += matched;
-                    next_emit = ip;
-                    if ip >= limit {
-                        break 'outer;
-                    }
-                    let triple = Self::load_u64(block, ip - 1);
-                    let h_prev = Self::hash4(triple as u32, shift);
-                    self.table[h_prev] = (ip - 1) as u16;
-                    let cur_v = (triple >> 8) as u32;
-                    let h_cur = Self::hash4(cur_v, shift);
-                    candidate = self.table[h_cur] as usize;
-                    self.table[h_cur] = ip as u16;
-                    if cur_v != Self::load_u32(block, candidate) || ip == candidate {
-                        ip += 1;
-                        cur_val = (triple >> 16) as u32;
-                        next_hash = Self::hash4(cur_val, shift);
-                        break;
-                    }
-                }
-            }
-
-            if next_emit < blen {
-                Self::emit_literal_slice(&block[next_emit..blen], dst, &mut op);
+            if blen >= 4096 {
+                Self::compress_block_4k(&mut self.table, block, dst, &mut op);
+            } else {
+                Self::compress_block_small(&mut self.table, block, dst, &mut op);
             }
         }
         op
+    }
+
+    /// Compress `input` directly into a pre-sized slice `buf` via a register write cursor
+    /// (zero `Vec::push`/`extend_from_slice` capacity checks, inline 16-byte XMM literal copy),
+    /// returning the exact compressed byte length without shrinking `buf`.
+    pub(crate) fn compress_into(&mut self, input: &[u8], buf: &mut Vec<u8>) -> usize {
+        let max_len = Self::max_compress_len(input.len());
+        if buf.len() < max_len {
+            buf.resize(max_len.max(256 << 10), 0);
+        }
+        self.compress_into_slice(input, &mut buf[..max_len])
     }
 
     #[cfg(test)]
@@ -1301,6 +1523,11 @@ impl FastPageScratch {
             chunk_buf: Vec::with_capacity(64 << 10),
             def_buf: Vec::with_capacity(64 << 10),
         })
+    }
+
+    #[inline(always)]
+    pub(crate) fn compress_snappy(&mut self, input: &[u8]) -> Result<usize> {
+        Ok(self.codec.compress_into(input, &mut self.comp_buf))
     }
 
     #[inline]
@@ -1402,7 +1629,7 @@ impl FastPageScratch {
         };
         let phys = descr.physical_type();
         let floor_pct = match phys {
-            parquet::basic::Type::BYTE_ARRAY => 38,
+            parquet::basic::Type::BYTE_ARRAY => 36,
             parquet::basic::Type::FIXED_LEN_BYTE_ARRAY
             | parquet::basic::Type::BOOLEAN => 52,
             _ => 48,
@@ -1478,7 +1705,15 @@ impl FastPageScratch {
                 let def_rel = write_all_ones_def_v1(&mut plain[cur - 16..cur], page_rows as u32);
                 let page_raw = &plain[(cur - 16) + def_rel..next_off];
                 let page_uncomp = page_raw.len();
-                let clen = self.codec.compress_into(page_raw, &mut self.comp_buf);
+                let clen = self.compress_snappy(page_raw)?;
+                let page0_bail = if phys == parquet::basic::Type::BYTE_ARRAY {
+                    36
+                } else {
+                    78
+                };
+                if prev_rows == 0 && page_uncomp >= (32 << 10) && clen * 100 >= page_uncomp * page0_bail {
+                    *skip_snappy_hint = Some(true);
+                }
                 if let Some(s16) = saved16 {
                     plain[cur - 16..cur].copy_from_slice(&s16);
                 }
@@ -1508,7 +1743,15 @@ impl FastPageScratch {
                 let def_rel = write_all_ones_def_v1(&mut plain[cur - 16..cur], page_rows as u32);
                 let page_raw = &plain[(cur - 16) + def_rel..end];
                 let page_uncomp = page_raw.len();
-                let clen = self.codec.compress_into(page_raw, &mut self.comp_buf);
+                let clen = self.compress_snappy(page_raw)?;
+                let page0_bail = if phys == parquet::basic::Type::BYTE_ARRAY {
+                    36
+                } else {
+                    78
+                };
+                if prev_rows == 0 && page_uncomp >= (32 << 10) && clen * 100 >= page_uncomp * page0_bail {
+                    *skip_snappy_hint = Some(true);
+                }
                 if let Some(s16) = saved16 {
                     plain[cur - 16..cur].copy_from_slice(&s16);
                 }
@@ -1549,7 +1792,10 @@ impl FastPageScratch {
                 let def_rel = write_all_ones_def_v1(&mut plain[cur - 16..cur], page_rows as u32);
                 let page_raw = &plain[(cur - 16) + def_rel..next_off];
                 let page_uncomp = page_raw.len();
-                let clen = self.codec.compress_into(page_raw, &mut self.comp_buf);
+                let clen = self.compress_snappy(page_raw)?;
+                if cur == HEADROOM && page_uncomp >= (32 << 10) && clen * 100 >= page_uncomp * 78 {
+                    *skip_snappy_hint = Some(true);
+                }
                 if let Some(s16) = saved16 {
                     plain[cur - 16..cur].copy_from_slice(&s16);
                 }
@@ -1603,7 +1849,7 @@ impl FastPageScratch {
         };
         if codec_used == Compression::SNAPPY
             && total_uncomp >= (16 << 10)
-            && (total_comp as u64) * 100 >= (total_uncomp as u64) * 82
+            && (total_comp as u64) * 100 >= (total_uncomp as u64) * 75
         {
             *skip_snappy_hint = Some(true);
         }
@@ -1611,6 +1857,106 @@ impl FastPageScratch {
 
         ColumnChunkMetaData::builder(descr)
             .set_compression(codec_used)
+            .set_encodings(vec![Encoding::PLAIN, Encoding::RLE])
+            .set_total_compressed_size(total_comp)
+            .set_total_uncompressed_size(total_uncomp)
+            .set_num_values(nrows as i64)
+            .set_data_page_offset(data_page_offset)
+            .set_dictionary_page_offset(None)
+            .set_statistics(statistics)
+            .build()
+            .map_err(|e| Error::Transfer(format!("parquet chunk metadata: {e}")))
+    }
+
+    /// Write a `PlainBytes` column chunk, emitting any L2-hot pre-sealed `SNAPPY` data pages
+    /// before flushing the remaining tail page.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_plain_bytes_column_direct(
+        &mut self,
+        out_vec: &mut Vec<u8>,
+        file_off: &mut u64,
+        descr: ColumnDescPtr,
+        pb: &mut PlainBytes,
+        defs: &[i16],
+        nrows: usize,
+        null_count: u64,
+        statistics: Statistics,
+        skip_snappy_hint: &mut Option<bool>,
+        mut crc: Option<&mut (crc32fast::Hasher, usize)>,
+    ) -> Result<ColumnChunkMetaData> {
+        if pb.sealed_pages_len == 0 {
+            let (plain_slice, splits) = pb.active_slice_and_splits_mut();
+            return self.write_plain_column_direct(
+                out_vec,
+                file_off,
+                descr,
+                plain_slice,
+                splits,
+                defs,
+                nrows,
+                null_count,
+                statistics,
+                skip_snappy_hint,
+                crc,
+            );
+        }
+        let data_page_offset = *file_off as i64;
+        let sealed_len = pb.sealed_pages_len;
+        out_vec.reserve(sealed_len);
+        push_out(out_vec, &mut crc, pb.sealed_pages_bytes());
+        *file_off += sealed_len as u64;
+        let mut total_uncomp = pb.sealed_uncomp;
+        let mut total_comp = pb.sealed_comp;
+
+        let sealed_rows = pb.sealed_rows;
+        if nrows > sealed_rows {
+            let tail_rows = nrows - sealed_rows;
+            let (plain, _) = pb.active_slice_and_splits_mut();
+            let (in_plain, start): (bool, usize) = if defs.is_empty() {
+                debug_assert_eq!(null_count, 0);
+                let s = write_all_ones_def_v1(&mut plain[..HEADROOM], tail_rows as u32);
+                (true, s)
+            } else {
+                self.def_buf.clear();
+                encode_def_levels_v1(&defs[sealed_rows..nrows], &mut self.def_buf);
+                let dlen = self.def_buf.len();
+                if plain.len() <= HEADROOM {
+                    (false, 0)
+                } else if dlen <= HEADROOM {
+                    let s = HEADROOM - dlen;
+                    plain[s..HEADROOM].copy_from_slice(&self.def_buf);
+                    (true, s)
+                } else {
+                    self.def_buf.extend_from_slice(&plain[HEADROOM..]);
+                    (false, 0)
+                }
+            };
+            let raw_ref: &[u8] = if in_plain {
+                &plain[start..]
+            } else {
+                &self.def_buf
+            };
+            let raw_len = raw_ref.len();
+            let clen = self.codec.compress_into(raw_ref, &mut self.comp_buf);
+            let mut hdr = [0u8; 32];
+            let hdr_len =
+                encode_data_page_header_v1(raw_len, clen, tail_rows as u32, false, &mut hdr);
+            out_vec.reserve(hdr_len + clen);
+            push_out(out_vec, &mut crc, &hdr[..hdr_len]);
+            push_out(out_vec, &mut crc, &self.comp_buf[..clen]);
+            *file_off += (hdr_len + clen) as u64;
+            total_uncomp += (hdr_len + raw_len) as i64;
+            total_comp += (hdr_len + clen) as i64;
+        }
+        if total_uncomp >= (32 << 10)
+            && (total_comp as u64) * 100 >= (total_uncomp as u64) * 36
+        {
+            *skip_snappy_hint = Some(true);
+        }
+        self.trim_scratch_caps();
+
+        ColumnChunkMetaData::builder(descr)
+            .set_compression(Compression::SNAPPY)
             .set_encodings(vec![Encoding::PLAIN, Encoding::RLE])
             .set_total_compressed_size(total_comp)
             .set_total_uncompressed_size(total_uncomp)
@@ -1735,7 +2081,7 @@ impl FastPageScratch {
             let tot = (d_total + p_total) as i64;
             (Compression::UNCOMPRESSED, dp_off, tot, tot)
         } else {
-            let dict_clen = self.codec.compress_into(dict_plain, &mut self.comp_buf);
+            let dict_clen = self.compress_snappy(dict_plain)?;
             let dh_len = encode_dict_page_header_v1(dict_uncomp, dict_clen, dict_len as u32, &mut dhdr);
             let d_comp_tot = dh_len + dict_clen;
             out_vec.reserve(d_comp_tot);
@@ -1759,7 +2105,195 @@ impl FastPageScratch {
         };
         if codec_used == Compression::SNAPPY
             && total_uncomp >= (16 << 10)
-            && (total_comp as u64) * 100 >= (total_uncomp as u64) * 82
+            && (total_comp as u64) * 100 >= (total_uncomp as u64) * 75
+        {
+            *skip_snappy_hint = Some(true);
+        }
+        self.trim_scratch_caps();
+
+        ColumnChunkMetaData::builder(descr)
+            .set_compression(codec_used)
+            .set_encodings(vec![
+                Encoding::PLAIN,
+                Encoding::RLE,
+                Encoding::RLE_DICTIONARY,
+            ])
+            .set_total_compressed_size(total_comp)
+            .set_total_uncompressed_size(total_uncomp)
+            .set_num_values(nrows as i64)
+            .set_data_page_offset(data_page_offset)
+            .set_dictionary_page_offset(Some(dict_page_offset))
+            .set_statistics(statistics)
+            .build()
+            .map_err(|e| Error::Transfer(format!("parquet chunk metadata: {e}")))
+    }
+
+    /// Write a `ByteDict` (`RLE_DICTIONARY`) column chunk directly into `out_vec`,
+    /// reusing the pre-compressed `DictionaryPage` whenever the persistent dictionary
+    /// did not grow since the previous row group.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_byte_dict_column_direct(
+        &mut self,
+        out_vec: &mut Vec<u8>,
+        file_off: &mut u64,
+        descr: ColumnDescPtr,
+        dict: &mut ByteDict,
+        defs: &[i16],
+        nrows: usize,
+        null_count: u64,
+        statistics: Statistics,
+        skip_snappy_hint: &mut Option<bool>,
+        mut crc: Option<&mut (crc32fast::Hasher, usize)>,
+    ) -> Result<ColumnChunkMetaData> {
+        if dict.values_len() == 0 {
+            let mut empty = [0u8; HEADROOM];
+            let mut no_skip = Some(true);
+            return self.write_plain_column_direct(
+                out_vec,
+                file_off,
+                descr,
+                &mut empty,
+                &[],
+                defs,
+                nrows,
+                null_count,
+                statistics,
+                &mut no_skip,
+                crc,
+            );
+        }
+
+        let dict_len = dict.dict_len();
+        let dict_uncomp = dict.dict_plain_bytes().len();
+        self.def_buf.clear();
+        if defs.is_empty() {
+            let mut hdr16 = [0u8; 16];
+            let start = write_all_ones_def_v1(&mut hdr16, nrows as u32);
+            self.def_buf.extend_from_slice(&hdr16[start..16]);
+        } else {
+            encode_def_levels_v1(defs, &mut self.def_buf);
+        }
+        match dict.dict_ids() {
+            DictIds::Slice(s) => encode_dict_ids_rle(s, dict_len, &mut self.def_buf),
+            DictIds::Runs { runs, len } => {
+                encode_dict_runs_rle(runs, len, dict_len, &mut self.def_buf)
+            }
+        }
+        let data_uncomp = self.def_buf.len();
+
+        let dict_floor_pct: u64 = 42;
+        let skip_snappy = if dict_uncomp + data_uncomp < 256 {
+            true
+        } else if dict_uncomp + data_uncomp >= (4 << 10) {
+            match *skip_snappy_hint {
+                Some(cached) => cached,
+                None => {
+                    let est_dict: u64 = if dict_uncomp >= 1024 {
+                        let (ds, dc) = Self::probe_sample_ratio(
+                            &mut self.codec,
+                            &mut self.comp_buf,
+                            dict.dict_plain_bytes(),
+                        );
+                        (dict_uncomp as u64) * (dc as u64) / (ds.max(1) as u64)
+                    } else {
+                        dict_uncomp as u64
+                    };
+                    let est_data: u64 = if data_uncomp >= 1024 {
+                        let (ps, pc) = Self::probe_sample_ratio(
+                            &mut self.codec,
+                            &mut self.comp_buf,
+                            &self.def_buf,
+                        );
+                        (data_uncomp as u64) * (pc as u64) / (ps.max(1) as u64)
+                    } else {
+                        data_uncomp as u64
+                    };
+                    let tot_u = (dict_uncomp + data_uncomp) as u64;
+                    let inc = tot_u > 0 && (est_dict + est_data) * 100 >= tot_u * dict_floor_pct;
+                    *skip_snappy_hint = Some(inc);
+                    inc
+                }
+            }
+        } else {
+            false
+        };
+
+        let dict_page_offset = *file_off as i64;
+        let mut dhdr = [0u8; 32];
+        let mut phdr = [0u8; 32];
+        let (codec_used, data_page_offset, total_uncomp, total_comp) = if skip_snappy {
+            let dh_len =
+                encode_dict_page_header_v1(dict_uncomp, dict_uncomp, dict_len as u32, &mut dhdr);
+            let ph_len =
+                encode_data_page_header_v1(data_uncomp, data_uncomp, nrows as u32, true, &mut phdr);
+            let d_total = dh_len + dict_uncomp;
+            let p_total = ph_len + data_uncomp;
+            out_vec.reserve(d_total + p_total);
+            push_out(out_vec, &mut crc, &dhdr[..dh_len]);
+            push_out(out_vec, &mut crc, dict.dict_plain_bytes());
+            let dp_off = (*file_off + d_total as u64) as i64;
+            push_out(out_vec, &mut crc, &phdr[..ph_len]);
+            push_out(out_vec, &mut crc, &self.def_buf);
+            *file_off += (d_total + p_total) as u64;
+            let tot = (d_total + p_total) as i64;
+            (Compression::UNCOMPRESSED, dp_off, tot, tot)
+        } else {
+            let (d_comp_tot, dh_len) = if dict.cached_dict_count == dict_len
+                && !dict.cached_dict_comp.is_empty()
+            {
+                let d_comp_tot = dict.cached_dict_comp.len();
+                out_vec.reserve(d_comp_tot);
+                push_out(out_vec, &mut crc, &dict.cached_dict_comp);
+                (d_comp_tot, dict.cached_dict_hdr_len)
+            } else {
+                let dict_clen = self
+                    .codec
+                    .compress_into(dict.dict_plain_bytes(), &mut self.comp_buf);
+                let dh_len = encode_dict_page_header_v1(
+                    dict_uncomp,
+                    dict_clen,
+                    dict_len as u32,
+                    &mut dhdr,
+                );
+                let d_comp_tot = dh_len + dict_clen;
+                if dict.persist_enabled
+                    && !dict.run_only
+                    && dict_len <= PERSIST_MAX_DICT_LEN
+                    && dict_uncomp <= PERSIST_MAX_DICT_BYTES
+                {
+                    dict.cached_dict_comp.clear();
+                    dict.cached_dict_comp.reserve(d_comp_tot);
+                    dict.cached_dict_comp.extend_from_slice(&dhdr[..dh_len]);
+                    dict.cached_dict_comp
+                        .extend_from_slice(&self.comp_buf[..dict_clen]);
+                    dict.cached_dict_count = dict_len;
+                    dict.cached_dict_hdr_len = dh_len;
+                }
+                out_vec.reserve(d_comp_tot);
+                push_out(out_vec, &mut crc, &dhdr[..dh_len]);
+                push_out(out_vec, &mut crc, &self.comp_buf[..dict_clen]);
+                (d_comp_tot, dh_len)
+            };
+            let dp_off = (*file_off + d_comp_tot as u64) as i64;
+
+            let data_clen = self.codec.compress_into(&self.def_buf, &mut self.comp_buf);
+            let ph_len =
+                encode_data_page_header_v1(data_uncomp, data_clen, nrows as u32, true, &mut phdr);
+            let p_comp_tot = ph_len + data_clen;
+            out_vec.reserve(p_comp_tot);
+            push_out(out_vec, &mut crc, &phdr[..ph_len]);
+            push_out(out_vec, &mut crc, &self.comp_buf[..data_clen]);
+            *file_off += (d_comp_tot + p_comp_tot) as u64;
+            (
+                Compression::SNAPPY,
+                dp_off,
+                (dict_uncomp + dh_len + data_uncomp + ph_len) as i64,
+                (d_comp_tot + p_comp_tot) as i64,
+            )
+        };
+        if codec_used == Compression::SNAPPY
+            && total_uncomp >= (16 << 10)
+            && (total_comp as u64) * 100 >= (total_uncomp as u64) * 75
         {
             *skip_snappy_hint = Some(true);
         }
@@ -2055,6 +2589,13 @@ pub(crate) struct PlainBytes {
     pub(crate) count: usize,
     pub(crate) page_splits: Vec<(u32, u32)>,
     last_split_off: usize,
+    pub(crate) sealed_pages: Vec<u8>,
+    pub(crate) sealed_pages_len: usize,
+    pub(crate) sealed_rows: usize,
+    pub(crate) sealed_uncomp: i64,
+    pub(crate) sealed_comp: i64,
+    saved_min: Vec<u8>,
+    saved_max: Vec<u8>,
     min_p0: u64,
     min_p1: u64,
     min_p2: u64,
@@ -2170,15 +2711,6 @@ impl PlainBytes {
     }
 
     #[inline(always)]
-    fn p16_at8(v: &[u8]) -> u128 {
-        if v.len() >= 24 {
-            u128::from_be_bytes(v[8..24].try_into().unwrap())
-        } else {
-            ((prefix8_at(v, 8) as u128) << 64) | (prefix8_at(v, 16) as u128)
-        }
-    }
-
-    #[inline(always)]
     fn p16_at0(v: &[u8], p0: u64) -> u128 {
         if v.len() >= 16 {
             u128::from_be_bytes(v[..16].try_into().unwrap())
@@ -2225,13 +2757,19 @@ impl PlainBytes {
             return 0;
         }
         let mut exact_bytes = n * Self::PER_VALUE;
+        let mut min_vlen = usize::MAX;
         for &l in lens {
-            exact_bytes += l as usize;
+            let lu = l as usize;
+            exact_bytes += lu;
+            if lu < min_vlen {
+                min_vlen = lu;
+            }
         }
         let base_len = self.len.max(HEADROOM);
         let end_len = base_len + exact_bytes;
-        if end_len > self.buf.len() {
-            grow_plain_buf(&mut self.buf, end_len);
+        let need_cap = end_len + 128;
+        if need_cap > self.buf.len() {
+            grow_plain_buf(&mut self.buf, need_cap);
         }
         self.len = end_len;
         let prev_count = self.count;
@@ -2251,7 +2789,10 @@ impl PlainBytes {
         let mut max_off = self.max_off;
         let mut max_len = self.max_len;
         {
-            let buf_all = &mut self.buf[..end_len];
+            let buf_all = &mut self.buf[..need_cap];
+            let saved_min = self.saved_min.as_slice();
+            let saved_max = self.saved_max.as_slice();
+            let wire_len = wire_buf.len();
             let mut wp = 0usize;
             let mut k0 = 0usize;
             if prev_count == 0 {
@@ -2287,6 +2828,112 @@ impl PlainBytes {
                     mode = 0;
                 }
             }
+            if mode == 2 && min_vlen >= 24 {
+                let mut k = k0;
+                while k < n {
+                    let off = offs[k] as usize;
+                    let val_len = lens[k] as usize;
+                    let v = &wire_buf[off..off + val_len];
+                    let entry_pos = base_len + wp;
+                    let val_off = entry_pos + 4;
+                    buf_all[entry_pos..entry_pos + 4]
+                        .copy_from_slice(&(val_len as u32).to_le_bytes());
+                    if val_len <= 32 && off + 32 <= wire_len {
+                        buf_all[val_off..val_off + 32].copy_from_slice(&wire_buf[off..off + 32]);
+                    } else if val_len <= 64 && off + 64 <= wire_len {
+                        buf_all[val_off..val_off + 64].copy_from_slice(&wire_buf[off..off + 64]);
+                    } else if val_len <= 128 && off + 128 <= wire_len {
+                        buf_all[val_off..val_off + 128].copy_from_slice(&wire_buf[off..off + 128]);
+                    } else {
+                        buf_all[val_off..val_off + val_len].copy_from_slice(v);
+                    }
+                    wp += 4 + val_len;
+                    let p0 = u64::from_be_bytes(v[..8].try_into().unwrap());
+                    if p0 == shared_p0 {
+                        let p1 = u64::from_be_bytes(v[8..16].try_into().unwrap());
+                        if p1 > min_p1 && p1 < max_p1 {
+                            k += 1;
+                            continue;
+                        }
+                        let p2 = u64::from_be_bytes(v[16..24].try_into().unwrap());
+                        let k128 = ((p1 as u128) << 64) | (p2 as u128);
+                        if k128 > hi128 {
+                            hi128 = k128;
+                            max_p1 = p1;
+                            max_p2 = p2;
+                            max_off = val_off;
+                            max_len = val_len;
+                        } else if k128 > lo128 {
+                            if k128 == hi128 {
+                                let cur_max = if max_off == 0 {
+                                    saved_max
+                                } else {
+                                    &buf_all[max_off..max_off + max_len]
+                                };
+                                if v > cur_max {
+                                    max_off = val_off;
+                                    max_len = val_len;
+                                }
+                            }
+                        } else if k128 < lo128 {
+                            lo128 = k128;
+                            min_p1 = p1;
+                            min_p2 = p2;
+                            min_off = val_off;
+                            min_len = val_len;
+                        } else {
+                            let cur_min = if min_off == 0 {
+                                saved_min
+                            } else {
+                                &buf_all[min_off..min_off + min_len]
+                            };
+                            if v < cur_min {
+                                min_off = val_off;
+                                min_len = val_len;
+                            }
+                            if k128 == hi128 {
+                                let cur_max = if max_off == 0 {
+                                    saved_max
+                                } else {
+                                    &buf_all[max_off..max_off + max_len]
+                                };
+                                if v > cur_max {
+                                    max_off = val_off;
+                                    max_len = val_len;
+                                }
+                            }
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    let p1 = u64::from_be_bytes(v[8..16].try_into().unwrap());
+                    let p2 = u64::from_be_bytes(v[16..24].try_into().unwrap());
+                    if p0 > shared_p0 {
+                        max_p0 = p0;
+                        max_p1 = p1;
+                        max_p2 = p2;
+                        max_off = val_off;
+                        max_len = val_len;
+                        mode = 1;
+                        lo128 = ((min_p0 as u128) << 64) | (min_p1 as u128);
+                        hi128 = ((p0 as u128) << 64) | (p1 as u128);
+                    } else {
+                        min_p0 = p0;
+                        min_p1 = p1;
+                        min_p2 = p2;
+                        min_off = val_off;
+                        min_len = val_len;
+                        mode = 1;
+                        lo128 = ((p0 as u128) << 64) | (p1 as u128);
+                        hi128 = ((max_p0 as u128) << 64) | (max_p1 as u128);
+                    }
+                    k0 = k + 1;
+                    break;
+                }
+                if k == n {
+                    k0 = n;
+                }
+            }
             for k in k0..n {
                 let off = offs[k] as usize;
                 let val_len = lens[k] as usize;
@@ -2294,34 +2941,70 @@ impl PlainBytes {
                 let entry_pos = base_len + wp;
                 let val_off = entry_pos + 4;
                 buf_all[entry_pos..entry_pos + 4].copy_from_slice(&(val_len as u32).to_le_bytes());
-                buf_all[val_off..val_off + val_len].copy_from_slice(v);
+                if val_len <= 32 && off + 32 <= wire_len {
+                    buf_all[val_off..val_off + 32].copy_from_slice(&wire_buf[off..off + 32]);
+                } else if val_len <= 64 && off + 64 <= wire_len {
+                    buf_all[val_off..val_off + 64].copy_from_slice(&wire_buf[off..off + 64]);
+                } else if val_len <= 128 && off + 128 <= wire_len {
+                    buf_all[val_off..val_off + 128].copy_from_slice(&wire_buf[off..off + 128]);
+                } else {
+                    buf_all[val_off..val_off + val_len].copy_from_slice(v);
+                }
                 wp += 4 + val_len;
                 if mode == 2 && val_len >= 8 {
                     let p0 = u64::from_be_bytes(v[..8].try_into().unwrap());
                     if p0 == shared_p0 {
-                        let k128 = Self::p16_at8(v);
-                        if k128 > lo128 && k128 < hi128 {
-                            // interior
-                        } else if k128 > hi128 {
-                            hi128 = k128;
-                            max_p1 = (k128 >> 64) as u64;
-                            max_p2 = k128 as u64;
-                            max_off = val_off;
-                            max_len = val_len;
-                        } else if k128 < lo128 {
-                            lo128 = k128;
-                            min_p1 = (k128 >> 64) as u64;
-                            min_p2 = k128 as u64;
-                            min_off = val_off;
-                            min_len = val_len;
+                        let p1 = if val_len >= 16 {
+                            u64::from_be_bytes(v[8..16].try_into().unwrap())
                         } else {
-                            if k128 == lo128 && v < &buf_all[min_off..min_off + min_len] {
-                                min_off = val_off;
-                                min_len = val_len;
-                            }
-                            if k128 == hi128 && v > &buf_all[max_off..max_off + max_len] {
+                            prefix8_at(v, 8)
+                        };
+                        if p1 > min_p1 && p1 < max_p1 {
+                            // interior — skip loading bytes 16..24 and u128 compare
+                        } else {
+                            let p2 = if val_len >= 24 {
+                                u64::from_be_bytes(v[16..24].try_into().unwrap())
+                            } else {
+                                prefix8_at(v, 16)
+                            };
+                            let k128 = ((p1 as u128) << 64) | (p2 as u128);
+                            if k128 > lo128 && k128 < hi128 {
+                                // interior
+                            } else if k128 > hi128 {
+                                hi128 = k128;
+                                max_p1 = p1;
+                                max_p2 = p2;
                                 max_off = val_off;
                                 max_len = val_len;
+                            } else if k128 < lo128 {
+                                lo128 = k128;
+                                min_p1 = p1;
+                                min_p2 = p2;
+                                min_off = val_off;
+                                min_len = val_len;
+                            } else {
+                                if k128 == lo128 {
+                                    let cur_min = if min_off == 0 {
+                                        saved_min
+                                    } else {
+                                        &buf_all[min_off..min_off + min_len]
+                                    };
+                                    if v < cur_min {
+                                        min_off = val_off;
+                                        min_len = val_len;
+                                    }
+                                }
+                                if k128 == hi128 {
+                                    let cur_max = if max_off == 0 {
+                                        saved_max
+                                    } else {
+                                        &buf_all[max_off..max_off + max_len]
+                                    };
+                                    if v > cur_max {
+                                        max_off = val_off;
+                                        max_len = val_len;
+                                    }
+                                }
                             }
                         }
                     } else if p0 > shared_p0 {
@@ -2372,27 +3055,51 @@ impl PlainBytes {
                             min_off = val_off;
                             min_len = val_len;
                         } else {
-                            if k128 == lo128 && v < &buf_all[min_off..min_off + min_len] {
-                                min_p2 = prefix8_at(v, 16);
-                                min_off = val_off;
-                                min_len = val_len;
+                            if k128 == lo128 {
+                                let cur_min = if min_off == 0 {
+                                    saved_min
+                                } else {
+                                    &buf_all[min_off..min_off + min_len]
+                                };
+                                if v < cur_min {
+                                    min_p2 = prefix8_at(v, 16);
+                                    min_off = val_off;
+                                    min_len = val_len;
+                                }
                             }
-                            if k128 == hi128 && v > &buf_all[max_off..max_off + max_len] {
-                                max_p2 = prefix8_at(v, 16);
-                                max_off = val_off;
-                                max_len = val_len;
+                            if k128 == hi128 {
+                                let cur_max = if max_off == 0 {
+                                    saved_max
+                                } else {
+                                    &buf_all[max_off..max_off + max_len]
+                                };
+                                if v > cur_max {
+                                    max_p2 = prefix8_at(v, 16);
+                                    max_off = val_off;
+                                    max_len = val_len;
+                                }
                             }
                         }
                     }
                 } else {
-                    if v < &buf_all[min_off..min_off + min_len] {
+                    let cur_min = if min_off == 0 {
+                        saved_min
+                    } else {
+                        &buf_all[min_off..min_off + min_len]
+                    };
+                    if v < cur_min {
                         min_p0 = prefix8(v);
                         min_p1 = prefix8_at(v, 8);
                         min_p2 = prefix8_at(v, 16);
                         min_off = val_off;
                         min_len = val_len;
                     }
-                    if v > &buf_all[max_off..max_off + max_len] {
+                    let cur_max = if max_off == 0 {
+                        saved_max
+                    } else {
+                        &buf_all[max_off..max_off + max_len]
+                    };
+                    if v > cur_max {
                         max_p0 = prefix8(v);
                         max_p1 = prefix8_at(v, 8);
                         max_p2 = prefix8_at(v, 16);
@@ -2483,7 +3190,8 @@ impl PlainBytes {
         let mut tie_from = usize::MAX;
         let mut tie_pos = 0usize;
         let wp = {
-            let dst = reserve_plain_slice(&mut self.buf, &mut self.len, max_bytes);
+            let dst = reserve_plain_slice(&mut self.buf, &mut self.len, max_bytes + 64);
+            let wire_len = wire_buf.len();
             let mut wp = 0usize;
             for k in 0..n {
                 let raw_off = offs[k] as usize;
@@ -2495,7 +3203,13 @@ impl PlainBytes {
                 };
                 let v = &wire_buf[off..off + val_len];
                 dst[wp..wp + 4].copy_from_slice(&(val_len as u32).to_le_bytes());
-                dst[wp + 4..wp + 4 + val_len].copy_from_slice(v);
+                if val_len <= 32 && off + 32 <= wire_len {
+                    dst[wp + 4..wp + 36].copy_from_slice(&wire_buf[off..off + 32]);
+                } else if val_len <= 64 && off + 64 <= wire_len {
+                    dst[wp + 4..wp + 68].copy_from_slice(&wire_buf[off..off + 64]);
+                } else {
+                    dst[wp + 4..wp + 4 + val_len].copy_from_slice(v);
+                }
                 let entry_pos = base_len + wp;
                 let val_off = entry_pos + 4;
                 wp += 4 + val_len;
@@ -2526,24 +3240,38 @@ impl PlainBytes {
                     } else if mode == 2 && val_len >= 8 {
                         let p0 = u64::from_be_bytes(v[..8].try_into().unwrap());
                         if p0 == shared_p0 {
-                            let k128 = Self::p16_at8(v);
-                            if k128 > lo128 && k128 < hi128 {
-                                // interior
-                            } else if k128 > hi128 {
-                                hi128 = k128;
-                                max_p1 = (k128 >> 64) as u64;
-                                max_p2 = k128 as u64;
-                                max_off = val_off;
-                                max_len = val_len;
-                            } else if k128 < lo128 {
-                                lo128 = k128;
-                                min_p1 = (k128 >> 64) as u64;
-                                min_p2 = k128 as u64;
-                                min_off = val_off;
-                                min_len = val_len;
+                            let p1 = if val_len >= 16 {
+                                u64::from_be_bytes(v[8..16].try_into().unwrap())
                             } else {
-                                tie_from = k;
-                                tie_pos = entry_pos;
+                                prefix8_at(v, 8)
+                            };
+                            if p1 > min_p1 && p1 < max_p1 {
+                                // interior
+                            } else {
+                                let p2 = if val_len >= 24 {
+                                    u64::from_be_bytes(v[16..24].try_into().unwrap())
+                                } else {
+                                    prefix8_at(v, 16)
+                                };
+                                let k128 = ((p1 as u128) << 64) | (p2 as u128);
+                                if k128 > lo128 && k128 < hi128 {
+                                    // interior
+                                } else if k128 > hi128 {
+                                    hi128 = k128;
+                                    max_p1 = p1;
+                                    max_p2 = p2;
+                                    max_off = val_off;
+                                    max_len = val_len;
+                                } else if k128 < lo128 {
+                                    lo128 = k128;
+                                    min_p1 = p1;
+                                    min_p2 = p2;
+                                    min_off = val_off;
+                                    min_len = val_len;
+                                } else {
+                                    tie_from = k;
+                                    tie_pos = entry_pos;
+                                }
                             }
                         } else if p0 > shared_p0 {
                             let p1 = prefix8_at(v, 8);
@@ -2731,6 +3459,16 @@ impl PlainBytes {
             self.max_len = val_len;
             return;
         }
+        let cur_min: &[u8] = if self.min_off == 0 {
+            self.saved_min.as_slice()
+        } else {
+            &buf[self.min_off..self.min_off + self.min_len]
+        };
+        let cur_max: &[u8] = if self.max_off == 0 {
+            self.saved_max.as_slice()
+        } else {
+            &buf[self.max_off..self.max_off + self.max_len]
+        };
         let mut p1_cached: Option<u64> = None;
         let mut p2_cached: Option<u64> = None;
 
@@ -2752,13 +3490,13 @@ impl PlainBytes {
                     } else if p2 > self.min_p2 {
                         false
                     } else {
-                        &v[16..] < &buf[self.min_off + 16..self.min_off + self.min_len]
+                        &v[16..] < &cur_min[16..]
                     }
                 } else {
-                    &v[8..] < &buf[self.min_off + 8..self.min_off + self.min_len]
+                    &v[8..] < &cur_min[8..]
                 }
             } else {
-                v < &buf[self.min_off..self.min_off + self.min_len]
+                v < cur_min
             };
             if is_lt {
                 self.min_p0 = p0;
@@ -2793,13 +3531,13 @@ impl PlainBytes {
                     } else if p2 < self.max_p2 {
                         false
                     } else {
-                        &v[16..] > &buf[self.max_off + 16..self.max_off + self.max_len]
+                        &v[16..] > &cur_max[16..]
                     }
                 } else {
-                    &v[8..] > &buf[self.max_off + 8..self.max_off + self.max_len]
+                    &v[8..] > &cur_max[8..]
                 }
             } else {
-                v > &buf[self.max_off..self.max_off + self.max_len]
+                v > cur_max
             };
             if is_gt {
                 self.max_p0 = p0;
@@ -2811,17 +3549,147 @@ impl PlainBytes {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn sealed_pages_bytes(&self) -> &[u8] {
+        &self.sealed_pages[..self.sealed_pages_len]
+    }
+
+    #[inline(always)]
+    fn seal_one_page_in_place(
+        sealed_pages: &mut Vec<u8>,
+        sealed_pages_len: &mut usize,
+        sealed_uncomp: &mut i64,
+        sealed_comp: &mut i64,
+        codec: &mut FastSnappy,
+        page_raw: &[u8],
+        page_rows: usize,
+        hdr: &mut [u8; 32],
+    ) {
+        let page_uncomp = page_raw.len();
+        let pred_hdr_len = encode_data_page_header_v1(page_uncomp, 16_384, page_rows as u32, false, hdr);
+        let max_clen = FastSnappy::max_compress_len(page_uncomp);
+        let cur_out = *sealed_pages_len;
+        let need_len = cur_out + pred_hdr_len.max(32) + max_clen;
+        if sealed_pages.len() < need_len {
+            let cap = need_len.next_power_of_two().max(256 << 10);
+            if sealed_pages.capacity() < cap {
+                sealed_pages.reserve(cap - sealed_pages.len());
+            }
+            sealed_pages.resize(need_len.max(256 << 10), 0);
+        }
+        let clen = codec.compress_into_slice(
+            page_raw,
+            &mut sealed_pages[cur_out + pred_hdr_len..cur_out + pred_hdr_len + max_clen],
+        );
+        let hdr_len = encode_data_page_header_v1(page_uncomp, clen, page_rows as u32, false, hdr);
+        if hdr_len != pred_hdr_len {
+            sealed_pages.copy_within(
+                cur_out + pred_hdr_len..cur_out + pred_hdr_len + clen,
+                cur_out + hdr_len,
+            );
+        }
+        sealed_pages[cur_out..cur_out + hdr_len].copy_from_slice(&hdr[..hdr_len]);
+        *sealed_pages_len = cur_out + hdr_len + clen;
+        *sealed_uncomp += (hdr_len + page_uncomp) as i64;
+        *sealed_comp += (hdr_len + clen) as i64;
+    }
+
+    /// Compress completed `>= 128 KiB` non-NULL `PLAIN` data pages directly into `self.sealed_pages`
+    /// while they are still L1/L2-hot (zero intermediate `comp_buf` copy) and rewind `self.buf` to
+    /// `HEADROOM`, returning the exact resident-byte delta (`after - before`, typically strongly negative).
+    #[inline(never)]
+    pub(crate) fn seal_hot_pages(&mut self, scratch: &mut FastPageScratch) -> Result<isize> {
+        if self.len < HEADROOM + (128 << 10) || self.count <= self.sealed_rows {
+            return Ok(0);
+        }
+        let before_res = self.resident_bytes();
+        // Preserve current min/max slices outside `self.buf` before rewinding `self.buf`.
+        if self.min_off >= HEADROOM {
+            self.saved_min.clear();
+            self.saved_min
+                .extend_from_slice(&self.buf[self.min_off..self.min_off + self.min_len]);
+            self.min_off = 0;
+        }
+        if self.max_off >= HEADROOM {
+            self.saved_max.clear();
+            self.saved_max
+                .extend_from_slice(&self.buf[self.max_off..self.max_off + self.max_len]);
+            self.max_off = 0;
+        }
+        let end = self.len;
+        let nrows = self.count;
+        let mut cur = HEADROOM;
+        let mut prev_rows = self.sealed_rows;
+        let mut hdr = [0u8; 32];
+        const TAIL_MERGE_BYTES: usize = 32 << 10;
+        if end > HEADROOM + (192 << 10) && !self.page_splits.is_empty() {
+            for &(off32, rows32) in &self.page_splits {
+                let next_off = off32 as usize;
+                let cum_rows = rows32 as usize;
+                if next_off <= cur || cum_rows <= prev_rows || next_off > end || cum_rows > nrows {
+                    continue;
+                }
+                if end - next_off <= TAIL_MERGE_BYTES {
+                    break;
+                }
+                let page_rows = cum_rows - prev_rows;
+                let def_rel = write_all_ones_def_v1(&mut self.buf[cur - 16..cur], page_rows as u32);
+                let page_raw = &self.buf[(cur - 16) + def_rel..next_off];
+                Self::seal_one_page_in_place(
+                    &mut self.sealed_pages,
+                    &mut self.sealed_pages_len,
+                    &mut self.sealed_uncomp,
+                    &mut self.sealed_comp,
+                    &mut scratch.codec,
+                    page_raw,
+                    page_rows,
+                    &mut hdr,
+                );
+                cur = next_off;
+                prev_rows = cum_rows;
+            }
+        }
+        if cur < end && prev_rows < nrows {
+            let page_rows = nrows - prev_rows;
+            let def_rel = write_all_ones_def_v1(&mut self.buf[cur - 16..cur], page_rows as u32);
+            let page_raw = &self.buf[(cur - 16) + def_rel..end];
+            Self::seal_one_page_in_place(
+                &mut self.sealed_pages,
+                &mut self.sealed_pages_len,
+                &mut self.sealed_uncomp,
+                &mut self.sealed_comp,
+                &mut scratch.codec,
+                page_raw,
+                page_rows,
+                &mut hdr,
+            );
+        }
+        self.sealed_rows = nrows;
+        self.len = HEADROOM;
+        self.page_splits.clear();
+        self.last_split_off = HEADROOM;
+        let after_res = self.resident_bytes();
+        Ok(after_res as isize - before_res as isize)
+    }
+
     #[inline]
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.len.saturating_sub(HEADROOM)
+        self.sealed_pages_len + self.len.saturating_sub(HEADROOM)
     }
 
     pub(crate) fn min_max(&self) -> Option<(&[u8], &[u8])> {
         (self.count > 0).then(|| {
-            (
-                &self.buf[self.min_off..self.min_off + self.min_len],
-                &self.buf[self.max_off..self.max_off + self.max_len],
-            )
+            let mn = if self.min_off == 0 {
+                self.saved_min.as_slice()
+            } else {
+                &self.buf[self.min_off..self.min_off + self.min_len]
+            };
+            let mx = if self.max_off == 0 {
+                self.saved_max.as_slice()
+            } else {
+                &self.buf[self.max_off..self.max_off + self.max_len]
+            };
+            (mn, mx)
         })
     }
 
@@ -2834,6 +3702,16 @@ impl PlainBytes {
         self.count = 0;
         self.page_splits.clear();
         self.last_split_off = HEADROOM;
+        self.sealed_pages_len = 0;
+        if self.sealed_pages.len() > (6 << 20) {
+            self.sealed_pages.truncate(2 << 20);
+            self.sealed_pages.shrink_to(2 << 20);
+        }
+        self.sealed_rows = 0;
+        self.sealed_uncomp = 0;
+        self.sealed_comp = 0;
+        self.saved_min.clear();
+        self.saved_max.clear();
         self.min_off = 0;
         self.min_len = 0;
         self.max_off = 0;
@@ -2883,8 +3761,10 @@ impl PlainBytes {
 
 pub(crate) const CACHE16_SLOTS: usize = 4096;
 pub(crate) const CACHE16_MAX_DICT: usize = 3072;
-pub(crate) const CACHE_LONG_SLOTS: usize = 4096;
-pub(crate) const CACHE_LONG_MAX_DICT: usize = 3584;
+pub(crate) const CACHE_LONG_SLOTS: usize = 8192;
+pub(crate) const CACHE_LONG_MAX_DICT: usize = 6144;
+pub(crate) const PERSIST_MAX_DICT_LEN: usize = 6_144;
+pub(crate) const PERSIST_MAX_DICT_BYTES: usize = 768 << 10;
 
 #[derive(Clone, Copy, Default)]
 struct Cache16Slot {
@@ -2917,9 +3797,12 @@ pub(crate) struct ByteDict {
     table: HashTable<(u32, u32, u32, u32)>,
     table16: HashTable<(u64, u64, u32)>,
     pub(crate) dict_plain: Vec<u8>,
+    pub(crate) dict_plain_len: usize,
     dict_offs: Vec<u32>,
+    dict_offs_len: usize,
     pub(crate) ids: Vec<u32>,
     pub(crate) id_runs: Vec<(u32, u32)>,
+    id_runs_len: usize,
     id_count: usize,
     pub(crate) last_id: u32,
     last_off: u32,
@@ -2928,7 +3811,7 @@ pub(crate) struct ByteDict {
     last_bits1: u64,
     pub(crate) run_only: bool,
     pub(crate) emit_runs: bool,
-    rg_runs: u32,
+    pub(crate) rg_runs: u32,
     cache_gen: u16,
     cache16: Option<Box<[Cache16Slot; CACHE16_SLOTS]>>,
     cache_long: Option<Box<[CacheLongSlot; CACHE_LONG_SLOTS]>>,
@@ -2938,6 +3821,18 @@ pub(crate) struct ByteDict {
     max_p128: u128,
     min_id: u32,
     max_id: u32,
+    pub(crate) persist_enabled: bool,
+    persisted: bool,
+    rg_new_entries: u32,
+    rg_min_id: u32,
+    rg_max_id: u32,
+    rg_minmax_ready: bool,
+    ranked_len: usize,
+    sorted_ids: Vec<u16>,
+    rank_of: Vec<u16>,
+    pub(crate) cached_dict_comp: Vec<u8>,
+    pub(crate) cached_dict_count: usize,
+    pub(crate) cached_dict_hdr_len: usize,
 }
 
 impl Default for ByteDict {
@@ -2946,9 +3841,12 @@ impl Default for ByteDict {
             table: HashTable::new(),
             table16: HashTable::new(),
             dict_plain: Vec::new(),
+            dict_plain_len: 0,
             dict_offs: Vec::new(),
+            dict_offs_len: 0,
             ids: Vec::new(),
             id_runs: Vec::new(),
+            id_runs_len: 0,
             id_count: 0,
             last_id: 0,
             last_off: 0,
@@ -2967,11 +3865,154 @@ impl Default for ByteDict {
             max_p128: 0,
             min_id: 0,
             max_id: 0,
+            persist_enabled: false,
+            persisted: false,
+            rg_new_entries: 0,
+            rg_min_id: 0,
+            rg_max_id: 0,
+            rg_minmax_ready: false,
+            ranked_len: 0,
+            sorted_ids: Vec::new(),
+            rank_of: Vec::new(),
+            cached_dict_comp: Vec::new(),
+            cached_dict_count: 0,
+            cached_dict_hdr_len: 0,
         }
     }
 }
 
 impl ByteDict {
+    #[inline]
+    pub(crate) fn enable_persist(&mut self) {
+        self.persist_enabled = true;
+    }
+
+    #[inline]
+    pub(crate) fn disable_persist(&mut self) {
+        self.persist_enabled = false;
+        self.persisted = false;
+        self.rg_minmax_ready = false;
+        self.ranked_len = 0;
+        self.cached_dict_comp.clear();
+        self.cached_dict_count = 0;
+        self.cached_dict_hdr_len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn group_dict_len(&self) -> usize {
+        if self.persisted {
+            self.rg_new_entries as usize
+        } else {
+            self.dict_offs_len
+        }
+    }
+
+    /// Compute exact per-row-group `(rg_min_id, rg_max_id)` before `min_max()`.
+    pub(crate) fn prepare_rg_minmax(&mut self) {
+        let dlen = self.dict_offs_len;
+        if dlen == 0 || self.values_len() == 0 {
+            self.rg_minmax_ready = false;
+            return;
+        }
+        if !self.persisted {
+            self.rg_min_id = self.min_id;
+            self.rg_max_id = self.max_id;
+            self.rg_minmax_ready = true;
+            return;
+        }
+        if dlen <= u16::MAX as usize {
+            if self.ranked_len != dlen {
+                self.sorted_ids.clear();
+                self.sorted_ids.reserve(dlen.saturating_sub(self.sorted_ids.capacity()));
+                for i in 0..dlen {
+                    self.sorted_ids.push(i as u16);
+                }
+                let dp = &self.dict_plain;
+                let doffs = &self.dict_offs[..dlen];
+                self.sorted_ids.sort_unstable_by(|&a, &b| {
+                    let ea = Self::entry(dp, doffs, a as u32);
+                    let eb = Self::entry(dp, doffs, b as u32);
+                    prefix8(ea).cmp(&prefix8(eb)).then_with(|| ea.cmp(eb))
+                });
+                self.rank_of.resize(dlen, 0);
+                for (rank, &id) in self.sorted_ids.iter().enumerate() {
+                    self.rank_of[id as usize] = rank as u16;
+                }
+                self.ranked_len = dlen;
+            }
+            let rank_of = &self.rank_of;
+            let last_rank = (dlen - 1) as u16;
+            let mut min_r = u16::MAX;
+            let mut max_r = 0u16;
+            if self.id_runs_len > 0 {
+                for &(id, _) in &self.id_runs[..self.id_runs_len] {
+                    let r = rank_of[id as usize];
+                    if r < min_r {
+                        min_r = r;
+                    }
+                    if r > max_r {
+                        max_r = r;
+                    }
+                    if min_r == 0 && max_r == last_rank {
+                        break;
+                    }
+                }
+            } else {
+                for &id in &self.ids {
+                    let r = rank_of[id as usize];
+                    if r < min_r {
+                        min_r = r;
+                    }
+                    if r > max_r {
+                        max_r = r;
+                    }
+                    if min_r == 0 && max_r == last_rank {
+                        break;
+                    }
+                }
+            }
+            self.rg_min_id = self.sorted_ids[min_r as usize] as u32;
+            self.rg_max_id = self.sorted_ids[max_r as usize] as u32;
+            self.rg_minmax_ready = true;
+            return;
+        }
+        let dp = &self.dict_plain;
+        let doffs = &self.dict_offs[..dlen];
+        let mut lo_id = if self.id_runs_len > 0 {
+            self.id_runs[0].0
+        } else {
+            self.ids[0]
+        };
+        let mut hi_id = lo_id;
+        let mut lo_v = Self::entry(dp, doffs, lo_id);
+        let mut hi_v = lo_v;
+        if self.id_runs_len > 0 {
+            for &(id, _) in &self.id_runs[1..self.id_runs_len] {
+                let v = Self::entry(dp, doffs, id);
+                if v < lo_v {
+                    lo_v = v;
+                    lo_id = id;
+                } else if v > hi_v {
+                    hi_v = v;
+                    hi_id = id;
+                }
+            }
+        } else {
+            for &id in &self.ids[1..] {
+                let v = Self::entry(dp, doffs, id);
+                if v < lo_v {
+                    lo_v = v;
+                    lo_id = id;
+                } else if v > hi_v {
+                    hi_v = v;
+                    hi_id = id;
+                }
+            }
+        }
+        self.rg_min_id = lo_id;
+        self.rg_max_id = hi_id;
+        self.rg_minmax_ready = true;
+    }
     #[inline(always)]
     fn hash_le16(bits0: u64, bits1: u64, len: usize) -> u64 {
         let x = bits0 ^ bits1.rotate_left(29) ^ ((len as u64) << 56) ^ HASH_SEED;
@@ -3037,7 +4078,7 @@ impl ByteDict {
 
     #[inline(always)]
     fn put_cache16(&mut self, bits0: u64, bits1: u64, vlen: usize, id: u32) {
-        let dict_len = self.dict_offs.len();
+        let dict_len = self.dict_offs_len;
         if dict_len <= CACHE16_MAX_DICT {
             let c16 = self.cache16.get_or_insert_with(Self::alloc_cache16);
             let slot = &mut c16[Self::cache16_slot(bits0, bits1, vlen)];
@@ -3056,18 +4097,30 @@ impl ByteDict {
     #[inline(always)]
     fn probe_cache_long(&self, h: u64, v: &[u8]) -> Option<(u32, u32)> {
         let vlen = v.len();
-        if vlen <= 65_535 && self.dict_offs.len() <= CACHE_LONG_MAX_DICT {
+        if vlen <= 65_535 && self.dict_offs_len <= CACHE_LONG_MAX_DICT {
             if let Some(ref cl) = self.cache_long {
-                let c = cl[(h as usize) & (CACHE_LONG_SLOTS - 1)];
-                if c.gen == self.cache_gen
-                    && c.h32 == (h >> 32) as u32
-                    && c.len as usize == vlen
+                let h32 = (h >> 32) as u32;
+                let c0 = cl[(h as usize) & (CACHE_LONG_SLOTS - 1)];
+                if c0.gen == self.cache_gen
+                    && c0.h32 == h32
+                    && c0.len as usize == vlen
                     && eq_bytes_likely_equal(
-                        &self.dict_plain[c.off as usize..c.off as usize + vlen],
+                        &self.dict_plain[c0.off as usize..c0.off as usize + vlen],
                         v,
                     )
                 {
-                    return Some((c.id, c.off));
+                    return Some((c0.id, c0.off));
+                }
+                let c1 = cl[((h >> 14) as usize) & (CACHE_LONG_SLOTS - 1)];
+                if c1.gen == self.cache_gen
+                    && c1.h32 == h32
+                    && c1.len as usize == vlen
+                    && eq_bytes_likely_equal(
+                        &self.dict_plain[c1.off as usize..c1.off as usize + vlen],
+                        v,
+                    )
+                {
+                    return Some((c1.id, c1.off));
                 }
             }
         }
@@ -3076,25 +4129,57 @@ impl ByteDict {
 
     #[inline(always)]
     fn put_cache_long(&mut self, h: u64, vlen: usize, id: u32, off: u32) {
-        let dict_len = self.dict_offs.len();
+        let dict_len = self.dict_offs_len;
         if vlen <= 65_535 && dict_len <= CACHE_LONG_MAX_DICT {
             let cl = self.cache_long.get_or_insert_with(Self::alloc_cache_long);
-            let slot = &mut cl[(h as usize) & (CACHE_LONG_SLOTS - 1)];
-            if dict_len <= 256 || slot.gen != self.cache_gen {
-                *slot = CacheLongSlot {
-                    gen: self.cache_gen,
-                    len: vlen as u16,
-                    h32: (h >> 32) as u32,
-                    id,
-                    off,
-                };
+            let s0 = (h as usize) & (CACHE_LONG_SLOTS - 1);
+            let s1 = ((h >> 14) as usize) & (CACHE_LONG_SLOTS - 1);
+            let entry = CacheLongSlot {
+                gen: self.cache_gen,
+                len: vlen as u16,
+                h32: (h >> 32) as u32,
+                id,
+                off,
+            };
+            if dict_len <= 256 || cl[s0].gen != self.cache_gen {
+                cl[s0] = entry;
+            } else if cl[s1].gen != self.cache_gen {
+                cl[s1] = entry;
             }
         }
     }
 
     #[inline(always)]
+    pub(crate) fn id_runs_slice(&self) -> &[(u32, u32)] {
+        &self.id_runs[..self.id_runs_len]
+    }
+
+    #[inline(always)]
+    fn push_dict_off(&mut self, off: u32) -> u32 {
+        let idx = self.dict_offs_len;
+        if idx >= self.dict_offs.len() {
+            let new_len = (idx + 1).max(self.dict_offs.len().saturating_mul(2).max(64));
+            self.dict_offs.resize(new_len, 0);
+        }
+        self.dict_offs[idx] = off;
+        self.dict_offs_len = idx + 1;
+        idx as u32
+    }
+
+    #[inline(always)]
+    fn push_id_run_raw(&mut self, id: u32, run: u32) {
+        let idx = self.id_runs_len;
+        if idx >= self.id_runs.len() {
+            let new_len = (idx + 1).max(self.id_runs.len().saturating_mul(2).max(64));
+            self.id_runs.resize(new_len, (0, 0));
+        }
+        self.id_runs[idx] = (id, run);
+        self.id_runs_len = idx + 1;
+    }
+
+    #[inline(always)]
     pub(crate) fn values_len(&self) -> usize {
-        if !self.id_runs.is_empty() {
+        if self.id_runs_len > 0 {
             self.id_count
         } else {
             self.ids.len()
@@ -3103,9 +4188,9 @@ impl ByteDict {
 
     #[inline(always)]
     pub(crate) fn dict_ids(&self) -> DictIds<'_> {
-        if !self.id_runs.is_empty() {
+        if self.id_runs_len > 0 {
             DictIds::Runs {
-                runs: &self.id_runs,
+                runs: &self.id_runs[..self.id_runs_len],
                 len: self.id_count,
             }
         } else {
@@ -3115,8 +4200,11 @@ impl ByteDict {
 
     #[inline(always)]
     pub(crate) fn reserve_ids(&mut self, n: usize) {
-        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || !self.id_runs.is_empty() {
-            self.id_runs.reserve((n >> 3).max(1));
+        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || self.id_runs_len > 0 {
+            let need = self.id_runs_len + (n >> 3).max(1);
+            if self.id_runs.capacity() < need {
+                self.id_runs.reserve(need - self.id_runs.len());
+            }
         } else {
             self.ids.reserve(n + 16);
         }
@@ -3125,22 +4213,26 @@ impl ByteDict {
     #[inline(always)]
     pub(crate) fn reserve_run_only(&mut self, runs: usize, est_bytes: usize) {
         if self.run_only {
-            self.dict_offs.reserve(runs);
-            self.dict_plain.reserve(est_bytes);
+            let need_o = self.dict_offs_len + runs;
+            if self.dict_offs.capacity() < need_o {
+                self.dict_offs.reserve(need_o - self.dict_offs.len());
+            }
+            let need_p = self.dict_plain_len + est_bytes;
+            if self.dict_plain.capacity() < need_p {
+                self.dict_plain.reserve(need_p - self.dict_plain.len());
+            }
         }
     }
 
     #[inline(always)]
     fn append_id_run(&mut self, id: u32, run: usize) -> usize {
-        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || !self.id_runs.is_empty() {
+        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || self.id_runs_len > 0 {
             self.id_count += run;
-            if let Some(last) = self.id_runs.last_mut() {
-                if last.0 == id {
-                    last.1 += run as u32;
-                    return 0;
-                }
+            if self.id_runs_len > 0 && self.id_runs[self.id_runs_len - 1].0 == id {
+                self.id_runs[self.id_runs_len - 1].1 += run as u32;
+                return 0;
             }
-            self.id_runs.push((id, run as u32));
+            self.push_id_run_raw(id, run as u32);
             8
         } else {
             if run == 1 {
@@ -3245,13 +4337,31 @@ impl ByteDict {
     }
 
     #[inline(always)]
+    pub(crate) fn dict_plain_bytes(&self) -> &[u8] {
+        &self.dict_plain[..self.dict_plain_len]
+    }
+
+    #[inline(always)]
+    fn append_dict_plain(&mut self, vlen32: u32, v: &[u8]) -> u32 {
+        let off = self.dict_plain_len;
+        let end = off + 4 + v.len();
+        if end > self.dict_plain.len() {
+            if self.dict_plain.capacity() < end {
+                self.dict_plain.reserve(end - self.dict_plain.len());
+            }
+            self.dict_plain.resize(end, 0);
+        }
+        self.dict_plain[off..off + 4].copy_from_slice(&vlen32.to_le_bytes());
+        self.dict_plain[off + 4..end].copy_from_slice(v);
+        self.dict_plain_len = end;
+        off as u32
+    }
+
+    #[inline(always)]
     fn append_run_only_entry(&mut self, v: &[u8], run: usize) -> usize {
-        let id = self.dict_offs.len() as u32;
-        let off = self.dict_plain.len() as u32;
-        self.dict_offs.push(off);
-        self.dict_plain
-            .extend_from_slice(&(v.len() as u32).to_le_bytes());
-        self.dict_plain.extend_from_slice(v);
+        let off = self.append_dict_plain(v.len() as u32, v);
+        let id = self.push_dict_off(off);
+        self.rg_new_entries = self.rg_new_entries.saturating_add(1);
         self.observe_dict_minmax(v, id);
         self.last_id = id;
         self.last_off = off + 4;
@@ -3269,7 +4379,7 @@ impl ByteDict {
     #[inline(never)]
     fn backfill_table_from_run_only(&mut self) {
         let dp = &self.dict_plain;
-        let doffs = &self.dict_offs;
+        let doffs = &self.dict_offs[..self.dict_offs_len];
         for idx in 0..doffs.len() {
             let id = idx as u32;
             let s = Self::entry(dp, doffs, id);
@@ -3323,7 +4433,7 @@ impl ByteDict {
         let vlen = v.len();
         if vlen <= 16 {
             let (bits0, bits1) = pack_le16(v);
-            if !self.dict_offs.is_empty()
+            if self.dict_offs_len > 0
                 && self.last_len as usize == vlen
                 && self.last_bits0 == bits0
                 && self.last_bits1 == bits1
@@ -3331,10 +4441,10 @@ impl ByteDict {
                 return self.append_id_run(self.last_id, run);
             }
             self.rg_runs = self.rg_runs.saturating_add(1);
-            if self.run_only && self.dict_offs.len() < 32_768 {
+            if self.run_only && self.dict_offs_len < 32_768 {
                 return self.append_run_only_entry(v, run);
             }
-            if self.dict_offs.len() <= CACHE16_MAX_DICT {
+            if self.dict_offs_len <= CACHE16_MAX_DICT {
                 if let Some(ref c16) = self.cache16 {
                     let slot = Self::cache16_slot(bits0, bits1, vlen);
                     let c = c16[slot];
@@ -3369,14 +4479,14 @@ impl ByteDict {
             }
             return self.insert_miss_le16(v, bits0, bits1, h, run);
         }
-        if !self.dict_offs.is_empty() && self.last_len as usize == vlen {
+        if self.dict_offs_len > 0 && self.last_len as usize == vlen {
             let lo = self.last_off as usize;
             if eq_bytes_fast(&self.dict_plain[lo..lo + vlen], v) {
                 return self.append_id_run(self.last_id, run);
             }
         }
         self.rg_runs = self.rg_runs.saturating_add(1);
-        if self.run_only && self.dict_offs.len() < 32_768 {
+        if self.run_only && self.dict_offs_len < 32_768 {
             return self.append_run_only_entry(v, run);
         }
         let h = Self::hash_long(v);
@@ -3418,14 +4528,70 @@ impl ByteDict {
         let mut wire_add = n * PlainBytes::PER_VALUE;
         let skip_last_long = self.rg_runs > 64
             && (self.rg_runs as usize).saturating_mul(8) >= self.ids.len().saturating_mul(7);
-        for k in 0..n {
+        let mut start_k = 0usize;
+        if self.table16.is_empty() && n > 0 && lens[0] > 16 {
+            while start_k < n {
+                let vlen = lens[start_k] as usize;
+                if vlen <= 16 {
+                    break;
+                }
+                let off = offs[start_k] as usize;
+                wire_add += vlen;
+                let v = &wire_buf[off..off + vlen];
+                if !skip_last_long && self.dict_offs_len > 0 && self.last_len as usize == vlen {
+                    let lo = self.last_off as usize;
+                    if eq_bytes_fast(&self.dict_plain[lo..lo + vlen], v) {
+                        self.ids.push(self.last_id);
+                        group_add += 4;
+                        start_k += 1;
+                        continue;
+                    }
+                }
+                self.rg_runs = self.rg_runs.saturating_add(1);
+                let h = Self::hash_long(v);
+                if let Some((id, eoff)) = self.probe_cache_long(h, v) {
+                    self.last_id = id;
+                    self.last_off = eoff;
+                    self.last_len = vlen as u32;
+                    self.ids.push(id);
+                    group_add += 4;
+                    start_k += 1;
+                    continue;
+                }
+                if !self.table.is_empty() {
+                    let vlen32 = vlen as u32;
+                    let h32 = (h >> 32) as u32;
+                    let dp = &self.dict_plain;
+                    if let Some(&(id, eoff, _, _)) = self.table.find(h, |&(_, roff, elen, eh32)| {
+                        eh32 == h32
+                            && elen == vlen32
+                            && eq_bytes_likely_equal(&dp[roff as usize..roff as usize + vlen], v)
+                    }) {
+                        self.last_id = id;
+                        self.last_off = eoff;
+                        self.last_len = vlen32;
+                        self.put_cache_long(h, vlen, id, eoff);
+                        self.ids.push(id);
+                        group_add += 4;
+                        start_k += 1;
+                        continue;
+                    }
+                }
+                group_add += self.insert_miss_hashed(v, h, 1);
+                start_k += 1;
+            }
+            if start_k == n {
+                return (group_add, wire_add);
+            }
+        }
+        for k in start_k..n {
             let off = offs[k] as usize;
             let vlen = lens[k] as usize;
             wire_add += vlen;
             let v = &wire_buf[off..off + vlen];
             if vlen <= 16 {
                 let (bits0, bits1) = pack_le16(v);
-                if !self.dict_offs.is_empty()
+                if self.dict_offs_len > 0
                     && self.last_len as usize == vlen
                     && self.last_bits0 == bits0
                     && self.last_bits1 == bits1
@@ -3435,7 +4601,7 @@ impl ByteDict {
                     continue;
                 }
                 self.rg_runs = self.rg_runs.saturating_add(1);
-                let small_dict = self.dict_offs.len() <= CACHE16_MAX_DICT;
+                let small_dict = self.dict_offs_len <= CACHE16_MAX_DICT;
                 if small_dict {
                     if let Some(ref c16) = self.cache16 {
                         let slot = Self::cache16_slot(bits0, bits1, vlen);
@@ -3478,7 +4644,7 @@ impl ByteDict {
                 group_add += self.insert_miss_le16(v, bits0, bits1, h, 1);
                 continue;
             }
-            if !skip_last_long && !self.dict_offs.is_empty() && self.last_len as usize == vlen {
+            if !skip_last_long && self.dict_offs_len > 0 && self.last_len as usize == vlen {
                 let lo = self.last_off as usize;
                 if eq_bytes_fast(&self.dict_plain[lo..lo + vlen], v) {
                     self.ids.push(self.last_id);
@@ -3540,7 +4706,7 @@ impl ByteDict {
             wire_add += vlen;
             if vlen <= 16 {
                 let (bits0, bits1) = pack_le16(v);
-                if !self.dict_offs.is_empty()
+                if self.dict_offs_len > 0
                     && self.last_len as usize == vlen
                     && self.last_bits0 == bits0
                     && self.last_bits1 == bits1
@@ -3550,7 +4716,7 @@ impl ByteDict {
                     continue;
                 }
                 self.rg_runs = self.rg_runs.saturating_add(1);
-                let small_dict = self.dict_offs.len() <= CACHE16_MAX_DICT;
+                let small_dict = self.dict_offs_len <= CACHE16_MAX_DICT;
                 if small_dict {
                     if let Some(ref c16) = self.cache16 {
                         let slot = Self::cache16_slot(bits0, bits1, vlen);
@@ -3593,7 +4759,7 @@ impl ByteDict {
                 group_add += self.insert_miss_le16(v, bits0, bits1, h, 1);
                 continue;
             }
-            if !skip_last_long && !self.dict_offs.is_empty() && self.last_len as usize == vlen {
+            if !skip_last_long && self.dict_offs_len > 0 && self.last_len as usize == vlen {
                 let lo = self.last_off as usize;
                 if eq_bytes_fast(&self.dict_plain[lo..lo + vlen], v) {
                     self.ids.push(self.last_id);
@@ -3645,7 +4811,7 @@ impl ByteDict {
         if n == 0 {
             return (0, 0);
         }
-        if !self.emit_runs && !self.run_only && self.id_runs.is_empty() {
+        if !self.emit_runs && !self.run_only && self.id_runs_len == 0 {
             return self.push_staged_slices_unclustered(wire_buf, offs, lens);
         }
         self.reserve_ids(n);
@@ -3685,7 +4851,7 @@ impl ByteDict {
         if n == 0 {
             return (0, 0);
         }
-        if !self.emit_runs && !self.run_only && self.id_runs.is_empty() {
+        if !self.emit_runs && !self.run_only && self.id_runs_len == 0 {
             return self.push_staged_json_slices_unclustered(wire_buf, offs, lens);
         }
         self.reserve_ids(n);
@@ -3725,15 +4891,34 @@ impl ByteDict {
         strip_jsonb: bool,
         total_rows: usize,
     ) -> (usize, usize) {
-        if self.run_only && self.ids.is_empty() && self.dict_offs.len() + runs.len() < 32_768 {
+        if self.run_only && self.ids.is_empty() && self.dict_offs_len + runs.len() < 32_768 {
             let mut est_plain = 0usize;
             for &(k16, _) in runs {
                 est_plain += 4 + lens[k16 as usize] as usize;
             }
-            self.dict_offs.reserve(runs.len());
-            self.id_runs.reserve(runs.len());
-            self.dict_plain.reserve(est_plain);
-            let mut next_id = self.dict_offs.len() as u32;
+            let old_dp_len = self.dict_plain_len;
+            let need_dp = old_dp_len + est_plain;
+            if self.dict_plain.len() < need_dp {
+                if self.dict_plain.capacity() < need_dp {
+                    self.dict_plain.reserve(need_dp - self.dict_plain.len());
+                }
+                self.dict_plain.resize(need_dp, 0);
+            }
+            let old_doffs = self.dict_offs_len;
+            let need_doffs = old_doffs + runs.len();
+            if self.dict_offs.len() < need_doffs {
+                self.dict_offs.resize(need_doffs, 0);
+            }
+            let old_ir = self.id_runs_len;
+            let need_ir = old_ir + runs.len();
+            if self.id_runs.len() < need_ir {
+                self.id_runs.resize(need_ir, (0, 0));
+            }
+
+            let mut dp_pos = old_dp_len;
+            let mut doff_w = old_doffs;
+            let mut ir_w = old_ir;
+            let mut next_id = old_doffs as u32;
             let mut last_id = self.last_id;
             let mut last_off = self.last_off as usize;
             let mut last_len = self.last_len as usize;
@@ -3748,122 +4933,129 @@ impl ByteDict {
             let mut id_count_add = 0usize;
             let mut group_add = 0usize;
             let mut wire_add = 0usize;
-            for &(k16, run16) in runs {
-                let run = run16 as usize;
-                if run == 0 {
-                    continue;
-                }
-                let k = k16 as usize;
-                let off = offs[k] as usize;
-                let f = &wire_buf[off..off + lens[k] as usize];
-                let s = if strip_jsonb && f.first() == Some(&1) {
-                    &f[1..]
-                } else {
-                    f
-                };
-                let slen = s.len();
-                wire_add += (slen + PlainBytes::PER_VALUE) * run;
-                id_count_add += run;
-                if has_entries
-                    && last_len == slen
-                    && (slen == 0 || self.dict_plain[last_off] == s[0])
-                    && eq_bytes_fast(&self.dict_plain[last_off..last_off + slen], s)
-                {
-                    if let Some(last_r) = self.id_runs.last_mut() {
-                        if last_r.0 == last_id {
-                            last_r.1 += run as u32;
-                            continue;
-                        }
+            {
+                let dp = &mut self.dict_plain[..need_dp];
+                let doffs = &mut self.dict_offs[..old_doffs + runs.len()];
+                let irs = &mut self.id_runs[..old_ir + runs.len()];
+                for &(k16, run16) in runs {
+                    let run = run16 as usize;
+                    if run == 0 {
+                        continue;
                     }
-                    self.id_runs.push((last_id, run as u32));
-                    group_add += 8;
-                    continue;
-                }
-                rg_runs = rg_runs.saturating_add(1);
-                let id = next_id;
-                next_id += 1;
-                let doff = self.dict_plain.len();
-                self.dict_offs.push(doff as u32);
-                self.dict_plain
-                    .extend_from_slice(&(slen as u32).to_le_bytes());
-                self.dict_plain.extend_from_slice(s);
-                let p8 = if slen >= 8 {
-                    u64::from_be_bytes(s[..8].try_into().unwrap())
-                } else {
-                    prefix8(s)
-                };
-                if id == 0 {
-                    let p128 = Self::prefix16_at8(s);
-                    min_p8 = p8;
-                    max_p8 = p8;
-                    min_p128 = p128;
-                    max_p128 = p128;
-                    min_id = 0;
-                    max_id = 0;
-                } else if p8 > min_p8 && p8 < max_p8 {
-                    // interior
-                } else if min_p8 == max_p8 && p8 == min_p8 {
-                    let p128 = Self::prefix16_at8(s);
-                    if p128 > min_p128 && p128 < max_p128 {
-                        // interior
-                    } else if p128 < min_p128
-                        || (p128 == min_p128
-                            && s < Self::entry(&self.dict_plain, &self.dict_offs, min_id))
+                    let k = k16 as usize;
+                    let raw_off = offs[k] as usize;
+                    let raw_len = lens[k] as usize;
+                    let (soff, slen) = if strip_jsonb && raw_len > 0 && wire_buf[raw_off] == 1 {
+                        (raw_off + 1, raw_len - 1)
+                    } else {
+                        (raw_off, raw_len)
+                    };
+                    let s = &wire_buf[soff..soff + slen];
+                    wire_add += (slen + PlainBytes::PER_VALUE) * run;
+                    id_count_add += run;
+                    if has_entries
+                        && last_len == slen
+                        && (slen == 0
+                            || (dp[last_off + slen - 1] == s[slen - 1]
+                                && dp[last_off + (slen >> 1)] == s[slen >> 1]
+                                && eq_bytes_fast(&dp[last_off..last_off + slen], s)))
                     {
+                        if ir_w > 0 && irs[ir_w - 1].0 == last_id {
+                            irs[ir_w - 1].1 += run as u32;
+                        } else {
+                            irs[ir_w] = (last_id, run as u32);
+                            ir_w += 1;
+                            group_add += 8;
+                        }
+                        continue;
+                    }
+                    rg_runs = rg_runs.saturating_add(1);
+                    let id = next_id;
+                    next_id += 1;
+                    let doff = dp_pos;
+                    doffs[doff_w] = doff as u32;
+                    doff_w += 1;
+                    dp[dp_pos..dp_pos + 4].copy_from_slice(&(slen as u32).to_le_bytes());
+                    let val_pos = dp_pos + 4;
+                    dp[val_pos..val_pos + slen].copy_from_slice(s);
+                    dp_pos = val_pos + slen;
+                    let p8 = prefix8(s);
+                    if id == 0 {
+                        let p128 = Self::prefix16_at8(s);
+                        min_p8 = p8;
+                        max_p8 = p8;
                         min_p128 = p128;
-                        min_id = id;
-                    } else if p128 > max_p128
-                        || (p128 == max_p128
-                            && s > Self::entry(&self.dict_plain, &self.dict_offs, max_id))
-                    {
                         max_p128 = p128;
-                        max_id = id;
-                    }
-                } else {
-                    let mut p128_opt: Option<u128> = None;
-                    if p8 <= min_p8 {
-                        let is_lt = if p8 < min_p8 {
-                            true
-                        } else {
-                            let p128 = Self::prefix16_at8(s);
-                            p128_opt = Some(p128);
-                            p128 < min_p128
-                                || (p128 == min_p128
-                                    && s < Self::entry(&self.dict_plain, &self.dict_offs, min_id))
-                        };
-                        if is_lt {
-                            min_p8 = p8;
-                            min_p128 = p128_opt.unwrap_or_else(|| Self::prefix16_at8(s));
+                        min_id = 0;
+                        max_id = 0;
+                    } else if p8 > min_p8 && p8 < max_p8 {
+                        // interior
+                    } else if min_p8 == max_p8 && p8 == min_p8 {
+                        let p128 = Self::prefix16_at8(s);
+                        if p128 > min_p128 && p128 < max_p128 {
+                            // interior
+                        } else if p128 < min_p128
+                            || (p128 == min_p128 && s < Self::entry(dp, doffs, min_id))
+                        {
+                            min_p128 = p128;
                             min_id = id;
-                        }
-                    }
-                    if p8 >= max_p8 {
-                        let is_gt = if p8 > max_p8 {
-                            true
-                        } else {
-                            let p128 = p128_opt.unwrap_or_else(|| {
-                                let x = Self::prefix16_at8(s);
-                                p128_opt = Some(x);
-                                x
-                            });
-                            p128 > max_p128
-                                || (p128 == max_p128
-                                    && s > Self::entry(&self.dict_plain, &self.dict_offs, max_id))
-                        };
-                        if is_gt {
-                            max_p8 = p8;
-                            max_p128 = p128_opt.unwrap_or_else(|| Self::prefix16_at8(s));
+                        } else if p128 > max_p128
+                            || (p128 == max_p128 && s > Self::entry(dp, doffs, max_id))
+                        {
+                            max_p128 = p128;
                             max_id = id;
                         }
+                    } else {
+                        let mut p128_opt: Option<u128> = None;
+                        if p8 <= min_p8 {
+                            let is_lt = if p8 < min_p8 {
+                                true
+                            } else {
+                                let p128 = Self::prefix16_at8(s);
+                                p128_opt = Some(p128);
+                                p128 < min_p128
+                                    || (p128 == min_p128 && s < Self::entry(dp, doffs, min_id))
+                            };
+                            if is_lt {
+                                min_p8 = p8;
+                                min_p128 = p128_opt.unwrap_or_else(|| Self::prefix16_at8(s));
+                                min_id = id;
+                            }
+                        }
+                        if p8 >= max_p8 {
+                            let is_gt = if p8 > max_p8 {
+                                true
+                            } else {
+                                let p128 = p128_opt.unwrap_or_else(|| {
+                                    let x = Self::prefix16_at8(s);
+                                    p128_opt = Some(x);
+                                    x
+                                });
+                                p128 > max_p128
+                                    || (p128 == max_p128 && s > Self::entry(dp, doffs, max_id))
+                            };
+                            if is_gt {
+                                max_p8 = p8;
+                                max_p128 = p128_opt.unwrap_or_else(|| Self::prefix16_at8(s));
+                                max_id = id;
+                            }
+                        }
                     }
+                    irs[ir_w] = (id, run as u32);
+                    ir_w += 1;
+                    last_id = id;
+                    last_off = val_pos;
+                    last_len = slen;
+                    has_entries = true;
+                    group_add += 16 + slen;
                 }
-                self.id_runs.push((id, run as u32));
-                last_id = id;
-                last_off = doff + 4;
-                last_len = slen;
-                has_entries = true;
-                group_add += 16 + slen;
             }
+            self.dict_plain_len = dp_pos;
+            self.dict_offs_len = doff_w;
+            self.rg_new_entries = self
+                .rg_new_entries
+                .saturating_add((doff_w - old_doffs) as u32);
+            self.id_runs_len = ir_w;
             self.id_count += id_count_add;
             self.last_id = last_id;
             self.last_off = last_off as u32;
@@ -3924,17 +5116,17 @@ impl ByteDict {
         if self.table16.capacity() == 0 {
             self.table16.reserve(8192, |_| 0);
         }
-        let id = self.dict_offs.len() as u32;
+        let id = self.dict_offs_len as u32;
         debug_assert!(id < (1 << 24));
         let tag = (vlen32 << 24) | id;
         self.table16
             .insert_unique(h, (bits0, bits1, tag), |&(b0, b1, etag)| {
                 Self::hash_le16(b0, b1, (etag >> 24) as usize)
             });
-        let off = self.dict_plain.len() as u32;
-        self.dict_offs.push(off);
-        self.dict_plain.extend_from_slice(&vlen32.to_le_bytes());
-        self.dict_plain.extend_from_slice(v);
+        let off = self.append_dict_plain(vlen32, v);
+        let pushed_id = self.push_dict_off(off);
+        debug_assert_eq!(pushed_id, id);
+        self.rg_new_entries = self.rg_new_entries.saturating_add(1);
         self.observe_dict_minmax(v, id);
         self.last_id = id;
         self.last_off = off + 4;
@@ -3970,11 +5162,9 @@ impl ByteDict {
         if self.table.capacity() == 0 {
             self.table.reserve(4096, |_| 0);
         }
-        let id = self.dict_offs.len() as u32;
-        let off = self.dict_plain.len() as u32;
-        self.dict_offs.push(off);
-        self.dict_plain.extend_from_slice(&vlen32.to_le_bytes());
-        self.dict_plain.extend_from_slice(v);
+        let off = self.append_dict_plain(vlen32, v);
+        let id = self.push_dict_off(off);
+        self.rg_new_entries = self.rg_new_entries.saturating_add(1);
         {
             let dp = &self.dict_plain;
             self.table.insert_unique(
@@ -4011,7 +5201,7 @@ impl ByteDict {
             pos += 4 + len;
         }
         let n_ids = self.values_len();
-        let distinct = self.dict_offs.len();
+        let distinct = self.dict_offs_len;
         let runs = self.rg_runs as usize;
         self.emit_runs = n_ids >= 64 && runs * 3 <= n_ids;
         self.run_only = runs >= 64
@@ -4022,16 +5212,21 @@ impl ByteDict {
     #[inline]
     pub(crate) fn should_spill(&self) -> bool {
         let n = self.values_len();
-        let d = self.dict_offs.len();
+        let d = self.dict_offs_len;
+        let d_rg = if self.persisted {
+            self.rg_new_entries as usize
+        } else {
+            d
+        };
         n >= 2048
-            && ((n >= 8_192 && d * 4 > n * 3)
-                || ((self.dict_plain.len() >= (1 << 20) || d >= 16_384) && d * 3 > n))
+            && ((n >= 8_192 && d_rg * 4 > n * 3)
+                || ((self.dict_plain_len >= (1 << 20) || d >= 16_384) && d * 3 > n))
     }
 
     pub(crate) fn spill_to_plain(&mut self, pb: &mut PlainBytes) {
         pb.clear();
-        if !self.id_runs.is_empty() {
-            for &(id, cnt) in &self.id_runs {
+        if self.id_runs_len > 0 {
+            for &(id, cnt) in &self.id_runs[..self.id_runs_len] {
                 pb.push_repeat(Self::entry(&self.dict_plain, &self.dict_offs, id), cnt as usize);
             }
         } else {
@@ -4042,47 +5237,98 @@ impl ByteDict {
         self.rg_runs = 0;
         self.run_only = false;
         self.emit_runs = false;
+        self.disable_persist();
         self.clear();
+        self.dict_plain = Vec::new();
+        self.dict_plain_len = 0;
+        self.dict_offs = Vec::new();
+        self.dict_offs_len = 0;
+        self.id_runs = Vec::new();
+        self.id_runs_len = 0;
         self.cache16 = None;
         self.cache_long = None;
     }
 
     #[inline]
     pub(crate) fn dict_len(&self) -> usize {
-        self.dict_offs.len()
+        self.dict_offs_len
     }
 
     #[inline]
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.ids.len() * 4 + self.id_runs.len() * 8 + self.dict_plain.len() + self.dict_offs.len() * 4
+        self.ids.len() * 4 + self.id_runs_len * 8 + self.dict_plain_len + self.dict_offs_len * 4
     }
 
     pub(crate) fn min_max(&self) -> Option<(&[u8], &[u8])> {
-        (!self.dict_offs.is_empty()).then(|| {
-            (
-                Self::entry(&self.dict_plain, &self.dict_offs, self.min_id),
-                Self::entry(&self.dict_plain, &self.dict_offs, self.max_id),
-            )
-        })
+        if self.dict_offs_len == 0 || self.values_len() == 0 {
+            return None;
+        }
+        let (lo, hi) = if self.rg_minmax_ready {
+            (self.rg_min_id, self.rg_max_id)
+        } else {
+            (self.min_id, self.max_id)
+        };
+        Some((
+            Self::entry(&self.dict_plain, &self.dict_offs, lo),
+            Self::entry(&self.dict_plain, &self.dict_offs, hi),
+        ))
     }
 
     pub(crate) fn clear(&mut self) {
         let n_ids = self.values_len();
         if n_ids >= 64 && self.rg_runs > 0 {
-            let distinct = self.dict_offs.len();
+            let distinct = self.dict_offs_len;
             let runs = self.rg_runs as usize;
             self.emit_runs = runs * 3 <= n_ids;
             self.run_only = self.rg_runs >= 64
                 && ((runs * 4 <= n_ids && distinct * 2 >= runs)
                     || (runs * 6 <= n_ids && distinct * 5 >= runs * 2));
         }
+        if self.persist_enabled
+            && !self.run_only
+            && self.dict_offs_len > 0
+            && self.dict_offs_len <= PERSIST_MAX_DICT_LEN
+            && self.dict_plain_len <= PERSIST_MAX_DICT_BYTES
+        {
+            self.persisted = true;
+            self.rg_runs = 0;
+            self.rg_new_entries = 0;
+            self.rg_minmax_ready = false;
+            self.ids.clear();
+            self.id_runs_len = 0;
+            if self.id_runs.len() > 262_144 {
+                self.id_runs.truncate(65_536);
+                self.id_runs.shrink_to(65_536);
+            }
+            self.id_count = 0;
+            return;
+        }
+        self.persisted = false;
         self.rg_runs = 0;
+        self.rg_new_entries = 0;
+        self.rg_minmax_ready = false;
+        self.ranked_len = 0;
+        self.cached_dict_comp.clear();
+        self.cached_dict_count = 0;
+        self.cached_dict_hdr_len = 0;
         self.table.clear();
         self.table16.clear();
-        self.dict_plain.clear();
-        self.dict_offs.clear();
+        self.dict_plain_len = 0;
+        if self.dict_plain.len() > (4 << 20) {
+            self.dict_plain.truncate(2 << 20);
+            self.dict_plain.shrink_to(2 << 20);
+        }
+        self.dict_offs_len = 0;
+        if self.dict_offs.len() > 262_144 {
+            self.dict_offs.truncate(65_536);
+            self.dict_offs.shrink_to(65_536);
+        }
         self.ids.clear();
-        self.id_runs.clear();
+        self.id_runs_len = 0;
+        if self.id_runs.len() > 262_144 {
+            self.id_runs.truncate(65_536);
+            self.id_runs.shrink_to(65_536);
+        }
         self.id_count = 0;
         self.last_id = 0;
         self.last_off = 0;
@@ -4125,8 +5371,10 @@ pub(crate) struct PrimCol64 {
     state: FixedState,
     table: HashTable<u32>,
     pub(crate) dict_plain: Vec<u8>,
+    pub(crate) dict_plain_len: usize,
     pub(crate) ids: Vec<u32>,
     pub(crate) id_runs: Vec<(u32, u32)>,
+    id_runs_len: usize,
     id_count: usize,
     last_bits: u64,
     last_id: u32,
@@ -4160,13 +5408,15 @@ impl PrimCol64 {
             state: FixedState::with_seed(HASH_SEED),
             table: HashTable::new(),
             dict_plain: Vec::new(),
+            dict_plain_len: 0,
             ids: Vec::new(),
             id_runs: Vec::new(),
+            id_runs_len: 0,
             id_count: 0,
             last_bits: 0,
             last_id: 0,
             cache_gen: 1,
-            cache64: Box::new([(0u16, 0u32, 0u64); 256]),
+            cache64: Box::new([(0, 0, 0); 256]),
             min_i: i64::MAX,
             max_i: i64::MIN,
             min_f: f64::INFINITY,
@@ -4191,6 +5441,25 @@ impl PrimCol64 {
     }
 
     #[inline(always)]
+    pub(crate) fn dict_plain_bytes(&self) -> &[u8] {
+        &self.dict_plain[..self.dict_plain_len]
+    }
+
+    #[inline(always)]
+    fn append_dict_u64(&mut self, bits: u64) -> u32 {
+        let off = self.dict_plain_len;
+        let id = (off / 8) as u32;
+        let end = off + 8;
+        if end > self.dict_plain.len() {
+            let grow = (end - self.dict_plain.len()).max(256);
+            self.dict_plain.resize(self.dict_plain.len() + grow, 0);
+        }
+        self.dict_plain[off..end].copy_from_slice(&bits.to_le_bytes());
+        self.dict_plain_len = end;
+        id
+    }
+
+    #[inline(always)]
     fn dict_val(dict_plain: &[u8], id: u32) -> u64 {
         let o = (id as usize) * 8;
         u64::from_le_bytes(dict_plain[o..o + 8].try_into().unwrap())
@@ -4202,8 +5471,31 @@ impl PrimCol64 {
     }
 
     #[inline(always)]
+    fn put_cache64(&mut self, slot: usize, id: u32, bits: u64) {
+        if self.i16_dense.is_empty() {
+            self.cache64[slot] = (self.cache_gen, id, bits);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn id_runs_slice(&self) -> &[(u32, u32)] {
+        &self.id_runs[..self.id_runs_len]
+    }
+
+    #[inline(always)]
+    fn push_id_run_raw(&mut self, id: u32, run: u32) {
+        let idx = self.id_runs_len;
+        if idx >= self.id_runs.len() {
+            let new_len = (idx + 1).max(self.id_runs.len().saturating_mul(2).max(64));
+            self.id_runs.resize(new_len, (0, 0));
+        }
+        self.id_runs[idx] = (id, run);
+        self.id_runs_len = idx + 1;
+    }
+
+    #[inline(always)]
     pub(crate) fn values_len(&self) -> usize {
-        if !self.id_runs.is_empty() {
+        if self.id_runs_len > 0 {
             self.id_count
         } else {
             self.ids.len()
@@ -4212,9 +5504,9 @@ impl PrimCol64 {
 
     #[inline(always)]
     pub(crate) fn dict_ids(&self) -> DictIds<'_> {
-        if !self.id_runs.is_empty() {
+        if self.id_runs_len > 0 {
             DictIds::Runs {
-                runs: &self.id_runs,
+                runs: &self.id_runs[..self.id_runs_len],
                 len: self.id_count,
             }
         } else {
@@ -4224,8 +5516,11 @@ impl PrimCol64 {
 
     #[inline(always)]
     pub(crate) fn reserve_ids(&mut self, n: usize) {
-        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || !self.id_runs.is_empty() {
-            self.id_runs.reserve((n >> 3).max(1));
+        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || self.id_runs_len > 0 {
+            let need = self.id_runs_len + (n >> 3).max(1);
+            if self.id_runs.capacity() < need {
+                self.id_runs.reserve(need - self.id_runs.len());
+            }
         } else {
             self.ids.reserve(n + 16);
         }
@@ -4233,15 +5528,13 @@ impl PrimCol64 {
 
     #[inline(always)]
     fn append_id_run(&mut self, id: u32, run: usize) -> usize {
-        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || !self.id_runs.is_empty() {
+        if ((self.emit_runs || self.run_only) && self.ids.is_empty()) || self.id_runs_len > 0 {
             self.id_count += run;
-            if let Some(last) = self.id_runs.last_mut() {
-                if last.0 == id {
-                    last.1 += run as u32;
-                    return 0;
-                }
+            if self.id_runs_len > 0 && self.id_runs[self.id_runs_len - 1].0 == id {
+                self.id_runs[self.id_runs_len - 1].1 += run as u32;
+                return 0;
             }
-            self.id_runs.push((id, run as u32));
+            self.push_id_run_raw(id, run as u32);
             8
         } else {
             if run == 1 {
@@ -4262,9 +5555,8 @@ impl PrimCol64 {
     fn init_i16_dense_and_insert(&mut self, v: i64, run: usize) -> usize {
         self.i16_dense = vec![(0u16, 0u16); I16_DENSE_SLOTS];
         let slot = (v + 32_768) as usize;
-        let id = (self.dict_plain.len() / 8) as u32;
+        let id = self.append_dict_u64(v as u64);
         self.i16_dense[slot] = (self.cache_gen, id as u16);
-        self.dict_plain.extend_from_slice(&v.to_le_bytes());
         if !self.has_minmax {
             self.min_i = v;
             self.max_i = v;
@@ -4285,7 +5577,7 @@ impl PrimCol64 {
     #[cold]
     #[inline(never)]
     fn backfill_table_from_run_only(&mut self) {
-        let n = self.dict_plain.len() / 8;
+        let n = self.dict_plain_len / 8;
         if self.table.capacity() == 0 {
             self.table.reserve(n.max(8192), |_| 0);
         }
@@ -4309,13 +5601,12 @@ impl PrimCol64 {
     #[inline(always)]
     fn push_i64_dict_fast(&mut self, v: i64, run: usize) -> usize {
         let bits = v as u64;
-        if !self.dict_plain.is_empty() && self.last_bits == bits {
+        if self.dict_plain_len > 0 && self.last_bits == bits {
             return self.append_id_run(self.last_id, run);
         }
         self.rg_runs = self.rg_runs.saturating_add(1);
-        if self.run_only && (self.dict_plain.len() / 8) < 32_768 {
-            let id = (self.dict_plain.len() / 8) as u32;
-            self.dict_plain.extend_from_slice(&v.to_le_bytes());
+        if self.run_only && (self.dict_plain_len / 8) < 32_768 {
+            let id = self.append_dict_u64(bits);
             if !self.has_minmax {
                 self.min_i = v;
                 self.max_i = v;
@@ -4341,11 +5632,10 @@ impl PrimCol64 {
                 self.last_id = id;
                 return self.append_id_run(id, run);
             }
-            let next_id = self.dict_plain.len() / 8;
+            let next_id = self.dict_plain_len / 8;
             if self.table.is_empty() && next_id < 65_535 {
-                let id = next_id as u32;
+                let id = self.append_dict_u64(bits);
                 self.i16_dense[slot] = (self.cache_gen, id as u16);
-                self.dict_plain.extend_from_slice(&v.to_le_bytes());
                 if !self.has_minmax {
                     self.min_i = v;
                     self.max_i = v;
@@ -4373,7 +5663,7 @@ impl PrimCol64 {
         if self.i16_dense_enabled
             && self.i16_dense.is_empty()
             && self.table.is_empty()
-            && self.dict_plain.is_empty()
+            && self.dict_plain_len == 0
             && (-32_768..=32_767).contains(&v)
         {
             return self.init_i16_dense_and_insert(v, run);
@@ -4382,7 +5672,7 @@ impl PrimCol64 {
         if !self.table.is_empty() {
             let dp = &self.dict_plain;
             if let Some(&id) = self.table.find(h, |&eid| Self::dict_val(dp, eid) == bits) {
-                self.cache64[slot] = (self.cache_gen, id, bits);
+                self.put_cache64(slot, id, bits);
                 self.last_bits = bits;
                 self.last_id = id;
                 return self.append_id_run(id, run);
@@ -4393,13 +5683,12 @@ impl PrimCol64 {
 
     #[inline(always)]
     fn push_f64_dict_fast(&mut self, v: f64, bits: u64, run: usize) -> usize {
-        if !self.dict_plain.is_empty() && self.last_bits == bits {
+        if self.dict_plain_len > 0 && self.last_bits == bits {
             return self.append_id_run(self.last_id, run);
         }
         self.rg_runs = self.rg_runs.saturating_add(1);
-        if self.run_only && (self.dict_plain.len() / 8) < 32_768 {
-            let id = (self.dict_plain.len() / 8) as u32;
-            self.dict_plain.extend_from_slice(&bits.to_le_bytes());
+        if self.run_only && (self.dict_plain_len / 8) < 32_768 {
+            let id = self.append_dict_u64(bits);
             if !v.is_nan() {
                 if !self.has_minmax {
                     self.min_f = v;
@@ -4429,7 +5718,7 @@ impl PrimCol64 {
         if !self.table.is_empty() {
             let dp = &self.dict_plain;
             if let Some(&id) = self.table.find(h, |&eid| Self::dict_val(dp, eid) == bits) {
-                self.cache64[slot] = (self.cache_gen, id, bits);
+                self.put_cache64(slot, id, bits);
                 self.last_bits = bits;
                 self.last_id = id;
                 return self.append_id_run(id, run);
@@ -4447,14 +5736,14 @@ impl PrimCol64 {
             self.backfill_table_from_run_only();
             let dp = &self.dict_plain;
             if let Some(&id) = self.table.find(h, |&eid| Self::dict_val(dp, eid) == bits) {
-                self.cache64[slot] = (self.cache_gen, id, bits);
+                self.put_cache64(slot, id, bits);
                 self.last_bits = bits;
                 self.last_id = id;
                 return self.append_id_run(id, run);
             }
         }
-        if !self.i16_dense.is_empty() && self.table.is_empty() && !self.dict_plain.is_empty() {
-            let n = self.dict_plain.len() / 8;
+        if !self.i16_dense.is_empty() && self.table.is_empty() && self.dict_plain_len > 0 {
+            let n = self.dict_plain_len / 8;
             self.table.reserve(n.max(8192), |_| 0);
             let state = &self.state;
             let dp = &self.dict_plain;
@@ -4469,7 +5758,7 @@ impl PrimCol64 {
                 .table
                 .find(h, |&eid| Self::dict_val(&self.dict_plain, eid) == bits)
             {
-                self.cache64[slot] = (self.cache_gen, id, bits);
+                self.put_cache64(slot, id, bits);
                 self.last_bits = bits;
                 self.last_id = id;
                 return self.append_id_run(id, run);
@@ -4478,14 +5767,13 @@ impl PrimCol64 {
         if self.table.capacity() == 0 {
             self.table.reserve(8192, |_| 0);
         }
-        let id = (self.dict_plain.len() / 8) as u32;
+        let id = self.append_dict_u64(bits);
         {
             let state = &self.state;
             let dp = &self.dict_plain;
             self.table
                 .insert_unique(h, id, |&eid| hash_u64(state, Self::dict_val(dp, eid)));
         }
-        self.dict_plain.extend_from_slice(&v.to_le_bytes());
         if !self.has_minmax {
             self.min_i = v;
             self.max_i = v;
@@ -4501,7 +5789,7 @@ impl PrimCol64 {
         if !self.i16_dense.is_empty() && (-32_768..=32_767).contains(&v) && id < 65_535 {
             self.i16_dense[(v + 32_768) as usize] = (self.cache_gen, id as u16);
         }
-        self.cache64[slot] = (self.cache_gen, id, bits);
+        self.put_cache64(slot, id, bits);
         self.last_bits = bits;
         self.last_id = id;
         8 + self.append_id_run(id, run)
@@ -4515,7 +5803,7 @@ impl PrimCol64 {
             self.backfill_table_from_run_only();
             let dp = &self.dict_plain;
             if let Some(&id) = self.table.find(h, |&eid| Self::dict_val(dp, eid) == bits) {
-                self.cache64[slot] = (self.cache_gen, id, bits);
+                self.put_cache64(slot, id, bits);
                 self.last_bits = bits;
                 self.last_id = id;
                 return self.append_id_run(id, run);
@@ -4524,14 +5812,13 @@ impl PrimCol64 {
         if self.table.capacity() == 0 {
             self.table.reserve(8192, |_| 0);
         }
-        let id = (self.dict_plain.len() / 8) as u32;
+        let id = self.append_dict_u64(bits);
         {
             let state = &self.state;
             let dp = &self.dict_plain;
             self.table
                 .insert_unique(h, id, |&eid| hash_u64(state, Self::dict_val(dp, eid)));
         }
-        self.dict_plain.extend_from_slice(&bits.to_le_bytes());
         if !v.is_nan() {
             if !self.has_minmax {
                 self.min_f = v;
@@ -4546,7 +5833,7 @@ impl PrimCol64 {
                 }
             }
         }
-        self.cache64[slot] = (self.cache_gen, id, bits);
+        self.put_cache64(slot, id, bits);
         self.last_bits = bits;
         self.last_id = id;
         8 + self.append_id_run(id, run)
@@ -4610,66 +5897,73 @@ impl PrimCol64 {
         if self.use_dict {
             if self.run_only
                 && self.ids.is_empty()
-                && (self.dict_plain.len() / 8) + runs.len() < 32_768
+                && (self.dict_plain_len / 8) + runs.len() < 32_768
             {
-                self.dict_plain.reserve(runs.len() * 8);
-                self.id_runs.reserve(runs.len());
+                let old_dp = self.dict_plain_len;
+                let need_dp = old_dp + runs.len() * 8;
+                if self.dict_plain.len() < need_dp {
+                    self.dict_plain.resize(need_dp, 0);
+                }
+                let old_ir = self.id_runs_len;
+                let need_ir = old_ir + runs.len();
+                if self.id_runs.len() < need_ir {
+                    self.id_runs.resize(need_ir, (0, 0));
+                }
+                let mut dp_pos = old_dp;
+                let mut ir_w = old_ir;
                 let mut min_v = self.min_i;
                 let mut max_v = self.max_i;
                 let mut last_bits = self.last_bits;
                 let mut last_id = self.last_id;
-                let mut next_id = (self.dict_plain.len() / 8) as u32;
+                let mut next_id = (old_dp / 8) as u32;
                 let mut has_dict = next_id > 0;
                 let mut rg_runs = self.rg_runs;
                 let mut added = 0usize;
                 let mut id_count_add = 0usize;
                 let mut any_val = false;
-                let mut tmp = [0u8; 2048];
-                let mut wp = 0usize;
-                for &(k16, run16) in runs {
-                    let run = run16 as usize;
-                    if run == 0 {
-                        continue;
-                    }
-                    any_val = true;
-                    id_count_add += run;
-                    let v = vals[k16 as usize];
-                    let bits = v as u64;
-                    if has_dict && bits == last_bits {
-                        if let Some(last_r) = self.id_runs.last_mut() {
-                            if last_r.0 == last_id {
-                                last_r.1 += run as u32;
-                                continue;
-                            }
+                {
+                    let dp = &mut self.dict_plain[..need_dp];
+                    let irs = &mut self.id_runs[..need_ir];
+                    for &(k16, run16) in runs {
+                        let run = run16 as usize;
+                        if run == 0 {
+                            continue;
                         }
-                        self.id_runs.push((last_id, run as u32));
-                        added += 8;
-                        continue;
+                        any_val = true;
+                        id_count_add += run;
+                        let v = vals[k16 as usize];
+                        let bits = v as u64;
+                        if has_dict && bits == last_bits {
+                            if ir_w > 0 && irs[ir_w - 1].0 == last_id {
+                                irs[ir_w - 1].1 += run as u32;
+                            } else {
+                                irs[ir_w] = (last_id, run as u32);
+                                ir_w += 1;
+                                added += 8;
+                            }
+                            continue;
+                        }
+                        rg_runs = rg_runs.saturating_add(1);
+                        let id = next_id;
+                        next_id += 1;
+                        dp[dp_pos..dp_pos + 8].copy_from_slice(&v.to_le_bytes());
+                        dp_pos += 8;
+                        if v < min_v {
+                            min_v = v;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                        }
+                        irs[ir_w] = (id, run as u32);
+                        ir_w += 1;
+                        last_bits = bits;
+                        last_id = id;
+                        has_dict = true;
+                        added += 16;
                     }
-                    rg_runs = rg_runs.saturating_add(1);
-                    let id = next_id;
-                    next_id += 1;
-                    tmp[wp..wp + 8].copy_from_slice(&v.to_le_bytes());
-                    wp += 8;
-                    if wp == tmp.len() {
-                        self.dict_plain.extend_from_slice(&tmp);
-                        wp = 0;
-                    }
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                    self.id_runs.push((id, run as u32));
-                    last_bits = bits;
-                    last_id = id;
-                    has_dict = true;
-                    added += 16;
                 }
-                if wp > 0 {
-                    self.dict_plain.extend_from_slice(&tmp[..wp]);
-                }
+                self.dict_plain_len = dp_pos;
+                self.id_runs_len = ir_w;
                 self.id_count += id_count_add;
                 if any_val {
                     self.min_i = min_v;
@@ -4868,10 +6162,20 @@ impl PrimCol64 {
         if self.use_dict {
             if self.run_only
                 && self.ids.is_empty()
-                && (self.dict_plain.len() / 8) + runs.len() < 32_768
+                && (self.dict_plain_len / 8) + runs.len() < 32_768
             {
-                self.dict_plain.reserve(runs.len() * 8);
-                self.id_runs.reserve(runs.len());
+                let old_dp = self.dict_plain_len;
+                let need_dp = old_dp + runs.len() * 8;
+                if self.dict_plain.len() < need_dp {
+                    self.dict_plain.resize(need_dp, 0);
+                }
+                let old_ir = self.id_runs_len;
+                let need_ir = old_ir + runs.len();
+                if self.id_runs.len() < need_ir {
+                    self.id_runs.resize(need_ir, (0, 0));
+                }
+                let mut dp_pos = old_dp;
+                let mut ir_w = old_ir;
                 let mut min_ord = if self.has_minmax {
                     Self::f64_bits_to_ord_i64(self.min_f.to_bits())
                 } else {
@@ -4885,47 +6189,57 @@ impl PrimCol64 {
                 let mut any_nan = 0u64;
                 let mut last_bits = self.last_bits;
                 let mut last_id = self.last_id;
-                let mut has_dict = !self.dict_plain.is_empty();
+                let mut next_id = (old_dp / 8) as u32;
+                let mut has_dict = next_id > 0;
                 let mut rg_runs = self.rg_runs;
                 let mut added = 0usize;
+                let mut id_count_add = 0usize;
                 let mut any_new = false;
-                for &(k16, run16) in runs {
-                    let run = run16 as usize;
-                    if run == 0 {
-                        continue;
-                    }
-                    let bits = vals[k16 as usize] as u64;
-                    if has_dict && bits == last_bits {
-                        self.id_count += run;
-                        if let Some(last_r) = self.id_runs.last_mut() {
-                            if last_r.0 == last_id {
-                                last_r.1 += run as u32;
-                                continue;
-                            }
+                {
+                    let dp = &mut self.dict_plain[..need_dp];
+                    let irs = &mut self.id_runs[..need_ir];
+                    for &(k16, run16) in runs {
+                        let run = run16 as usize;
+                        if run == 0 {
+                            continue;
                         }
-                        self.id_runs.push((last_id, run as u32));
-                        added += 8;
-                        continue;
+                        id_count_add += run;
+                        let bits = vals[k16 as usize] as u64;
+                        if has_dict && bits == last_bits {
+                            if ir_w > 0 && irs[ir_w - 1].0 == last_id {
+                                irs[ir_w - 1].1 += run as u32;
+                            } else {
+                                irs[ir_w] = (last_id, run as u32);
+                                ir_w += 1;
+                                added += 8;
+                            }
+                            continue;
+                        }
+                        rg_runs = rg_runs.saturating_add(1);
+                        let id = next_id;
+                        next_id += 1;
+                        dp[dp_pos..dp_pos + 8].copy_from_slice(&bits.to_le_bytes());
+                        dp_pos += 8;
+                        any_new = true;
+                        any_nan |= ((bits & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000) as u64;
+                        let ord = Self::f64_bits_to_ord_i64(bits);
+                        if ord < min_ord {
+                            min_ord = ord;
+                        }
+                        if ord > max_ord {
+                            max_ord = ord;
+                        }
+                        irs[ir_w] = (id, run as u32);
+                        ir_w += 1;
+                        last_bits = bits;
+                        last_id = id;
+                        has_dict = true;
+                        added += 16;
                     }
-                    rg_runs = rg_runs.saturating_add(1);
-                    let id = (self.dict_plain.len() / 8) as u32;
-                    self.dict_plain.extend_from_slice(&bits.to_le_bytes());
-                    any_new = true;
-                    any_nan |= ((bits & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000) as u64;
-                    let ord = Self::f64_bits_to_ord_i64(bits);
-                    if ord < min_ord {
-                        min_ord = ord;
-                    }
-                    if ord > max_ord {
-                        max_ord = ord;
-                    }
-                    self.id_count += run;
-                    self.id_runs.push((id, run as u32));
-                    last_bits = bits;
-                    last_id = id;
-                    has_dict = true;
-                    added += 16;
                 }
+                self.dict_plain_len = dp_pos;
+                self.id_runs_len = ir_w;
+                self.id_count += id_count_add;
                 if any_new {
                     if any_nan == 0 {
                         self.min_f = Self::ord_i64_to_f64(min_ord);
@@ -5233,9 +6547,9 @@ impl PrimCol64 {
     /// Populate `dict_plain` + `ids` from `plain[HEADROOM..plain_len]` when Row Group #0 picks dictionary.
     pub(crate) fn populate_dict_from_plain(&mut self) {
         self.table.clear();
-        self.dict_plain.clear();
+        self.dict_plain_len = 0;
         self.ids.clear();
-        self.id_runs.clear();
+        self.id_runs_len = 0;
         self.id_count = 0;
         self.rg_runs = 0;
         self.run_only = false;
@@ -5268,7 +6582,7 @@ impl PrimCol64 {
         self.max_f = saved_max_f;
         self.has_minmax = saved_has_mm;
         let n_ids = self.values_len();
-        let distinct = self.dict_plain.len() / 8;
+        let distinct = self.dict_plain_len / 8;
         let runs = self.rg_runs as usize;
         self.emit_runs = n_ids >= 64 && runs * 3 <= n_ids;
         self.run_only = runs >= 64
@@ -5298,8 +6612,8 @@ impl PrimCol64 {
         {
             let dst = reserve_plain_slice(&mut self.plain, &mut self.plain_len, total * 8);
             let mut wp = 0usize;
-            if !self.id_runs.is_empty() {
-                for &(id, cnt) in &self.id_runs {
+            if self.id_runs_len > 0 {
+                for &(id, cnt) in &self.id_runs[..self.id_runs_len] {
                     let o = (id as usize) * 8;
                     let s = &self.dict_plain[o..o + 8];
                     let end = wp + (cnt as usize) * 8;
@@ -5322,9 +6636,11 @@ impl PrimCol64 {
         self.run_only = false;
         self.emit_runs = false;
         self.table.clear();
-        self.dict_plain.clear();
+        self.dict_plain = Vec::new();
+        self.dict_plain_len = 0;
         self.ids.clear();
-        self.id_runs.clear();
+        self.id_runs = Vec::new();
+        self.id_runs_len = 0;
         self.id_count = 0;
         self.cache_gen = self.cache_gen.wrapping_add(1);
         if self.cache_gen == 0 {
@@ -5338,13 +6654,13 @@ impl PrimCol64 {
 
     #[inline]
     pub(crate) fn dict_len(&self) -> usize {
-        self.dict_plain.len() / 8
+        self.dict_plain_len / 8
     }
 
     #[inline]
     pub(crate) fn resident_bytes(&self) -> usize {
         if self.use_dict {
-            self.ids.len() * 4 + self.id_runs.len() * 8 + self.dict_plain.len()
+            self.ids.len() * 4 + self.id_runs_len * 8 + self.dict_plain_len
         } else {
             self.plain_len.saturating_sub(HEADROOM)
         }
@@ -5361,9 +6677,9 @@ impl PrimCol64 {
     /// Materialize decoded `i64` values for fallback `parquet-rs` writers (`int_encoding=delta` / `Always`).
     pub(crate) fn to_i64_vec(&self) -> Vec<i64> {
         if self.use_dict {
-            if !self.id_runs.is_empty() {
+            if self.id_runs_len > 0 {
                 let mut out = Vec::with_capacity(self.id_count);
-                for &(id, cnt) in &self.id_runs {
+                for &(id, cnt) in &self.id_runs[..self.id_runs_len] {
                     let v = Self::dict_val(&self.dict_plain, id) as i64;
                     out.resize(out.len() + cnt as usize, v);
                 }
@@ -5384,9 +6700,9 @@ impl PrimCol64 {
 
     pub(crate) fn to_f64_vec(&self) -> Vec<f64> {
         if self.use_dict {
-            if !self.id_runs.is_empty() {
+            if self.id_runs_len > 0 {
                 let mut out = Vec::with_capacity(self.id_count);
-                for &(id, cnt) in &self.id_runs {
+                for &(id, cnt) in &self.id_runs[..self.id_runs_len] {
                     let v = f64::from_bits(Self::dict_val(&self.dict_plain, id));
                     out.resize(out.len() + cnt as usize, v);
                 }
@@ -5408,7 +6724,7 @@ impl PrimCol64 {
     pub(crate) fn clear(&mut self) {
         let n_ids = self.values_len();
         if n_ids >= 64 && self.rg_runs > 0 {
-            let distinct = self.dict_plain.len() / 8;
+            let distinct = self.dict_plain_len / 8;
             let runs = self.rg_runs as usize;
             self.emit_runs = runs * 3 <= n_ids;
             self.run_only = self.rg_runs >= 64
@@ -5426,9 +6742,17 @@ impl PrimCol64 {
         }
         self.count = 0;
         self.table.clear();
-        self.dict_plain.clear();
+        self.dict_plain_len = 0;
+        if self.dict_plain.len() > (2 << 20) {
+            self.dict_plain.truncate(512 << 10);
+            self.dict_plain.shrink_to(512 << 10);
+        }
         self.ids.clear();
-        self.id_runs.clear();
+        self.id_runs_len = 0;
+        if self.id_runs.len() > 262_144 {
+            self.id_runs.truncate(65_536);
+            self.id_runs.shrink_to(65_536);
+        }
         self.id_count = 0;
         self.cache_gen = self.cache_gen.wrapping_add(1);
         if self.cache_gen == 0 {
@@ -7096,7 +8420,7 @@ mod tests {
             .append_dict_column(
                 &mut rg,
                 d1,
-                &col1.dict_plain,
+                col1.dict_plain_bytes(),
                 col1.dict_len(),
                 col1.dict_ids(),
                 &defs1,
@@ -7112,7 +8436,7 @@ mod tests {
             .append_dict_column(
                 &mut rg,
                 d2,
-                &col2.dict_plain,
+                col2.dict_plain_bytes(),
                 col2.dict_len(),
                 col2.dict_ids(),
                 &defs2,
@@ -7246,7 +8570,7 @@ mod tests {
             .append_dict_column(
                 &mut rg,
                 cols[1].clone(),
-                &col1.dict_plain,
+                col1.dict_plain_bytes(),
                 col1.dict_len(),
                 col1.dict_ids(),
                 &defs1,
@@ -7413,7 +8737,7 @@ mod tests {
                 .append_dict_column(
                     &mut rg,
                     col_descrs[1].clone(),
-                    &c1_a.dict_plain,
+                    c1_a.dict_plain_bytes(),
                     c1_a.dict_len(),
                     c1_a.dict_ids(),
                     &[],
@@ -7450,7 +8774,7 @@ mod tests {
                     &mut dir_out,
                     &mut dir_off,
                     col_descrs[1].clone(),
-                    &c1_b.dict_plain,
+                    c1_b.dict_plain_bytes(),
                     c1_b.dict_len(),
                     c1_b.dict_ids(),
                     &[],
@@ -7603,9 +8927,9 @@ mod tests {
         cat_bd.push(&s_b);
         cat_bd.push(&s_a);
         cat_bd.push(&s_b);
-        let got_ids: Vec<u32> = if !cat_bd.id_runs.is_empty() {
+        let got_ids: Vec<u32> = if !cat_bd.id_runs_slice().is_empty() {
             cat_bd
-                .id_runs
+                .id_runs_slice()
                 .iter()
                 .flat_map(|&(id, cnt)| std::iter::repeat(id).take(cnt as usize))
                 .collect()
@@ -7888,7 +9212,7 @@ mod tests {
                         &mut out,
                         &mut file_off,
                         descr.clone(),
-                        &bd.dict_plain,
+                        bd.dict_plain_bytes(),
                         bd.dict_len(),
                         bd.dict_ids(),
                         &[],
@@ -8530,7 +9854,7 @@ mod tests {
                 &mut out,
                 &mut off,
                 descr.column(0),
-                &bd.dict_plain,
+                bd.dict_plain_bytes(),
                 bd.dict_len(),
                 bd.dict_ids(),
                 &[],
@@ -8570,7 +9894,7 @@ mod tests {
                 &mut out,
                 &mut off,
                 descr.column(1),
-                &p64.dict_plain,
+                p64.dict_plain_bytes(),
                 p64.dict_len(),
                 p64.dict_ids(),
                 &[],
@@ -8840,7 +10164,7 @@ mod tests {
         bd_ro.push_tail_runs(&wire_ro, &offs_ro, &lens_ro, &runs_ro, false, 400);
         assert_eq!(bd_ro.values_len(), 400);
         let mut got_ro = Vec::with_capacity(400);
-        for &(id, cnt) in &bd_ro.id_runs {
+        for &(id, cnt) in bd_ro.id_runs_slice() {
             let s = ByteDict::entry(&bd_ro.dict_plain, &bd_ro.dict_offs, id).to_vec();
             for _ in 0..cnt {
                 got_ro.push(s.clone());
@@ -8899,7 +10223,7 @@ mod tests {
         let const_lens = vec![4u32; 256];
         bd_const.push_staged_slices(&const_wire, &const_offs, &const_lens);
         assert!(bd_const.ids.is_empty());
-        assert_eq!(bd_const.id_runs, vec![(0, 256)]);
+        assert_eq!(bd_const.id_runs_slice(), &[(0, 256)]);
 
         let mut p_const = PrimCol64::default();
         p_const.push_i64_batch(&vec![1_700_000_000_000_000i64; 500]);
@@ -8911,7 +10235,7 @@ mod tests {
         p_const.clear();
         p_const.push_i64_batch(&vec![1_700_000_000_000_000i64; 256]);
         assert!(p_const.ids.is_empty());
-        assert_eq!(p_const.id_runs, vec![(0, 256)]);
+        assert_eq!(p_const.id_runs_slice(), &[(0, 256)]);
 
         // Unclustered ByteDict::push_staged_slices across 3,000 cycling strings
         let mut bd_unc = ByteDict::default();
@@ -9164,9 +10488,9 @@ mod tests {
             }
         }
         bd.push_staged_slices(&wire, &offs, &lens);
-        assert_eq!(bd.dict_offs.len(), 1000);
+        assert_eq!(bd.dict_len(), 1000);
         assert!(
-            bd.dict_offs.len() <= CACHE16_MAX_DICT,
+            bd.dict_len() <= CACHE16_MAX_DICT,
             "expected 1000-key short dictionary to stay within CACHE16_MAX_DICT ({})",
             CACHE16_MAX_DICT
         );
@@ -9246,10 +10570,1019 @@ mod tests {
             }
         }
         bd.push_staged_slices(&wire, &offs, &lens);
-        assert_eq!(bd.dict_offs.len(), 2600);
+        assert_eq!(bd.dict_len(), 2600);
         assert_eq!(bd.ids.len(), 5200);
         for i in 0..2600 {
             assert_eq!(bd.ids[i], bd.ids[2600 + i]);
         }
+    }
+
+    #[test]
+    fn fast_snappy_literal_bands_and_long_match_roundtrip() {
+        let mut enc = FastSnappy::new();
+        let mut dec = create_codec(Compression::SNAPPY, &CodecOptions::default())
+            .unwrap()
+            .unwrap();
+        let mut src = Vec::with_capacity(140_000);
+        // Exercise every literal band (1..=16, 17..=32, 33..=60, 61..=180) and match band (4..=256).
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        for band in [5usize, 16, 17, 24, 32, 33, 48, 60, 61, 128] {
+            for _ in 0..band {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                src.push((rng as u8) | 0x40);
+            }
+            // Follow with repeated patterns of length 4, 16, 32, 96, 200.
+            let anchor = b"extra_text_row_1048576_payload_segment_0123456789_abcdefghijklmnop";
+            src.extend_from_slice(anchor);
+            src.extend_from_slice(anchor);
+            src.extend_from_slice(anchor);
+            src.extend_from_slice(&anchor[..12]);
+        }
+        // Append multi-block 65536+ structured data.
+        while src.len() < 135_000 {
+            let row = format!(
+                "{{\"key\":\"val_{:07}\",\"extra\":\"extra_text_row_{:07}_constant_padding_block_0123456789\"}}",
+                src.len(),
+                src.len()
+            );
+            src.extend_from_slice(row.as_bytes());
+        }
+        let mut comp = vec![0u8; 256 << 10];
+        let clen = enc.compress_into(&src, &mut comp);
+        let mut out = Vec::with_capacity(src.len());
+        dec.decompress(&comp[..clen], &mut out, Some(src.len()))
+            .expect("snappy decompress");
+        assert_eq!(out, src);
+    }
+
+    #[test]
+    fn eq_bytes_likely_equal_exhaustive_single_byte_mutations_17_to_96() {
+        for n in 17..=96usize {
+            let a: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8).collect();
+            let mut b = a.clone();
+            assert!(eq_bytes_likely_equal(&a, &b), "equal failed for n={n}");
+            for pos in 0..n {
+                b[pos] ^= 0x01;
+                assert!(
+                    !eq_bytes_likely_equal(&a, &b),
+                    "missed single-byte diff at pos={pos} for n={n}"
+                );
+                b[pos] ^= 0x01;
+            }
+        }
+    }
+
+    #[test]
+    fn plain_bytes_and_byte_dict_3000_long_keys_and_short_fallback_exact() {
+        // PlainBytes wildcard copy across 0..=80 bytes + exact min/max.
+        let mut pb = PlainBytes::default();
+        let mut wire = Vec::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let mut expected_vals: Vec<Vec<u8>> = Vec::new();
+        for i in 0..320usize {
+            let l = i % 81;
+            let mut s = Vec::with_capacity(l);
+            for j in 0..l {
+                s.push(b'a' + (((i * 7 + j * 13) % 26) as u8));
+            }
+            offs.push(wire.len() as u32);
+            lens.push(s.len() as u32);
+            wire.extend_from_slice(&s);
+            expected_vals.push(s);
+        }
+        pb.push_staged_slices(&wire, &offs, &lens);
+        let (mn, mx) = pb.min_max().expect("min_max");
+        let exp_min = expected_vals.iter().min().unwrap().as_slice();
+        let exp_max = expected_vals.iter().max().unwrap().as_slice();
+        assert_eq!(mn, exp_min);
+        assert_eq!(mx, exp_max);
+        // Verify every encoded PLAIN byte_array entry byte-for-byte.
+        let active = &pb.buf[HEADROOM..pb.len];
+        let mut p = 0usize;
+        for (idx, exp) in expected_vals.iter().enumerate() {
+            let l = u32::from_le_bytes(active[p..p + 4].try_into().unwrap()) as usize;
+            assert_eq!(l, exp.len(), "entry {idx} len");
+            assert_eq!(&active[p + 4..p + 4 + l], exp.as_slice(), "entry {idx} bytes");
+            p += 4 + l;
+        }
+        assert_eq!(p, active.len());
+
+        // ByteDict: 3000 distinct 65-byte keys (2 passes) + mid-batch <= 16B fallback.
+        let mut bd = ByteDict::default();
+        let mut w2 = Vec::new();
+        let mut o2 = Vec::new();
+        let mut l2 = Vec::new();
+        let pad = "Z".repeat(52);
+        for _ in 0..2 {
+            for i in 0..3000u32 {
+                let s = format!("key_{i:05}_{pad}");
+                o2.push(w2.len() as u32);
+                l2.push(s.len() as u32);
+                w2.extend_from_slice(s.as_bytes());
+            }
+        }
+        // Append a mixed batch starting >16B then dropping to <=16B mid-batch.
+        let long_tail = format!("key_{:05}_{pad}", 42);
+        let short_val = b"short_after";
+        let mix_start = o2.len();
+        o2.push(w2.len() as u32);
+        l2.push(long_tail.len() as u32);
+        w2.extend_from_slice(long_tail.as_bytes());
+        o2.push(w2.len() as u32);
+        l2.push(short_val.len() as u32);
+        w2.extend_from_slice(short_val);
+        o2.push(w2.len() as u32);
+        l2.push(short_val.len() as u32);
+        w2.extend_from_slice(short_val);
+
+        for chunk in (0..o2.len()).step_by(256) {
+            let end = (chunk + 256).min(o2.len());
+            bd.push_staged_slices(&w2, &o2[chunk..end], &l2[chunk..end]);
+        }
+        assert_eq!(bd.dict_len(), 3001);
+        for i in 0..3000 {
+            assert_eq!(bd.ids[i], bd.ids[3000 + i], "key {i} id mismatch");
+        }
+        assert_eq!(bd.ids[mix_start], bd.ids[42]);
+        assert_eq!(bd.ids[mix_start + 1], bd.ids[mix_start + 2]);
+    }
+
+    #[test]
+    fn fast_snappy_u64_match_lengths_4_to_128_and_plain_bytes_p1_ties() {
+        let mut enc = FastSnappy::new();
+        let mut dec = create_codec(Compression::SNAPPY, &CodecOptions::default())
+            .unwrap()
+            .unwrap();
+        let mut src = Vec::new();
+        // Exercise exact match lengths across 4..=7 (inline tzcnt) and 8..=128 (find_match_len_from8).
+        for mlen in [4usize, 5, 6, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 128] {
+            let pat: Vec<u8> = (0..mlen)
+                .map(|j| b'A' + (((mlen * 11 + j * 7) % 26) as u8))
+                .collect();
+            src.extend_from_slice(&pat);
+            src.push(b'!');
+            src.extend_from_slice(&pat);
+            src.push(b'?');
+        }
+        let mut comp = vec![0u8; 64 << 10];
+        let clen = enc.compress_into(&src, &mut comp);
+        let mut out = Vec::with_capacity(src.len());
+        dec.decompress(&comp[..clen], &mut out, Some(src.len()))
+            .expect("decompress 4..128");
+        assert_eq!(out, src);
+
+        // PlainBytes mode==2 p1 interior fast-reject & 24-byte prefix ties.
+        let mut pb = PlainBytes::default();
+        let mut wire = Vec::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let mut expected = Vec::new();
+        for i in [500u32, 1, 9999, 2500, 1, 9999, 42, 7777] {
+            let s = format!("{{\"key\": \"val_{i}\", \"num\": {i:07}}}");
+            offs.push(wire.len() as u32);
+            lens.push(s.len() as u32);
+            wire.extend_from_slice(s.as_bytes());
+            expected.push(s.into_bytes());
+        }
+        // Add a 24-byte prefix tie with strictly smaller and strictly larger suffix.
+        for s in [
+            "{\"key\": \"val_1\", \"num\": 0000000}",
+            "{\"key\": \"val_9999\", \"num\": 9999999}",
+        ] {
+            offs.push(wire.len() as u32);
+            lens.push(s.len() as u32);
+            wire.extend_from_slice(s.as_bytes());
+            expected.push(s.as_bytes().to_vec());
+        }
+        pb.push_staged_slices(&wire, &offs, &lens);
+        let (mn, mx) = pb.min_max().unwrap();
+        assert_eq!(mn, expected.iter().min().unwrap().as_slice());
+        assert_eq!(mx, expected.iter().max().unwrap().as_slice());
+    }
+
+    #[test]
+    fn plain_bytes_streaming_sealed_pages_match_unsealed_with_and_without_late_nulls() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::Field;
+        use parquet::schema::types::{SchemaDescriptor, Type};
+        use std::sync::Arc;
+
+        let f0 = Arc::new(
+            Type::primitive_type_builder("c_nonnull", parquet::basic::Type::BYTE_ARRAY)
+                .with_converted_type(parquet::basic::ConvertedType::UTF8)
+                .build()
+                .unwrap(),
+        );
+        let f1 = Arc::new(
+            Type::primitive_type_builder("c_latenull", parquet::basic::Type::BYTE_ARRAY)
+                .with_converted_type(parquet::basic::ConvertedType::UTF8)
+                .build()
+                .unwrap(),
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![f0, f1])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(schema));
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+
+        let mut scratch = FastPageScratch::new_snappy().unwrap();
+        let mut pb0 = PlainBytes::default();
+        let mut pb1 = PlainBytes::default();
+        let mut defs1: Vec<i16> = Vec::new();
+        let mut exp0: Vec<String> = Vec::new();
+        let mut exp1: Vec<Option<String>> = Vec::new();
+        let pad = "x".repeat(90);
+
+        // Push 3,600 rows (~430 KiB per column -> 3 sealed 128 KiB pages + small tail page).
+        let nrows = 3_600usize;
+        for batch in (0..nrows).step_by(200) {
+            let end = (batch + 200).min(nrows);
+            let mut wire = Vec::new();
+            let mut offs = Vec::new();
+            let mut lens = Vec::new();
+            for i in batch..end {
+                // Deliberately put global min in page 0 and global max in tail page.
+                let s = if i == 5 {
+                    format!("extra_text_row_000000_{pad}")
+                } else if i == nrows - 2 {
+                    format!("extra_text_row_999999_{pad}")
+                } else {
+                    format!("extra_text_row_{i:06}_{pad}")
+                };
+                offs.push(wire.len() as u32);
+                lens.push(s.len() as u32);
+                wire.extend_from_slice(s.as_bytes());
+                exp0.push(s.clone());
+                if i >= nrows - 20 && (i % 3 == 0) {
+                    if defs1.is_empty() {
+                        defs1.resize(i, 1);
+                    }
+                    defs1.push(0);
+                    exp1.push(None);
+                } else {
+                    if !defs1.is_empty() {
+                        defs1.push(1);
+                    }
+                    pb1.push(s.as_bytes());
+                    exp1.push(Some(s));
+                }
+            }
+            pb0.push_staged_slices(&wire, &offs, &lens);
+            if pb0.len >= HEADROOM + (128 << 10) {
+                let delta = pb0.seal_hot_pages(&mut scratch).unwrap();
+                assert!(delta < 0, "compressible text page must shrink resident bytes");
+            }
+            if defs1.is_empty() && pb1.len >= HEADROOM + (128 << 10) {
+                let delta = pb1.seal_hot_pages(&mut scratch).unwrap();
+                assert!(delta < 0);
+            }
+        }
+        assert!(pb0.sealed_pages_len > 0);
+        assert!(pb1.sealed_pages_len > 0);
+        assert!(!defs1.is_empty(), "col1 must exercise late NULLs after sealing");
+
+        // Verify min/max stats survived page sealing & buf rewinds.
+        let (mn0, mx0) = pb0.min_max().unwrap();
+        assert_eq!(mn0, exp0.iter().min().unwrap().as_bytes());
+        assert_eq!(mx0, exp0.iter().max().unwrap().as_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PAR1");
+        let mut off = 4u64;
+        let mut crc_state = (crc32fast::Hasher::new(), 4usize);
+        crc_state.0.update(b"PAR1");
+        let mut h0 = Some(false);
+        let mut h1 = Some(false);
+        let st0 = stats_bytes(&schema_descr.column(0), pb0.min_max(), 0);
+        let nulls1 = (nrows - pb1.count) as u64;
+        let st1 = stats_bytes(&schema_descr.column(1), pb1.min_max(), nulls1);
+        let md0 = scratch
+            .write_plain_bytes_column_direct(
+                &mut out,
+                &mut off,
+                schema_descr.column(0),
+                &mut pb0,
+                &[],
+                nrows,
+                0,
+                st0,
+                &mut h0,
+                Some(&mut crc_state),
+            )
+            .unwrap();
+        let md1 = scratch
+            .write_plain_bytes_column_direct(
+                &mut out,
+                &mut off,
+                schema_descr.column(1),
+                &mut pb1,
+                &defs1,
+                nrows,
+                nulls1,
+                st1,
+                &mut h1,
+                Some(&mut crc_state),
+            )
+            .unwrap();
+        assert_eq!(md0.compression(), Compression::SNAPPY);
+        assert_eq!(md1.compression(), Compression::SNAPPY);
+        assert_eq!(crc_state.1, out.len());
+        assert_eq!(crc_state.0.clone().finalize(), crc32fast::hash(&out));
+
+        let rg_md = RowGroupMetaData::builder(schema_descr.clone())
+            .set_num_rows(nrows as i64)
+            .set_total_byte_size(md0.uncompressed_size() + md1.uncompressed_size())
+            .set_column_metadata(vec![md0, md1])
+            .set_file_offset(4)
+            .set_ordinal(0)
+            .build()
+            .unwrap();
+        finish_direct_parquet_file(&mut out, &mut off, schema_descr, &props, nrows as i64, vec![rg_md])
+            .unwrap();
+
+        let reader = SerializedFileReader::new(Bytes::from(out)).unwrap();
+        assert_eq!(reader.metadata().file_metadata().num_rows(), nrows as i64);
+        let mut got0 = Vec::with_capacity(nrows);
+        let mut got1 = Vec::with_capacity(nrows);
+        for row in reader.get_row_iter(None).unwrap() {
+            let row = row.unwrap();
+            match row.get_column_iter().next().unwrap().1 {
+                Field::Str(s) => got0.push(s.clone()),
+                other => panic!("unexpected col0 {other:?}"),
+            }
+            match row.get_column_iter().nth(1).unwrap().1 {
+                Field::Str(s) => got1.push(Some(s.clone())),
+                Field::Null => got1.push(None),
+                other => panic!("unexpected col1 {other:?}"),
+            }
+        }
+        assert_eq!(got0, exp0);
+        assert_eq!(got1, exp1);
+    }
+
+    #[test]
+    fn byte_dict_persistent_across_row_groups_preserves_exact_per_rg_minmax_and_cached_dict_page()
+    {
+        use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::file::statistics::Statistics;
+        use parquet::record::Field;
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        let col = Arc::new(
+            Type::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(LogicalType::String))
+                .build()
+                .unwrap(),
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![col])
+                .build()
+                .unwrap(),
+        );
+        let schema_descr = Arc::new(SchemaDescriptor::new(schema));
+        let props = Arc::new(WriterProperties::builder().build());
+        let mut scratch = FastPageScratch::new_snappy().unwrap();
+
+        let mut bd = ByteDict::default();
+        bd.enable_persist();
+        let pad = "P".repeat(90);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PAR1");
+        let mut off = 4u64;
+        let mut crc_state = (crc32fast::Hasher::new(), 4usize);
+        crc_state.0.update(b"PAR1");
+        let mut skip_hint = Some(false);
+        let mut rgs = Vec::new();
+        let mut expected_all = Vec::new();
+
+        // RG 0: 300 rows with val_0000..val_0299
+        for i in 0..300usize {
+            let s = format!("val_{i:04}_{pad}");
+            bd.push(s.as_bytes());
+            expected_all.push(s);
+        }
+        bd.prepare_rg_minmax();
+        let st0 = stats_bytes(&schema_descr.column(0), bd.min_max(), 0);
+        let rg0_off = off as i64;
+        let md0 = scratch
+            .write_byte_dict_column_direct(
+                &mut out,
+                &mut off,
+                schema_descr.column(0),
+                &mut bd,
+                &[],
+                300,
+                0,
+                st0,
+                &mut skip_hint,
+                Some(&mut crc_state),
+            )
+            .unwrap();
+        assert_eq!(bd.cached_dict_count, 300);
+        rgs.push(
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(300)
+                .set_total_byte_size(md0.uncompressed_size())
+                .set_column_metadata(vec![md0])
+                .set_file_offset(rg0_off)
+                .set_ordinal(0)
+                .build()
+                .unwrap(),
+        );
+        bd.clear();
+        assert_eq!(bd.dict_len(), 300, "persistent ByteDict must retain dictionary across RG clear");
+
+        // RG 1: 100 rows using ONLY subset val_0100..val_0150 (no global min/max!)
+        let mut rg1_min = String::new();
+        let mut rg1_max = String::new();
+        for i in 0..100usize {
+            let v = 100 + (i % 51);
+            let s = format!("val_{v:04}_{pad}");
+            if i == 0 || s < rg1_min {
+                rg1_min = s.clone();
+            }
+            if i == 0 || s > rg1_max {
+                rg1_max = s.clone();
+            }
+            bd.push(s.as_bytes());
+            expected_all.push(s);
+        }
+        bd.prepare_rg_minmax();
+        let st1 = stats_bytes(&schema_descr.column(0), bd.min_max(), 0);
+        let rg1_off = off as i64;
+        let md1 = scratch
+            .write_byte_dict_column_direct(
+                &mut out,
+                &mut off,
+                schema_descr.column(0),
+                &mut bd,
+                &[],
+                100,
+                0,
+                st1,
+                &mut skip_hint,
+                Some(&mut crc_state),
+            )
+            .unwrap();
+        assert_eq!(bd.cached_dict_count, 300);
+        match md1.statistics().unwrap() {
+            Statistics::ByteArray(s) => {
+                assert_eq!(s.min_bytes_opt().unwrap(), rg1_min.as_bytes());
+                assert_eq!(s.max_bytes_opt().unwrap(), rg1_max.as_bytes());
+            }
+            other => panic!("unexpected stats {other:?}"),
+        }
+        rgs.push(
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(100)
+                .set_total_byte_size(md1.uncompressed_size())
+                .set_column_metadata(vec![md1])
+                .set_file_offset(rg1_off)
+                .set_ordinal(1)
+                .build()
+                .unwrap(),
+        );
+        bd.clear();
+
+        // RG 2: 120 rows with val_0050..val_0349 (adds 50 new dictionary entries!)
+        let mut rg2_min = String::new();
+        let mut rg2_max = String::new();
+        for i in 0..120usize {
+            let v = if i < 50 { 300 + i } else { 50 + (i - 50) };
+            let s = format!("val_{v:04}_{pad}");
+            if i == 0 || s < rg2_min {
+                rg2_min = s.clone();
+            }
+            if i == 0 || s > rg2_max {
+                rg2_max = s.clone();
+            }
+            bd.push(s.as_bytes());
+            expected_all.push(s);
+        }
+        bd.prepare_rg_minmax();
+        let st2 = stats_bytes(&schema_descr.column(0), bd.min_max(), 0);
+        let rg2_off = off as i64;
+        let md2 = scratch
+            .write_byte_dict_column_direct(
+                &mut out,
+                &mut off,
+                schema_descr.column(0),
+                &mut bd,
+                &[],
+                120,
+                0,
+                st2,
+                &mut skip_hint,
+                Some(&mut crc_state),
+            )
+            .unwrap();
+        assert_eq!(bd.cached_dict_count, 350);
+        match md2.statistics().unwrap() {
+            Statistics::ByteArray(s) => {
+                assert_eq!(s.min_bytes_opt().unwrap(), rg2_min.as_bytes());
+                assert_eq!(s.max_bytes_opt().unwrap(), rg2_max.as_bytes());
+            }
+            other => panic!("unexpected stats {other:?}"),
+        }
+        rgs.push(
+            RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(120)
+                .set_total_byte_size(md2.uncompressed_size())
+                .set_column_metadata(vec![md2])
+                .set_file_offset(rg2_off)
+                .set_ordinal(2)
+                .build()
+                .unwrap(),
+        );
+        assert_eq!(crc_state.1, out.len());
+        assert_eq!(crc_state.0.clone().finalize(), crc32fast::hash(&out));
+
+        finish_direct_parquet_file(&mut out, &mut off, schema_descr, &props, 520, rgs).unwrap();
+        let reader = SerializedFileReader::new(Bytes::from(out)).unwrap();
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 520);
+        let mut got = Vec::with_capacity(520);
+        for row in reader.get_row_iter(None).unwrap() {
+            match row.unwrap().get_column_iter().next().unwrap().1 {
+                Field::Str(s) => got.push(s.clone()),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(got, expected_all);
+    }
+
+    #[test]
+    fn byte_dict_run_only_never_persists_or_sorts_across_row_groups() {
+        let pad85 = "Z".repeat(85);
+        let mut pb_runs = PlainBytes::default();
+        for k in 0..500usize {
+            let s = format!("large_str_{:04}_{pad85}", k % 245);
+            pb_runs.push_repeat(s.as_bytes(), 10);
+        }
+        let mut bd_ro = ByteDict::default();
+        bd_ro.enable_persist();
+        bd_ro.populate_from_plain(&pb_runs);
+        assert!(
+            bd_ro.run_only,
+            "run_only 10-row-run column must stay run_only even when persist_enabled is true"
+        );
+        bd_ro.clear();
+        assert!(bd_ro.run_only);
+        assert_eq!(
+            bd_ro.dict_len(),
+            0,
+            "run_only ByteDict must reset cleanly across row groups instead of persisting"
+        );
+    }
+
+    #[test]
+    fn byte_dict_push_tail_runs_never_over_resizes_dict_plain_with_headroom() {
+        let mut bd = ByteDict::default();
+        bd.run_only = true;
+        bd.emit_runs = true;
+        let wire = b"alpha_valbeta_val";
+        let offs = [0u32, 9u32];
+        let lens = [9u32, 8u32];
+        let runs = [(0u16, 10u16), (1u16, 10u16)];
+        bd.push_tail_runs(wire, &offs, &lens, &runs, false, 20);
+        assert_eq!(bd.values_len(), 20);
+        assert_eq!(bd.dict_len(), 2);
+        assert_eq!(
+            bd.min_max(),
+            Some((&b"alpha_val"[..], &b"beta_val"[..]))
+        );
+        assert!(
+            bd.dict_plain.capacity() <= 1024,
+            "push_tail_runs must not over-resize dict_plain via 128 KiB grow_plain_buf: cap={}",
+            bd.dict_plain.capacity()
+        );
+    }
+
+    #[test]
+    fn fast_snappy_rle_rep64_and_long_copy_roundtrip_extra_text_shape() {
+        let mut raw = Vec::with_capacity(96 << 10);
+        for i in 0..420usize {
+            let rep_len = 64 + (i % 197); // spans 64..260 (hits <=64, <=192, and >192 copy paths)
+            let mut s = format!("extra_text_row_{i}_").into_bytes();
+            let ch = if i % 3 == 0 { b'x' } else if i % 3 == 1 { b'B' } else { b'0' };
+            s.resize(s.len() + rep_len, ch);
+            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&s);
+        }
+        let mut codec = FastSnappy::new();
+        let mut comp = Vec::new();
+        let clen = codec.compress_into(&raw, &mut comp);
+        assert!(clen * 5 < raw.len(), "expected >5x compression on RLE extra_text: {clen} vs {}", raw.len());
+        let mut dec = create_codec(Compression::SNAPPY, &CodecOptions::default()).unwrap().unwrap();
+        let mut out = Vec::new();
+        dec.decompress(&comp[..clen], &mut out, Some(raw.len())).unwrap();
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn plain_bytes_64b_wildcopy_and_mode2_p1_interior_minmax_exact() {
+        let mut wire = Vec::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let mut expected = Vec::new();
+        let samples = [
+            r#"{"key": "val_5000", "num": 5000, "tag": "mid"}"#,
+            r#"{"key": "val_1000", "num": 1000, "tag": "zzz"}"#,
+            r#"{"key": "val_1000", "num": 1000, "tag": "aaa"}"#,
+            r#"{"key": "val_9000", "num": 9000, "tag": "aaa"}"#,
+            r#"{"key": "val_9000", "num": 9000, "tag": "zzz"}"#,
+            r#"{"key": "val_4242", "num": 4242, "tag": "in1"}"#,
+            r#"{"key": "val_7777", "num": 7777, "tag": "in2"}"#,
+        ];
+        for s in samples {
+            offs.push(wire.len() as u32);
+            lens.push(s.len() as u32);
+            wire.extend_from_slice(s.as_bytes());
+            expected.push(s.as_bytes().to_vec());
+        }
+        let mut pb = PlainBytes::default();
+        pb.push_staged_slices(&wire, &offs, &lens);
+        let (mn, mx) = pb.min_max().unwrap();
+        assert_eq!(mn, expected.iter().min().unwrap().as_slice());
+        assert_eq!(mx, expected.iter().max().unwrap().as_slice());
+        let mut pos = HEADROOM;
+        let active = &pb.buf[..pb.len];
+        for exp in &expected {
+            let l = u32::from_le_bytes(active[pos..pos + 4].try_into().unwrap()) as usize;
+            assert_eq!(&active[pos + 4..pos + 4 + l], exp.as_slice());
+            pos += 4 + l;
+        }
+        assert_eq!(pos, pb.len);
+    }
+
+    #[test]
+    fn byte_dict_and_prim64_non_truncating_dict_plain_reuse_across_rgs() {
+        let mut bd = ByteDict::default();
+        bd.run_only = true;
+        bd.emit_runs = true;
+        let mut p64 = PrimCol64::default();
+        p64.use_dict = true;
+        p64.run_only = true;
+        p64.emit_runs = true;
+
+        // RG 0: 3 runs; RG 1: 1 shorter run — must reuse backing buffers without exposing stale RG 0 tail.
+        let wire0 = b"long_string_alpha_0001long_string_beta_0002long_string_gamma_0003";
+        let offs0 = [0u32, 22u32, 43u32];
+        let lens0 = [22u32, 21u32, 22u32];
+        let runs0 = [(0u16, 10u16), (1u16, 10u16), (2u16, 10u16)];
+        bd.push_tail_runs(wire0, &offs0, &lens0, &runs0, false, 30);
+        p64.push_i64_tail_runs(&[100i64, -50i64, 42i64], &runs0, 30);
+        assert_eq!(bd.dict_plain_bytes().len(), 4 + 22 + 4 + 21 + 4 + 22);
+        assert_eq!(bd.dict_len(), 3);
+        assert_eq!(bd.id_runs_slice(), &[(0, 10), (1, 10), (2, 10)]);
+        assert_eq!(p64.dict_plain_bytes().len(), 24);
+        assert_eq!(p64.id_runs_slice(), &[(0, 10), (1, 10), (2, 10)]);
+        let bd_alloc_len = bd.dict_plain.len();
+        let bd_doff_alloc = bd.dict_offs.len();
+        let bd_ir_alloc = bd.id_runs.len();
+        let p64_alloc_len = p64.dict_plain.len();
+        let p64_ir_alloc = p64.id_runs.len();
+
+        bd.clear();
+        p64.clear();
+        assert_eq!(bd.dict_plain_bytes().len(), 0);
+        assert_eq!(bd.dict_len(), 0);
+        assert_eq!(bd.id_runs_slice().len(), 0);
+        assert_eq!(p64.dict_plain_bytes().len(), 0);
+        assert_eq!(p64.id_runs_slice().len(), 0);
+        assert_eq!(bd.dict_plain.len(), bd_alloc_len);
+        assert_eq!(bd.dict_offs.len(), bd_doff_alloc);
+        assert_eq!(bd.id_runs.len(), bd_ir_alloc);
+        assert_eq!(p64.dict_plain.len(), p64_alloc_len);
+        assert_eq!(p64.id_runs.len(), p64_ir_alloc);
+
+        let wire1 = b"hi_1";
+        let offs1 = [0u32];
+        let lens1 = [4u32];
+        let runs1 = [(0u16, 10u16)];
+        bd.push_tail_runs(wire1, &offs1, &lens1, &runs1, false, 10);
+        p64.push_i64_tail_runs(&[7i64], &runs1, 10);
+        assert_eq!(bd.dict_plain_bytes().len(), 8);
+        assert_eq!(bd.dict_len(), 1);
+        assert_eq!(bd.id_runs_slice(), &[(0, 10)]);
+        assert_eq!(bd.min_max(), Some((&b"hi_1"[..], &b"hi_1"[..])));
+        assert_eq!(p64.dict_plain_bytes().len(), 8);
+        assert_eq!(p64.id_runs_slice(), &[(0, 10)]);
+        assert_eq!(p64.min_max_i64(), Some((7, 7)));
+        assert_eq!(p64.to_i64_vec(), vec![7i64; 10]);
+    }
+
+    #[test]
+    fn byte_dict_persists_5k_within_l2_cap_and_drops_10k_above_cap_plus_64b_eq() {
+        let mut bd = ByteDict::default();
+        bd.enable_persist();
+        for i in 0..5_001usize {
+            let s = if i == 0 {
+                "UPD2".to_string()
+            } else {
+                format!("name_{}", i - 1)
+            };
+            bd.push(s.as_bytes());
+        }
+        // Add extra lookups so distinct/total ratio stays well below spill.
+        for i in 0..15_000usize {
+            let s = format!("name_{}", i % 5_000);
+            bd.push(s.as_bytes());
+        }
+        assert_eq!(bd.dict_len(), 5_001);
+        bd.prepare_rg_minmax();
+        let mut scratch = FastPageScratch::new_snappy().unwrap();
+        let schema_descr = std::sync::Arc::new(parquet::schema::types::SchemaDescriptor::new(
+            std::sync::Arc::new(
+                parquet::schema::types::Type::group_type_builder("schema")
+                    .with_fields(vec![std::sync::Arc::new(
+                        parquet::schema::types::Type::primitive_type_builder(
+                            "s",
+                            parquet::basic::Type::BYTE_ARRAY,
+                        )
+                        .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                        .build()
+                        .unwrap(),
+                    )])
+                    .build()
+                    .unwrap(),
+            ),
+        ));
+        let mut out = Vec::new();
+        let mut off = 4u64;
+        let mut skip_hint = Some(false);
+        let st = stats_bytes(&schema_descr.column(0), bd.min_max(), 0);
+        scratch
+            .write_byte_dict_column_direct(
+                &mut out,
+                &mut off,
+                schema_descr.column(0),
+                &mut bd,
+                &[],
+                20_001,
+                0,
+                st,
+                &mut skip_hint,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            bd.cached_dict_count, 5_001,
+            "5,001-entry <=16B dictionary (within L2 persist cap 6,144) must cache its compressed DictionaryPage"
+        );
+        bd.clear();
+        assert!(
+            bd.persisted && bd.dict_len() == 5_001,
+            "5,001-entry short dictionary must persist across row groups"
+        );
+
+        // Part 2: 10,001 distinct short strings (> PERSIST_MAX_DICT_LEN = 6,144) must NOT persist
+        // so Haswell 256 KiB L2 cache and 10k-entry sort overhead are avoided.
+        let mut bd_hi = ByteDict::default();
+        bd_hi.enable_persist();
+        for i in 0..10_001usize {
+            let s = if i == 0 {
+                "UPD2".to_string()
+            } else {
+                format!("name_{}", i - 1)
+            };
+            bd_hi.push(s.as_bytes());
+        }
+        for i in 0..20_000usize {
+            let s = format!("name_{}", i % 10_000);
+            bd_hi.push(s.as_bytes());
+        }
+        assert_eq!(bd_hi.dict_len(), 10_001);
+        bd_hi.clear();
+        assert!(
+            !bd_hi.persisted && bd_hi.dict_len() == 0,
+            "10,001-entry dictionary (> PERSIST_MAX_DICT_LEN = 6,144) must reset instead of persisting"
+        );
+
+        // Verify 50..64-byte equality catches single-byte diffs in every interior position.
+        for len in [49usize, 50, 55, 63, 64, 65, 80] {
+            let a = vec![b'B'; len];
+            assert!(eq_bytes_likely_equal(&a, &a));
+            for pos in [0, 7, 8, 15, 16, 23, 24, 28, 31, 32, len - 25, len - 17, len - 9, len - 1] {
+                if pos < len {
+                    let mut b = a.clone();
+                    b[pos] = b'X';
+                    assert!(
+                        !eq_bytes_likely_equal(&a, &b),
+                        "eq_bytes_likely_equal missed diff at pos={pos} for len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_bytes_seal_hot_pages_direct_in_place_handles_short_and_long_headers_and_preserves_slice_len() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::Field;
+
+        let schema_descr = std::sync::Arc::new(parquet::schema::types::SchemaDescriptor::new(
+            std::sync::Arc::new(
+                parquet::schema::types::Type::group_type_builder("schema")
+                    .with_fields(vec![std::sync::Arc::new(
+                        parquet::schema::types::Type::primitive_type_builder(
+                            "s",
+                            parquet::basic::Type::BYTE_ARRAY,
+                        )
+                        .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                        .build()
+                        .unwrap(),
+                    )])
+                    .build()
+                    .unwrap(),
+            ),
+        ));
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let mut scratch = FastPageScratch::new_snappy().unwrap();
+
+        // Case A: highly repetitive 128 KiB page compressing to < 8 KiB (2-byte varint header shift).
+        // Case B: higher-entropy 128 KiB page compressing to >= 8 KiB (3-byte varint zero-shift).
+        for (case_id, high_entropy) in [(0usize, false), (1usize, true)] {
+            let mut pb = PlainBytes::default();
+            let mut expected = Vec::new();
+            for i in 0..2_600usize {
+                let s = if high_entropy {
+                    format!(
+                        "user_{:07}_payload_{:08x}_{:08x}@example-{:03}.com",
+                        i * 997,
+                        i.wrapping_mul(2654435761) as u32,
+                        (i * 17).wrapping_mul(2246822519) as u32,
+                        i % 1000
+                    )
+                } else {
+                    format!(
+                        "extra_text_row_{:04}_{}",
+                        i % 4,
+                        "x".repeat(64)
+                    )
+                };
+                pb.push(s.as_bytes());
+                expected.push(s);
+                if pb.len >= HEADROOM + (128 << 10) {
+                    pb.seal_hot_pages(&mut scratch).unwrap();
+                }
+            }
+            let sealed_alloc_len = pb.sealed_pages.len();
+            assert!(sealed_alloc_len > 0, "case {case_id}: expected sealed pages");
+
+            let mut out = b"PAR1".to_vec();
+            let mut off = 4u64;
+            let mut skip_hint = Some(false);
+            let st = stats_bytes(&schema_descr.column(0), pb.min_max(), 0);
+            let md = scratch
+                .write_plain_bytes_column_direct(
+                    &mut out,
+                    &mut off,
+                    schema_descr.column(0),
+                    &mut pb,
+                    &[],
+                    expected.len(),
+                    0,
+                    st,
+                    &mut skip_hint,
+                    None,
+                )
+                .unwrap();
+            let rg = RowGroupMetaData::builder(schema_descr.clone())
+                .set_num_rows(expected.len() as i64)
+                .set_total_byte_size(md.uncompressed_size())
+                .set_column_metadata(vec![md])
+                .set_file_offset(4)
+                .set_ordinal(0)
+                .build()
+                .unwrap();
+            finish_direct_parquet_file(
+                &mut out,
+                &mut off,
+                schema_descr.clone(),
+                &props,
+                expected.len() as i64,
+                vec![rg],
+            )
+            .unwrap();
+            let reader = SerializedFileReader::new(Bytes::from(out)).unwrap();
+            let mut got = Vec::with_capacity(expected.len());
+            for row in reader.get_row_iter(None).unwrap() {
+                match row.unwrap().get_column_iter().next().unwrap().1 {
+                    Field::Str(s) => got.push(s.clone()),
+                    Field::Bytes(b) => got.push(String::from_utf8(b.data().to_vec()).unwrap()),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(got, expected, "case {case_id} roundtrip mismatch");
+
+            pb.clear();
+            assert_eq!(pb.sealed_pages_len, 0);
+            assert_eq!(pb.resident_bytes(), 0);
+            assert!(
+                pb.sealed_pages.len() >= sealed_alloc_len,
+                "case {case_id}: PlainBytes::clear must keep sealed_pages initialized len (got {}, had {})",
+                pb.sealed_pages.len(),
+                sealed_alloc_len
+            );
+        }
+    }
+
+    #[test]
+    fn fast_snappy_first_16b_fast_exit_roundtrips_all_match_lengths_4_to_128() {
+        let mut raw = Vec::with_capacity(80 << 10);
+        // Deterministic pseudo-random base block (>4 KiB so compress_block_4k runs).
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            raw.push((seed >> 56) as u8);
+        }
+        // Emit exact match lengths 4..=128 followed by unique mismatch bytes, including near 64 KiB boundary.
+        for mlen in 4..=128usize {
+            let start = raw.len();
+            let src_off = (mlen * 19) % 2048;
+            raw.extend_from_within(src_off..src_off + mlen);
+            raw.push(raw[src_off + mlen].wrapping_add(1));
+            raw.push((start & 0xFF) as u8 ^ 0xA5);
+        }
+        // Pad to right past 64 KiB boundary with repeated tail matches.
+        while raw.len() < 65_530 {
+            let tail = raw.len() - 40;
+            let chunk: Vec<u8> = raw[tail..tail + 18].to_vec();
+            raw.extend_from_slice(&chunk);
+            raw.push((raw.len() as u8).wrapping_mul(37));
+        }
+        raw.extend_from_slice(b"TAIL_END_BYTES_12345");
+
+        let mut codec = FastSnappy::new();
+        let mut comp = Vec::new();
+        let clen = codec.compress_into(&raw, &mut comp);
+        let mut dec = create_codec(Compression::SNAPPY, &CodecOptions::default())
+            .unwrap()
+            .unwrap();
+        let mut out = Vec::new();
+        dec.decompress(&comp[..clen], &mut out, Some(raw.len())).unwrap();
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn plain_bytes_mode2_min24_128b_wildcopy_and_p1_interior_exact() {
+        let mut wire = Vec::new();
+        let mut offs = Vec::new();
+        let mut lens = Vec::new();
+        let mut expected = Vec::new();
+        // All entries >= 24 B and share p0 = "extra_te" so push_staged_slices enters
+        // `if mode == 2 && min_vlen >= 24`, spanning <=32, 33..=64, 65..=128, and 129..=150 B,
+        // plus 24-byte prefix ties and a tail entry with `off + 128 > wire.len()`.
+        let specs: &[(u32, usize, &str)] = &[
+            (5000, 10, "mid"),
+            (1000, 20, "zzz"),
+            (1000, 20, "aaa"),
+            (9999, 60, "aaa"),
+            (9999, 60, "zzz"),
+            (4242, 4, "short26"),
+            (7777, 85, "pad85"),
+            (3333, 120, "pad120"),
+            (6123, 100, "tail_near_wire_end"),
+        ];
+        for &(num, pad_len, tag) in specs {
+            let s = format!(
+                "extra_text_row_{num:04}_{tag}_{}",
+                "x".repeat(pad_len)
+            );
+            assert!(s.len() >= 24);
+            offs.push(wire.len() as u32);
+            lens.push(s.len() as u32);
+            wire.extend_from_slice(s.as_bytes());
+            expected.push(s.into_bytes());
+        }
+        let mut pb = PlainBytes::default();
+        pb.push_staged_slices(&wire, &offs, &lens);
+        let (mn, mx) = pb.min_max().unwrap();
+        assert_eq!(mn, expected.iter().min().unwrap().as_slice());
+        assert_eq!(mx, expected.iter().max().unwrap().as_slice());
+        let mut pos = HEADROOM;
+        let active = &pb.buf[..pb.len];
+        for (idx, exp) in expected.iter().enumerate() {
+            let l = u32::from_le_bytes(active[pos..pos + 4].try_into().unwrap()) as usize;
+            assert_eq!(l, exp.len(), "entry {idx} len mismatch");
+            assert_eq!(&active[pos + 4..pos + 4 + l], exp.as_slice(), "entry {idx} bytes mismatch");
+            pos += 4 + l;
+        }
+        assert_eq!(pos, pb.len);
     }
 }

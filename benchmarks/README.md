@@ -47,10 +47,13 @@ Companion write-ups in this directory:
   plus a ceiling probe locating that cage at 100k–400k rows for one table.
   Raw: [bench-capped-my-ch-0.57-raw.log](bench-capped-my-ch-0.57-raw.log).
 - **[iceberg-showdown.md](iceberg-showdown.md)** — the `iceberg://`
-  destination's three-phase showdown (full 10.3M / append +1M / merge 1M
-  upsert) at 16 vCPU / 4 GB: **apitap 15.2 s · 2.2 s · 3.8 s, all read-back
-  MATCH**; dlt+pyiceberg and the hand-written pyiceberg path OOM-killed at
-  the cap; ingestr has no Iceberg destination.
+  destination's full-load speed round & latest-rivals showdown at **0.5 vCPU /
+  256 MB** (+ `512 MB → 1 GB` memory ladder): **apitap 12.61 s** (`111 MB` peak)
+  on Postgres `10M × 15` and **17.86 s** (`137 MB` peak) on MySQL `11.8M × 15`,
+  all verified exact via DuckDB `2.0.1` `iceberg_scan`, while `DuckDB 2.0.1`,
+  `ingestr v1.1.103`, `PyIceberg 0.12.0` (`ADBC` / `ConnectorX`), and `dlt 1.33.0`
+  all OOM/timeout at `256 MB` and remain `6.5–15.7×` slower even at `512 MB–1 GB`;
+  plus the original three-phase `16 vCPU / 4 GB` race (**15.2 s · 2.2 s · 3.8 s**).
   Raw: [iceberg-showdown-raw.log](iceberg-showdown-raw.log).
 - **[bench-capped-pg-ch-0.57.md](bench-capped-pg-ch-0.57.md)** — the capped
   tier, Postgres → ClickHouse: 10 × 1M rows in one job at **0.5 CPU / 256 MB**,
