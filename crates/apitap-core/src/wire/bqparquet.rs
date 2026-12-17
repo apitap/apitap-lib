@@ -764,6 +764,7 @@ impl ColBuf {
             }
             ColBuf::Bytes(b) => {
                 b.use_dict = false;
+                b.dict.disable_persist();
             }
             ColBuf::Bool(_) => {}
         }
@@ -829,7 +830,7 @@ impl ColBuf {
             }
             ColBuf::F32(c) | ColBuf::Date(c) | ColBuf::Dec32 { col: c, .. } => c.dict_len(),
             ColBuf::DecFixed { col, .. } => col.dict_len(),
-            ColBuf::Bytes(b) => b.dict.dict_len(),
+            ColBuf::Bytes(b) => b.dict.group_dict_len(),
             ColBuf::Bool(_) => 0,
         };
         dlen * 5 > nn
@@ -987,7 +988,7 @@ pub(crate) fn parquet_field(
         .map_err(|e| Error::Transfer(format!("parquet schema: {e}")))
 }
 
-const PART_BUF_CAP: usize = SEND_THRESHOLD + (4 << 20);
+const PART_BUF_CAP: usize = SEND_THRESHOLD + (6 << 20);
 
 /// The output sink the parquet writer writes through — the loader drains
 /// aligned chunks out of it between row groups and recycles the shipped
@@ -999,10 +1000,12 @@ const PART_BUF_CAP: usize = SEND_THRESHOLD + (4 << 20);
 /// the encoded pages are still L1/L2-hot so S3 `x-amz-checksum-crc32` skips a cold-DRAM pass.
 /// `.4` holds an optional ready-part byte threshold (`0` = [`SEND_THRESHOLD`]).
 /// `.5` disables incremental CRC32 hashing when the sink never reads CRC32 (e.g. BigQuery).
+const MAX_SPARE_PART_BUFS: usize = 2;
+
 #[derive(Clone, Default)]
 pub(crate) struct SharedBuf(
     pub(crate) Arc<Mutex<Vec<u8>>>,
-    Arc<Mutex<Option<Vec<u8>>>>,
+    Arc<Mutex<Vec<Vec<u8>>>>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<Mutex<(crc32fast::Hasher, usize)>>,
     Arc<std::sync::atomic::AtomicUsize>,
@@ -1121,7 +1124,7 @@ impl SharedBuf {
             .1
             .lock()
             .expect("parquet spare")
-            .take()
+            .pop()
             .unwrap_or_else(|| Vec::with_capacity(PART_BUF_CAP));
         let taken = std::mem::replace(&mut *b, next);
         self.2
@@ -1150,7 +1153,7 @@ impl SharedBuf {
                 .1
                 .lock()
                 .expect("parquet spare")
-                .take()
+                .pop()
                 .unwrap_or_else(|| Vec::with_capacity(PART_BUF_CAP));
             let taken = std::mem::replace(&mut *b, next);
             self.2
@@ -1169,8 +1172,8 @@ impl SharedBuf {
             v.shrink_to(PART_BUF_CAP);
         }
         let mut sp = self.1.lock().expect("parquet spare");
-        if sp.is_none() {
-            *sp = Some(v);
+        if sp.len() < MAX_SPARE_PART_BUFS {
+            sp.push(v);
         }
     }
 
@@ -1200,7 +1203,11 @@ impl SharedBuf {
     /// Take whatever is buffered, ready or not (a file's footer tail), and
     /// release any parked spare buffer.
     pub(crate) fn take_all(&self) -> Vec<u8> {
-        *self.1.lock().expect("parquet spare") = None;
+        {
+            let mut sp = self.1.lock().expect("parquet spare");
+            sp.clear();
+            sp.shrink_to_fit();
+        }
         let mut b = self.0.lock().expect("parquet buf");
         let mut c = self.3.lock().expect("parquet crc32");
         *c = (crc32fast::Hasher::new(), 0);
@@ -1210,7 +1217,11 @@ impl SharedBuf {
 
     /// Like [`take_all`], also returning the pre-computed Base64 CRC32 digest.
     pub(crate) fn take_all_with_crc32(&self) -> (Vec<u8>, String) {
-        *self.1.lock().expect("parquet spare") = None;
+        {
+            let mut sp = self.1.lock().expect("parquet spare");
+            sp.clear();
+            sp.shrink_to_fit();
+        }
         let (taken, hasher) = {
             let mut b = self.0.lock().expect("parquet buf");
             let mut c = self.3.lock().expect("parquet crc32");
@@ -1672,6 +1683,11 @@ impl PgParquetFramer {
                     } else {
                         0
                     };
+                    let pt_second8 = if tail_len >= 16 {
+                        u64::from_ne_bytes(prev_tail[8..16].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     let pt_last8 = if tail_len >= 16 {
                         u64::from_ne_bytes(prev_tail[tail_len - 8..].try_into().unwrap())
                     } else {
@@ -1687,58 +1703,149 @@ impl PgParquetFramer {
                     } else {
                         0
                     };
-                    while k < PG_ST_K
-                        && staged_wire < budget_rem
-                        && win.len() - pos >= frame_len
-                    {
-                        if u64::from_ne_bytes(win[pos..pos + 8].try_into().unwrap()) != expect8
-                            || u32::from_ne_bytes(win[pos + 7..pos + 11].try_into().unwrap())
-                                != expect4
+                    if c0_mode == 2 {
+                        let st0 = &mut self.st_i64[0];
+                        while k < PG_ST_K
+                            && staged_wire < budget_rem
+                            && win.len() - pos >= frame_len
                         {
-                            break;
-                        }
-                        let cand_tail = &win[pos + 5 + tail_rel..pos + frame_len];
-                        let eq = if tail_len >= 16 {
-                            u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) == pt_first8
-                                && u64::from_ne_bytes(
-                                    cand_tail[tail_len - 8..].try_into().unwrap(),
-                                ) == pt_last8
-                                && cand_tail[8..tail_len - 8] == prev_tail[8..tail_len - 8]
-                        } else if tail_len >= 8 {
-                            u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) == pt_first8
-                                && cand_tail[8..] == prev_tail[8..]
-                        } else {
-                            cand_tail == prev_tail
-                        };
-                        if !eq {
-                            break;
-                        }
-                        match c0_mode {
-                            1 => {
-                                self.st_i64[0][k] = i64::from_be_bytes(
-                                    win[pos + 11..pos + 19].try_into().unwrap(),
-                                );
+                            if u64::from_ne_bytes(win[pos..pos + 8].try_into().unwrap()) != expect8
+                                || u32::from_ne_bytes(win[pos + 7..pos + 11].try_into().unwrap())
+                                    != expect4
+                            {
+                                break;
                             }
-                            2 => {
-                                self.st_i64[0][k] = i32::from_be_bytes(
-                                    win[pos + 11..pos + 15].try_into().unwrap(),
-                                ) as i64;
+                            let cand_tail = &win[pos + 5 + tail_rel..pos + frame_len];
+                            let eq = if tail_len >= 24 {
+                                ((u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) ^ pt_first8)
+                                    | (u64::from_ne_bytes(cand_tail[8..16].try_into().unwrap())
+                                        ^ pt_second8)
+                                    | (u64::from_ne_bytes(
+                                        cand_tail[tail_len - 8..].try_into().unwrap(),
+                                    ) ^ pt_last8))
+                                    == 0
+                                    && cand_tail[16..tail_len - 8] == prev_tail[16..tail_len - 8]
+                            } else if tail_len >= 16 {
+                                ((u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) ^ pt_first8)
+                                    | (u64::from_ne_bytes(
+                                        cand_tail[tail_len - 8..].try_into().unwrap(),
+                                    ) ^ pt_last8))
+                                    == 0
+                                    && cand_tail[8..tail_len - 8] == prev_tail[8..tail_len - 8]
+                            } else if tail_len >= 8 {
+                                u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) == pt_first8
+                                    && cand_tail[8..] == prev_tail[8..]
+                            } else {
+                                cand_tail == prev_tail
+                            };
+                            if !eq {
+                                break;
                             }
-                            3 => {
+                            st0[k] = i32::from_be_bytes(
+                                win[pos + 11..pos + 15].try_into().unwrap(),
+                            ) as i64;
+                            st_set_bit(&mut self.tail_same_mask, k);
+                            pos += frame_len;
+                            staged_wire += step_wire;
+                            k += 1;
+                        }
+                    } else if c0_mode == 1 {
+                        let st0 = &mut self.st_i64[0];
+                        while k < PG_ST_K
+                            && staged_wire < budget_rem
+                            && win.len() - pos >= frame_len
+                        {
+                            if u64::from_ne_bytes(win[pos..pos + 8].try_into().unwrap()) != expect8
+                                || u32::from_ne_bytes(win[pos + 7..pos + 11].try_into().unwrap())
+                                    != expect4
+                            {
+                                break;
+                            }
+                            let cand_tail = &win[pos + 5 + tail_rel..pos + frame_len];
+                            let eq = if tail_len >= 24 {
+                                ((u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) ^ pt_first8)
+                                    | (u64::from_ne_bytes(cand_tail[8..16].try_into().unwrap())
+                                        ^ pt_second8)
+                                    | (u64::from_ne_bytes(
+                                        cand_tail[tail_len - 8..].try_into().unwrap(),
+                                    ) ^ pt_last8))
+                                    == 0
+                                    && cand_tail[16..tail_len - 8] == prev_tail[16..tail_len - 8]
+                            } else if tail_len >= 16 {
+                                ((u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) ^ pt_first8)
+                                    | (u64::from_ne_bytes(
+                                        cand_tail[tail_len - 8..].try_into().unwrap(),
+                                    ) ^ pt_last8))
+                                    == 0
+                                    && cand_tail[8..tail_len - 8] == prev_tail[8..tail_len - 8]
+                            } else if tail_len >= 8 {
+                                u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) == pt_first8
+                                    && cand_tail[8..] == prev_tail[8..]
+                            } else {
+                                cand_tail == prev_tail
+                            };
+                            if !eq {
+                                break;
+                            }
+                            st0[k] = i64::from_be_bytes(
+                                win[pos + 11..pos + 19].try_into().unwrap(),
+                            );
+                            st_set_bit(&mut self.tail_same_mask, k);
+                            pos += frame_len;
+                            staged_wire += step_wire;
+                            k += 1;
+                        }
+                    } else {
+                        while k < PG_ST_K
+                            && staged_wire < budget_rem
+                            && win.len() - pos >= frame_len
+                        {
+                            if u64::from_ne_bytes(win[pos..pos + 8].try_into().unwrap()) != expect8
+                                || u32::from_ne_bytes(win[pos + 7..pos + 11].try_into().unwrap())
+                                    != expect4
+                            {
+                                break;
+                            }
+                            let cand_tail = &win[pos + 5 + tail_rel..pos + frame_len];
+                            let eq = if tail_len >= 24 {
+                                ((u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) ^ pt_first8)
+                                    | (u64::from_ne_bytes(cand_tail[8..16].try_into().unwrap())
+                                        ^ pt_second8)
+                                    | (u64::from_ne_bytes(
+                                        cand_tail[tail_len - 8..].try_into().unwrap(),
+                                    ) ^ pt_last8))
+                                    == 0
+                                    && cand_tail[16..tail_len - 8] == prev_tail[16..tail_len - 8]
+                            } else if tail_len >= 16 {
+                                ((u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) ^ pt_first8)
+                                    | (u64::from_ne_bytes(
+                                        cand_tail[tail_len - 8..].try_into().unwrap(),
+                                    ) ^ pt_last8))
+                                    == 0
+                                    && cand_tail[8..tail_len - 8] == prev_tail[8..tail_len - 8]
+                            } else if tail_len >= 8 {
+                                u64::from_ne_bytes(cand_tail[..8].try_into().unwrap()) == pt_first8
+                                    && cand_tail[8..] == prev_tail[8..]
+                            } else {
+                                cand_tail == prev_tail
+                            };
+                            if !eq {
+                                break;
+                            }
+                            if c0_mode == 3 {
                                 self.st_i64[0][k] = decode_pg_st_i64_cell(
                                     &plan.delivered[0],
                                     &win[pos + 11..pos + 11 + prev_c0_wire],
                                 )?;
-                            }
-                            _ => {
+                            } else {
                                 self.st_off[0][k] = (pos + 11) as u32;
                                 self.st_len[0][k] = prev_c0_wire as u32;
                             }
+                            st_set_bit(&mut self.tail_same_mask, k);
+                            pos += frame_len;
+                            staged_wire += step_wire;
+                            k += 1;
                         }
-                        st_set_bit(&mut self.tail_same_mask, k);
-                        pos += frame_len;
-                        staged_wire += step_wire;
-                        k += 1;
                     }
                     self.st_rows = k;
                     if k >= PG_ST_K || (k > 0 && staged_wire >= budget_rem) {
@@ -1784,10 +1891,21 @@ impl PgParquetFramer {
                     )
                     && u16::from_ne_bytes([rem[4], rem[5]])
                         == u16::from_ne_bytes([win[prev_tup_off + 4], win[prev_tup_off + 5]]);
-                if head6_eq
-                    && rem[tail_rel..prev_tup_len]
-                        == win[prev_tup_off + tail_rel..prev_tup_off + prev_tup_len]
-                {
+                let cand_t = &rem[tail_rel..prev_tup_len];
+                let prev_t = &win[prev_tup_off + tail_rel..prev_tup_off + prev_tup_len];
+                let tail_eq = if tail_len >= 24 {
+                    ((u64::from_ne_bytes(cand_t[..8].try_into().unwrap())
+                        ^ u64::from_ne_bytes(prev_t[..8].try_into().unwrap()))
+                        | (u64::from_ne_bytes(cand_t[8..16].try_into().unwrap())
+                            ^ u64::from_ne_bytes(prev_t[8..16].try_into().unwrap()))
+                        | (u64::from_ne_bytes(cand_t[tail_len - 8..].try_into().unwrap())
+                            ^ u64::from_ne_bytes(prev_t[tail_len - 8..].try_into().unwrap())))
+                        == 0
+                        && cand_t[16..tail_len - 8] == prev_t[16..tail_len - 8]
+                } else {
+                    cand_t == prev_t
+                };
+                if head6_eq && tail_eq {
                     if c0_is_i64 {
                         self.st_i64[0][k] =
                             decode_pg_st_i64_cell(&plan.delivered[0], &rem[6..6 + prev_c0_wire])?;
@@ -3157,13 +3275,19 @@ impl ParquetEncoder {
         }
         self.row_groups += 1;
         self.total_row_groups += 1;
-        // Re-probe Snappy compressibility early at RG #2 (after any atypical updated
-        // prefix rows) and periodically every 8 RGs so transient early distributions
-        // never lock Snappy on/off permanently for hundreds of row groups.
-        if self.total_row_groups == 2 || (self.total_row_groups & 7) == 0 {
-            self.skip_snappy.fill(None);
+        // Re-probe skipped (`Some(true)`) columns at RG #2 and periodically every 32 RGs.
+        // Compressible (`Some(false)`) columns already evaluate their real ratio every RG,
+        // so leaving `Some(false)` intact keeps L2-hot `seal_hot_pages` on 100% of RGs.
+        if self.total_row_groups == 2 || (self.total_row_groups & 31) == 0 {
+            for s in &mut self.skip_snappy {
+                if *s == Some(true) {
+                    *s = None;
+                }
+            }
             if let Some(k) = &mut self.key_file {
-                k.skip_snappy = None;
+                if k.skip_snappy == Some(true) {
+                    k.skip_snappy = None;
+                }
             }
         }
         for c in &mut self.cols {
@@ -3173,7 +3297,7 @@ impl ParquetEncoder {
             d.clear();
         }
         self.nrows = 0;
-        self.group_bytes = 0;
+        self.group_bytes = self.cols.iter().map(|c| c.resident_bytes()).sum();
         self.wire_rg_bytes = 0;
         Ok(())
     }
@@ -3218,6 +3342,9 @@ impl ParquetEncoder {
                     }
                     ColBuf::Bytes(b) => {
                         if !b.use_dict {
+                            if self.direct_mode {
+                                b.dict.enable_persist();
+                            }
                             b.dict.populate_from_plain(&b.plain);
                             b.use_dict = true;
                             b.plain = PlainBytes::default();
@@ -3258,7 +3385,7 @@ impl ParquetEncoder {
                                     out_vec,
                                     &mut self.direct_off,
                                     descr,
-                                    &c.dict_plain,
+                                    c.dict_plain_bytes(),
                                     c.dict_len(),
                                     c.dict_ids(),
                                     defs,
@@ -3357,7 +3484,7 @@ impl ParquetEncoder {
                                     out_vec,
                                     &mut self.direct_off,
                                     descr,
-                                    &c.dict_plain,
+                                    c.dict_plain_bytes(),
                                     c.dict_len(),
                                     c.dict_ids(),
                                     defs,
@@ -3440,14 +3567,13 @@ impl ParquetEncoder {
                         }
                         ColBuf::Bytes(b) => {
                             if want_dict {
+                                b.dict.prepare_rg_minmax();
                                 let st = stats_bytes(&descr, b.dict.min_max(), nulls);
-                                self.fast_scratch.write_dict_column_direct(
+                                self.fast_scratch.write_byte_dict_column_direct(
                                     out_vec,
                                     &mut self.direct_off,
                                     descr,
-                                    &b.dict.dict_plain,
-                                    b.dict.dict_len(),
-                                    b.dict.dict_ids(),
+                                    &mut b.dict,
                                     defs,
                                     nrows,
                                     nulls,
@@ -3457,13 +3583,11 @@ impl ParquetEncoder {
                                 )?
                             } else {
                                 let st = stats_bytes(&descr, b.plain.min_max(), nulls);
-                                let (plain_slice, splits) = b.plain.active_slice_and_splits_mut();
-                                self.fast_scratch.write_plain_column_direct(
+                                self.fast_scratch.write_plain_bytes_column_direct(
                                     out_vec,
                                     &mut self.direct_off,
                                     descr,
-                                    plain_slice,
-                                    splits,
+                                    &mut b.plain,
                                     defs,
                                     nrows,
                                     nulls,
@@ -3513,7 +3637,7 @@ impl ParquetEncoder {
                                     k_vec,
                                     &mut k.direct_off,
                                     kdescr,
-                                    &c.dict_plain,
+                                    c.dict_plain_bytes(),
                                     c.dict_len(),
                                     c.dict_ids(),
                                     defs,
@@ -3546,7 +3670,7 @@ impl ParquetEncoder {
                                     k_vec,
                                     &mut k.direct_off,
                                     kdescr,
-                                    &b.dict.dict_plain,
+                                    b.dict.dict_plain_bytes(),
                                     b.dict.dict_len(),
                                     b.dict.dict_ids(),
                                     defs,
@@ -3700,7 +3824,7 @@ impl ParquetEncoder {
                             self.fast_scratch.append_dict_column(
                                 &mut rg,
                                 descr,
-                                &c.dict_plain,
+                                c.dict_plain_bytes(),
                                 c.dict_len(),
                                 c.dict_ids(),
                                 defs,
@@ -3784,7 +3908,7 @@ impl ParquetEncoder {
                             self.fast_scratch.append_dict_column(
                                 &mut rg,
                                 descr,
-                                &c.dict_plain,
+                                c.dict_plain_bytes(),
                                 c.dict_len(),
                                 c.dict_ids(),
                                 defs,
@@ -3859,7 +3983,7 @@ impl ParquetEncoder {
                             self.fast_scratch.append_dict_column(
                                 &mut rg,
                                 descr,
-                                &b.dict.dict_plain,
+                                b.dict.dict_plain_bytes(),
                                 b.dict.dict_len(),
                                 b.dict.dict_ids(),
                                 defs,
@@ -3948,7 +4072,7 @@ impl ParquetEncoder {
                             self.fast_scratch.append_dict_column(
                                 &mut krg,
                                 kdescr,
-                                &c.dict_plain,
+                                c.dict_plain_bytes(),
                                 c.dict_len(),
                                 c.dict_ids(),
                                 defs,
@@ -3976,7 +4100,7 @@ impl ParquetEncoder {
                             self.fast_scratch.append_dict_column(
                                 &mut krg,
                                 kdescr,
-                                &b.dict.dict_plain,
+                                b.dict.dict_plain_bytes(),
                                 b.dict.dict_len(),
                                 b.dict.dict_ids(),
                                 defs,
@@ -4608,10 +4732,12 @@ impl ParquetEncoder {
         win: &[u8],
         framer: &mut PgParquetFramer,
         tail_same: &[u64; ST_WORDS],
-    ) -> Result<(usize, usize)> {
+    ) -> Result<(isize, usize)> {
         let n = framer.st_rows;
         let row0 = self.nrows;
         let ncols = self.cols.len();
+        let can_seal_cols = self.total_row_groups > 0 && self.direct_mode;
+        let key_col = self.key_file.as_ref().map(|k| k.col);
         let mut tail_runs = [(0u16, 0u16); PG_ST_K];
         let mut n_tail_runs = 0usize;
         let mut k = 0usize;
@@ -4624,6 +4750,7 @@ impl ParquetEncoder {
         let runs = &tail_runs[..n_tail_runs];
         let any_nulls = framer.has_nulls;
         let mut group_add = 0usize;
+        let mut seal_delta = 0isize;
         let mut wire_add = ncols * n * 2;
 
         if ncols > 0 {
@@ -4803,6 +4930,15 @@ impl ParquetEncoder {
                                 let added = b.plain.push_tail_runs(win, offs, lens, runs, true);
                                 group_add += added;
                                 wire_add += added;
+                                if can_seal_cols
+                                    && self.defs[i].is_empty()
+                                    && self.skip_snappy[i] == Some(false)
+                                    && key_col != Some(i)
+                                    && b.plain.len >= HEADROOM + (128 << 10)
+                                {
+                                    seal_delta +=
+                                        b.plain.seal_hot_pages(&mut self.fast_scratch)?;
+                                }
                             }
                         }
                         _ => {
@@ -4816,6 +4952,15 @@ impl ParquetEncoder {
                                 let added = b.plain.push_tail_runs(win, offs, lens, runs, false);
                                 group_add += added;
                                 wire_add += added;
+                                if can_seal_cols
+                                    && self.defs[i].is_empty()
+                                    && self.skip_snappy[i] == Some(false)
+                                    && key_col != Some(i)
+                                    && b.plain.len >= HEADROOM + (128 << 10)
+                                {
+                                    seal_delta +=
+                                        b.plain.seal_hot_pages(&mut self.fast_scratch)?;
+                                }
                             }
                         }
                     }
@@ -4827,7 +4972,7 @@ impl ParquetEncoder {
                 group_add += n * 2;
             }
         }
-        Ok((group_add, wire_add))
+        Ok(((group_add as isize) + seal_delta, wire_add))
     }
 
     #[inline(never)]
@@ -4835,13 +4980,16 @@ impl ParquetEncoder {
         &mut self,
         win: &[u8],
         framer: &mut PgParquetFramer,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<(isize, usize)> {
         let n = framer.st_rows;
         let row0 = self.nrows;
         let ncols = self.cols.len();
+        let can_seal_cols = self.total_row_groups > 0 && self.direct_mode;
+        let key_col = self.key_file.as_ref().map(|k| k.col);
         let any_nulls = framer.has_nulls;
         let zero_mask = [0u64; ST_WORDS];
         let mut group_add = 0usize;
+        let mut seal_delta = 0isize;
         let mut wire_add = ncols * n * 2;
 
         for i in 0..ncols {
@@ -5006,6 +5154,15 @@ impl ParquetEncoder {
                                 let added = b.plain.push_staged_json_slices(win, offs, lens);
                                 group_add += added;
                                 wire_add += added;
+                                if can_seal_cols
+                                    && self.defs[i].is_empty()
+                                    && self.skip_snappy[i] == Some(false)
+                                    && key_col != Some(i)
+                                    && b.plain.len >= HEADROOM + (128 << 10)
+                                {
+                                    seal_delta +=
+                                        b.plain.seal_hot_pages(&mut self.fast_scratch)?;
+                                }
                             }
                         }
                         _ => {
@@ -5018,6 +5175,15 @@ impl ParquetEncoder {
                                 let added = b.plain.push_staged_slices(win, offs, lens);
                                 group_add += added;
                                 wire_add += added;
+                                if can_seal_cols
+                                    && self.defs[i].is_empty()
+                                    && self.skip_snappy[i] == Some(false)
+                                    && key_col != Some(i)
+                                    && b.plain.len >= HEADROOM + (128 << 10)
+                                {
+                                    seal_delta +=
+                                        b.plain.seal_hot_pages(&mut self.fast_scratch)?;
+                                }
                             }
                         }
                     }
@@ -5029,7 +5195,7 @@ impl ParquetEncoder {
                 group_add += n * 2;
             }
         }
-        Ok((group_add, wire_add))
+        Ok(((group_add as isize) + seal_delta, wire_add))
     }
 
     pub(crate) fn push_pg_staged(
@@ -5043,12 +5209,12 @@ impl ParquetEncoder {
         }
         let row0 = self.nrows;
         let tail_same = st_mask_words(&framer.tail_same_mask, n);
-        let (group_add, wire_add) = if !st_words_is_zero(&tail_same) {
+        let (group_delta, wire_add) = if !st_words_is_zero(&tail_same) {
             self.push_pg_staged_tail_runs(win, framer, &tail_same)?
         } else {
             self.push_pg_staged_flat(win, framer)?
         };
-        self.group_bytes += group_add;
+        self.group_bytes = ((self.group_bytes as isize) + group_delta).max(0) as usize;
         self.wire_rg_bytes += wire_add;
         self.nrows += n;
         if self.total_row_groups > 0 && (row0 >> 11) != (self.nrows >> 11) {
@@ -5271,10 +5437,13 @@ impl ParquetEncoder {
         }
         let row0 = self.nrows;
         let ncols = self.cols.len();
+        let can_seal_cols = self.total_row_groups > 0 && self.direct_mode;
+        let key_col = self.key_file.as_ref().map(|k| k.col);
         let any_nulls = stager.has_nulls;
         let any_wide = stager.has_wide;
         let def_charge = ncols * n * 2;
         let mut group_add = 0usize;
+        let mut seal_delta = 0isize;
         let mut wire_add = def_charge;
 
         for i in 0..ncols {
@@ -5379,6 +5548,14 @@ impl ParquetEncoder {
                         let added = b.plain.push_staged_slices(buf, offs, lens);
                         group_add += added;
                         wire_add += added;
+                        if can_seal_cols
+                            && self.defs[i].is_empty()
+                            && self.skip_snappy[i] == Some(false)
+                            && key_col != Some(i)
+                            && b.plain.len >= HEADROOM + (128 << 10)
+                        {
+                            seal_delta += b.plain.seal_hot_pages(&mut self.fast_scratch)?;
+                        }
                     }
                 }
             }
@@ -5388,7 +5565,8 @@ impl ParquetEncoder {
                 group_add += n * 2;
             }
         }
-        self.group_bytes += group_add;
+        self.group_bytes =
+            ((self.group_bytes as isize) + (group_add as isize) + seal_delta).max(0) as usize;
         self.wire_rg_bytes += wire_add;
         self.nrows += n;
         if self.total_row_groups > 0 && (row0 >> 11) != (self.nrows >> 11) {
@@ -7959,6 +8137,42 @@ mod e2_tests {
             }
             let _taken = enc.out.take_file_recycled(Vec::with_capacity(6 << 20));
         }
+    }
+
+    #[test]
+    fn shared_buf_retains_two_recycled_part_buffers() {
+        let sb = SharedBuf::default();
+        let b1 = Vec::with_capacity(PART_BUF_CAP);
+        let b2 = Vec::with_capacity(PART_BUF_CAP);
+        let p1 = b1.as_ptr() as usize;
+        let p2 = b2.as_ptr() as usize;
+        assert_ne!(p1, p2);
+        sb.give_back(b1);
+        sb.give_back(b2);
+
+        // First ready take swaps in one recycled buffer; second ready take swaps in the other.
+        sb.with_vec(|v| v.resize(SEND_THRESHOLD, 1));
+        let _first_taken = sb.take_ready().expect("first ready");
+        let active_after_1 = sb.with_vec(|v| v.as_ptr() as usize);
+        assert!(
+            active_after_1 == p1 || active_after_1 == p2,
+            "first take_ready did not reuse a recycled buffer"
+        );
+
+        sb.with_vec(|v| v.resize(SEND_THRESHOLD, 2));
+        let _second_taken = sb.take_ready().expect("second ready");
+        let active_after_2 = sb.with_vec(|v| v.as_ptr() as usize);
+        assert!(
+            (active_after_2 == p1 || active_after_2 == p2) && active_after_2 != active_after_1,
+            "second take_ready allocated a fresh buffer instead of reusing the 2nd recycled spare (p1={p1:#x}, p2={p2:#x}, a1={active_after_1:#x}, a2={active_after_2:#x})"
+        );
+
+        // Returning two spares and sealing via take_all must drop parked spares cleanly.
+        sb.give_back(Vec::with_capacity(PART_BUF_CAP));
+        sb.give_back(Vec::with_capacity(PART_BUF_CAP));
+        let _ = sb.take_all();
+        sb.with_vec(|v| v.resize(SEND_THRESHOLD, 3));
+        let _after_all = sb.take_ready().expect("after take_all");
     }
 }
 

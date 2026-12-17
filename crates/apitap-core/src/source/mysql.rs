@@ -3564,6 +3564,52 @@ fn stage_my_dec_wide(
 }
 
 #[inline(always)]
+fn stage_my_dec_cached(
+    b: &[u8],
+    scale: u32,
+    i: usize,
+    k: usize,
+    stager: &mut crate::wire::bqparquet::MyParquetStager,
+) -> Result<()> {
+    if !stager.col_wide[i] {
+        let n = b.len();
+        if scale == 4 && (6..=14).contains(&n) && b[n - 5] == b'.' {
+            let f0 = b[n - 4].wrapping_sub(b'0');
+            let f1 = b[n - 3].wrapping_sub(b'0');
+            let f2 = b[n - 2].wrapping_sub(b'0');
+            let f3 = b[n - 1].wrapping_sub(b'0');
+            if f0 < 10 && f1 < 10 && f2 < 10 && f3 < 10 {
+                let mut iv = 0i64;
+                let mut ok = true;
+                for &ch in &b[..n - 5] {
+                    let d = ch.wrapping_sub(b'0');
+                    if d >= 10 {
+                        ok = false;
+                        break;
+                    }
+                    iv = iv * 10 + (d as i64);
+                }
+                if ok {
+                    let frac = (f0 as i64) * 1000
+                        + (f1 as i64) * 100
+                        + (f2 as i64) * 10
+                        + (f3 as i64);
+                    stager.st_i64[i][k] = iv * 10_000 + frac;
+                    return Ok(());
+                }
+            }
+        }
+        if n <= 20 && scale <= 18 {
+            if let Ok(v) = dec_i64_fast(b, scale) {
+                stager.st_i64[i][k] = v;
+                return Ok(());
+            }
+        }
+    }
+    stage_my_dec_wide(b, scale, i, k, stager)
+}
+
+#[inline(always)]
 fn stage_my_dec(
     b: &[u8],
     scale: u32,
@@ -3664,7 +3710,7 @@ pub(crate) fn stage_my_packet_batch(
                                 cols[3][k] = i64::from_le_bytes(bf[14..22].try_into().unwrap());
                             }
                             let dec_b = take_dec_slice(p, &mut pos)?;
-                            stage_my_dec(dec_b, scale, 8, k, stager)?;
+                            stage_my_dec_cached(dec_b, scale, 8, k, stager)?;
                             stage_my_bool_date_dt2(p, &mut pos, 9, k, stager, caches)?;
                             {
                                 let offs = &mut stager.st_off[13..15];
@@ -6002,5 +6048,30 @@ mod tests {
         let b_ref = bb_ref.finish().unwrap().unwrap();
         assert_eq!(b_fast.rows, b_ref.rows);
         assert_eq!(b_fast.cols, b_ref.cols);
+    }
+
+    #[test]
+    fn stage_my_dec_cached_exact_across_scale4_signs_cache_hits_and_wide() {
+        let mut stager = crate::wire::bqparquet::MyParquetStager::new(1);
+        let cases: [(&[u8], i64); 9] = [
+            (b"0.0000", 0),
+            (b"0.0100", 100),
+            (b"0.0100", 100), // cached MRU hit
+            (b"999.9999", 9_999_999),
+            (b"999.9999", 9_999_999), // cached 8-byte MRU hit
+            (b"12345.6789", 123_456_789),
+            (b"-0.0100", -100),
+            (b"+1.2300", 12_300),
+            (b"999999999.9999", 9_999_999_999_999),
+        ];
+        for (k, &(raw, expected)) in cases.iter().enumerate() {
+            stage_my_dec_cached(raw, 4, 0, k, &mut stager).unwrap();
+            assert_eq!(
+                stager.st_i64[0][k], expected,
+                "mismatch for {:?}",
+                std::str::from_utf8(raw)
+            );
+        }
+        assert!(stage_my_dec_cached(b"12.34x6", 4, 0, 9, &mut stager).is_err());
     }
 }

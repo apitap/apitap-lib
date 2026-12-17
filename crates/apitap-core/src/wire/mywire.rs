@@ -495,7 +495,16 @@ fn cached_tls_config(ssl: SslPref, ssl_ca: Option<&str>) -> Result<Arc<rustls::C
             return Ok(Arc::clone(cfg));
         }
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut raw_provider = rustls::crypto::ring::default_provider();
+    // Prefer 10-round AES-128-GCM over 14-round AES-256-GCM on TLS 1.3/1.2 bulk
+    // transfers (~28% fewer AES-NI cycles per GiB) while keeping every default suite enabled.
+    raw_provider.cipher_suites.sort_by_key(|cs| match cs.suite() {
+        rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 => 0u8,
+        rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 1,
+        rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 2,
+        _ => 3,
+    });
+    let provider = Arc::new(raw_provider);
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Transfer(format!("mysql tls: {e}")))?;
@@ -546,10 +555,9 @@ async fn tls_upgrade(
     let cfg = cached_tls_config(ssl, ssl_ca)?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| Error::Transfer(format!("mysql tls servername: {e}")))?;
-    // rustls pulls ciphertext 4 KiB at a time: straight off the socket that
-    // was one recvmsg per 4 KiB (~200K of them for a 34M-row read). Read
-    // through a buffer, it is one per 256 KiB.
-    let tcp = tokio::io::BufStream::with_capacity(256 << 10, 16 << 10, tcp);
+    // Buffer 512 KiB of TLS ciphertext per syscall (matching the 512 KiB tls_buf
+    // drain window) so 4.5 GB encrypted bulk transfers cut recvfrom syscalls 2x vs 256 KiB.
+    let tcp = tokio::io::BufStream::with_capacity(512 << 10, 16 << 10, tcp);
     let tls = tokio_rustls::TlsConnector::from(cfg)
         .connect(name, tcp)
         .await
@@ -746,7 +754,7 @@ impl MyWire {
             rd_buf: bytes::BytesMut::with_capacity(if use_tls {
                 64 << 10
             } else {
-                (512 + 64) << 10
+                (384 + 64) << 10
             }),
             bulk_short_read: false,
             is_tls: use_tls,
@@ -1543,7 +1551,7 @@ impl MyWire {
         mut handler: impl FnMut(FrameView<'_>) -> Result<FrameStep>,
     ) -> Result<bool> {
         use bytes::Buf as _;
-        const WINDOW: usize = 1 << 20;
+        const WINDOW: usize = 384 << 10;
         if self.is_tls {
             // If `execute()` left a few trailing bytes in `rd_buf` after column defs,
             // move them once into `tls_buf` so the entire resultset streams directly
@@ -1621,7 +1629,7 @@ impl MyWire {
                     ]) as usize;
                     (4 + len).max(self.tls_len + (64 << 10)).max(512 << 10)
                 } else {
-                    (self.tls_len + (384 << 10)).max(512 << 10)
+                    (self.tls_len + (448 << 10)).max(512 << 10)
                 };
                 if self.tls_buf.len() < need_cap {
                     self.tls_buf.resize(need_cap, 0);
@@ -1638,7 +1646,7 @@ impl MyWire {
                 }
                 self.tls_len += first;
                 let mut total = first;
-                while total < (384 << 10) && self.tls_len < self.tls_buf.len() {
+                while total < (448 << 10) && self.tls_len < self.tls_buf.len() {
                     use futures::FutureExt as _;
                     match self
                         .io
@@ -1704,9 +1712,9 @@ impl MyWire {
                     self.rd_buf[2],
                     0,
                 ]) as usize;
-                (4 + len).saturating_sub(self.rd_buf.len()).max(256 << 10)
+                (4 + len).saturating_sub(self.rd_buf.len()).max(192 << 10)
             } else {
-                256 << 10
+                192 << 10
             };
             if self.rd_buf.capacity() - self.rd_buf.len() < min_spare {
                 let want = min_spare.max(WINDOW.saturating_sub(self.rd_buf.len()));
@@ -1900,7 +1908,7 @@ impl MyWire {
         silence: std::time::Duration,
     ) -> Result<BinlogRead> {
         use bytes::Buf;
-        const WINDOW: usize = 1 << 20;
+        const WINDOW: usize = 384 << 10;
         let cap = if self.binlog_cap > 0 {
             self.binlog_cap
         } else {
