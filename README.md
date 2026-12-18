@@ -159,7 +159,7 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 ### Head-to-Head vs Rivals (`0.5 vCPU / 256 MB`)
 
 <p align="center">
-  <img width="1440" alt="apitap benchmark comparison inside 0.5 vCPU / 256 MB across log-based CDC, Apache Iceberg bulk load, and 10M cross-DB SQL join" src=".github/assets/apitap-benchmarks.png" />
+  <img width="1440" alt="apitap benchmark comparison inside 0.5 vCPU / 256 MB across log-based CDC, Apache Iceberg bulk load, and 10M cross-DB SQL join" src=".github/assets/apitap-benchmarks.svg" />
 </p>
 
 | Workload (`0.5 vCPU / 256 MB`) | apitap | Peak RAM | Notes |

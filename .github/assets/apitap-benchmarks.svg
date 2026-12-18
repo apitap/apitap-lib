@@ -1,0 +1,243 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 600" width="1440" height="600" role="img" aria-label="apitap v0.69.11 head-to-head benchmarks inside 0.5 vCPU / 256 MB vs DuckDB 2.0.1, ingestr 1.1.103, PyIceberg 0.12, dlt 1.33, PeerDB and ape-dts">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FDFBF8"/>
+      <stop offset="100%" stop-color="#F7F3EC"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#1A1614" stroke-opacity="0.028" stroke-width="1"/>
+    </pattern>
+    <linearGradient id="barEmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E2490B"/>
+      <stop offset="100%" stop-color="#FB7A1E"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="shimmer" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-6%" y="-8%" width="112%" height="120%">
+      <feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#1A1614" flood-opacity="0.045"/>
+    </filter>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .pulse-ring {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: pulseRing 2.4s ease-out infinite;
+    }
+    @keyframes pulseRing {
+      0%   { transform: scale(1); opacity: 0.7; }
+      75%  { transform: scale(2.3); opacity: 0; }
+      100% { transform: scale(2.3); opacity: 0; }
+    }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="1440" height="600" rx="18" fill="url(#bgGrad)"/>
+  <rect width="1440" height="600" rx="18" fill="url(#grid)"/>
+
+  <!-- Header -->
+  <g transform="translate(42, 28)">
+    <text x="0" y="24" class="sans" font-size="19" font-weight="800" fill="#171311" letter-spacing="-0.3">v0.69.11 Head-to-Head Showdown (0.5 vCPU / 256 MB)</text>
+    <text x="518" y="24" class="sans" font-size="12.8" font-weight="500" fill="#6B615A">Lower wall-clock time is better · n=3 interleaved · DuckDB 2.0.1 exact parity</text>
+
+    <g transform="translate(1056, 4)">
+      <rect width="300" height="28" rx="14" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.28"/>
+      <circle cx="16" cy="14" r="3.4" fill="#E2490B" class="pulse-ring"/>
+      <circle cx="16" cy="14" r="3.4" fill="#E2490B"/>
+      <text x="28" y="18" class="mono" font-size="11.4" font-weight="700" fill="#C93D06">--cpus=0.5 --memory-swap=256m</text>
+    </g>
+    <line x1="0" y1="44" x2="1356" y2="44" stroke="#1A1614" stroke-opacity="0.08"/>
+  </g>
+
+  <!-- PANEL 1: LOG-BASED CDC (x=42, y=88, w=438, h=446) -->
+  <g transform="translate(42, 88)" filter="url(#cardShadow)">
+    <rect width="438" height="446" rx="16" fill="#FFFFFF" stroke="#E2490B" stroke-opacity="0.24"/>
+    <text x="22" y="29" class="mono" font-size="10.4" font-weight="700" fill="#D4470C" letter-spacing="1.0">01 · LOG-BASED CDC (1M × 15 WIDE)</text>
+    <text x="22" y="51" class="sans" font-size="16" font-weight="800" fill="#171311">Binlog &amp; WAL Catch-Up</text>
+    <text x="22" y="69" class="sans" font-size="11.8" fill="#6B615A">MySQL → Iceberg (v0.69.10) &amp; PG/MySQL → CH</text>
+
+    <!-- Row 1 -->
+    <g transform="translate(22, 98)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="800" fill="#171311">apitap (MySQL → Iceberg)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="700" fill="#C93D06">0.47 s · 55.5 MB</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="12" height="10" rx="5" fill="url(#barEmber)"/>
+    </g>
+    <!-- Row 2 -->
+    <g transform="translate(22, 140)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="800" fill="#171311">apitap (MySQL → ClickHouse)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="700" fill="#C93D06">0.82 s · 61.6 MB</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="16" height="10" rx="5" fill="url(#barEmber)"/>
+    </g>
+    <!-- Row 3 -->
+    <g transform="translate(22, 182)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="800" fill="#171311">apitap (Postgres → ClickHouse)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="700" fill="#C93D06">1.66 s · 61.2 MB</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="22" height="10" rx="5" fill="url(#barEmber)"/>
+    </g>
+    <!-- Row 4 -->
+    <g transform="translate(22, 224)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">ape-dts (PG / MySQL → CH)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">84.1 – 94.8 s</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="184" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+    <!-- Row 5 -->
+    <g transform="translate(22, 266)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">PeerDB (Postgres → CH)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">203.0 s</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+
+    <!-- OOM pill row -->
+    <g transform="translate(22, 314)">
+      <rect width="394" height="36" rx="9" fill="#FAF7F3" stroke="#1A1614" stroke-opacity="0.14" stroke-dasharray="4 3"/>
+      <text x="12" y="22" class="sans" font-size="11.4" font-weight="500" fill="#5C534D">ingestr · Debezium · walshadow · dlt</text>
+      <rect x="254" y="8" width="130" height="20" rx="10" fill="#FDECE8" stroke="#F6C8BE"/>
+      <text x="319" y="21.5" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#9E3219">OOM / Fail @ 256M</text>
+    </g>
+
+    <!-- Note + Footer -->
+    <text x="22" y="382" class="sans" font-size="11.2" fill="#6B615A">MySQL→Iceberg TLS: <tspan class="mono" font-weight="700" fill="#3B332E">0.62 s (1.62M/s)</tspan> · 5-col: <tspan class="mono" font-weight="700" fill="#3B332E">0.25 s (4.05M/s)</tspan></text>
+    <line x1="22" y1="398" x2="416" y2="398" stroke="#1A1614" stroke-opacity="0.08"/>
+    <text x="22" y="424" class="mono" font-size="11.2" fill="#6B615A">MySQL→Iceberg 15-col</text>
+    <text x="416" y="424" text-anchor="end" class="mono" font-size="12" font-weight="800" fill="#C93D06">2.12M/s @ 55.5 MB</text>
+  </g>
+
+  <!-- PANEL 2: POSTGRES -> APACHE ICEBERG (x=500, y=88, w=440, h=446) -->
+  <g transform="translate(500, 88)" filter="url(#cardShadow)">
+    <rect width="440" height="446" rx="16" fill="#FFFFFF" stroke="#E2490B" stroke-opacity="0.24"/>
+    <text x="22" y="29" class="mono" font-size="10.4" font-weight="700" fill="#D4470C" letter-spacing="1.0">02 · POSTGRES 10M × 15 → ICEBERG</text>
+    <text x="22" y="51" class="sans" font-size="16" font-weight="800" fill="#171311">256 MB Survivor vs Memory Ladder</text>
+    <text x="22" y="69" class="sans" font-size="11.8" fill="#6B615A">All rivals OOM @ 256 MB; bars show rivals @ 512M–1G</text>
+
+    <!-- Row 1 -->
+    <g transform="translate(22, 98)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="800" fill="#171311">apitap 0.69.11 (256 MB)</text>
+      <text x="396" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="700" fill="#C93D06">12.61 s · 111 MB</text>
+      <rect x="0" y="7" width="396" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="25" height="10" rx="5" fill="url(#barEmber)"/>
+    </g>
+    <!-- Row 2 -->
+    <g transform="translate(22, 140)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">DuckDB 2.0.1 tuned <tspan fill="#8A7E76">(needs 512M)</tspan></text>
+      <text x="396" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">84.53 s (6.7×)</text>
+      <rect x="0" y="7" width="396" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="169" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+    <!-- Row 3 -->
+    <g transform="translate(22, 182)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">ingestr 1.1.103 <tspan fill="#8A7E76">(needs 1 GB)</tspan></text>
+      <text x="396" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">118.43 s (9.4×)</text>
+      <rect x="0" y="7" width="396" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="237" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+    <!-- Row 4 -->
+    <g transform="translate(22, 224)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">PyIceberg 0.12 + ADBC <tspan fill="#8A7E76">(512M)</tspan></text>
+      <text x="396" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">150.16 s (11.9×)</text>
+      <rect x="0" y="7" width="396" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="300" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+    <!-- Row 5 -->
+    <g transform="translate(22, 266)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">PyIceberg + ConnectorX <tspan fill="#8A7E76">(512M)</tspan></text>
+      <text x="396" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">197.84 s (15.7×)</text>
+      <rect x="0" y="7" width="396" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="396" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+
+    <!-- OOM pill row -->
+    <g transform="translate(22, 314)">
+      <rect width="396" height="36" rx="9" fill="#FAF7F3" stroke="#1A1614" stroke-opacity="0.14" stroke-dasharray="4 3"/>
+      <text x="12" y="22" class="sans" font-size="11.4" font-weight="500" fill="#5C534D">DuckDB · ingestr · PyIceberg · dlt 1.33</text>
+      <rect x="252" y="8" width="134" height="20" rx="10" fill="#FDECE8" stroke="#F6C8BE"/>
+      <text x="319" y="21.5" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#9E3219">OOM / &gt;600s @ 256M</text>
+    </g>
+
+    <text x="22" y="382" class="sans" font-size="11.2" fill="#6B615A">Best PG leg: <tspan class="mono" font-weight="700" fill="#3B332E">9.94–10.58 s (0.95–1.01M/s)</tspan> · 3/3 exact</text>
+    <line x1="22" y1="398" x2="418" y2="398" stroke="#1A1614" stroke-opacity="0.08"/>
+    <text x="22" y="424" class="mono" font-size="11.2" fill="#6B615A">Only survivor @ 256 MB</text>
+    <text x="418" y="424" text-anchor="end" class="mono" font-size="12" font-weight="800" fill="#171311">6.5× – 15.7× faster</text>
+  </g>
+
+  <!-- PANEL 3: MYSQL -> ICEBERG & CROSS-DB SQL (x=960, y=88, w=438, h=446) -->
+  <g transform="translate(960, 88)" filter="url(#cardShadow)">
+    <rect width="438" height="446" rx="16" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+    <text x="22" y="29" class="mono" font-size="10.4" font-weight="700" fill="#D4470C" letter-spacing="1.0">03 · MYSQL 11.8M → ICEBERG &amp; SQL</text>
+    <text x="22" y="51" class="sans" font-size="16" font-weight="800" fill="#171311">MySQL Lakehouse &amp; Cross-DB Join</text>
+    <text x="22" y="69" class="sans" font-size="11.8" fill="#6B615A">MySQL 11.8M × 15 (plain TCP) &amp; 5M PG × 5M MySQL</text>
+
+    <!-- MySQL Row 1 -->
+    <g transform="translate(22, 98)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="800" fill="#171311">apitap 0.69.11 (256 MB)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="700" fill="#C93D06">17.86 s · 137 MB</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="39" height="10" rx="5" fill="url(#barEmber)"/>
+    </g>
+    <!-- MySQL Row 2 -->
+    <g transform="translate(22, 140)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">DuckDB 2.0.1 tuned <tspan fill="#8A7E76">(needs 512M)</tspan></text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">177.15 s (9.9×)</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="388" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+    <!-- MySQL Row 3 -->
+    <g transform="translate(22, 182)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">ingestr 1.1.103 <tspan fill="#8A7E76">(needs 1 GB)</tspan></text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">179.33 s (10.0×)</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+
+    <!-- Sub-divider: Cross-DB SQL -->
+    <line x1="22" y1="220" x2="416" y2="220" stroke="#1A1614" stroke-opacity="0.08" stroke-dasharray="4 4"/>
+    <text x="22" y="241" class="mono" font-size="10.2" font-weight="700" fill="#8A7E76" letter-spacing="0.8">CROSS-DB SQL JOIN (5M PG × 5M MYSQL @ 256 MB)</text>
+
+    <!-- SQL Row 1 -->
+    <g transform="translate(22, 262)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="800" fill="#171311">apitap.sql() (Rust)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="700" fill="#C93D06">2.96 s · 69.5 MB</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="52" height="10" rx="5" fill="url(#barAmber)"/>
+    </g>
+    <!-- SQL Row 2 -->
+    <g transform="translate(22, 304)">
+      <text x="0" y="0" class="sans" font-size="12.2" font-weight="600" fill="#4B423C">DuckDB (PG + MySQL attach)</text>
+      <text x="394" y="0" text-anchor="end" class="mono" font-size="11.8" font-weight="600" fill="#6B615A">22.60 s (7.0×)</text>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#F4EFE8"/>
+      <rect x="0" y="7" width="394" height="10" rx="5" fill="#CFC7BE"/>
+    </g>
+
+    <!-- OOM pill row -->
+    <g transform="translate(22, 342)">
+      <rect width="394" height="32" rx="9" fill="#FAF7F3" stroke="#1A1614" stroke-opacity="0.14" stroke-dasharray="4 3"/>
+      <text x="12" y="20" class="sans" font-size="11.2" font-weight="500" fill="#5C534D">PyIceberg+CX · dlt · clickhouse-local</text>
+      <rect x="266" y="6" width="118" height="20" rx="10" fill="#FDECE8" stroke="#F6C8BE"/>
+      <text x="325" y="19.5" text-anchor="middle" class="mono" font-size="10.0" font-weight="700" fill="#9E3219">OOM / Fail @ 256M</text>
+    </g>
+
+    <line x1="22" y1="398" x2="416" y2="398" stroke="#1A1614" stroke-opacity="0.08"/>
+    <text x="22" y="424" class="mono" font-size="11.2" fill="#6B615A">MySQL TLS: 25.59 s</text>
+    <text x="416" y="424" text-anchor="end" class="mono" font-size="12" font-weight="800" fill="#171311">9.9× – 10.2× faster</text>
+  </g>
+
+  <!-- Footer -->
+  <g transform="translate(42, 548)">
+    <rect width="1356" height="36" rx="11" fill="#FFFFFF" fill-opacity="0.88" stroke="#1A1614" stroke-opacity="0.09"/>
+    <text x="16" y="22" class="sans" font-size="11.8" fill="#59504A"><tspan font-weight="700" fill="#171311">Fairness:</tspan> apitap opens 8 PK-range pipes (same 0.5 vCPU quota, <tspan class="mono" fill="#3B332E">busy=0.47–0.48</tspan> vs rivals <tspan class="mono" fill="#3B332E">0.47–0.50</tspan>). Standard SNAPPY + RLE_DICTIONARY Parquet (0 delta chunks).</text>
+    <text x="1340" y="22" text-anchor="end" class="mono" font-size="11.4" font-weight="700" fill="#C93D06">Full raw log: benchmarks/iceberg-showdown.md</text>
+  </g>
+</svg>
