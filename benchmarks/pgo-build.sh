@@ -45,6 +45,11 @@ apitap.transfer('$1', '$2', table='$3')"
 # commit path are distinct hot branches — untrained they can regress.
 S3T="s3://apitap-bench/pgotrain?format=parquet&endpoint=http://127.0.0.1:9100&access_key_id=bench&secret_access_key=benchbench"
 ICET="iceberg://127.0.0.1:8181/pgotrain?endpoint=http://127.0.0.1:9100&access_key_id=bench&secret_access_key=benchbench"
+# Clear any stale pgotrain Iceberg catalog entries before training.
+curl -s -X POST -H 'Content-Type: application/json' -d '{"namespace":["pgotrain"]}' http://127.0.0.1:8181/v1/namespaces >/dev/null 2>&1 || true
+for tbl in bench_data_1m bench_my_1m pgo_my_ice_wide; do
+    curl -s -X DELETE "http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/${tbl}?purgeRequested=true" >/dev/null 2>&1 || true
+done
 for _ in 1 2; do
     train "$PS" "$PD" public.bench_data_1m
     train "$PS" "$CH" public.bench_data_1m
@@ -58,12 +63,21 @@ for _ in 1 2; do
     train "$MY" "$ICET" bench_my_1m            # mysql->iceberg (TLS): MyParquetFramer
     train "$MY?ssl-mode=disabled" "$ICET" bench_my_1m  # mysql->iceberg (plaintext): MyParquetFramer
 done
+# 0.69.11: train 0.5 vCPU / 256 MB Mib8 direct wire-to-Parquet Iceberg full-load hot loops.
+for pair in "$PS|public.bench_data_1m" "$MY?ssl-mode=disabled|bench_my_1m" "$MY|bench_my_1m"; do
+    src_u="${pair%%|*}"; tbl="${pair##*|}"
+    docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m \
+        -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+        apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$src_u', '$ICET', table='$tbl')"
+done
 # log_based CDC (0.17.0): pgoutput decode + collapse + walsender are new hot
 # branches. Bootstrap + one drained window against the logical-wal source.
 docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
     "DROP TABLE IF EXISTS pgo_cdc; CREATE TABLE pgo_cdc(id int primary key, v text); \
      INSERT INTO pgo_cdc SELECT g, 'v'||g FROM generate_series(1,200000) g" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -71,7 +85,7 @@ apitap.transfer('$PS', '$PD', table='pgo_cdc', mode='log_based')"
 docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
     "INSERT INTO pgo_cdc SELECT g, 'w'||g FROM generate_series(200001,400000) g; \
      UPDATE pgo_cdc SET v='u' WHERE id <= 50000; DELETE FROM pgo_cdc WHERE id BETWEEN 60000 AND 70000" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -88,7 +102,7 @@ docker exec apitap-bench-pg-dst psql -U postgres -d apitap_bench_dst -Atc \
 docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
     "DROP TABLE IF EXISTS pgo_cdc_ch; CREATE TABLE pgo_cdc_ch(id int primary key, v text); \
      INSERT INTO pgo_cdc_ch SELECT g, 'v'||g FROM generate_series(1,200000) g" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -96,7 +110,7 @@ apitap.transfer('$PS', '$CH', table='pgo_cdc_ch', mode='log_based')"
 docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
     "INSERT INTO pgo_cdc_ch SELECT g, 'w'||g FROM generate_series(200001,400000) g; \
      UPDATE pgo_cdc_ch SET v='u' WHERE id <= 50000; DELETE FROM pgo_cdc_ch WHERE id BETWEEN 60000 AND 70000" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -114,7 +128,7 @@ docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
     "DROP TABLE IF EXISTS pgo_cdc_ch_wide; \
      CREATE TABLE pgo_cdc_ch_wide AS SELECT * FROM public.bench_data_1m WHERE id <= 100000; \
      ALTER TABLE pgo_cdc_ch_wide ADD PRIMARY KEY (id)" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -123,7 +137,7 @@ docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
     "UPDATE pgo_cdc_ch_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 60000; \
      UPDATE pgo_cdc_ch_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 60000; \
      DELETE FROM pgo_cdc_ch_wide WHERE id > 95000" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -142,7 +156,7 @@ docker exec apitap-bench-ch clickhouse-client -q \
 # GCS_TRAIN_SA to the key path; skipped otherwise.
 if [ -n "${GCS_TRAIN_URL:-}" ] && [ -n "${GCS_TRAIN_SA:-}" ]; then
     train_gcs() {
-        docker run --rm --network=host \
+        docker run --rm --network=host --cpus=4 --memory=2g \
             -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
             -v "$GCS_TRAIN_SA":/sa/key.json:ro \
             apitap-pgo:inst python -c "
@@ -157,7 +171,7 @@ fi
 # BQ_TRAIN_SA=/abs/path/key.json to enable; skipped otherwise.
 if [ -n "${BQ_TRAIN_URL:-}" ] && [ -n "${BQ_TRAIN_SA:-}" ]; then
     for par in 8 2; do  # 8 = parquet lane, 2 = CSV lane
-        docker run --rm --network=host \
+        docker run --rm --network=host --cpus=4 --memory=2g \
             -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
             -v "$BQ_TRAIN_SA":/sa/key.json:ro \
             apitap-pgo:inst python -c "
@@ -170,20 +184,20 @@ fi
 # read() -> Arrow (0.21.0): the arrowcol builders, raw COPY plane and the
 # capsule stream are new hot branches — train BOTH consumption shapes
 # (streaming pull and the materialize fast path).
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap, pyarrow as pa
 rdr = pa.RecordBatchReader.from_stream(apitap.read('$PS', table='public.bench_data_1m'))
 assert sum(b.num_rows for b in rdr) == 1_000_000"
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
 assert apitap.read('$PS', table='public.bench_data_1m').to_arrow().num_rows == 1_000_000"
 # 0.22.0: the projection-pushdown path (columns= narrows the SELECT and the
 # decode) is its own hot shape — train it too.
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap, pyarrow as pa
@@ -192,13 +206,13 @@ rdr = pa.RecordBatchReader.from_stream(
 assert sum(b.num_rows for b in rdr) == 1_000_000"
 # 0.24.0: the mysql read lanes — the RAW wire plane (mywire packet walk +
 # append_cell) and the sqlx direct-Arrow fallback are both hot shapes.
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap, pyarrow as pa
 rdr = pa.RecordBatchReader.from_stream(apitap.read('$MY', table='bench_my_1m'))
 assert sum(b.num_rows for b in rdr) == 1_000_000"
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     -e APITAP_MY_RAW=0 apitap-pgo:inst python -c "
 import apitap, pyarrow as pa
@@ -208,7 +222,7 @@ assert sum(b.num_rows for b in rdr) == 1_000_000"
 
 # 0.25.0: the mysql binlog CDC lanes (mywire dump, mybinlog decode,
 # collapse+apply) — one small bootstrap+mutate+drain cycle trains them.
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import subprocess, apitap
@@ -216,13 +230,13 @@ m = lambda q: subprocess.run(['mysql','-h','127.0.0.1','-P','3307','-uroot','-pb
 " 2>/dev/null || true
 docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_cdc; CREATE TABLE bench.pgo_cdc (id INT PRIMARY KEY, v VARCHAR(40), d DECIMAL(10,2)); INSERT INTO bench.pgo_cdc SELECT id, small_str, decimal_val FROM bench.bench_my_1m LIMIT 50000;"
 docker exec apitap-bench-pg-dst psql -U postgres -d apitap_bench_dst -Atc "DROP TABLE IF EXISTS pgo_cdc; DO \$\$ BEGIN IF to_regclass('_apitap_state') IS NOT NULL THEN DELETE FROM _apitap_state WHERE dest_table='pgo_cdc'; END IF; END \$\$;" >/dev/null
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
 apitap.transfer('$MY', 'postgresql://postgres:bench@127.0.0.1:5545/apitap_bench_dst', table='pgo_cdc', mode='log_based')"
 docker exec apitap-bench-my mysql -uroot -pbench -N -e "UPDATE bench.pgo_cdc SET d = d + 1 WHERE id <= 20000; DELETE FROM bench.pgo_cdc WHERE id > 45000;"
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -232,13 +246,13 @@ docker exec apitap-bench-pg-dst psql -U postgres -d apitap_bench_dst -Atc "DROP 
 # renderer + ChConn::insert_bytes_*).
 docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_cdc_ch; CREATE TABLE bench.pgo_cdc_ch (id INT PRIMARY KEY, v VARCHAR(40), d DECIMAL(10,2)); INSERT INTO bench.pgo_cdc_ch SELECT id, small_str, decimal_val FROM bench.bench_my_1m LIMIT 50000;"
 docker exec apitap-bench-ch clickhouse-client -q "DROP TABLE IF EXISTS default.pgo_cdc_ch SYNC; ALTER TABLE default._apitap_state DELETE WHERE dest_table = 'pgo_cdc_ch' SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
 apitap.transfer('$MY?ssl-mode=disabled', '$CH', table='pgo_cdc_ch', mode='log_based')"
 docker exec apitap-bench-my mysql -uroot -pbench -N -e "UPDATE bench.pgo_cdc_ch SET d = d + 1 WHERE id <= 20000; DELETE FROM bench.pgo_cdc_ch WHERE id > 45000;"
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -261,7 +275,7 @@ docker exec apitap-bench-my mysql -uroot -pbench -N -e \
             CAST(json_val AS CHAR), extra_text \
      FROM bench.bench_my_1m WHERE id <= 150000;"
 docker exec apitap-bench-ch clickhouse-client -q "DROP TABLE IF EXISTS default.pgo_cdc_ch_wide SYNC; ALTER TABLE default._apitap_state DELETE WHERE dest_table = 'pgo_cdc_ch_wide' SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -270,14 +284,14 @@ docker exec apitap-bench-my mysql -uroot -pbench -N -e \
     "UPDATE bench.pgo_cdc_ch_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 120000; \
      UPDATE bench.pgo_cdc_ch_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 120000; \
      DELETE FROM bench.pgo_cdc_ch_wide WHERE id > 140000;"
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
 apitap.transfer('$MY?ssl-mode=disabled', '$CH', table='pgo_cdc_ch_wide', mode='log_based')"
 docker exec apitap-bench-my mysql -uroot -pbench -N -e \
     "UPDATE bench.pgo_cdc_ch_wide SET regular_int = regular_int + 1, big_int = big_int + 10 WHERE id <= 100000;"
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     -e APITAP_MY_SNAP_MIN_BYTES=999999999999 -e APITAP_MY_PAR_MIN_BYTES=1 \
     apitap-pgo:inst python -c "
@@ -339,14 +353,14 @@ docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS ben
 # view's bootstrap + window are hot branches no transfer() runs. All 22 TPC-H
 # queries twice at sf 0.1 across Postgres + MySQL, then one view cycle; the
 # script loads and drops its own tables through DuckDB (no docker inside).
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     -v "$REPO/benchmarks":/bench:ro \
     apitap-pgo:inst python /bench/pgo_train_sql.py 0.1
 
 # 0.69.4: train try_fused_join on 1M x 1M (both TLS and plaintext MySQL) so
 # the staggered 4+4 direct-wire join loop is hot in the PGO profile.
-docker run --rm --network=host \
+docker run --rm --network=host --cpus=4 --memory=2g \
     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
     apitap-pgo:inst python -c "
 import apitap
@@ -354,7 +368,14 @@ q = 'SELECT b.small_str, COUNT(*), SUM(a.decimal_val) FROM pg.bench_data_1m a JO
 for my_u in ('$MY', '$MY?ssl-mode=disabled'):
     apitap.sql(q, sources={'pg': '$PS', 'my': my_u}).to_polars()"
 
-# Purge temporary MySQL binlogs generated during Phase 2 training before Phase 3.
+# Purge temporary Iceberg/S3 training objects and MySQL binlogs before Phase 3.
+for tbl in bench_data_1m bench_my_1m; do
+    curl -s -X DELETE "http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/${tbl}?purgeRequested=true" >/dev/null 2>&1 || true
+done
+docker exec apitap-bench-minio sh -c "rm -rf /data/apitap-bench/pgowh/pgotrain /data/apitap-bench/pgotrain" >/dev/null 2>&1 || true
+docker exec apitap-bench-pg-dst psql -U postgres -d apitap_bench_dst -c "DROP TABLE IF EXISTS public.bench_data_1m, public.bench_my_1m; CHECKPOINT;" >/dev/null 2>&1 || true
+docker exec apitap-bench-my-dst mysql -uroot -pbench bench -e "DROP TABLE IF EXISTS bench_data_1m, bench_my_1m;" >/dev/null 2>&1 || true
+docker exec apitap-bench-ch clickhouse-client -q "DROP TABLE IF EXISTS default.bench_data_1m SYNC; DROP TABLE IF EXISTS default.bench_my_1m SYNC;" >/dev/null 2>&1 || true
 for ctr in apitap-bench-my apitap-bench-my-dst apitap-bench-my-gtid; do
     docker exec "$ctr" mysql -uroot -pbench -e "FLUSH BINARY LOGS;" >/dev/null 2>&1 || true
     LAST=$(docker exec "$ctr" mysql -uroot -pbench -N -e "SHOW BINARY LOGS;" 2>/dev/null | tail -n 1 | awk '{print $1}')
