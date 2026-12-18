@@ -294,8 +294,9 @@ apitap.sql(
 </details>
 
 <details>
-<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.69.10</code>)</strong></summary>
+<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.69.11</code>)</strong></summary>
 
+- **`v0.69.11`** — Faster Postgres & MySQL → Apache Iceberg full load (`10M × 15` PG in `9.94–12.61 s` / up to `1.02M rows/s`, `111–119 MB` peak; `11.8M × 15` MySQL in `17.86–18.24 s` / `647K–661K rows/s`, best `17.01 s` / `694K/s`, `25.59 s` TLS, `137–140 MB` peak; `10/10` memory gate `144.1 MB` max peak `0 OOM`) + latest-rivals showdown (`6.5–15.7×` faster than `DuckDB 2.0.1`, `ingestr v1.1.103` & `PyIceberg` even at `512 MB–1 GB`; all rivals OOM/timeout at `256 MB`).
 - **`v0.69.10`** — MySQL & MariaDB → Apache Iceberg `log_based` CDC: **2.11M–2.12M changes/s** (`0.472–0.474 s` median, best `2.23M/s`, `55.5–58.1 MB` peak, `1.62M/s` over TLS) on `1M × 15` wide mutations inside `0.5 vCPU / 256 MB` (`10/10` memory gate, `0 OOM`).
 - **`v0.69.9`** — Bounded-memory BigQuery multi-table CDC (`184.5 MiB` peak), native load-time PK clustering (`0` CTAS rewrites), and zero-byte-billed `__TABLES__` parity polling.
 - **`v0.69.8`** — O(1)-RAM (`~530 KiB`) Two-Pointer Streaming PK Anti-Diff (`pgsnap` up to 1B rows): **3.73M CDC rows/s peak** and **731.9M rows in 5 min** (`20/20` bit-exact, `0 OOM`).
