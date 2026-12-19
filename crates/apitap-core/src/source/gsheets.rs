@@ -97,7 +97,7 @@ fn fetch_rows() -> usize {
 
 pub(crate) struct GsheetsSource {
     client: reqwest::Client,
-    token: String,
+    gcp_auth: crate::gcp::GcpAuth,
     spreadsheet: String,
 }
 
@@ -129,12 +129,17 @@ impl GsheetsSource {
                 }
             }
         }
-        let credentials = crate::gcp::read_credentials(credentials_path, "gsheets")?;
         let client = crate::http::client_follow();
-        let token = crate::gcp::fetch_access_token(&client, &credentials, SHEETS_SCOPE).await?;
+        let gcp_auth = crate::gcp::GcpAuth::resolve(
+            client.clone(),
+            credentials_path,
+            SHEETS_SCOPE,
+            "gsheets",
+        )
+        .await?;
         Ok(Self {
             client,
-            token,
+            gcp_auth,
             spreadsheet,
         })
     }
@@ -154,7 +159,8 @@ impl GsheetsSource {
                 .push("values")
                 .push(path_segment);
         }
-        sheets_get(&self.client, url, query, &self.token).await
+        let tok = self.gcp_auth.bearer().await?;
+        sheets_get(&self.client, url, query, &tok).await
     }
 
     /// Fetch a range as rows of display strings. Trailing blank cells are

@@ -1,4 +1,4 @@
-# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.70.0`)
+# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.71.0`)
 
 ## 1. All Supported Connection URLs
 
@@ -33,23 +33,23 @@ pw = quote(raw_password, safe="")  # encodes '/', '@', ':', '?', '#'
   - Modes: `replace`, `append`, `log_based` (plus `changelog=True` for append-only `_apitap_op` audit history + `<table>__current` view).
   - DDL kwargs: `engine="MergeTree"` (or `"ReplacingMergeTree(updated_at)"`, `"ReplicatedMergeTree"`), `order_by="tenant_id, id"` (or `{table: clause}` dict), `on_cluster="cluster_name"` (required for path-less `Replicated*` engines), `partition_by="created_at"`.
   - Behind Nginx/Cloudflare with body size limits (`413 Payload Too Large`): set `os.environ["APITAP_CH_MAX_BODY"] = "4M"`.
-- **BigQuery**: `bigquery://<project>/<dataset>?credentials=/path/service-account.json`
-  - Falls back to `GOOGLE_APPLICATION_CREDENTIALS` / ADC.
+- **BigQuery**: `bigquery://<project>/<dataset>[?credentials=/path/service-account.json]`
+  - Falls back to `GOOGLE_APPLICATION_CREDENTIALS` (file path or inline JSON) and automatic **Google Cloud Run / GCE / GKE Metadata Server ADC** (`http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token`).
   - Modes: `replace`, `append`, `log_based` (plus `changelog=True`, `partition_by="created_at"`).
   - Note: Bulk modes (`replace`, `append`) use free load jobs (work on BigQuery sandbox without billing). `mode="log_based"` uses DML (`MERGE`, or `INSERT ... SELECT` with `changelog=True`) and requires a billed GCP project.
-- **Google Cloud Storage**: `gcs://<bucket>[/prefix]?format=parquet&credentials=/path/service-account.json`
-  - `format=parquet` or `format=csv` (`.csv.gz`). `mode="replace"` only.
+- **Google Cloud Storage**: `gcs://<bucket>[/prefix]?format=parquet[&credentials=/path/service-account.json]`
+  - Falls back to `GOOGLE_APPLICATION_CREDENTIALS` (file path or inline JSON) and Cloud Run / GCE Metadata Server ADC. `format=parquet` or `format=csv` (`.csv.gz`). `mode="replace"` only.
 - **S3-Compatible Object Storage (AWS S3, MinIO, Cloudflare R2, OVH, Hetzner, Scaleway)**:
-  - `s3://<bucket>[/prefix]?format=parquet&endpoint=http://127.0.0.1:9000&region=us-east-1&access_key_id=...&secret_access_key=...`
-  - Falls back to `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`. SigV4 signed in Rust (no `boto3`). `mode="replace"` only (publishes generational `part-<gen>-NNNNN.parquet`).
+  - `s3://<bucket>[/prefix]?format=parquet[&endpoint=http://127.0.0.1:9000&region=us-east-1&access_key_id=...&secret_access_key=...]`
+  - Falls back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION`, and automatic **AWS ECS / Fargate Task Role & EKS Pod Identity** credentials (`AWS_CONTAINER_CREDENTIALS_FULL_URI` or `http://169.254.170.2${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI}`, auto-refreshed within 5 min of expiration). SigV4 signed in Rust (no `boto3`). `mode="replace"` only (publishes generational `part-<gen>-NNNNN.parquet`).
 - **Apache Iceberg (Any REST Catalog: AWS S3 Tables, AWS Glue REST, GCP BigLake, Lakekeeper, Polaris, Nessie, R2 Data Catalog)**:
   - Generic / self-hosted: `iceberg://<catalog-host:port>/<namespace>[/<child>]?warehouse=<wh>&endpoint=<s3-endpoint>&region=us-east-1&access_key_id=...&secret_access_key=...&token=<bearer>&base=<prefix>&tls=0|1&int_encoding=plain|delta`
   - **AWS S3 Tables** (auto-detects `auth=sigv4`, `signing_name=s3tables`, `region`, `base=iceberg`, and `X-Iceberg-Access-Delegation: vended-credentials`):
-    `iceberg://s3tables.<region>.amazonaws.com/<namespace>?warehouse=arn:aws:s3tables:<region>:<account>:bucket/<table-bucket>` (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` from env or URL params).
-  - **AWS Glue Iceberg REST** (auto-detects `auth=sigv4`, `signing_name=glue`, `region`, `base=iceberg`, and vended S3 credentials):
-    `iceberg://glue.<region>.amazonaws.com/<namespace>?warehouse=<account_id_or_catalog>[&location=s3://<bucket>/<prefix>]` (when creating new tables on Glue Data Catalog, `&location=s3://...` sets the namespace/table S3 prefix, or falls back automatically to an existing Glue database's `LocationUri` / `properties.location`).
+    `iceberg://s3tables.<region>.amazonaws.com/<namespace>?warehouse=arn:aws:s3tables:<region>:<account>:bucket/<table-bucket>` (uses URL params, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, or AWS ECS/Fargate Task Role automatically).
+  - **AWS Glue Iceberg REST** (auto-detects `auth=sigv4`, `signing_name=glue`, `region`, `base=iceberg`, and vended/IAM S3 credentials):
+    `iceberg://glue.<region>.amazonaws.com/<namespace>?warehouse=<account_id_or_catalog>[&location=s3://<bucket>/<prefix>]` (when creating new tables on Glue Data Catalog, `&location=s3://...` sets the namespace/table S3 prefix, or falls back automatically to an existing Glue database's `LocationUri` / `properties.location`; supports AWS ECS/Fargate Task Role zero-key auth).
   - **GCP BigLake Iceberg REST (`gs://`)** (auto-detects `base=iceberg/v1/restcatalog`, OAuth2 `cloud-platform` Bearer auth, `x-goog-user-project`, vended `gcs.oauth2.token`, `gs://` storage, and multi-level namespaces):
-    `iceberg://biglake.googleapis.com/<namespace>[/<child>]?warehouse=gs://<bucket>&credentials=/path/sa.json[&project=<gcp-project-id>]` (or `&project=<gcp-project-id>&token=<oauth2-token>`).
+    `iceberg://biglake.googleapis.com/<namespace>[/<child>]?warehouse=gs://<bucket>[&credentials=/path/sa.json][&project=<gcp-project-id>]` (or `&project=<gcp-project-id>&token=<oauth2-token>`, or zero-key on Cloud Run / GCE via Metadata Server ADC with automatic `project-id` discovery).
   - Explicit cloud auth overrides: `auth=none|bearer|sigv4|gcp`, `signing_name=s3tables|glue|execute-api`, `signing_region=<region>`, `access_delegation=vended-credentials|none`.
   - Modes: `replace` (overwrite snapshot), `append` (append snapshot), `merge` (equality-delete row-delta snapshot; single-column int/text/uuid PK), `log_based` (CDC snapshot commits).
   - Watermarks commit inside Iceberg snapshot properties (`apitap.watermark.<source>`). Leave `int_encoding=plain` (default) if Spark with Iceberg < 1.10 reads the table; `int_encoding=delta` is opt-in for DuckDB/PyIceberg/PyArrow/Iceberg >= 1.10.

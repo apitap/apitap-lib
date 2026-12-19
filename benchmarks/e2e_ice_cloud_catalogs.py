@@ -373,7 +373,11 @@ def b64url_decode(s):
     return base64.urlsafe_b64decode(s.encode("ascii"))
 
 
-def start_biglake_and_gcs_servers(bucket="biglake-e2e-bkt", project="apitap-biglake-e2e"):
+def start_biglake_and_gcs_servers(
+    bucket="biglake-e2e-bkt",
+    project="apitap-biglake-e2e",
+    vend_gcs_token=True,
+):
     tmpdir = tempfile.TemporaryDirectory(prefix="apitap_biglake_e2e_")
     priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pub_key = priv_key.public_key()
@@ -478,9 +482,10 @@ def start_biglake_and_gcs_servers(bucket="biglake-e2e-bkt", project="apitap-bigl
                 self._send(204, b"")
                 return
 
-            # Every non-session GCS API call MUST carry the vended GCS token!
-            if hdrs.get("authorization") != f"Bearer {vended_gcs_tok}":
-                self._send(401, f"GCS missing vended token: {hdrs.get('authorization')!r}".encode())
+            # Every non-session GCS API call MUST carry the expected GCS token!
+            want_gcs_tok = vended_gcs_tok if vend_gcs_token else static_cat_tok
+            if hdrs.get("authorization") != f"Bearer {want_gcs_tok}":
+                self._send(401, f"GCS missing expected token: {hdrs.get('authorization')!r}".encode())
                 return
 
             # POST /upload/storage/v1/b/<bkt>/o?uploadType=...&name=...
@@ -699,7 +704,8 @@ def start_biglake_and_gcs_servers(bucket="biglake-e2e-bkt", project="apitap-bigl
                 with lock:
                     tables[(ns, tname)] = meta
                     stats["vended_ok"] += 1
-                resp = json.dumps({"metadata": meta, "config": {"gcs.oauth2.token": vended_gcs_tok}}).encode()
+                cfg = {"gcs.oauth2.token": vended_gcs_tok} if vend_gcs_token else {}
+                resp = json.dumps({"metadata": meta, "config": cfg}).encode()
                 self._send(200, resp, [("Content-Type", "application/json")])
                 return
 
@@ -714,7 +720,8 @@ def start_biglake_and_gcs_servers(bucket="biglake-e2e-bkt", project="apitap-bigl
                     meta = tables.get((ns, tname))
                     if meta is not None:
                         stats["vended_ok"] += 1
-                        resp = json.dumps({"metadata": meta, "config": {"gcs.oauth2.token": vended_gcs_tok}}).encode()
+                        cfg = {"gcs.oauth2.token": vended_gcs_tok} if vend_gcs_token else {}
+                        resp = json.dumps({"metadata": meta, "config": cfg}).encode()
                     else:
                         resp = None
                 if resp is None:
@@ -1300,6 +1307,207 @@ def serve_gateways(info_path):
     glue_srv.shutdown()
 
 
+def test_serverless_adc_fargate_and_cloud_run():
+    """Verify zero-static-key Serverless BYOC credentials end-to-end:
+    1. AWS Fargate / ECS Task Role (`AWS_CONTAINER_CREDENTIALS_FULL_URI` +
+       `AWS_CONTAINER_AUTHORIZATION_TOKEN`) with zero static AWS keys across
+       both `iceberg://` (Glue SigV4) and direct `s3://` Parquet.
+    2. Google Cloud Run Metadata Server (`GCE_METADATA_HOST`) with zero
+       `?credentials=`, zero `GOOGLE_APPLICATION_CREDENTIALS`, zero `?token=`,
+       and zero `?project=` across BigLake REST + direct `GcsConn` `gs://`.
+    """
+    # ── 1. AWS ECS / Fargate Task Role mock server ──────────────────────
+    ecs_hits = {"glue": 0, "s3": 0}
+    ecs_lock = threading.Lock()
+    exp_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+
+    class EcsHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.headers.get("Authorization") != "ecs-task-secret":
+                msg = b'{"message":"invalid authorization token"}'
+                self.send_response(403)
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+            if self.path == "/v2/credentials/glue-role":
+                with ecs_lock:
+                    ecs_hits["glue"] += 1
+                doc = {
+                    "AccessKeyId": CAT_AKID,
+                    "SecretAccessKey": CAT_SECRET,
+                    "Token": CAT_TOKEN,
+                    "Expiration": exp_iso,
+                }
+            elif self.path == "/v2/credentials/s3-role":
+                with ecs_lock:
+                    ecs_hits["s3"] += 1
+                doc = {
+                    "AccessKeyId": MINIO_AKID,
+                    "SecretAccessKey": MINIO_SECRET,
+                    "Expiration": exp_iso,
+                }
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = json.dumps(doc).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    ecs_srv = ThreadingHTTPServer(("127.0.0.1", 0), EcsHandler)
+    ecs_port = ecs_srv.server_address[1]
+    threading.Thread(target=ecs_srv.serve_forever, daemon=True).start()
+
+    # ── 2. Google Cloud Run Metadata Server mock ────────────────────────
+    bl_env = start_biglake_and_gcs_servers(
+        bucket="cloudrun-adc-bkt",
+        project="cloudrun-meta-proj",
+        vend_gcs_token=False,
+    )
+    gce_hits = {"token": 0, "project": 0}
+    gce_lock = threading.Lock()
+
+    class GceMetaHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.headers.get("Metadata-Flavor") != "Google":
+                msg = b"missing Metadata-Flavor: Google"
+                self.send_response(403)
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+            if self.path == "/computeMetadata/v1/instance/service-accounts/default/token":
+                with gce_lock:
+                    gce_hits["token"] += 1
+                body = json.dumps({
+                    "access_token": bl_env["static_cat_tok"],
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Metadata-Flavor", "Google")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/computeMetadata/v1/project/project-id":
+                with gce_lock:
+                    gce_hits["project"] += 1
+                body = bl_env["project"].encode("utf-8")
+                self.send_response(200)
+                self.send_header("Metadata-Flavor", "Google")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    gce_srv = ThreadingHTTPServer(("127.0.0.1", 0), GceMetaHandler)
+    gce_port = gce_srv.server_address[1]
+    threading.Thread(target=gce_srv.serve_forever, daemon=True).start()
+
+    glue_srv, glue_port, glue_stats = start_aws_gateway("glue", "ap-southeast-2", "", use_storage_credentials=False)
+    ns_adc = "adc_glue_ns"
+    t_adc = "cloud_adc_pg"
+    saved_env = {
+        k: os.environ.get(k)
+        for k in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+            "GCLOUD_PROJECT",
+            "GCP_PROJECT",
+            "GCE_METADATA_HOST",
+        )
+    }
+    try:
+        for k in saved_env:
+            os.environ.pop(k, None)
+        icecat_drop(ns_adc, t_adc)
+        icecat_drop_ns(ns_adc)
+        pg_drop_slots_for(t_adc)
+        pg(f"CREATE TABLE {t_adc} (id bigint PRIMARY KEY, label text NOT NULL);"
+           f"INSERT INTO {t_adc} SELECT i, 'adc_' || i FROM generate_series(1, 200) i;")
+
+        # 2a. AWS Fargate Task Role -> AWS Glue Iceberg REST (ZERO keys in URL or env!)
+        os.environ["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://127.0.0.1:{ecs_port}/v2/credentials/glue-role"
+        os.environ["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = "ecs-task-secret"
+        glue_zero_key_url = (
+            f"iceberg://127.0.0.1:{glue_port}/{ns_adc}"
+            f"?base=iceberg&warehouse=123456789012"
+            f"&auth=sigv4&signing_name=glue&signing_region=ap-southeast-2&tls=0"
+        )
+        apitap.transfer(PG_URL, glue_zero_key_url, table=f"public.{t_adc}", mode="replace")
+        got = duck_s3_scan(ns_adc, t_adc, "SELECT count(*), sum(id) FROM {T}")[0]
+        assert got == (200, 200 * 201 // 2), f"ECS Task Role Glue mismatch: {got}"
+        assert ecs_hits["glue"] >= 1 and glue_stats["sig_ok"] >= 4
+
+        # 2b. AWS Fargate Task Role -> direct s3:// Parquet (ZERO keys in URL or env!)
+        os.environ["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://127.0.0.1:{ecs_port}/v2/credentials/s3-role"
+        s3_zero_key_url = f"s3://apitap-bench/adc_s3_test?format=parquet&endpoint={urllib.parse.quote(MINIO_ENDPOINT, safe='')}&region=us-east-1"
+        r_s3 = apitap.transfer(PG_URL, s3_zero_key_url, table=f"public.{t_adc}", mode="replace")
+        assert r_s3.rows == 200, f"ECS Task Role S3 rows mismatch: {r_s3.rows}"
+        assert ecs_hits["s3"] >= 1
+        print(f"  [Serverless ADC - AWS Fargate ECS] zero-key Glue Iceberg + S3 Parquet: OK (ecs_hits={ecs_hits})")
+
+        # 2c. Google Cloud Run Metadata Server -> BigLake Iceberg REST + direct GcsConn gs://
+        #     (ZERO ?credentials=, ZERO GOOGLE_APPLICATION_CREDENTIALS, ZERO ?token=, ZERO ?project=!)
+        os.environ["GCE_METADATA_HOST"] = f"127.0.0.1:{gce_port}"
+        gcs_ep = urllib.parse.quote(f"http://127.0.0.1:{bl_env['gcs_port']}", safe="")
+        bl_zero_key_url = (
+            f"iceberg://127.0.0.1:{bl_env['bl_port']}/org/analytics"
+            f"?base=iceberg/v1/restcatalog&warehouse=gs%3A%2F%2F{bl_env['bucket']}"
+            f"&auth=gcp&endpoint={gcs_ep}"
+            f"&access_delegation=vended-credentials&tls=0"
+        )
+        apitap.transfer(PG_URL, bl_zero_key_url, table=f"public.{t_adc}", mode="replace")
+        rows = bl_env["read_rows"](("org", "analytics"), t_adc)
+        assert len(rows) == 200 and sum(r[0] for r in rows) == 200 * 201 // 2, f"Cloud Run ADC BigLake mismatch: {len(rows)}"
+        assert gce_hits["token"] >= 1 and gce_hits["project"] >= 1, f"expected metadata hits, got {gce_hits}"
+        print(f"  [Serverless ADC - GCP Cloud Run] zero-key BigLake + gs:// Metadata Server ADC: OK (gce_hits={gce_hits})")
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        icecat_drop(ns_adc, t_adc)
+        icecat_drop_ns(ns_adc)
+        subprocess.run(
+            ["docker", "exec", "apitap-bench-minio", "sh", "-c", "rm -rf /data/apitap-bench/adc_s3_test"],
+            capture_output=True,
+        )
+        pg_drop_slots_for(t_adc)
+        ecs_srv.shutdown()
+        gce_srv.shutdown()
+        glue_srv.shutdown()
+        bl_env["bl_srv"].shutdown()
+        bl_env["gcs_srv"].shutdown()
+        bl_env["tmpdir"].cleanup()
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "--red-probe":
         run_red_probe()
@@ -1310,7 +1518,8 @@ def main():
     test_aws_s3tables()
     test_aws_glue()
     test_gcp_biglake_gcs()
-    print("✓ Cloud Iceberg catalogs (AWS S3 Tables, AWS Glue, GCP BigLake gs://): ALL PASS")
+    test_serverless_adc_fargate_and_cloud_run()
+    print("✓ Cloud Iceberg catalogs (AWS S3 Tables, AWS Glue, GCP BigLake gs:// + Serverless ADC): ALL PASS")
 
 
 if __name__ == "__main__":

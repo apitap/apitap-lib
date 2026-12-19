@@ -40,8 +40,8 @@
 //! maintenance and stays with the catalog/engine, not the transfer tool.
 
 use crate::aws::{
-    payload_hash, read_credentials, sigv4_canonical_uri, sigv4_headers_for_service,
-    try_read_credentials, AwsCreds,
+    payload_hash, sigv4_canonical_uri, sigv4_headers_for_service, try_read_credentials,
+    try_resolve_container_credentials, AwsCredProvider, AwsCreds,
 };
 use crate::error::{Error, Result};
 use crate::plan::{
@@ -101,14 +101,11 @@ enum CatalogAuth {
     None,
     Bearer(String),
     SigV4 {
-        creds: AwsCreds,
+        creds: AwsCredProvider,
         service: String,
         region: String,
     },
-    Gcp {
-        credentials: Arc<String>,
-        token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
-    },
+    Gcp(crate::gcp::GcpAuth),
 }
 
 /// One scoped credential entry from Iceberg REST `storage-credentials` (spec v1.7+).
@@ -228,8 +225,8 @@ pub(crate) struct IcebergConn {
     /// Catalog `/v1/config` default `client.region` / `s3.region`.
     config_region: Option<String>,
     /// Optional fallback AWS credentials for S3 storage when the catalog does
-    /// not vend temporary credentials.
-    creds: Option<AwsCreds>,
+    /// not vend temporary credentials (static keys or ECS/Fargate Task Role).
+    creds: Option<AwsCredProvider>,
     /// Explicit base storage URI from URL `?location=s3://...` or `gs://...`
     /// (normalized without trailing `/`). Used as namespace `properties.location`
     /// when creating the namespace and `<base>/<table>` on `create_table`.
@@ -288,6 +285,7 @@ struct ParsedIceUrl {
     token: Option<String>,
     credentials_path: Option<String>,
     gcp_project: Option<String>,
+    access_delegation: Option<bool>,
     vended_credentials: bool,
     s3_endpoint: Option<String>,
     region_explicit: bool,
@@ -483,11 +481,7 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     }
 
     let is_sigv4 = auth_mode.as_deref() == Some("sigv4");
-    let creds = if is_sigv4 {
-        Some(read_credentials(key_id, secret, session)?)
-    } else {
-        try_read_credentials(key_id, secret, session)?
-    };
+    let creds = try_read_credentials(key_id, secret, session)?;
 
     let is_gcp = auth_mode.as_deref() == Some("gcp");
     let vended_credentials = access_delegation
@@ -505,6 +499,7 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
         token,
         credentials_path,
         gcp_project,
+        access_delegation,
         vended_credentials,
         s3_endpoint: endpoint,
         region_explicit,
@@ -521,13 +516,23 @@ impl IcebergConn {
     pub(crate) async fn parse(url: &str) -> Result<Self> {
         let p = parse_iceberg_url_parts(url)?;
         let http = crate::http::client();
+        let aws_provider = match p.creds {
+            Some(c) => Some(AwsCredProvider::from_static(c)),
+            None => try_resolve_container_credentials(&http).await?,
+        };
+        let is_sigv4 = p.auth_mode.as_deref() == Some("sigv4");
+        let is_gcp = p.auth_mode.as_deref() == Some("gcp");
+        let vended_credentials = p
+            .access_delegation
+            .unwrap_or_else(|| is_sigv4 || is_gcp || p.is_biglake || aws_provider.is_none());
         let mut gcp_project = p.gcp_project;
         let auth = match p.auth_mode.as_deref() {
             Some("sigv4") => CatalogAuth::SigV4 {
-                creds: p.creds.clone().ok_or_else(|| {
+                creds: aws_provider.clone().ok_or_else(|| {
                     Error::InvalidInput(
                         "iceberg: auth=sigv4 requires AWS credentials \
-                         (?access_key_id=…&secret_access_key=… or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)"
+                         (?access_key_id=…&secret_access_key=…, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, \
+                         or an AWS ECS/Fargate Task Role)"
                             .into(),
                     )
                 })?,
@@ -535,20 +540,17 @@ impl IcebergConn {
                 region: p.signing_region.unwrap_or_else(|| p.region.clone()),
             },
             Some("gcp") => {
-                let raw_creds = crate::gcp::read_credentials(p.credentials_path, "iceberg")?;
-                if gcp_project.is_none() {
-                    gcp_project = crate::gcp::project_id_from_credentials(&raw_creds);
-                }
-                let tok = crate::gcp::fetch_access_token(
-                    &http,
-                    &raw_creds,
+                let auth_gcp = crate::gcp::GcpAuth::resolve(
+                    http.clone(),
+                    p.credentials_path,
                     crate::gcp::CLOUD_PLATFORM_SCOPE,
+                    "iceberg",
                 )
                 .await?;
-                CatalogAuth::Gcp {
-                    credentials: Arc::new(raw_creds),
-                    token: Arc::new(std::sync::Mutex::new((tok, std::time::Instant::now()))),
+                if gcp_project.is_none() {
+                    gcp_project = auth_gcp.project_id().map(str::to_string);
                 }
+                CatalogAuth::Gcp(auth_gcp)
             }
             Some("bearer") => {
                 let tok = p.token.ok_or_else(|| {
@@ -566,7 +568,6 @@ impl IcebergConn {
                 )))
             }
         };
-        let _ = p.is_biglake;
         let mut conn = Self {
             http,
             base: p.base,
@@ -575,14 +576,14 @@ impl IcebergConn {
             warehouse: p.warehouse,
             auth,
             gcp_project,
-            vended_credentials: p.vended_credentials,
+            vended_credentials,
             namespace: p.namespace,
             s3_endpoint: p.s3_endpoint,
             config_s3_endpoint: None,
             region_explicit: p.region_explicit,
             region: p.region,
             config_region: None,
-            creds: p.creds,
+            creds: aws_provider,
             base_location: p.base_location,
             ns_location: Arc::new(Mutex::new(None)),
             aws_glue_host: p.aws_glue_host,
@@ -639,31 +640,8 @@ impl IcebergConn {
             CatalogAuth::Bearer(t) => {
                 r = r.bearer_auth(t);
             }
-            CatalogAuth::Gcp { credentials, token } => {
-                let tok = {
-                    let cached = {
-                        let t = token.lock().expect("iceberg gcp token");
-                        if t.1.elapsed() < std::time::Duration::from_secs(55 * 60) {
-                            Some(t.0.clone())
-                        } else {
-                            None
-                        }
-                    };
-                    match cached {
-                        Some(tok) => tok,
-                        None => {
-                            let fresh = crate::gcp::fetch_access_token(
-                                &self.http,
-                                credentials,
-                                crate::gcp::CLOUD_PLATFORM_SCOPE,
-                            )
-                            .await?;
-                            let mut t = token.lock().expect("iceberg gcp token");
-                            *t = (fresh.clone(), std::time::Instant::now());
-                            fresh
-                        }
-                    }
-                };
+            CatalogAuth::Gcp(gcp_auth) => {
+                let tok = gcp_auth.bearer().await?;
                 r = r.bearer_auth(tok);
             }
             CatalogAuth::SigV4 {
@@ -671,6 +649,7 @@ impl IcebergConn {
                 service,
                 region,
             } => {
+                let current_creds = creds.get().await?;
                 let parsed = reqwest::Url::parse(&url)
                     .map_err(|e| Error::Transfer(format!("iceberg catalog url: {e}")))?;
                 let host = match (parsed.host_str(), parsed.port()) {
@@ -693,7 +672,7 @@ impl IcebergConn {
                 let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
                 let body_hash = payload_hash(body_bytes.as_deref().unwrap_or(&[]));
                 let headers = sigv4_headers_for_service(
-                    creds,
+                    &current_creds,
                     service,
                     method.as_str(),
                     &host,
@@ -2264,12 +2243,14 @@ fn storage_for(
                 _ => None,
             };
             let creds = vended_creds
+                .map(AwsCredProvider::from_static)
                 .or_else(|| conn.creds.clone())
                 .ok_or_else(|| {
                     Error::InvalidInput(
                         "iceberg: s3:// table location has no credentials — catalog did not vend \
                          s3.access-key-id/s3.secret-access-key, and neither ?access_key_id=…&\
-                         secret_access_key=… nor AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY is set"
+                         secret_access_key=…, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, nor an \
+                         AWS ECS/Fargate Task Role is configured"
                             .into(),
                     )
                 })?;
@@ -2312,12 +2293,10 @@ fn storage_for(
                 GcsConn::from_static_token(conn.http.clone(), bucket, tok, endpoint)
             } else {
                 match &conn.auth {
-                    CatalogAuth::Gcp { credentials, token } => GcsConn::from_service_account(
+                    CatalogAuth::Gcp(gcp_auth) => GcsConn::from_gcp_auth(
                         conn.http.clone(),
                         bucket,
-                        credentials.clone(),
-                        crate::gcp::CLOUD_PLATFORM_SCOPE,
-                        token.clone(),
+                        gcp_auth.clone(),
                         endpoint,
                     ),
                     CatalogAuth::Bearer(tok) => {
