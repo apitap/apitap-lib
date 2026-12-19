@@ -29,10 +29,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
-const API: &str = "https://storage.googleapis.com/storage/v1";
-const UPLOAD: &str = "https://storage.googleapis.com/upload/storage/v1";
+const DEFAULT_BASE: &str = "https://storage.googleapis.com";
 /// Resumable-chunk alignment GCS requires for every non-final chunk.
-const UPLOAD_ALIGN: usize = 256 * 1024;
+pub(crate) const UPLOAD_ALIGN: usize = 256 * 1024;
 const _: () = assert!(SEND_THRESHOLD % UPLOAD_ALIGN == 0);
 /// GCS compose caps at 32 source objects (header + ≤31 parts; pipe profiles
 /// top out well under this).
@@ -44,14 +43,25 @@ pub(crate) enum GcsFormat {
     Parquet,
 }
 
+#[derive(Clone)]
+enum GcsAuth {
+    /// Service-account credentials kept to re-mint the ~1h token mid-transfer.
+    ServiceAccount {
+        credentials: Arc<String>,
+        scope: &'static str,
+        token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
+    },
+    /// Static or catalog-vended OAuth2 bearer token (`gcs.oauth2.token`).
+    StaticToken(Arc<String>),
+}
+
 /// The once-per-destination resources: HTTP client + auth + layout.
 #[derive(Clone)]
 pub(crate) struct GcsConn {
     client: reqwest::Client,
-    /// Kept to RE-MINT the ~1h token mid-transfer — a long upload (or a big
-    /// multi-table run sharing one conn) must not die 401 at the finish line.
-    credentials: Arc<String>,
-    token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
+    auth: GcsAuth,
+    /// `https://storage.googleapis.com` in production; overridable for local mock tests.
+    api_base: String,
     bucket: String,
     /// Normalized to end with '/' when non-empty.
     prefix: String,
@@ -162,27 +172,100 @@ impl GcsConn {
         let token = crate::gcp::fetch_access_token(&client, &credentials, SCOPE).await?;
         Ok(Self {
             client,
-            credentials: Arc::new(credentials),
-            token: Arc::new(std::sync::Mutex::new((token, std::time::Instant::now()))),
+            auth: GcsAuth::ServiceAccount {
+                credentials: Arc::new(credentials),
+                scope: SCOPE,
+                token: Arc::new(std::sync::Mutex::new((token, std::time::Instant::now()))),
+            },
+            api_base: DEFAULT_BASE.to_string(),
             bucket,
             prefix,
             format,
         })
     }
 
+    /// Construct a GCS client backed by a static or catalog-vended OAuth2 bearer
+    /// token (used by the Iceberg BigLake `gs://` destination).
+    pub(crate) fn from_static_token(
+        client: reqwest::Client,
+        bucket: String,
+        token: String,
+        endpoint: Option<String>,
+    ) -> Self {
+        let api_base = endpoint
+            .map(|e| e.trim_end_matches('/').to_string())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE.to_string());
+        Self {
+            client,
+            auth: GcsAuth::StaticToken(Arc::new(token)),
+            api_base,
+            bucket,
+            prefix: String::new(),
+            format: GcsFormat::Parquet,
+        }
+    }
+
+    /// Construct a GCS client sharing an auto-refreshing service-account OAuth2
+    /// token cache (used by the Iceberg BigLake `gs://` destination when the
+    /// catalog does not vend a separate `gcs.oauth2.token`).
+    pub(crate) fn from_service_account(
+        client: reqwest::Client,
+        bucket: String,
+        credentials: Arc<String>,
+        scope: &'static str,
+        token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
+        endpoint: Option<String>,
+    ) -> Self {
+        let api_base = endpoint
+            .map(|e| e.trim_end_matches('/').to_string())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE.to_string());
+        Self {
+            client,
+            auth: GcsAuth::ServiceAccount {
+                credentials,
+                scope,
+                token,
+            },
+            api_base,
+            bucket,
+            prefix: String::new(),
+            format: GcsFormat::Parquet,
+        }
+    }
+
+    fn api_url(&self) -> String {
+        format!("{}/storage/v1", self.api_base)
+    }
+
+    fn upload_url(&self) -> String {
+        format!("{}/upload/storage/v1", self.api_base)
+    }
+
     /// The current bearer token, re-minted past 55 minutes (tokens live ~1h).
     /// Two racing refreshes just mint twice — harmless.
     async fn bearer(&self) -> Result<String> {
-        {
-            let t = self.token.lock().expect("gcs token");
-            if t.1.elapsed() < std::time::Duration::from_secs(55 * 60) {
-                return Ok(t.0.clone());
+        match &self.auth {
+            GcsAuth::StaticToken(tok) => Ok(tok.as_ref().clone()),
+            GcsAuth::ServiceAccount {
+                credentials,
+                scope,
+                token,
+            } => {
+                {
+                    let t = token.lock().expect("gcs token");
+                    if t.1.elapsed() < std::time::Duration::from_secs(55 * 60) {
+                        return Ok(t.0.clone());
+                    }
+                }
+                let fresh =
+                    crate::gcp::fetch_access_token(&self.client, credentials, scope).await?;
+                let mut t = token.lock().expect("gcs token");
+                *t = (fresh.clone(), std::time::Instant::now());
+                Ok(fresh)
             }
         }
-        let fresh = crate::gcp::fetch_access_token(&self.client, &self.credentials, SCOPE).await?;
-        let mut t = self.token.lock().expect("gcs token");
-        *t = (fresh.clone(), std::time::Instant::now());
-        Ok(fresh)
     }
 
     /// Send with up to STORE_ATTEMPTS: transport errors, 5xx, 408 and 429
@@ -236,13 +319,15 @@ impl GcsConn {
         Ok(resp)
     }
 
-    async fn simple_upload(&self, object: &str, bytes: Vec<u8>) -> Result<()> {
+    pub(crate) async fn simple_upload(&self, object: &str, bytes: Vec<u8>) -> Result<()> {
         let url = format!(
-            "{UPLOAD}/b/{}/o?uploadType=media&name={}",
+            "{}/b/{}/o?uploadType=media&name={}",
+            self.upload_url(),
             self.bucket,
             enc(object)
         );
         let tok = self.bearer().await?;
+        let body = bytes::Bytes::from(bytes);
         let resp = self
             .send_retry(
                 || {
@@ -250,7 +335,7 @@ impl GcsConn {
                         .post(&url)
                         .bearer_auth(&tok)
                         .header("content-type", "application/octet-stream")
-                        .body(bytes.clone())
+                        .body(body.clone())
                 },
                 "upload",
             )
@@ -258,9 +343,84 @@ impl GcsConn {
         Self::check(resp, "upload").await.map(|_| ())
     }
 
-    async fn begin_resumable(&self, object: &str) -> Result<String> {
+    pub(crate) async fn simple_upload_recycle(
+        &self,
+        object: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Vec<u8>> {
         let url = format!(
-            "{UPLOAD}/b/{}/o?uploadType=resumable&name={}",
+            "{}/b/{}/o?uploadType=media&name={}",
+            self.upload_url(),
+            self.bucket,
+            enc(object)
+        );
+        let tok = self.bearer().await?;
+        let body = bytes::Bytes::from(bytes);
+        let resp = self
+            .send_retry(
+                || {
+                    self.client
+                        .post(&url)
+                        .bearer_auth(&tok)
+                        .header("content-type", "application/octet-stream")
+                        .body(body.clone())
+                },
+                "upload",
+            )
+            .await?;
+        Self::check(resp, "upload").await?;
+        Ok(crate::sink::s3::try_recycle_bytes_vec(body))
+    }
+
+    pub(crate) async fn get_object(&self, object: &str) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/b/{}/o/{}?alt=media",
+            self.api_url(),
+            self.bucket,
+            enc(object)
+        );
+        let tok = self.bearer().await?;
+        let resp = self
+            .send_retry(|| self.client.get(&url).bearer_auth(&tok), "get")
+            .await?;
+        let resp = Self::check(resp, "get").await?;
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| Error::Transfer(format!("gcs get {object}: {}", crate::http::why(e))))
+    }
+
+    pub(crate) async fn get_range(&self, object: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/b/{}/o/{}?alt=media",
+            self.api_url(),
+            self.bucket,
+            enc(object)
+        );
+        let range = format!("bytes={start}-{}", start + len - 1);
+        let tok = self.bearer().await?;
+        let resp = self
+            .send_retry(
+                || {
+                    self.client
+                        .get(&url)
+                        .bearer_auth(&tok)
+                        .header("range", range.clone())
+                },
+                "range get",
+            )
+            .await?;
+        let resp = Self::check(resp, "range get").await?;
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| Error::Transfer(format!("gcs range get {object}: {}", crate::http::why(e))))
+    }
+
+    pub(crate) async fn begin_resumable(&self, object: &str) -> Result<String> {
+        let url = format!(
+            "{}/b/{}/o?uploadType=resumable&name={}",
+            self.upload_url(),
             self.bucket,
             enc(object)
         );
@@ -286,7 +446,7 @@ impl GcsConn {
 
     /// One resumable PUT. Non-final chunks must be 256 KiB-aligned; `total`
     /// marks the final chunk. 308 = accepted-incomplete, 2xx = object done.
-    async fn put_chunk(
+    pub(crate) async fn put_chunk(
         &self,
         session: &str,
         start: u64,
@@ -354,16 +514,17 @@ impl GcsConn {
     }
 
     /// Cancel a resumable session so GCS discards the partial object.
-    async fn cancel(&self, session: &str) {
+    pub(crate) async fn cancel(&self, session: &str) {
         let _ = self.client.delete(session).send().await;
     }
 
-    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+    pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut url = format!(
-                "{API}/b/{}/o?prefix={}&fields=items(name),nextPageToken",
+                "{}/b/{}/o?prefix={}&fields=items(name),nextPageToken",
+                self.api_url(),
                 self.bucket,
                 enc(prefix)
             );
@@ -391,8 +552,8 @@ impl GcsConn {
         }
     }
 
-    async fn delete(&self, object: &str) -> Result<()> {
-        let url = format!("{API}/b/{}/o/{}", self.bucket, enc(object));
+    pub(crate) async fn delete(&self, object: &str) -> Result<()> {
+        let url = format!("{}/b/{}/o/{}", self.api_url(), self.bucket, enc(object));
         let tok = self.bearer().await?;
         let resp = self
             .send_retry(|| self.client.delete(&url).bearer_auth(&tok), "delete")
@@ -414,7 +575,12 @@ impl GcsConn {
                 sources.len()
             )));
         }
-        let url = format!("{API}/b/{}/o/{}/compose", self.bucket, enc(dest));
+        let url = format!(
+            "{}/b/{}/o/{}/compose",
+            self.api_url(),
+            self.bucket,
+            enc(dest)
+        );
         let body = serde_json::json!({
             "sourceObjects": sources.iter().map(|s| serde_json::json!({"name": s})).collect::<Vec<_>>(),
             "destination": {"contentType": "application/gzip"},
@@ -434,7 +600,8 @@ impl GcsConn {
         let mut token: Option<String> = None;
         loop {
             let mut url = format!(
-                "{API}/b/{}/o/{}/rewriteTo/b/{}/o/{}",
+                "{}/b/{}/o/{}/rewriteTo/b/{}/o/{}",
+                self.api_url(),
                 self.bucket,
                 enc(src),
                 self.bucket,

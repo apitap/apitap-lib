@@ -125,7 +125,6 @@ impl Announced {
         );
     }
 
-    #[cfg(test)]
     pub(crate) fn names(&self) -> &[String] {
         &self.names
     }

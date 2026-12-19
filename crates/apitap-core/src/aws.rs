@@ -17,6 +17,36 @@ pub(crate) struct AwsCreds {
     pub session_token: Option<String>,
 }
 
+/// Optional AWS credential resolution: URL params beat env
+/// (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`).
+/// Returns `Ok(None)` when neither key id nor secret is configured anywhere;
+/// errors if only one half of the pair is supplied.
+pub(crate) fn try_read_credentials(
+    key_id: Option<String>,
+    secret: Option<String>,
+    token: Option<String>,
+) -> Result<Option<AwsCreds>> {
+    let access_key_id = key_id.or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok());
+    let secret_access_key = secret.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok());
+    match (access_key_id, secret_access_key) {
+        (Some(access_key_id), Some(secret_access_key)) => {
+            let session_token = token.or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+            Ok(Some(AwsCreds {
+                access_key_id,
+                secret_access_key,
+                session_token,
+            }))
+        }
+        (Some(_), None) => Err(Error::InvalidInput(
+            "s3: access_key_id set but secret_access_key missing".into(),
+        )),
+        (None, Some(_)) => Err(Error::InvalidInput(
+            "s3: secret_access_key set but access_key_id missing".into(),
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
 /// URL params beat env (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
 /// `AWS_SESSION_TOKEN`) — same precedence story as the GCS `credentials=`
 /// param. `~/.aws/credentials` profiles are deliberately out of scope for v1.
@@ -25,25 +55,12 @@ pub(crate) fn read_credentials(
     secret: Option<String>,
     token: Option<String>,
 ) -> Result<AwsCreds> {
-    let access_key_id = key_id
-        .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-        .ok_or_else(|| {
-            Error::InvalidInput(
-                "s3: no credentials — pass ?access_key_id=…&secret_access_key=… \
-                 or set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY"
-                    .into(),
-            )
-        })?;
-    let secret_access_key = secret
-        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-        .ok_or_else(|| {
-            Error::InvalidInput("s3: access_key_id set but secret_access_key missing".into())
-        })?;
-    let session_token = token.or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
-    Ok(AwsCreds {
-        access_key_id,
-        secret_access_key,
-        session_token,
+    try_read_credentials(key_id, secret, token)?.ok_or_else(|| {
+        Error::InvalidInput(
+            "s3: no credentials — pass ?access_key_id=…&secret_access_key=… \
+             or set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY"
+                .into(),
+        )
     })
 }
 
@@ -64,11 +81,44 @@ pub(crate) fn payload_hash(body: &[u8]) -> String {
     sha256_hex(body)
 }
 
-/// Sign one request. `canonical_uri` must be the already-percent-encoded path
-/// (each segment RFC-3986 encoded, `/` separators kept). `query` is a list of
-/// (key, value) pairs, both raw — they are encoded and sorted here.
-/// `amz_date` is `YYYYMMDDTHHMMSSZ`. Returns the headers to attach:
-/// (authorization, x-amz-date, x-amz-content-sha256[, x-amz-security-token]).
+fn enc_rfc3986(s: &str) -> String {
+    // RFC-3986 unreserved only; everything else percent-encoded uppercase.
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Canonical URI for SigV4. Per the AWS SigV4 spec, Amazon S3 single-encodes
+/// path segments, while every other AWS service (`s3tables`, `glue`,
+/// `execute-api`, …) double-encodes each path segment (so a wire segment
+/// carrying `%3A` in an S3 Tables ARN signs as `%253A`).
+pub(crate) fn sigv4_canonical_uri(encoded_path: &str, service: &str) -> String {
+    let path = if encoded_path.is_empty() {
+        "/"
+    } else {
+        encoded_path
+    };
+    if service == "s3" {
+        return path.to_string();
+    }
+    path.split('/')
+        .map(enc_rfc3986)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Sign one S3 request (`service = "s3"`). `canonical_uri` must be the
+/// already-percent-encoded path (each segment RFC-3986 encoded, `/` separators
+/// kept). `query` is a list of (key, value) pairs, both raw — they are encoded
+/// and sorted here. `amz_date` is `YYYYMMDDTHHMMSSZ`. Returns the headers to
+/// attach: (authorization, x-amz-date, x-amz-content-sha256[, x-amz-security-token]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sigv4_headers(
     creds: &AwsCreds,
@@ -81,23 +131,43 @@ pub(crate) fn sigv4_headers(
     content_sha256: &str,
     extra_amz_headers: &[(&str, String)],
 ) -> Vec<(String, String)> {
-    let date = &amz_date[..8];
-    let scope = format!("{date}/{region}/s3/aws4_request");
+    sigv4_headers_for_service(
+        creds,
+        "s3",
+        method,
+        host,
+        canonical_uri,
+        query,
+        region,
+        amz_date,
+        content_sha256,
+        extra_amz_headers,
+    )
+}
 
-    fn enc_q(s: &str) -> String {
-        // RFC-3986 unreserved only; everything else percent-encoded uppercase.
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                    out.push(b as char)
-                }
-                _ => out.push_str(&format!("%{b:02X}")),
-            }
-        }
-        out
-    }
-    let mut q: Vec<(String, String)> = query.iter().map(|(k, v)| (enc_q(k), enc_q(v))).collect();
+/// Sign one AWS request for an arbitrary SigV4 `service` (`"s3"`, `"s3tables"`,
+/// `"glue"`, `"execute-api"`, …). `canonical_uri` must already be in its
+/// service-appropriate canonical form (see [`sigv4_canonical_uri`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sigv4_headers_for_service(
+    creds: &AwsCreds,
+    service: &str,
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    query: &[(String, String)],
+    region: &str,
+    amz_date: &str,
+    content_sha256: &str,
+    extra_amz_headers: &[(&str, String)],
+) -> Vec<(String, String)> {
+    let date = &amz_date[..8];
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+
+    let mut q: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (enc_rfc3986(k), enc_rfc3986(v)))
+        .collect();
     q.sort();
     let canonical_query = q
         .iter()
@@ -142,7 +212,7 @@ pub(crate) fn sigv4_headers(
         date.as_bytes(),
     );
     let k_region = hmac(&k_date, region.as_bytes());
-    let k_service = hmac(&k_region, b"s3");
+    let k_service = hmac(&k_region, service.as_bytes());
     let k_signing = hmac(&k_service, b"aws4_request");
     let signature = hex::encode(hmac(&k_signing, string_to_sign.as_bytes()));
 
@@ -242,5 +312,82 @@ mod tests {
             sig,
             "644c4a163c5c5fcc8540c8ce24db5a52844830af3c1a9a25e2444c5ba57bbb84"
         );
+    }
+
+    #[test]
+    fn sigv4_for_s3tables_and_glue_services_and_double_encoded_uri() {
+        // S3 keeps single encoding; non-S3 AWS services (s3tables, glue) double-encode
+        // percent-escaped path segments per AWS SigV4 spec.
+        let wire_path =
+            "/iceberg/v1/arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fmy-bkt/namespaces/ns/tables";
+        assert_eq!(sigv4_canonical_uri(wire_path, "s3"), wire_path);
+        assert_eq!(
+            sigv4_canonical_uri(wire_path, "s3tables"),
+            "/iceberg/v1/arn%253Aaws%253As3tables%253Aus-east-1%253A123456789012%253Abucket%252Fmy-bkt/namespaces/ns/tables"
+        );
+        assert_eq!(
+            sigv4_canonical_uri("/iceberg/v1/config", "glue"),
+            "/iceberg/v1/config"
+        );
+
+        let creds = AwsCreds {
+            access_key_id: "AKIA_TEST".into(),
+            secret_access_key: "SECRET_TEST".into(),
+            session_token: Some("SESS_TOK".into()),
+        };
+        let body_hash = payload_hash(b"{\"name\":\"orders\"}");
+        let h_s3t = sigv4_headers_for_service(
+            &creds,
+            "s3tables",
+            "POST",
+            "s3tables.us-west-2.amazonaws.com",
+            &sigv4_canonical_uri(wire_path, "s3tables"),
+            &[],
+            "us-west-2",
+            "20261218T000000Z",
+            &body_hash,
+            &[],
+        );
+        let h_glue = sigv4_headers_for_service(
+            &creds,
+            "glue",
+            "POST",
+            "glue.us-west-2.amazonaws.com",
+            &sigv4_canonical_uri(wire_path, "glue"),
+            &[],
+            "us-west-2",
+            "20261218T000000Z",
+            &body_hash,
+            &[],
+        );
+        assert!(h_s3t[0]
+            .1
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIA_TEST/20261218/us-west-2/s3tables/aws4_request"));
+        assert!(h_s3t[0].1.contains("x-amz-security-token"));
+        assert!(h_glue[0]
+            .1
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIA_TEST/20261218/us-west-2/glue/aws4_request"));
+        assert_ne!(h_s3t[0].1, h_glue[0].1);
+        assert!(h_s3t
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v == "SESS_TOK"));
+    }
+
+    #[test]
+    fn try_read_credentials_optional_and_half_error() {
+        // Explicit key+secret returns Some regardless of env.
+        let c = try_read_credentials(Some("ak".into()), Some("sk".into()), Some("st".into()))
+            .unwrap()
+            .expect("creds");
+        assert_eq!(c.access_key_id, "ak");
+        assert_eq!(c.secret_access_key, "sk");
+        assert_eq!(c.session_token.as_deref(), Some("st"));
+        // Half-pair errors loudly when env doesn't provide the other half.
+        if std::env::var("AWS_SECRET_ACCESS_KEY").is_err() {
+            assert!(try_read_credentials(Some("ak".into()), None, None).is_err());
+        }
+        if std::env::var("AWS_ACCESS_KEY_ID").is_err() {
+            assert!(try_read_credentials(None, Some("sk".into()), None).is_err());
+        }
     }
 }

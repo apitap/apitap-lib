@@ -52,6 +52,7 @@ mod urlerr;
 mod wire;
 
 pub use error::{Error, Result};
+pub use progress::{live_progress_snapshot, LiveProgressSnapshot};
 pub use read::{read_schema, read_start, ArrowField, ReadHandle, ReadOptions};
 pub use sql::{run as sql_run, run_into as sql_run_into, run_live as sql_run_live, run_stream as sql_run_stream, SqlResult};
 pub use wire::arrowcol::{ArrowBatch, ArrowKind, BatchBuilder, FinishedCol};
@@ -714,65 +715,80 @@ pub async fn transfer_tables(
             ));
         }
     }
-    // Partition preserving the caller's order within each mode group.
-    let group = |m: Mode| -> Vec<String> {
-        specs
-            .iter()
-            .filter(|(_, mm)| *mm == m)
-            .map(|(t, _)| t.clone())
-            .collect()
+    let first_label = specs.first().map(|(t, _)| t.as_str()).unwrap_or("(none)");
+    let unit = if specs.iter().all(|(_, m)| *m == Mode::LogBased) {
+        progress::Unit::Changes
+    } else {
+        progress::Unit::Rows
     };
-    let mut results: Vec<TableResult> = Vec::with_capacity(specs.len());
-    let mut budget = 0usize;
-    for mode in [Mode::Replace, Mode::Append, Mode::Merge, Mode::LogBased] {
-        let tables = group(mode);
-        if tables.is_empty() {
-            continue;
-        }
-        let mut o = opts.clone();
-        o.mode = mode;
-        let r = if mode == Mode::LogBased {
-            logbased::run::run_many(src_url, dst_url, &tables, &o).await
-        } else {
-            pipeline::dispatch::multi(
-                src_url,
-                dst_url,
-                pipeline::dispatch::TableSel::List(&tables),
-                &o,
-            )
-            .await
-        };
-        match r {
-            Ok(r) => {
-                budget = budget.max(r.budget);
-                results.extend(r.tables);
+    reported(
+        first_label,
+        unit,
+        specs.len(),
+        |r: &MultiReport| r.rows,
+        async move {
+            // Partition preserving the caller's order within each mode group.
+            let group = |m: Mode| -> Vec<String> {
+                specs
+                    .iter()
+                    .filter(|(_, mm)| *mm == m)
+                    .map(|(t, _)| t.clone())
+                    .collect()
+            };
+            let mut results: Vec<TableResult> = Vec::with_capacity(specs.len());
+            let mut budget = 0usize;
+            for mode in [Mode::Replace, Mode::Append, Mode::Merge, Mode::LogBased] {
+                let tables = group(mode);
+                if tables.is_empty() {
+                    continue;
+                }
+                let mut o = opts.clone();
+                o.mode = mode;
+                let r = if mode == Mode::LogBased {
+                    logbased::run::run_many(src_url, dst_url, &tables, &o).await
+                } else {
+                    pipeline::dispatch::multi(
+                        src_url,
+                        dst_url,
+                        pipeline::dispatch::TableSel::List(&tables),
+                        &o,
+                    )
+                    .await
+                };
+                match r {
+                    Ok(r) => {
+                        budget = budget.max(r.budget);
+                        results.extend(r.tables);
+                    }
+                    // A group that failed to start is its tables' error, not the
+                    // call's: returning it with `?` dropped the report of groups that
+                    // had already landed (a replace swapped, an append committed), so
+                    // the caller could not tell which tables changed (P2).
+                    Err(e) => {
+                        let msg = e.to_string();
+                        results.extend(tables.into_iter().map(|table| TableResult {
+                            table,
+                            rows: 0,
+                            elapsed_ms: 0,
+                            parallel: 0,
+                            error: Some(msg.clone()),
+                        }));
+                    }
+                }
             }
-            // A group that failed to start is its tables' error, not the
-            // call's: returning it with `?` dropped the report of groups that
-            // had already landed (a replace swapped, an append committed), so
-            // the caller could not tell which tables changed (P2).
-            Err(e) => {
-                let msg = e.to_string();
-                results.extend(tables.into_iter().map(|table| TableResult {
-                    table,
-                    rows: 0,
-                    elapsed_ms: 0,
-                    parallel: 0,
-                    error: Some(msg.clone()),
-                }));
-            }
-        }
-    }
-    Ok(MultiReport {
-        rows: results
-            .iter()
-            .filter(|t| t.error.is_none())
-            .map(|t| t.rows)
-            .sum(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        budget,
-        tables: results,
-    })
+            Ok(MultiReport {
+                rows: results
+                    .iter()
+                    .filter(|t| t.error.is_none())
+                    .map(|t| t.rows)
+                    .sum(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                budget,
+                tables: results,
+            })
+        },
+    )
+    .await
 }
 
 /// Copy EVERY table of a schema (MySQL: a database) in one call — same budget,
@@ -792,11 +808,17 @@ pub async fn transfer_schema(
                 .into(),
         ));
     }
-    pipeline::dispatch::multi(
-        src_url,
-        dst_url,
-        pipeline::dispatch::TableSel::Schema(schema),
-        opts,
+    reported(
+        schema.unwrap_or("(schema)"),
+        progress::Unit::Rows,
+        0,
+        |r: &MultiReport| r.rows,
+        pipeline::dispatch::multi(
+            src_url,
+            dst_url,
+            pipeline::dispatch::TableSel::Schema(schema),
+            opts,
+        ),
     )
     .await
 }

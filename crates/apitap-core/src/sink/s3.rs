@@ -1831,6 +1831,9 @@ impl crate::sink::Loader for S3Loader {
     ) -> Result<(usize, crate::wire::arrowcol::FramedPush)> {
         let (consumed, state, rows) = self.pq.push_pg_framed(&mut self.framer, win)?;
         self.rows += rows;
+        if rows > 0 {
+            crate::progress::add_rows(rows);
+        }
         self.mp.drain(&self.conn, &self.pq.out).await?;
         Ok((consumed, state))
     }

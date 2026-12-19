@@ -72,7 +72,7 @@ def encodings():
     d, loc = duck()
     paths = [r[0] for r in d.execute(
         f"SELECT file_path FROM iceberg_metadata('{loc}') WHERE status != 'DELETED' "
-        f"AND content = 'DATA'").fetchall()]
+        f"AND (content = 'DATA' OR (manifest_content = 'DATA' AND content = 'EXISTING'))").fetchall()]
     assert paths, "(rig) no data file listed"
     s3 = pafs.S3FileSystem(access_key="bench", secret_key="benchbench", endpoint_override="127.0.0.1:9100",
                            scheme="http", region="us-east-1")

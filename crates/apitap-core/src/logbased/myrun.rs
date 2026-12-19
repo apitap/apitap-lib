@@ -326,6 +326,7 @@ where
             o2.order_by = None;
             o2.partition_by = None;
         }
+        crate::progress::set_label(&c.table_arg);
         let r = full_load(c.table_arg.clone(), o2).await.map_err(|e| {
             Error::Transfer(format!(
                 "log_based: bootstrap of {} failed (no state written; re-run \
@@ -333,6 +334,7 @@ where
                 c.qualified
             ))
         })?;
+        crate::progress::table_done();
         out.push(r);
     }
     Ok((mark, out))

@@ -1202,7 +1202,7 @@ async fn try_mysql_snapshot_catchup_ice(
     let wire_encs = Arc::new(wire_encs);
     let int_delta = bound.int_delta();
     let run_id = uuid::Uuid::new_v4().simple().to_string();
-    let s3 = bound.s3();
+    let s3 = bound.storage();
     let key_prefix = bound.key_prefix();
     let location = bound.location();
     let est_total_out = ((est_rows.max(0) as usize).saturating_mul(expected_ncols * 10))
@@ -1469,7 +1469,7 @@ async fn try_mysql_snapshot_catchup_ice(
             }
 
             fn spawn_snap_upload(
-                s3: crate::sink::s3::S3Conn,
+                s3: crate::sink::iceberg::IceStorage,
                 dkey: String,
                 bytes: Vec<u8>,
                 dpath: String,

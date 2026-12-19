@@ -54,6 +54,78 @@ fn single_pk(pk_cols: &[String]) -> Result<&str> {
     }
 }
 
+/// Whether a primary key column's source type maps to an Iceberg equality-delete
+/// key type (`PrimitiveType::Long | PrimitiveType::String`, excluding JSON/binary/decimal).
+fn ice_eq_delete_pk_ok(engine: &str, udt: &str, native_ddl: Option<&str>) -> bool {
+    match engine {
+        "postgres" => matches!(
+            udt,
+            "int2" | "int4" | "int8" | "text" | "varchar" | "bpchar" | "name" | "uuid"
+        ),
+        "mysql" => {
+            let unsigned =
+                native_ddl.is_some_and(|d| d.to_ascii_lowercase().contains("unsigned"));
+            if udt == "bigint" && unsigned {
+                return false;
+            }
+            matches!(
+                udt,
+                "tinyint"
+                    | "smallint"
+                    | "mediumint"
+                    | "int"
+                    | "bigint"
+                    | "year"
+                    | "char"
+                    | "varchar"
+                    | "tinytext"
+                    | "text"
+                    | "mediumtext"
+                    | "longtext"
+                    | "enum"
+                    | "set"
+                    | "time"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Validate a table's primary key and columns for Iceberg `log_based`
+/// BEFORE creating any replication slot, publication, or uploading bytes.
+pub(crate) fn preflight_table_schema<'a>(
+    engine: &str,
+    table: &str,
+    pk_cols: &[String],
+    cols: impl IntoIterator<Item = (&'a str, &'a str, Option<i32>, Option<&'a str>)>,
+) -> Result<()> {
+    let pk = match pk_cols {
+        [one] => one.as_str(),
+        _ => {
+            return Err(Error::InvalidInput(format!(
+                "table {table}: iceberg log_based needs a single-column primary key — the source \
+                 PK is ({})",
+                pk_cols.join(", ")
+            )));
+        }
+    };
+    for (col_name, udt, precision, native_ddl) in cols {
+        if !crate::wire::bqparquet::parquet_col_ok(engine, udt, precision) {
+            return Err(Error::InvalidInput(format!(
+                "table {table}: column {col_name} has type {udt} — the parquet lane can't encode it; \
+                 cast it in a source view (e.g. {col_name}::text)"
+            )));
+        }
+        if col_name == pk && !ice_eq_delete_pk_ok(engine, udt, native_ddl) {
+            return Err(Error::InvalidInput(format!(
+                "table {table}: log_based: primary key '{pk}' has type {udt} — iceberg \
+                 equality deletes support integer, text/varchar and uuid keys"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl IceDest {
     pub(crate) async fn connect(url: &str) -> Result<Self> {
         Ok(Self {
@@ -64,6 +136,10 @@ impl IceDest {
     /// The store: the one `Unguarded` one — see the module doc.
     pub(crate) fn store(&self) -> &IceStore {
         &self.store
+    }
+
+    pub(crate) async fn preflight_bootstrap_location(&self, dest_tables: &[&str]) -> Result<()> {
+        self.store.preflight_bootstrap_location(dest_tables).await
     }
 
     /// The drain's watermark, through the one verdict both lanes share (the
@@ -94,9 +170,10 @@ impl IceDest {
         // the table, then load once (warming the cache for `close_unit`'s
         // watermark commit).
         self.store.invalidate_table(dest_table);
-        if let Some(meta) = self.store.load_table_cached(dest_table).await? {
+        if let Some(loaded) = self.store.load_table_cached(dest_table).await? {
             use iceberg::spec::{PrimitiveType, Type as IceType};
-            if let Some(f) = meta
+            if let Some(f) = loaded
+                .metadata
                 .current_schema()
                 .as_struct()
                 .fields()
@@ -283,7 +360,11 @@ async fn apply_unit(
                     )));
                 }
             }
-            let bytes = enc.out.take_all();
+            let mut bytes = enc.out.take_all();
+            drop(enc);
+            if bytes.capacity() > bytes.len() + (256 << 10) {
+                bytes.shrink_to_fit();
+            }
             Some((bytes, n_rows))
         } else {
             None
@@ -374,7 +455,11 @@ async fn apply_unit(
                     "log_based: parquet encoder consumed {sent} of {n_rows} rows — bug"
                 )));
             }
-            let bytes = enc.out.take_all();
+            let mut bytes = enc.out.take_all();
+            drop(enc);
+            if bytes.capacity() > bytes.len() + (256 << 10) {
+                bytes.shrink_to_fit();
+            }
             Some((bytes, n_rows))
         } else {
             None
@@ -752,9 +837,8 @@ mod store {
     use crate::sink::iceberg::{
         cdc_bind_delivered_from_meta, cdc_bind_from_meta, cdc_clear_watermark, cdc_load_table,
         cdc_set_watermarks, cdc_state_from_meta, cdc_watermark_and_rows_from_meta, CdcBound,
-        CdcWindow, IcebergConn,
+        CdcWindow, IcebergConn, LoadedTable,
     };
-    use iceberg::spec::TableMetadata;
     use std::collections::HashMap;
 
     /// The one `Unguarded` store. Its lease side is bookkeeping with no I/O:
@@ -769,11 +853,17 @@ mod store {
         /// When each (table, source) last had its watermark stamped while it
         /// had no traffic — see `close_unit`.
         idle_stamped: std::sync::Mutex<HashMap<(String, String), std::time::Instant>>,
-        /// Per-table `TableMetadata` cache keyed by bare table name so
-        /// `server-identity`, `source_id`, `mysnap-meta`, and `cdc_bind` share
-        /// ONE catalog GET per drain. Invalidated on every commit/clear.
-        meta_cache: std::sync::Mutex<HashMap<String, Option<TableMetadata>>>,
+        /// Per-table `LoadedTable` cache (`TableMetadata` + vended credentials)
+        /// keyed by bare table name with a 20-minute TTL (safely below 60-min
+        /// AWS STS / GCP OAuth2 vended-cred expiry) so consecutive CDC windows
+        /// reuse freshly committed `TableMetadata` with zero extra catalog GETs.
+        meta_cache: std::sync::Mutex<HashMap<String, (Option<LoadedTable>, std::time::Instant)>>,
     }
+
+    /// Vended credential cache TTL: 20 min is well under AWS STS / GCP OAuth2
+    /// 60 min lifetime, so warm CDC windows skip `GET /tables/{t}` safely and
+    /// still refresh vended credentials well before expiry.
+    const VENDED_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
     /// How often an idle member's watermark property is re-stamped. Every
     /// window wrote one before: a catalog commit (a new metadata.json and two
@@ -947,17 +1037,39 @@ mod store {
         pub(crate) async fn load_table_cached(
             &self,
             dest_table: &str,
-        ) -> Result<Option<TableMetadata>> {
+        ) -> Result<Option<LoadedTable>> {
             let k = bare(dest_table);
-            if let Some(hit) = self.meta_cache.lock().expect("meta cache").get(k).cloned() {
-                return Ok(hit);
+            if let Some((hit, loaded_at)) =
+                self.meta_cache.lock().expect("meta cache").get(k).cloned()
+            {
+                if loaded_at.elapsed() < VENDED_CACHE_TTL {
+                    return Ok(hit);
+                }
             }
             let loaded = cdc_load_table(&self.conn, k).await?;
             self.meta_cache
                 .lock()
                 .expect("meta cache")
-                .insert(k.to_string(), loaded.clone());
+                .insert(k.to_string(), (loaded.clone(), std::time::Instant::now()));
             Ok(loaded)
+        }
+
+        pub(crate) fn update_cached_meta(
+            &self,
+            dest_table: &str,
+            new_meta: Option<iceberg::spec::TableMetadata>,
+        ) {
+            let k = bare(dest_table);
+            let mut cache = self.meta_cache.lock().expect("meta cache");
+            if let Some(meta) = new_meta {
+                if let Some((Some(existing), loaded_at)) = cache.get_mut(k) {
+                    if loaded_at.elapsed() < VENDED_CACHE_TTL {
+                        existing.metadata = meta;
+                        return;
+                    }
+                }
+            }
+            cache.remove(k);
         }
 
         pub(crate) fn invalidate_table(&self, dest_table: &str) {
@@ -967,15 +1079,33 @@ mod store {
                 .remove(bare(dest_table));
         }
 
+        pub(crate) async fn preflight_bootstrap_location(
+            &self,
+            dest_tables: &[&str],
+        ) -> Result<()> {
+            let first_missing = {
+                let cache = self.meta_cache.lock().expect("meta cache");
+                dest_tables
+                    .iter()
+                    .map(|t| bare(t))
+                    .find(|k| !matches!(cache.get(*k), Some((Some(_), _))))
+                    .map(str::to_string)
+            };
+            if let Some(missing_t) = first_missing {
+                self.conn.preflight_glue_location(&missing_t).await?;
+            }
+            Ok(())
+        }
+
         pub(crate) async fn read_state(
             &self,
             dest_table: &str,
             source_id: &str,
         ) -> Result<Option<crate::naming::StateRow>> {
-            let Some(meta) = self.load_table_cached(dest_table).await? else {
+            let Some(loaded) = self.load_table_cached(dest_table).await? else {
                 return Ok(None);
             };
-            Ok(cdc_state_from_meta(&meta, source_id))
+            Ok(cdc_state_from_meta(&loaded.metadata, source_id))
         }
 
         pub(crate) async fn read_watermark_and_rows(
@@ -983,10 +1113,10 @@ mod store {
             dest_table: &str,
             source_id: &str,
         ) -> Result<Option<(u64, u64)>> {
-            let Some(meta) = self.load_table_cached(dest_table).await? else {
+            let Some(loaded) = self.load_table_cached(dest_table).await? else {
                 return Ok(None);
             };
-            Ok(cdc_watermark_and_rows_from_meta(&meta, source_id))
+            Ok(cdc_watermark_and_rows_from_meta(&loaded.metadata, source_id))
         }
 
         /// The source relation oid this table was bootstrapped from (N7).
@@ -1131,10 +1261,9 @@ mod store {
                             window,
                             ..
                         } = staged.take().expect("the carried window");
-                        self.invalidate_table(&table);
                         // The watermark is the mark's, like every other
                         // destination's: the body only rendered the window.
-                        bound
+                        match bound
                             .cdc_commit(
                                 &source_id,
                                 pk_idx,
@@ -1145,7 +1274,14 @@ mod store {
                                 rows,
                                 &staged_extras,
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(new_meta) => self.update_cached_meta(&table, new_meta),
+                            Err(e) => {
+                                self.invalidate_table(&table);
+                                return Err(e);
+                            }
+                        }
                     }
                     Watermark::Set {
                         table,
@@ -1198,13 +1334,23 @@ mod store {
                 .meta_cache
                 .lock()
                 .expect("meta cache")
-                .remove(bare_table)
-                .flatten();
+                .get(bare_table)
+                .and_then(|(opt, at)| {
+                    (at.elapsed() < VENDED_CACHE_TTL)
+                        .then(|| opt.as_ref().map(|l| l.metadata.clone()))
+                        .flatten()
+                });
             let args: Vec<(String, u64, u64)> = batch
                 .iter()
                 .map(|(_, sid, lsn, rows)| (sid.clone(), *lsn, *rows))
                 .collect();
-            cdc_set_watermarks(&self.conn, bare_table, cached, &args).await?;
+            match cdc_set_watermarks(&self.conn, bare_table, cached, &args).await {
+                Ok(new_meta) => self.update_cached_meta(bare_table, new_meta),
+                Err(e) => {
+                    self.invalidate_table(bare_table);
+                    return Err(e);
+                }
+            }
             let mut stamped = self.idle_stamped.lock().expect("idle stamps");
             for (table, source_id, _, rows) in batch {
                 let key = (table, source_id);
@@ -1529,5 +1675,89 @@ mod tests {
             my_bool,
             [&1i32.to_be_bytes()[..], &[1], &1i32.to_be_bytes(), &[0]].concat()
         );
+    }
+
+    #[test]
+    fn preflight_table_refuses_bad_pk_and_bad_column_before_upload() {
+        // 1. Composite PK (my_partition_ddl shape) refused naming table + PK.
+        let err = super::preflight_table_schema(
+            "mysql",
+            "bench.my_partition_ddl",
+            &["id".into(), "m".into()],
+            [("id", "int", None, None), ("m", "int", None, None)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("my_partition_ddl")
+                && err.contains("iceberg log_based needs a single-column primary key — the source PK is (id, m)"),
+            "unexpected composite PK error: {err}"
+        );
+
+        // 2. Non-equality-delete PK types refused (PG bytea PK, MySQL bigint unsigned PK, PG date PK).
+        for (engine, tbl, udt, ddl) in [
+            ("postgres", "public.t_bin_pk", "bytea", None),
+            ("mysql", "bench.t_u64_pk", "bigint", Some("bigint unsigned")),
+            ("postgres", "public.t_date_pk", "date", None),
+        ] {
+            let err = super::preflight_table_schema(
+                engine,
+                tbl,
+                &["id".into()],
+                [("id", udt, None, ddl)],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(tbl)
+                    && err.contains("iceberg equality deletes support integer, text/varchar and uuid keys"),
+                "unexpected PK type error for {tbl}: {err}"
+            );
+        }
+
+        // 3. Unsupported Parquet columns refused (PG inet, PG unconstrained numeric, MySQL geometry).
+        for (engine, tbl, col, udt, prec) in [
+            ("postgres", "public.t_inet", "ip", "inet", None),
+            ("postgres", "public.t_num", "amt", "numeric", None),
+            ("mysql", "bench.t_geo", "g", "geometry", None),
+        ] {
+            let pk_udt = if engine == "mysql" { "bigint" } else { "int8" };
+            let err = super::preflight_table_schema(
+                engine,
+                tbl,
+                &["id".into()],
+                [("id", pk_udt, None, None), (col, udt, prec, None)],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(tbl) && err.contains("the parquet lane can't encode it"),
+                "unexpected col error for {tbl}: {err}"
+            );
+        }
+
+        // 4. Valid single-PK tables with bytea / blob / varbinary data columns pass.
+        super::preflight_table_schema(
+            "postgres",
+            "public.cl_bq_demo_bool",
+            &["id".into()],
+            [
+                ("id", "int8", None, None),
+                ("blob", "bytea", None, None),
+                ("note", "text", None, None),
+            ],
+        )
+        .unwrap();
+        super::preflight_table_schema(
+            "mysql",
+            "bench.bin_demo",
+            &["id".into()],
+            [
+                ("id", "bigint", None, Some("bigint")),
+                ("b1", "blob", None, None),
+                ("b2", "varbinary", None, None),
+            ],
+        )
+        .unwrap();
     }
 }
