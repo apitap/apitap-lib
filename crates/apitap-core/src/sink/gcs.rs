@@ -45,12 +45,9 @@ pub(crate) enum GcsFormat {
 
 #[derive(Clone)]
 enum GcsAuth {
-    /// Service-account credentials kept to re-mint the ~1h token mid-transfer.
-    ServiceAccount {
-        credentials: Arc<String>,
-        scope: &'static str,
-        token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
-    },
+    /// Auto-refreshing GCP OAuth2 provider (service-account JSON or Cloud Run /
+    /// GCE Metadata Server ADC).
+    Provider(crate::gcp::GcpAuth),
     /// Static or catalog-vended OAuth2 bearer token (`gcs.oauth2.token`).
     StaticToken(Arc<String>),
 }
@@ -167,16 +164,12 @@ impl GcsConn {
                 }
             }
         }
-        let credentials = crate::gcp::read_credentials(credentials_path, "gcs")?;
         let client = crate::http::client();
-        let token = crate::gcp::fetch_access_token(&client, &credentials, SCOPE).await?;
+        let auth = crate::gcp::GcpAuth::resolve(client.clone(), credentials_path, SCOPE, "gcs")
+            .await?;
         Ok(Self {
             client,
-            auth: GcsAuth::ServiceAccount {
-                credentials: Arc::new(credentials),
-                scope: SCOPE,
-                token: Arc::new(std::sync::Mutex::new((token, std::time::Instant::now()))),
-            },
+            auth: GcsAuth::Provider(auth),
             api_base: DEFAULT_BASE.to_string(),
             bucket,
             prefix,
@@ -206,15 +199,14 @@ impl GcsConn {
         }
     }
 
-    /// Construct a GCS client sharing an auto-refreshing service-account OAuth2
-    /// token cache (used by the Iceberg BigLake `gs://` destination when the
-    /// catalog does not vend a separate `gcs.oauth2.token`).
-    pub(crate) fn from_service_account(
+    /// Construct a GCS client sharing an auto-refreshing GCP OAuth2 provider
+    /// (service-account JSON or Cloud Run / GCE Metadata Server ADC, used by
+    /// the Iceberg BigLake `gs://` destination when the catalog does not vend
+    /// a separate `gcs.oauth2.token`).
+    pub(crate) fn from_gcp_auth(
         client: reqwest::Client,
         bucket: String,
-        credentials: Arc<String>,
-        scope: &'static str,
-        token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
+        auth: crate::gcp::GcpAuth,
         endpoint: Option<String>,
     ) -> Self {
         let api_base = endpoint
@@ -223,11 +215,7 @@ impl GcsConn {
             .unwrap_or_else(|| DEFAULT_BASE.to_string());
         Self {
             client,
-            auth: GcsAuth::ServiceAccount {
-                credentials,
-                scope,
-                token,
-            },
+            auth: GcsAuth::Provider(auth),
             api_base,
             bucket,
             prefix: String::new(),
@@ -243,28 +231,11 @@ impl GcsConn {
         format!("{}/upload/storage/v1", self.api_base)
     }
 
-    /// The current bearer token, re-minted past 55 minutes (tokens live ~1h).
-    /// Two racing refreshes just mint twice — harmless.
+    /// The current bearer token, auto-refreshed ahead of expiry.
     async fn bearer(&self) -> Result<String> {
         match &self.auth {
             GcsAuth::StaticToken(tok) => Ok(tok.as_ref().clone()),
-            GcsAuth::ServiceAccount {
-                credentials,
-                scope,
-                token,
-            } => {
-                {
-                    let t = token.lock().expect("gcs token");
-                    if t.1.elapsed() < std::time::Duration::from_secs(55 * 60) {
-                        return Ok(t.0.clone());
-                    }
-                }
-                let fresh =
-                    crate::gcp::fetch_access_token(&self.client, credentials, scope).await?;
-                let mut t = token.lock().expect("gcs token");
-                *t = (fresh.clone(), std::time::Instant::now());
-                Ok(fresh)
-            }
+            GcsAuth::Provider(auth) => auth.bearer().await,
         }
     }
 

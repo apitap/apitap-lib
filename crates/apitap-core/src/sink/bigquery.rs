@@ -79,7 +79,7 @@ fn state_schema_fields() -> Value {
 }
 
 // Service-account auth lives in crate::gcp (shared with the Sheets source).
-use crate::gcp::fetch_access_token;
+use crate::gcp::GcpAuth;
 
 // ============================================================================
 // Connection: project/dataset + bearer-authenticated REST helpers
@@ -88,10 +88,9 @@ use crate::gcp::fetch_access_token;
 #[derive(Clone)]
 pub(crate) struct BqConn {
     client: reqwest::Client,
-    /// Service-account key JSON, kept to re-mint the ~1h token mid-transfer.
-    credentials: Arc<String>,
-    /// (bearer token, minted-at) — refreshed behind the lock at 55 minutes.
-    auth: Arc<tokio::sync::Mutex<(String, std::time::Instant)>>,
+    /// Auto-refreshing GCP OAuth2 provider (service-account JSON or Cloud Run /
+    /// GCE Metadata Server ADC).
+    gcp_auth: GcpAuth,
     pub project: String,
     pub dataset: String,
     location: Option<String>,
@@ -193,26 +192,12 @@ impl BqConn {
                 }
             }
         }
-        let credentials_path = credentials_path
-            .or_else(|| std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok())
-            .ok_or_else(|| {
-                Error::InvalidInput(
-                    "bigquery needs a service-account key: add ?credentials=/path/key.json \
-                     to the url or set GOOGLE_APPLICATION_CREDENTIALS"
-                        .into(),
-                )
-            })?;
-        let credentials = std::fs::read_to_string(&credentials_path).map_err(|e| {
-            Error::InvalidInput(format!(
-                "can't read bigquery credentials {credentials_path}: {e}"
-            ))
-        })?;
         let client = crate::http::client();
-        let token = fetch_access_token(&client, &credentials, BQ_SCOPE).await?;
+        let gcp_auth =
+            GcpAuth::resolve(client.clone(), credentials_path, BQ_SCOPE, "bigquery").await?;
         Ok(Self {
             client,
-            credentials: Arc::new(credentials),
-            auth: Arc::new(tokio::sync::Mutex::new((token, std::time::Instant::now()))),
+            gcp_auth,
             project,
             dataset,
             location,
@@ -221,15 +206,10 @@ impl BqConn {
         })
     }
 
-    /// The current bearer token, re-minted past 55 minutes so a long transfer
-    /// never hits a mid-flight 401.
+    /// The current bearer token, auto-refreshed ahead of expiry so a long
+    /// transfer never hits a mid-flight 401.
     async fn bearer(&self) -> Result<String> {
-        let mut auth = self.auth.lock().await;
-        if auth.1.elapsed() >= std::time::Duration::from_secs(55 * 60) {
-            auth.0 = fetch_access_token(&self.client, &self.credentials, BQ_SCOPE).await?;
-            auth.1 = std::time::Instant::now();
-        }
-        Ok(auth.0.clone())
+        self.gcp_auth.bearer().await
     }
 
     async fn api(

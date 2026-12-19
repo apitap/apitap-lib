@@ -17,6 +17,291 @@ pub(crate) struct AwsCreds {
     pub session_token: Option<String>,
 }
 
+/// Standard AWS ECS / Fargate container credentials link-local endpoint.
+const ECS_METADATA_HOST: &str = "http://169.254.170.2";
+/// Refresh temporary STS credentials when within 5 minutes of `Expiration`.
+const REFRESH_WINDOW_SECS: i64 = 300;
+
+/// Optional Authorization header source for `AWS_CONTAINER_CREDENTIALS_FULL_URI`
+/// / `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (EKS Pod Identity rotates the token
+/// file on disk, so `File` is re-read on each refresh).
+#[derive(Clone)]
+pub(crate) enum ContainerAuthToken {
+    Static(String),
+    File(String),
+}
+
+struct CachedAwsCreds {
+    creds: AwsCreds,
+    refresh_at: std::time::Instant,
+}
+
+/// Auto-refreshing AWS credential provider: zero-overhead static keys (URL or
+/// env) OR AWS ECS/Fargate Task Role / EKS Pod Identity container credentials.
+#[derive(Clone)]
+pub(crate) enum AwsCredProvider {
+    Static(AwsCreds),
+    Container {
+        client: reqwest::Client,
+        uri: String,
+        auth_token: Option<ContainerAuthToken>,
+        cached: std::sync::Arc<tokio::sync::Mutex<CachedAwsCreds>>,
+    },
+}
+
+impl From<AwsCreds> for AwsCredProvider {
+    fn from(c: AwsCreds) -> Self {
+        Self::Static(c)
+    }
+}
+
+/// Build the container credentials URL from `AWS_CONTAINER_CREDENTIALS_FULL_URI`
+/// (preferred) or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (appended to
+/// `http://169.254.170.2`).
+pub(crate) fn container_credentials_url_from(
+    full_uri: Option<&str>,
+    rel_uri: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(u) = full_uri.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Url::parse(u).map_err(|e| {
+            Error::InvalidInput(format!("invalid AWS_CONTAINER_CREDENTIALS_FULL_URI: {e}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(Error::InvalidInput(
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI must be an http:// or https:// URL".into(),
+            ));
+        }
+        return Ok(Some(u.to_string()));
+    }
+    if let Some(rel) = rel_uri.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = if rel.starts_with('/') {
+            rel.to_string()
+        } else {
+            format!("/{rel}")
+        };
+        return Ok(Some(format!("{ECS_METADATA_HOST}{path}")));
+    }
+    Ok(None)
+}
+
+#[derive(serde::Deserialize)]
+struct ContainerCredsResp {
+    #[serde(rename = "AccessKeyId")]
+    access_key_id: String,
+    #[serde(rename = "SecretAccessKey")]
+    secret_access_key: String,
+    #[serde(default, rename = "Token")]
+    token: Option<String>,
+    #[serde(default, rename = "Expiration")]
+    expiration: Option<String>,
+}
+
+async fn fetch_container_credentials(
+    client: &reqwest::Client,
+    uri: &str,
+    auth: Option<&ContainerAuthToken>,
+) -> Result<(AwsCreds, std::time::Instant)> {
+    let auth_header = match auth {
+        Some(ContainerAuthToken::Static(t)) => {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(ContainerAuthToken::File(path)) => {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                Error::InvalidInput(format!(
+                    "can't read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE {path}: {e}"
+                ))
+            })?;
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let timeout = crate::http::control_timeout().min(std::time::Duration::from_secs(5));
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            let ms = if attempt == 1 { 200 } else { 500 };
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        let mut req = client.get(uri).timeout(timeout);
+        if let Some(ref tok) = auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, tok);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last = format!("aws container credentials: {}", crate::http::why(e));
+                continue;
+            }
+        };
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            Error::Transfer(format!(
+                "aws container credentials body read: {}",
+                crate::http::why(e)
+            ))
+        })?;
+        if status.is_success() {
+            let parsed: ContainerCredsResp = serde_json::from_str(&body).map_err(|e| {
+                Error::Transfer(format!("aws container credentials invalid JSON: {e}"))
+            })?;
+            if parsed.access_key_id.is_empty() || parsed.secret_access_key.is_empty() {
+                return Err(Error::Transfer(
+                    "aws container credentials missing AccessKeyId or SecretAccessKey".into(),
+                ));
+            }
+            let now_inst = std::time::Instant::now();
+            let refresh_at = match parsed.expiration.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(exp_str) => {
+                    let exp = chrono::DateTime::parse_from_rfc3339(exp_str)
+                        .map_err(|e| {
+                            Error::Transfer(format!(
+                                "aws container credentials invalid Expiration '{exp_str}': {e}"
+                            ))
+                        })?
+                        .with_timezone(&chrono::Utc);
+                    let rem = (exp - chrono::Utc::now()).num_seconds();
+                    if rem <= 0 {
+                        return Err(Error::Transfer(
+                            "aws container credentials endpoint returned an expired token".into(),
+                        ));
+                    }
+                    if rem > REFRESH_WINDOW_SECS {
+                        now_inst + std::time::Duration::from_secs((rem - REFRESH_WINDOW_SECS) as u64)
+                    } else {
+                        now_inst
+                    }
+                }
+                None => now_inst + std::time::Duration::from_secs(15 * 60),
+            };
+            let creds = AwsCreds {
+                access_key_id: parsed.access_key_id,
+                secret_access_key: parsed.secret_access_key,
+                session_token: parsed.token.filter(|t| !t.is_empty()),
+            };
+            return Ok((creds, refresh_at));
+        }
+        last = format!(
+            "aws container credentials failed ({status}): {}",
+            body.trim()
+        );
+        if !(status.is_server_error() || status.as_u16() == 429) {
+            break;
+        }
+    }
+    Err(Error::Transfer(last))
+}
+
+impl AwsCredProvider {
+    pub(crate) fn from_static(c: AwsCreds) -> Self {
+        Self::Static(c)
+    }
+
+    pub(crate) async fn from_container(
+        client: reqwest::Client,
+        uri: String,
+        auth_token: Option<ContainerAuthToken>,
+    ) -> Result<Self> {
+        let (creds, refresh_at) =
+            fetch_container_credentials(&client, &uri, auth_token.as_ref()).await?;
+        Ok(Self::Container {
+            client,
+            uri,
+            auth_token,
+            cached: std::sync::Arc::new(tokio::sync::Mutex::new(CachedAwsCreds {
+                creds,
+                refresh_at,
+            })),
+        })
+    }
+
+    /// Return current valid credentials, automatically refreshing ECS/Fargate
+    /// container STS credentials when within 5 minutes of `Expiration`.
+    pub(crate) async fn get(&self) -> Result<AwsCreds> {
+        match self {
+            Self::Static(c) => Ok(c.clone()),
+            Self::Container {
+                client,
+                uri,
+                auth_token,
+                cached,
+            } => {
+                let mut guard = cached.lock().await;
+                if std::time::Instant::now() < guard.refresh_at {
+                    return Ok(guard.creds.clone());
+                }
+                let (creds, refresh_at) =
+                    fetch_container_credentials(client, uri, auth_token.as_ref()).await?;
+                guard.creds = creds.clone();
+                guard.refresh_at = refresh_at;
+                Ok(creds)
+            }
+        }
+    }
+}
+
+/// Probe AWS ECS/Fargate/EKS container credentials env vars (`0` network calls
+/// when neither `AWS_CONTAINER_CREDENTIALS_FULL_URI` nor
+/// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is set).
+pub(crate) async fn try_resolve_container_credentials(
+    client: &reqwest::Client,
+) -> Result<Option<AwsCredProvider>> {
+    let full = std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI").ok();
+    let rel = std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").ok();
+    let Some(uri) = container_credentials_url_from(full.as_deref(), rel.as_deref())? else {
+        return Ok(None);
+    };
+    let auth_token = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(ContainerAuthToken::File)
+        .or_else(|| {
+            std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(ContainerAuthToken::Static)
+        });
+    Ok(Some(
+        AwsCredProvider::from_container(client.clone(), uri, auth_token).await?,
+    ))
+}
+
+/// Optional AWS credential resolution: URL params > static env vars > ECS/Fargate
+/// Task Role container credentials.
+pub(crate) async fn try_resolve_credentials(
+    client: &reqwest::Client,
+    key_id: Option<String>,
+    secret: Option<String>,
+    token: Option<String>,
+) -> Result<Option<AwsCredProvider>> {
+    if let Some(static_creds) = try_read_credentials(key_id, secret, token)? {
+        return Ok(Some(AwsCredProvider::from_static(static_creds)));
+    }
+    try_resolve_container_credentials(client).await
+}
+
+/// Required AWS credential resolution: URL params > static env vars > ECS/Fargate
+/// Task Role container credentials.
+pub(crate) async fn resolve_credentials(
+    client: &reqwest::Client,
+    key_id: Option<String>,
+    secret: Option<String>,
+    token: Option<String>,
+) -> Result<AwsCredProvider> {
+    try_resolve_credentials(client, key_id, secret, token)
+        .await?
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "s3: no credentials — pass ?access_key_id=…&secret_access_key=…, \
+                 set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or run with an \
+                 AWS ECS/Fargate Task Role (AWS_CONTAINER_CREDENTIALS_RELATIVE_URI)"
+                    .into(),
+            )
+        })
+}
+
 /// Optional AWS credential resolution: URL params beat env
 /// (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`).
 /// Returns `Ok(None)` when neither key id nor secret is configured anywhere;
@@ -26,11 +311,15 @@ pub(crate) fn try_read_credentials(
     secret: Option<String>,
     token: Option<String>,
 ) -> Result<Option<AwsCreds>> {
-    let access_key_id = key_id.or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok());
-    let secret_access_key = secret.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok());
+    let non_empty = |o: Option<String>| o.filter(|s| !s.is_empty());
+    let access_key_id = non_empty(key_id)
+        .or_else(|| non_empty(std::env::var("AWS_ACCESS_KEY_ID").ok()));
+    let secret_access_key = non_empty(secret)
+        .or_else(|| non_empty(std::env::var("AWS_SECRET_ACCESS_KEY").ok()));
     match (access_key_id, secret_access_key) {
         (Some(access_key_id), Some(secret_access_key)) => {
-            let session_token = token.or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+            let session_token = non_empty(token)
+                .or_else(|| non_empty(std::env::var("AWS_SESSION_TOKEN").ok()));
             Ok(Some(AwsCreds {
                 access_key_id,
                 secret_access_key,
@@ -389,5 +678,161 @@ mod tests {
         if std::env::var("AWS_ACCESS_KEY_ID").is_err() {
             assert!(try_read_credentials(None, Some("sk".into()), None).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn ecs_container_credentials_fetch_sign_and_auto_refresh_within_5_minutes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. URL resolution: RELATIVE_URI uses 169.254.170.2, FULL_URI beats RELATIVE_URI.
+        assert_eq!(
+            container_credentials_url_from(None, Some("v2/credentials/role-1"))
+                .unwrap()
+                .as_deref(),
+            Some("http://169.254.170.2/v2/credentials/role-1")
+        );
+        assert_eq!(
+            container_credentials_url_from(None, Some("/v2/credentials/role-2"))
+                .unwrap()
+                .as_deref(),
+            Some("http://169.254.170.2/v2/credentials/role-2")
+        );
+        assert_eq!(
+            container_credentials_url_from(
+                Some("http://127.0.0.1:8080/creds"),
+                Some("/v2/credentials/ignored"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("http://127.0.0.1:8080/creds")
+        );
+
+        // 2. Empty strings in query params are treated as absent (fall through).
+        if std::env::var("AWS_ACCESS_KEY_ID").is_err()
+            && std::env::var("AWS_SECRET_ACCESS_KEY").is_err()
+        {
+            assert!(try_read_credentials(Some(String::new()), Some(String::new()), None)
+                .unwrap()
+                .is_none());
+        }
+
+        // 3. Mock ECS / EKS container credentials server with rotating token file
+        //    and <5-minute Expiration -> automatic refresh -> cached 50-minute creds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hits_srv = hits.clone();
+        let auth_srv = seen_auth.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let h = hits_srv.clone();
+                let a = auth_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let auth_hdr = req_txt
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    a.lock().unwrap().push(auth_hdr);
+                    let call_n = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = if call_n == 1 {
+                        // Expires in 2 minutes (< 5 min refresh window -> triggers refresh on next get)
+                        let exp = (chrono::Utc::now() + chrono::Duration::minutes(2))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        serde_json::json!({
+                            "AccessKeyId": "ASIA_KEY_1",
+                            "SecretAccessKey": "SECRET_1",
+                            "Token": "TOK_1",
+                            "Expiration": exp,
+                        })
+                        .to_string()
+                    } else {
+                        // Expires in 50 minutes (> 5 min window -> stays cached!)
+                        let exp = (chrono::Utc::now() + chrono::Duration::minutes(50))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        serde_json::json!({
+                            "AccessKeyId": "ASIA_KEY_2",
+                            "SecretAccessKey": "SECRET_2",
+                            "Token": "TOK_2",
+                            "Expiration": exp,
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tok_path = std::env::temp_dir().join(format!(
+            "apitap_ecs_auth_tok_{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tok_path, "bearer-tok-v1\n").unwrap();
+
+        let client = reqwest::Client::new();
+        let prov = AwsCredProvider::from_container(
+            client,
+            format!("http://127.0.0.1:{port}/v2/credentials/task-role"),
+            Some(ContainerAuthToken::File(
+                tok_path.to_string_lossy().to_string(),
+            )),
+        )
+        .await
+        .unwrap();
+
+        // Rotate the auth token file before the refresh call.
+        std::fs::write(&tok_path, "bearer-tok-v2\n").unwrap();
+
+        // Call #1 was inside the 5-minute window, so get() immediately refreshes to ASIA_KEY_2.
+        let c2 = prov.get().await.unwrap();
+        assert_eq!(c2.access_key_id, "ASIA_KEY_2");
+        assert_eq!(c2.secret_access_key, "SECRET_2");
+        assert_eq!(c2.session_token.as_deref(), Some("TOK_2"));
+
+        // Subsequent get() calls MUST hit cache (0 extra HTTP calls).
+        let c3 = prov.get().await.unwrap();
+        assert_eq!(c3.access_key_id, "ASIA_KEY_2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "50-min token must stay cached");
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec!["bearer-tok-v1".to_string(), "bearer-tok-v2".to_string()]
+        );
+
+        // SigV4 headers include x-amz-security-token from ECS STS Token.
+        let hdrs = sigv4_headers(
+            &c2,
+            "GET",
+            "bkt.s3.us-east-1.amazonaws.com",
+            "/k",
+            &[],
+            "us-east-1",
+            "20261219T000000Z",
+            &payload_hash(b""),
+            &[],
+        );
+        assert!(hdrs
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v == "TOK_2"));
+
+        let _ = std::fs::remove_file(&tok_path);
+        srv.abort();
     }
 }

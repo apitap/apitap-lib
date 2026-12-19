@@ -11,7 +11,9 @@
 //! Append lands with the Iceberg catalog destination, where append is a
 //! snapshot commit rather than object mutation.
 
-use crate::aws::{payload_hash, read_credentials, sigv4_headers, AwsCreds, UNSIGNED_PAYLOAD};
+use crate::aws::{
+    payload_hash, resolve_credentials, sigv4_headers, AwsCredProvider, UNSIGNED_PAYLOAD,
+};
 use crate::error::{Error, Result};
 use crate::plan::{Delivered, Lane, TablePlan, WireFormat};
 use crate::wire::bqparquet::{parquet_col_ok, ParquetEncoder, RowGroup, SharedBuf, SEND_THRESHOLD};
@@ -26,7 +28,7 @@ const _: () = assert!(SEND_THRESHOLD >= MIN_PART);
 #[derive(Clone)]
 pub(crate) struct S3Conn {
     client: reqwest::Client,
-    creds: AwsCreds,
+    creds: AwsCredProvider,
     bucket: String,
     /// Normalized to end with '/' when non-empty.
     prefix: String,
@@ -277,7 +279,8 @@ impl S3Conn {
         let region = region
             .or_else(|| std::env::var("AWS_REGION").ok())
             .unwrap_or_else(|| "us-east-1".into());
-        let creds = read_credentials(key_id, secret, token)?;
+        let client = crate::http::client();
+        let creds = resolve_credentials(&client, key_id, secret, token).await?;
         // An explicit endpoint (MinIO/R2/…) means path-style addressing; bare
         // AWS gets virtual-host style, the only style S3 still promises.
         let (endpoint, host, path_style) = match endpoint {
@@ -302,7 +305,7 @@ impl S3Conn {
             }
         };
         Ok(Self {
-            client: crate::http::client(),
+            client,
             creds,
             bucket,
             prefix,
@@ -320,7 +323,7 @@ impl S3Conn {
         bucket: String,
         endpoint: Option<String>,
         region: String,
-        creds: AwsCreds,
+        creds: impl Into<AwsCredProvider>,
     ) -> Result<Self> {
         Self::from_parts_with_client(bucket, endpoint, region, creds, crate::http::client())
     }
@@ -331,9 +334,10 @@ impl S3Conn {
         bucket: String,
         endpoint: Option<String>,
         region: String,
-        creds: AwsCreds,
+        creds: impl Into<AwsCredProvider>,
         client: reqwest::Client,
     ) -> Result<Self> {
+        let creds = creds.into();
         let (endpoint, host, path_style) = match endpoint {
             Some(e) => {
                 let e = e.trim_end_matches('/').to_string();
@@ -439,9 +443,10 @@ impl S3Conn {
         let mut last = None;
         for attempt in 1..=crate::http::STORE_ATTEMPTS {
             let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let creds = self.creds.get().await?;
             // `range` is a signed header here — it changes the response bytes.
             let headers = sigv4_headers(
-                &self.creds,
+                &creds,
                 "GET",
                 &self.host,
                 &uri,
@@ -542,8 +547,9 @@ impl S3Conn {
         let mut last = None;
         for attempt in 1..=crate::http::STORE_ATTEMPTS {
             let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let creds = self.creds.get().await?;
             let headers = sigv4_headers(
-                &self.creds,
+                &creds,
                 method.as_str(),
                 &self.host,
                 object_uri,
