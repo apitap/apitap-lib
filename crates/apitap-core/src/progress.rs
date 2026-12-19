@@ -192,12 +192,49 @@ pub(crate) fn add_bytes(n: u64) {
     }
 }
 
+/// Point-in-time read of the live transfer counters (`Ordering::Relaxed`).
+///
+/// Zero allocation, zero locks, zero hot-path overhead. Counters are active
+/// whenever `APITAP_PROGRESS` is not `0`/`off` (the default).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveProgressSnapshot {
+    pub running: bool,
+    pub rows: u64,
+    pub bytes: u64,
+    pub tables_done: u64,
+    pub tables_total: u64,
+    pub pipes: u64,
+}
+
+/// Read a point-in-time snapshot of the running transfer's progress counters.
+#[inline]
+pub fn live_progress_snapshot() -> LiveProgressSnapshot {
+    LiveProgressSnapshot {
+        running: RUNNING.load(Relaxed),
+        rows: ROWS.load(Relaxed),
+        bytes: BYTES.load(Relaxed),
+        tables_done: TABLES_DONE.load(Relaxed),
+        tables_total: TABLES_TOTAL.load(Relaxed),
+        pipes: PIPES.load(Relaxed),
+    }
+}
+
 pub(crate) fn set_pipes(n: usize) {
-    PIPES.store(n as u64, Relaxed);
+    if ON.load(Relaxed) {
+        PIPES.store(n as u64, Relaxed);
+    }
 }
 
 pub(crate) fn table_done() {
-    TABLES_DONE.fetch_add(1, Relaxed);
+    if ON.load(Relaxed) && TABLES_TOTAL.load(Relaxed) > 0 {
+        TABLES_DONE.fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn set_tables_total_if_unset(n: usize) {
+    if ON.load(Relaxed) && n > 0 {
+        let _ = TABLES_TOTAL.compare_exchange(0, n as u64, Relaxed, Relaxed);
+    }
 }
 
 /// A named measurement, in whatever shape the environment reads.
@@ -809,5 +846,68 @@ mod tests {
         assert!(line.contains("changes_per_s=118000"));
         // No estimate for a change stream — nothing to be a percentage of.
         assert!(!line.contains("percent_est"));
+    }
+
+    #[test]
+    fn live_progress_snapshot_tracks_lifecycle_and_table_bounds() {
+        let _g = exclusive();
+        let prev = std::env::var_os("APITAP_PROGRESS");
+        std::env::set_var("APITAP_PROGRESS", "json");
+
+        let rep = Reporter::start("orders", Unit::Rows, -1, 3).expect("outer");
+        assert_eq!(
+            live_progress_snapshot(),
+            LiveProgressSnapshot {
+                running: true,
+                rows: 0,
+                bytes: 0,
+                tables_done: 0,
+                tables_total: 3,
+                pipes: 0,
+            }
+        );
+
+        set_pipes(4);
+        add_rows(250);
+        add_bytes(8192);
+        table_done();
+        set_tables_total_if_unset(99);
+        assert_eq!(
+            live_progress_snapshot(),
+            LiveProgressSnapshot {
+                running: true,
+                rows: 250,
+                bytes: 8192,
+                tables_done: 1,
+                tables_total: 3,
+                pipes: 4,
+            }
+        );
+
+        rep.finish(250);
+        assert!(!live_progress_snapshot().running);
+        assert!(!is_on());
+
+        // Single-table transfer keeps tables_done == 0 even if table_done() is called.
+        let single = Reporter::start("t", Unit::Changes, -1, 0).expect("single");
+        table_done();
+        let snap_single = live_progress_snapshot();
+        assert_eq!(snap_single.tables_total, 0);
+        assert_eq!(snap_single.tables_done, 0);
+        drop(single);
+
+        // Schema transfer discovers table count after Reporter::start(..., 0).
+        let schema = Reporter::start("(schema)", Unit::Rows, -1, 0).expect("schema");
+        set_tables_total_if_unset(5);
+        table_done();
+        let snap_schema = live_progress_snapshot();
+        assert_eq!(snap_schema.tables_total, 5);
+        assert_eq!(snap_schema.tables_done, 1);
+        drop(schema);
+
+        match prev {
+            Some(v) => std::env::set_var("APITAP_PROGRESS", v),
+            None => std::env::remove_var("APITAP_PROGRESS"),
+        }
     }
 }

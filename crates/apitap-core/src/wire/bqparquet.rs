@@ -183,13 +183,14 @@ pub(crate) fn parquet_decodable(engine: &str, udt: &str) -> bool {
             | "varchar"
             | "bpchar"
             | "name"
+            | "bytea"
     );
     pg || (engine == "mysql"
         && matches!(
             udt,
             // MySQL DATA_TYPE vocabulary — the delivered types are the same
-            // standard set (the MySQL reader encodes typed PgCopyBinary); only
-            // the udt SPELLINGS differ. binary/blob stay excluded.
+            // standard set (the MySQL reader encodes typed PgCopyBinary / direct
+            // Parquet BYTE_ARRAY for binary/blob/bit); only the udt SPELLINGS differ.
             "tinyint"
                 | "smallint"
                 | "mediumint"
@@ -207,6 +208,13 @@ pub(crate) fn parquet_decodable(engine: &str, udt: &str) -> bool {
                 | "set"
                 | "year"
                 | "time"
+                | "binary"
+                | "varbinary"
+                | "tinyblob"
+                | "blob"
+                | "mediumblob"
+                | "longblob"
+                | "bit"
         ))
 }
 
@@ -3358,7 +3366,14 @@ impl ParquetEncoder {
         if self.direct_mode {
             self.out.with_vec_opt_crc32(|out_vec, mut crc_state| -> Result<()> {
                 if nrows >= 4096 && out_vec.capacity() < (4 << 20) {
-                    out_vec.reserve(PART_BUF_CAP - out_vec.len());
+                    let target = if self.group_bytes >= (4 << 20) {
+                        PART_BUF_CAP
+                    } else {
+                        (self.group_bytes + (256 << 10)).clamp(512 << 10, PART_BUF_CAP)
+                    };
+                    if target > out_vec.capacity() {
+                        out_vec.reserve(target - out_vec.len());
+                    }
                 }
                 if self.direct_off == 0 {
                     out_vec.extend_from_slice(b"PAR1");
@@ -6108,7 +6123,8 @@ mod tests {
         assert!(parquet_col_ok("postgres", "numeric", Some(18)));
         assert!(!parquet_col_ok("postgres", "numeric", None)); // unconstrained -> Float64 bytes
         assert!(!parquet_col_ok("postgres", "numeric", Some(50))); // > i128 digits
-        assert!(!parquet_col_ok("postgres", "bytea", None)); // raw bytes into STRING
+        assert!(parquet_col_ok("postgres", "bytea", None)); // Parquet BYTE_ARRAY (no STRING logical type)
+        assert!(parquet_col_ok("mysql", "blob", None));
         assert!(!parquet_col_ok("postgres", "inet", None));
         // N18: the MySQL spellings belong to a MySQL source only. A Postgres
         // `time` is int64 micros and `"char"` one raw byte on the wire.
@@ -6118,6 +6134,87 @@ mod tests {
         assert!(parquet_col_ok("mysql", "time", None));
         assert!(parquet_col_ok("mysql", "char", None));
         assert!(parquet_col_ok("mysql", "varchar", None));
+    }
+
+    #[test]
+    fn binary_columns_encode_as_raw_parquet_byte_array_for_pg_and_mysql() {
+        assert!(parquet_col_ok("postgres", "bytea", None));
+        assert!(!parquet_col_ok("postgres", "bit", None));
+        for udt in [
+            "binary",
+            "varbinary",
+            "tinyblob",
+            "blob",
+            "mediumblob",
+            "longblob",
+            "bit",
+        ] {
+            assert!(parquet_col_ok("mysql", udt, None), "mysql {udt}");
+        }
+        assert!(!parquet_col_ok("mysql", "geometry", None));
+
+        // Raw Parquet BYTE_ARRAY must carry NO UTF-8 String logical type.
+        let field = parquet_field("blob", &Delivered::Bytes, 2, ParquetLane::Iceberg).unwrap();
+        assert!(
+            field.get_basic_info().logical_type().is_none(),
+            "Delivered::Bytes must not set LogicalType::String"
+        );
+
+        let raw_non_utf8: Vec<u8> = vec![0x00, 0xff, 0xfe, 0x80, 0x42];
+        let names = vec!["id".into(), "blob".into()];
+        let delivered = vec![
+            Delivered::Int {
+                bytes: 8,
+                unsigned: false,
+            },
+            Delivered::Bytes,
+        ];
+        let plan = PgPqPlan::compile(&delivered);
+        let mut enc = ParquetEncoder::new(names, delivered, None, RowGroup::Mib24).unwrap();
+        let stream = copy_stream(&[
+            vec![Some(1i64.to_be_bytes().to_vec()), Some(raw_non_utf8.clone())],
+            vec![Some(2i64.to_be_bytes().to_vec()), Some(Vec::new())],
+            vec![Some(3i64.to_be_bytes().to_vec()), None],
+        ]);
+        // Wrap stream in one Postgres CopyData ('d') frame to exercise PgPqPlan staged path.
+        let mut framed = Vec::with_capacity(stream.len() + 10);
+        framed.push(b'd');
+        framed.extend_from_slice(&((stream.len() + 4) as u32).to_be_bytes());
+        framed.extend_from_slice(&stream);
+        framed.push(b'c');
+        framed.extend_from_slice(&4u32.to_be_bytes());
+
+        let mut framer = PgParquetFramer::new(2);
+        let mut pos = 0usize;
+        let mut total = 0u64;
+        loop {
+            let (next_pos, stop) = framer
+                .stage_pg_batch(&framed, pos, &plan, enc.rg_budget_rem())
+                .unwrap();
+            pos = next_pos;
+            if framer.st_rows() > 0 {
+                total += framer.st_rows() as u64;
+                enc.push_pg_staged(&framed, &mut framer).unwrap();
+            }
+            if matches!(stop, PgStageStop::Control | PgStageStop::NeedMore) {
+                break;
+            }
+        }
+        assert_eq!(total, 3);
+        enc.finish_file().unwrap();
+
+        let bytes = enc.out.0.lock().unwrap().clone();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+        let rows: Vec<_> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        use parquet::record::Field;
+        assert_eq!(rows[0].get_column_iter().nth(1).unwrap().1, &Field::Bytes(raw_non_utf8.into()));
+        assert_eq!(rows[1].get_column_iter().nth(1).unwrap().1, &Field::Bytes(Vec::<u8>::new().into()));
+        assert_eq!(rows[2].get_column_iter().nth(1).unwrap().1, &Field::Null);
     }
 
     #[test]

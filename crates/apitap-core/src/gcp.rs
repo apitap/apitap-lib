@@ -6,12 +6,26 @@
 use crate::error::{Error, Result};
 use serde_json::Value;
 
+/// Full Google Cloud platform scope — required by BigLake Iceberg REST
+/// (`biglake.googleapis.com`) and also grants GCS object access.
+pub(crate) const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
 #[derive(serde::Deserialize)]
 pub(crate) struct ServiceAccountKey {
     pub client_email: String,
     pub private_key: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default = "default_token_uri")]
     pub token_uri: String,
+}
+
+/// Extract `project_id` from a Google service-account JSON key, if present.
+pub(crate) fn project_id_from_credentials(credentials_json: &str) -> Option<String> {
+    serde_json::from_str::<ServiceAccountKey>(credentials_json)
+        .ok()
+        .and_then(|k| k.project_id)
+        .filter(|p| !p.is_empty())
 }
 
 fn default_token_uri() -> String {

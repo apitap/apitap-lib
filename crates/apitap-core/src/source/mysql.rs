@@ -2847,6 +2847,7 @@ async fn raw_transfer_worker<L: Loader>(
                 }
                 MyEnc::PgCopy(_) if use_parquet_direct => {
                     let mut batch_rows = 0u64;
+                    let mut batch_bytes = 0u64;
                     let more = if let Some(pq_plan) = &my_pq_plan {
                         w.raw_frames_until(|view| match view {
                             mywire::FrameView::Batch {
@@ -2893,6 +2894,7 @@ async fn raw_transfer_worker<L: Loader>(
                                         }
                                     }
                                 }
+                                batch_bytes += at as u64;
                                 Ok(mywire::FrameStep {
                                     consumed: at,
                                     seq,
@@ -2907,6 +2909,7 @@ async fn raw_transfer_worker<L: Loader>(
                                 })?;
                                 rg_budget = next_budget;
                                 batch_rows += 1;
+                                batch_bytes += giant.len() as u64;
                                 Ok(mywire::FrameStep {
                                     consumed: 0,
                                     seq: 0,
@@ -2973,6 +2976,7 @@ async fn raw_transfer_worker<L: Loader>(
                                         }
                                     }
                                     batch_rows += added;
+                                    batch_bytes += at as u64;
                                     Ok((
                                         added,
                                         mywire::FrameStep {
@@ -2986,6 +2990,7 @@ async fn raw_transfer_worker<L: Loader>(
                                 mywire::FrameView::Giant(giant) => {
                                     decode_raw_mysql_parquet_row(giant, &wire, pq)?;
                                     batch_rows += 1;
+                                    batch_bytes += giant.len() as u64;
                                     Ok((
                                         1,
                                         mywire::FrameStep {
@@ -3002,6 +3007,9 @@ async fn raw_transfer_worker<L: Loader>(
                     };
                     if batch_rows > 0 {
                         crate::progress::add_rows(batch_rows);
+                    }
+                    if batch_bytes > 0 {
+                        crate::progress::add_bytes(batch_bytes);
                     }
                     more
                 }

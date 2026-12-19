@@ -39,11 +39,15 @@
 //! catalog locates at `s3://…`. Snapshot expiry/compaction is table
 //! maintenance and stays with the catalog/engine, not the transfer tool.
 
-use crate::aws::read_credentials;
+use crate::aws::{
+    payload_hash, read_credentials, sigv4_canonical_uri, sigv4_headers_for_service,
+    try_read_credentials, AwsCreds,
+};
 use crate::error::{Error, Result};
 use crate::plan::{
     resolve_watermark, wm_max, Delivered, DestState, Lane, TablePlan, WireFormat, WmArbitration,
 };
+use crate::sink::gcs::{GcsConn, UPLOAD_ALIGN as GCS_UPLOAD_ALIGN};
 use crate::sink::s3::{Multipart, S3Conn};
 use crate::wire::bqparquet::{
     merge_key_ok, parquet_col_ok, parquet_field, ParquetEncoder, RowGroup,
@@ -91,6 +95,112 @@ struct FileDone {
 // Connection: URL parse + hand-rolled REST catalog client
 // ============================================================================
 
+/// Catalog authentication mode for Iceberg REST API calls.
+#[derive(Clone)]
+enum CatalogAuth {
+    None,
+    Bearer(String),
+    SigV4 {
+        creds: AwsCreds,
+        service: String,
+        region: String,
+    },
+    Gcp {
+        credentials: Arc<String>,
+        token: Arc<std::sync::Mutex<(String, std::time::Instant)>>,
+    },
+}
+
+/// One scoped credential entry from Iceberg REST `storage-credentials` (spec v1.7+).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(crate) struct StorageCredential {
+    pub(crate) prefix: String,
+    #[serde(default)]
+    pub(crate) config: HashMap<String, String>,
+}
+
+/// Vended storage config returned alongside `TableMetadata` by `load_table` /
+/// `create_table` (`config` map + optional `storage-credentials` array).
+#[derive(Clone, Default, Debug)]
+pub(crate) struct VendedConfig {
+    pub(crate) config: HashMap<String, String>,
+    pub(crate) storage_credentials: Vec<StorageCredential>,
+}
+
+impl VendedConfig {
+    /// Merge table-level `config` with the longest matching `storage-credentials`
+    /// prefix for `location` (`storage-credentials` wins on key collisions).
+    pub(crate) fn merged_for(&self, location: &str) -> HashMap<String, String> {
+        let mut out = self.config.clone();
+        let loc_norm = location.trim_end_matches('/');
+        let best = self
+            .storage_credentials
+            .iter()
+            .filter(|sc| {
+                let p = sc.prefix.trim_end_matches('/');
+                !p.is_empty()
+                    && (loc_norm == p
+                        || loc_norm
+                            .strip_prefix(p)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            })
+            .max_by_key(|sc| sc.prefix.trim_end_matches('/').len());
+        if let Some(sc) = best {
+            for (k, v) in &sc.config {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Table metadata + catalog-vended storage config returned by `load_table` / `create_table`.
+#[derive(Clone)]
+pub(crate) struct LoadedTable {
+    pub(crate) metadata: TableMetadata,
+    pub(crate) vended: VendedConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct TableRestResp {
+    metadata: TableMetadata,
+    #[serde(default)]
+    config: HashMap<String, String>,
+    #[serde(default, rename = "storage-credentials")]
+    storage_credentials: Vec<StorageCredential>,
+}
+
+/// Detect AWS S3 Tables or AWS Glue Iceberg REST hostnames and return
+/// `(signing_name, region)`.
+fn aws_cloud_catalog(host: &str) -> Option<(&'static str, String)> {
+    let h = host.to_ascii_lowercase();
+    let rest = h
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| h.strip_suffix(".amazonaws.com.cn"))?;
+    if let Some(region) = rest
+        .strip_prefix("s3tables.")
+        .or_else(|| rest.strip_prefix("s3tables-fips."))
+    {
+        if !region.is_empty() && !region.contains('.') {
+            return Some(("s3tables", region.to_string()));
+        }
+    }
+    if let Some(region) = rest
+        .strip_prefix("glue.")
+        .or_else(|| rest.strip_prefix("glue-fips."))
+    {
+        if !region.is_empty() && !region.contains('.') {
+            return Some(("glue", region.to_string()));
+        }
+    }
+    None
+}
+
+fn is_biglake_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "biglake.googleapis.com" || h.ends_with(".biglake.googleapis.com")
+}
+
 #[derive(Clone)]
 pub(crate) struct IcebergConn {
     http: reqwest::Client,
@@ -98,12 +208,38 @@ pub(crate) struct IcebergConn {
     base: String,
     /// Catalog-assigned path prefix from `GET /v1/config` ("" when absent).
     prefix: String,
+    /// Multi-level namespace separator from `GET /v1/config` (default `\u{001F}`).
+    ns_sep: String,
     warehouse: Option<String>,
-    token: Option<String>,
-    pub(crate) namespace: String,
+    auth: CatalogAuth,
+    /// Optional GCP billing project sent as `x-goog-user-project` (BigLake REST).
+    gcp_project: Option<String>,
+    /// Send `X-Iceberg-Access-Delegation: vended-credentials` on table load/create.
+    vended_credentials: bool,
+    /// One or more namespace levels (`["ns"]` or `["parent", "child"]`).
+    pub(crate) namespace: Vec<String>,
+    /// User-supplied `?endpoint=` (S3-compatible endpoint or GCS mock override).
     s3_endpoint: Option<String>,
+    /// Catalog `/v1/config` default `s3.endpoint` when user did not pass `?endpoint=`.
+    config_s3_endpoint: Option<String>,
+    /// Whether the user explicitly passed `?region=`.
+    region_explicit: bool,
     region: String,
-    creds: crate::aws::AwsCreds,
+    /// Catalog `/v1/config` default `client.region` / `s3.region`.
+    config_region: Option<String>,
+    /// Optional fallback AWS credentials for S3 storage when the catalog does
+    /// not vend temporary credentials.
+    creds: Option<AwsCreds>,
+    /// Explicit base storage URI from URL `?location=s3://...` or `gs://...`
+    /// (normalized without trailing `/`). Used as namespace `properties.location`
+    /// when creating the namespace and `<base>/<table>` on `create_table`.
+    base_location: Option<String>,
+    /// Fallback base storage URI harvested from `GET /namespaces/{ns}`
+    /// `properties.location` when the URL omitted `?location=`.
+    ns_location: Arc<Mutex<Option<String>>>,
+    /// `true` when the catalog hostname is AWS Glue Iceberg REST
+    /// (`glue.<region>.amazonaws.com` / `glue-fips.<region>.amazonaws.com`).
+    aws_glue_host: bool,
     /// `int_encoding=delta`: DELTA_BINARY_PACKED for integer/date/timestamp/
     /// decimal columns that take no dictionary (default `plain`). An opt-in:
     /// Spark/Flink read these pages only with Iceberg ≥ 1.10 (round I §10).
@@ -142,119 +278,443 @@ fn dec(s: &str) -> Result<String> {
         .map_err(|e| Error::InvalidInput(format!("iceberg url is not UTF-8: {e}")))
 }
 
-impl IcebergConn {
-    pub(crate) async fn parse(url: &str) -> Result<Self> {
-        let u =
-            reqwest::Url::parse(url).map_err(|e| crate::urlerr::bad_url("iceberg url", url, e))?;
-        let host = u
-            .host_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::InvalidInput(
-                    "iceberg url needs the REST catalog host: \
-                     iceberg://<host[:port]>/<namespace>?warehouse=…\
-                     [&base=catalog][&endpoint=…][&access_key_id=…&secret_access_key=…]"
-                        .into(),
-                )
-            })?
-            .to_string();
-        let namespace = dec(u.path().trim_matches('/'))?;
-        if namespace.is_empty() {
+struct ParsedIceUrl {
+    base: String,
+    warehouse: Option<String>,
+    namespace: Vec<String>,
+    auth_mode: Option<String>,
+    signing_name: Option<String>,
+    signing_region: Option<String>,
+    token: Option<String>,
+    credentials_path: Option<String>,
+    gcp_project: Option<String>,
+    vended_credentials: bool,
+    s3_endpoint: Option<String>,
+    region_explicit: bool,
+    region: String,
+    creds: Option<AwsCreds>,
+    base_location: Option<String>,
+    aws_glue_host: bool,
+    int_delta: bool,
+    is_biglake: bool,
+}
+
+fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
+    let u = reqwest::Url::parse(url).map_err(|e| crate::urlerr::bad_url("iceberg url", url, e))?;
+    let host = u
+        .host_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "iceberg url needs the REST catalog host: \
+                 iceberg://<host[:port]>/<namespace>?warehouse=…\
+                 [&base=catalog][&endpoint=…][&access_key_id=…&secret_access_key=…]"
+                    .into(),
+            )
+        })?
+        .to_string();
+    let raw_path = u.path().trim_matches('/');
+    if raw_path.is_empty() {
+        return Err(Error::InvalidInput(
+            "iceberg url needs a namespace: iceberg://host:port/<namespace>".into(),
+        ));
+    }
+    let mut namespace = Vec::new();
+    for seg in raw_path.split('/') {
+        let d = dec(seg)?;
+        if d.is_empty() {
             return Err(Error::InvalidInput(
-                "iceberg url needs a namespace: iceberg://host:port/<namespace>".into(),
+                "iceberg url has an empty namespace segment".into(),
             ));
         }
-        if namespace.contains('.') || namespace.contains('/') {
-            return Err(Error::InvalidInput(format!(
-                "iceberg: multi-level namespace '{namespace}' isn't supported yet — \
-                 use a single-level namespace"
-            )));
-        }
-        let (mut warehouse, mut base, mut token, mut tls) = (None, None, None, None);
-        let (mut endpoint, mut region) = (None, None);
-        let (mut key_id, mut secret, mut session) = (None, None, None);
-        let mut int_delta = false;
-        for pair in u.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            let (k, v) = (dec(k)?, dec(v)?);
-            match k.as_str() {
-                "warehouse" => warehouse = Some(v),
-                "base" => base = Some(v.trim_matches('/').to_string()),
-                "token" => token = Some(v),
-                "tls" => tls = Some(v == "1" || v == "true"),
-                "endpoint" => endpoint = Some(v),
-                "region" => region = Some(v),
-                "access_key_id" => key_id = Some(v),
-                "secret_access_key" => secret = Some(v),
-                "session_token" => session = Some(v),
-                "int_encoding" => {
-                    int_delta = match v.as_str() {
-                        "plain" => false,
-                        "delta" => true,
-                        bad => {
-                            return Err(Error::InvalidInput(format!(
-                                "iceberg url parameter int_encoding='{bad}' isn't supported — \
-                                 use plain (default) or delta. delta writes DELTA_BINARY_PACKED \
-                                 pages for integer/date/timestamp/decimal columns that take no \
-                                 dictionary (smaller and faster to write; Spark/Flink need \
-                                 Iceberg >= 1.10 to read them with vectorized reads, which is \
-                                 their default — older runtimes fail on these files)"
-                            )))
-                        }
+        namespace.push(d);
+    }
+
+    let (mut warehouse, mut base, mut token, mut tls) = (None, None, None, None);
+    let (mut endpoint, mut region) = (None, None);
+    let (mut key_id, mut secret, mut session) = (None, None, None);
+    let (mut auth_mode, mut signing_name, mut signing_region) = (None, None, None);
+    let (mut credentials_path, mut gcp_project, mut access_delegation) = (None, None, None);
+    let mut base_location = None;
+    let mut int_delta = false;
+
+    for pair in u.query().unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (k, v) = (dec(k)?, dec(v)?);
+        match k.as_str() {
+            "warehouse" => warehouse = Some(v),
+            "base" => base = Some(v.trim_matches('/').to_string()),
+            "token" => token = Some(v),
+            "tls" => tls = Some(v == "1" || v == "true"),
+            "endpoint" => endpoint = Some(v),
+            "region" => region = Some(v),
+            "access_key_id" => key_id = Some(v),
+            "secret_access_key" => secret = Some(v),
+            "session_token" => session = Some(v),
+            "auth" => {
+                let norm = v.to_ascii_lowercase();
+                match norm.as_str() {
+                    "none" | "sigv4" | "gcp" | "bearer" => auth_mode = Some(norm),
+                    bad => {
+                        return Err(Error::InvalidInput(format!(
+                            "iceberg url parameter auth='{bad}' isn't supported — \
+                             use none, bearer, sigv4, or gcp"
+                        )))
                     }
                 }
-                other => {
-                    return Err(Error::InvalidInput(format!(
-                        "unknown iceberg url parameter '{other}' (supported: warehouse, base, \
-                         token, tls, endpoint, region, access_key_id, secret_access_key, \
-                         session_token, int_encoding)"
-                    )))
+            }
+            "signing_name" => signing_name = Some(v),
+            "signing_region" => signing_region = Some(v),
+            "credentials" => credentials_path = Some(v),
+            "project" => gcp_project = Some(v),
+            "access_delegation" => {
+                let norm = v.to_ascii_lowercase();
+                match norm.as_str() {
+                    "vended-credentials" | "true" | "1" => access_delegation = Some(true),
+                    "none" | "false" | "0" => access_delegation = Some(false),
+                    bad => {
+                        return Err(Error::InvalidInput(format!(
+                            "iceberg url parameter access_delegation='{bad}' isn't supported — \
+                             use vended-credentials or none"
+                        )))
+                    }
                 }
             }
+            "location" => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "iceberg url parameter 'location' cannot be empty — \
+                         use e.g. location=s3://<bucket>/<prefix>"
+                            .into(),
+                    ));
+                }
+                split_storage_uri(trimmed)?;
+                base_location = Some(trimmed.trim_end_matches('/').to_string());
+            }
+            "int_encoding" => {
+                int_delta = match v.as_str() {
+                    "plain" => false,
+                    "delta" => true,
+                    bad => {
+                        return Err(Error::InvalidInput(format!(
+                            "iceberg url parameter int_encoding='{bad}' isn't supported — \
+                             use plain (default) or delta. delta writes DELTA_BINARY_PACKED \
+                             pages for integer/date/timestamp/decimal columns that take no \
+                             dictionary (smaller and faster to write; Spark/Flink need \
+                             Iceberg >= 1.10 to read them with vectorized reads, which is \
+                             their default — older runtimes fail on these files)"
+                        )))
+                    }
+                }
+            }
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unknown iceberg url parameter '{other}' (supported: warehouse, base, \
+                     token, tls, endpoint, region, access_key_id, secret_access_key, \
+                     session_token, auth, signing_name, signing_region, credentials, \
+                     project, access_delegation, location, int_encoding)"
+                )))
+            }
         }
-        // Loopback catalogs default to http (dev: Lakekeeper/MinIO on one box);
-        // anything remote defaults to https. `tls=0/1` overrides either way.
-        let local = host == "localhost"
-            || host.starts_with("127.")
-            || host == "[::1]"
-            || host.starts_with("host.docker.internal");
-        let scheme = match tls {
-            Some(true) => "https",
-            Some(false) => "http",
-            None if local => "http",
-            None => "https",
+    }
+
+    let aws_detected = aws_cloud_catalog(&host);
+    let biglake_detected = is_biglake_host(&host);
+
+    // Default REST path base for managed cloud endpoints when `?base=` is omitted.
+    if base.is_none() {
+        if aws_detected.is_some() {
+            base = Some("iceberg".to_string());
+        } else if biglake_detected {
+            base = Some("iceberg/v1/restcatalog".to_string());
+        }
+    }
+
+    // Resolve auth mode: explicit `?auth=` beats params (`signing_name`,
+    // `credentials`, `token`) which beat host auto-detection.
+    if auth_mode.is_none() {
+        if signing_name.is_some() {
+            auth_mode = Some("sigv4".to_string());
+        } else if credentials_path.is_some() {
+            auth_mode = Some("gcp".to_string());
+        } else if token.is_some() {
+            auth_mode = Some("bearer".to_string());
+        } else if aws_detected.is_some() {
+            auth_mode = Some("sigv4".to_string());
+        } else if biglake_detected {
+            auth_mode = Some("gcp".to_string());
+        }
+    }
+
+    if signing_name.is_none() {
+        if let Some((svc, _)) = &aws_detected {
+            signing_name = Some((*svc).to_string());
+        } else if auth_mode.as_deref() == Some("sigv4") {
+            signing_name = Some("execute-api".to_string());
+        }
+    }
+
+    // Loopback catalogs default to http (dev: Lakekeeper/MinIO on one box);
+    // anything remote defaults to https. `tls=0/1` overrides either way.
+    let local = host == "localhost"
+        || host.starts_with("127.")
+        || host == "[::1]"
+        || host.starts_with("host.docker.internal");
+    let scheme = match tls {
+        Some(true) => "https",
+        Some(false) => "http",
+        None if local => "http",
+        None => "https",
+    };
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let base = match base {
+        Some(b) if !b.is_empty() => format!("{scheme}://{host}{port}/{b}"),
+        _ => format!("{scheme}://{host}{port}"),
+    };
+
+    let region_explicit = region.is_some();
+    let region = region
+        .or_else(|| aws_detected.as_ref().map(|(_, r)| r.clone()))
+        .or_else(|| std::env::var("AWS_REGION").ok())
+        .unwrap_or_else(|| "us-east-1".into());
+    if signing_region.is_none() {
+        signing_region = Some(region.clone());
+    }
+
+    let is_sigv4 = auth_mode.as_deref() == Some("sigv4");
+    let creds = if is_sigv4 {
+        Some(read_credentials(key_id, secret, session)?)
+    } else {
+        try_read_credentials(key_id, secret, session)?
+    };
+
+    let is_gcp = auth_mode.as_deref() == Some("gcp");
+    let vended_credentials = access_delegation
+        .unwrap_or_else(|| is_sigv4 || is_gcp || biglake_detected || creds.is_none());
+
+    let aws_glue_host = matches!(&aws_detected, Some(("glue", _)));
+
+    Ok(ParsedIceUrl {
+        base,
+        warehouse,
+        namespace,
+        auth_mode,
+        signing_name,
+        signing_region,
+        token,
+        credentials_path,
+        gcp_project,
+        vended_credentials,
+        s3_endpoint: endpoint,
+        region_explicit,
+        region,
+        creds,
+        base_location,
+        aws_glue_host,
+        int_delta,
+        is_biglake: biglake_detected,
+    })
+}
+
+impl IcebergConn {
+    pub(crate) async fn parse(url: &str) -> Result<Self> {
+        let p = parse_iceberg_url_parts(url)?;
+        let http = crate::http::client();
+        let mut gcp_project = p.gcp_project;
+        let auth = match p.auth_mode.as_deref() {
+            Some("sigv4") => CatalogAuth::SigV4 {
+                creds: p.creds.clone().ok_or_else(|| {
+                    Error::InvalidInput(
+                        "iceberg: auth=sigv4 requires AWS credentials \
+                         (?access_key_id=…&secret_access_key=… or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)"
+                            .into(),
+                    )
+                })?,
+                service: p.signing_name.unwrap_or_else(|| "execute-api".to_string()),
+                region: p.signing_region.unwrap_or_else(|| p.region.clone()),
+            },
+            Some("gcp") => {
+                let raw_creds = crate::gcp::read_credentials(p.credentials_path, "iceberg")?;
+                if gcp_project.is_none() {
+                    gcp_project = crate::gcp::project_id_from_credentials(&raw_creds);
+                }
+                let tok = crate::gcp::fetch_access_token(
+                    &http,
+                    &raw_creds,
+                    crate::gcp::CLOUD_PLATFORM_SCOPE,
+                )
+                .await?;
+                CatalogAuth::Gcp {
+                    credentials: Arc::new(raw_creds),
+                    token: Arc::new(std::sync::Mutex::new((tok, std::time::Instant::now()))),
+                }
+            }
+            Some("bearer") => {
+                let tok = p.token.ok_or_else(|| {
+                    Error::InvalidInput("iceberg: auth=bearer requires ?token=…".into())
+                })?;
+                CatalogAuth::Bearer(tok)
+            }
+            Some("none") | None => match p.token {
+                Some(tok) => CatalogAuth::Bearer(tok),
+                None => CatalogAuth::None,
+            },
+            Some(other) => {
+                return Err(Error::InvalidInput(format!(
+                    "iceberg: unsupported auth mode '{other}'"
+                )))
+            }
         };
-        let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-        let base = match base {
-            Some(b) if !b.is_empty() => format!("{scheme}://{host}{port}/{b}"),
-            _ => format!("{scheme}://{host}{port}"),
-        };
-        let region = region
-            .or_else(|| std::env::var("AWS_REGION").ok())
-            .unwrap_or_else(|| "us-east-1".into());
-        let creds = read_credentials(key_id, secret, session)?;
+        let _ = p.is_biglake;
         let mut conn = Self {
-            http: crate::http::client(),
-            base,
+            http,
+            base: p.base,
             prefix: String::new(),
-            warehouse,
-            token,
-            namespace,
-            s3_endpoint: endpoint,
-            region,
-            creds,
-            int_delta,
+            ns_sep: "\u{001f}".to_string(),
+            warehouse: p.warehouse,
+            auth,
+            gcp_project,
+            vended_credentials: p.vended_credentials,
+            namespace: p.namespace,
+            s3_endpoint: p.s3_endpoint,
+            config_s3_endpoint: None,
+            region_explicit: p.region_explicit,
+            region: p.region,
+            config_region: None,
+            creds: p.creds,
+            base_location: p.base_location,
+            ns_location: Arc::new(Mutex::new(None)),
+            aws_glue_host: p.aws_glue_host,
+            int_delta: p.int_delta,
         };
         conn.fetch_config().await?;
         Ok(conn)
     }
 
-    fn req(&self, method: reqwest::Method, url: String) -> reqwest::RequestBuilder {
-        let mut r = self.http.request(method, url);
-        if let Some(t) = &self.token {
-            r = r.bearer_auth(t);
+    pub(crate) fn namespace_display(&self) -> String {
+        self.namespace.join(".")
+    }
+
+    fn namespace_path_for(&self, levels: &[String]) -> String {
+        let sep_enc = if self.ns_sep.starts_with('%') && self.ns_sep.len() == 3 {
+            self.ns_sep.clone()
+        } else {
+            enc_q(&self.ns_sep)
+        };
+        levels
+            .iter()
+            .map(|s| enc_q(s))
+            .collect::<Vec<_>>()
+            .join(&sep_enc)
+    }
+
+    fn namespace_path(&self) -> String {
+        self.namespace_path_for(&self.namespace)
+    }
+
+    async fn build_req(
+        &self,
+        method: reqwest::Method,
+        url: String,
+        json_body: Option<&serde_json::Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<reqwest::RequestBuilder> {
+        let body_bytes = match json_body {
+            Some(v) => Some(
+                serde_json::to_vec(v)
+                    .map_err(|e| Error::Transfer(format!("iceberg catalog JSON encode: {e}")))?,
+            ),
+            None => None,
+        };
+        let mut r = self.http.request(method.clone(), &url);
+        if let Some(proj) = &self.gcp_project {
+            r = r.header("x-goog-user-project", proj);
         }
-        r
+        for (k, v) in extra_headers {
+            r = r.header(*k, *v);
+        }
+        match &self.auth {
+            CatalogAuth::None => {}
+            CatalogAuth::Bearer(t) => {
+                r = r.bearer_auth(t);
+            }
+            CatalogAuth::Gcp { credentials, token } => {
+                let tok = {
+                    let cached = {
+                        let t = token.lock().expect("iceberg gcp token");
+                        if t.1.elapsed() < std::time::Duration::from_secs(55 * 60) {
+                            Some(t.0.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    match cached {
+                        Some(tok) => tok,
+                        None => {
+                            let fresh = crate::gcp::fetch_access_token(
+                                &self.http,
+                                credentials,
+                                crate::gcp::CLOUD_PLATFORM_SCOPE,
+                            )
+                            .await?;
+                            let mut t = token.lock().expect("iceberg gcp token");
+                            *t = (fresh.clone(), std::time::Instant::now());
+                            fresh
+                        }
+                    }
+                };
+                r = r.bearer_auth(tok);
+            }
+            CatalogAuth::SigV4 {
+                creds,
+                service,
+                region,
+            } => {
+                let parsed = reqwest::Url::parse(&url)
+                    .map_err(|e| Error::Transfer(format!("iceberg catalog url: {e}")))?;
+                let host = match (parsed.host_str(), parsed.port()) {
+                    (Some(h), Some(p)) => format!("{h}:{p}"),
+                    (Some(h), None) => h.to_string(),
+                    _ => {
+                        return Err(Error::Transfer(
+                            "iceberg catalog url missing host for SigV4".into(),
+                        ))
+                    }
+                };
+                let canonical_uri = sigv4_canonical_uri(parsed.path(), service);
+                let mut query = Vec::new();
+                if let Some(raw_q) = parsed.query() {
+                    for pair in raw_q.split('&').filter(|p| !p.is_empty()) {
+                        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                        query.push((dec(k)?, dec(v)?));
+                    }
+                }
+                let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+                let body_hash = payload_hash(body_bytes.as_deref().unwrap_or(&[]));
+                let headers = sigv4_headers_for_service(
+                    creds,
+                    service,
+                    method.as_str(),
+                    &host,
+                    &canonical_uri,
+                    &query,
+                    region,
+                    &amz_date,
+                    &body_hash,
+                    &[],
+                );
+                for (k, v) in headers {
+                    r = r.header(k, v);
+                }
+            }
+        }
+        if let Some(bytes) = body_bytes {
+            r = r
+                .header("content-type", "application/json")
+                .body(bytes);
+        }
+        Ok(r)
     }
 
     fn v1(&self, rest: &str) -> String {
@@ -262,6 +722,14 @@ impl IcebergConn {
             format!("{}/v1/{rest}", self.base)
         } else {
             format!("{}/v1/{}/{rest}", self.base, self.prefix)
+        }
+    }
+
+    fn delegation_headers(&self) -> &'static [(&'static str, &'static str)] {
+        if self.vended_credentials {
+            &[("x-iceberg-access-delegation", "vended-credentials")]
+        } else {
+            &[]
         }
     }
 
@@ -278,107 +746,305 @@ impl IcebergConn {
             .map_err(|e| Error::Transfer(format!("iceberg catalog {what}: bad JSON: {e}")))
     }
 
-    /// `GET /v1/config` — resolves the path prefix some catalogs (Lakekeeper)
-    /// put in front of every route.
+    fn is_stale_conn_err(e: &reqwest::Error) -> bool {
+        if e.is_timeout() || e.is_status() || e.is_decode() || e.is_redirect() {
+            return false;
+        }
+        let mut msg = e.to_string().to_ascii_lowercase();
+        let mut src = std::error::Error::source(e);
+        while let Some(s) = src {
+            msg.push_str(": ");
+            msg.push_str(&s.to_string().to_ascii_lowercase());
+            src = s.source();
+        }
+        [
+            "connection closed",
+            "closed before message completed",
+            "sendrequest",
+            "broken pipe",
+            "connection reset",
+            "unexpected eof",
+            "connection aborted",
+        ]
+        .iter()
+        .any(|needle| msg.contains(needle))
+    }
+
+    /// Send an idempotent (or 409/404-idempotent) catalog request, retrying
+    /// once with a freshly built and signed request if a pooled keep-alive
+    /// socket closed on the far side (e.g. AWS S3 Tables idle close).
+    async fn send_retry(
+        &self,
+        err_prefix: &str,
+        method: reqwest::Method,
+        url: String,
+        body: Option<&serde_json::Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
+        let first = self
+            .build_req(method.clone(), url.clone(), body, extra_headers)
+            .await?
+            .send()
+            .await;
+        match first {
+            Ok(r) => Ok(r),
+            Err(e) if Self::is_stale_conn_err(&e) => self
+                .build_req(method, url, body, extra_headers)
+                .await?
+                .send()
+                .await
+                .map_err(|e2| Error::Transfer(format!("{err_prefix}: {}", crate::http::why(e2)))),
+            Err(e) => Err(Error::Transfer(format!("{err_prefix}: {}", crate::http::why(e)))),
+        }
+    }
+
+    /// `GET /v1/config` — resolves the path prefix some catalogs (Lakekeeper,
+    /// S3 Tables, BigLake) put in front of every route, plus optional default
+    /// region/endpoint/namespace-separator.
     async fn fetch_config(&mut self) -> Result<()> {
         let mut url = format!("{}/v1/config", self.base);
         if let Some(w) = &self.warehouse {
             url.push_str(&format!("?warehouse={}", enc_q(w)));
         }
         let r = self
-            .req(reqwest::Method::GET, url)
-            .send()
-            .await
-            .map_err(|e| {
-                Error::Transfer(format!("iceberg catalog config: {}", crate::http::why(e)))
-            })?;
+            .send_retry("iceberg catalog config", reqwest::Method::GET, url, None, &[])
+            .await?;
         let v = Self::body_ok(r, "config").await?;
-        self.prefix = v["overrides"]["prefix"]
-            .as_str()
-            .or_else(|| v["defaults"]["prefix"].as_str())
-            .unwrap_or("")
+        let cfg_str = |key: &str| -> Option<String> {
+            v["overrides"][key]
+                .as_str()
+                .or_else(|| v["defaults"][key].as_str())
+                .map(str::to_string)
+        };
+        self.prefix = cfg_str("prefix")
+            .unwrap_or_default()
             .trim_matches('/')
             .to_string();
+        if let Some(sep) = cfg_str("namespace-separator").filter(|s| !s.is_empty()) {
+            self.ns_sep = sep;
+        }
+        self.config_region = cfg_str("client.region").or_else(|| cfg_str("s3.region"));
+        self.config_s3_endpoint = cfg_str("s3.endpoint");
+        if self.gcp_project.is_none() {
+            self.gcp_project = cfg_str("header.x-goog-user-project");
+        }
+        Ok(())
+    }
+
+    fn is_glue_sigv4(&self) -> bool {
+        matches!(
+            &self.auth,
+            CatalogAuth::SigV4 { service, .. } if service.eq_ignore_ascii_case("glue")
+        )
+    }
+
+    fn is_s3_tables_warehouse(&self) -> bool {
+        self.warehouse.as_deref().is_some_and(|w| {
+            let wl = w.to_ascii_lowercase();
+            wl.contains(":s3tables:") || wl.contains("s3tablescatalog")
+        })
+    }
+
+    pub(crate) fn is_aws_glue_datacatalog(&self) -> bool {
+        self.aws_glue_host && !self.is_s3_tables_warehouse()
+    }
+
+    fn effective_base_location(&self) -> Option<String> {
+        self.base_location
+            .clone()
+            .or_else(|| self.ns_location.lock().expect("iceberg ns_location").clone())
+    }
+
+    fn harvest_ns_location(&self, text: &str) {
+        if self.base_location.is_some() {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        let Some(loc) = v
+            .get("properties")
+            .and_then(|p| p.get("location"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        if split_storage_uri(loc).is_ok() {
+            *self.ns_location.lock().expect("iceberg ns_location") =
+                Some(loc.trim_end_matches('/').to_string());
+        }
+    }
+
+    fn missing_glue_location_err(&self, table: &str, detail: Option<&str>) -> Error {
+        let suffix = match detail {
+            Some(d) if !d.is_empty() => format!(" (catalog replied: {d})"),
+            _ => String::new(),
+        };
+        Error::InvalidInput(format!(
+            "iceberg table '{table}' requires a storage location on AWS Glue Iceberg REST — \
+             add '&location=s3://<bucket>/<prefix>' to the iceberg:// destination URL \
+             (or set a default Location URI on Glue database '{}'){suffix}",
+            self.namespace_display()
+        ))
+    }
+
+    /// Pre-flight check for `log_based` bootstrap on real AWS Glue Data Catalog:
+    /// verifies that either `?location=` or the existing Glue database's
+    /// `properties.location` provides a storage location BEFORE creating any
+    /// source replication slot or publication.
+    pub(crate) async fn preflight_glue_location(&self, first_missing_table: &str) -> Result<()> {
+        if !self.is_aws_glue_datacatalog() || self.effective_base_location().is_some() {
+            return Ok(());
+        }
+        let get = self
+            .send_retry(
+                "iceberg catalog",
+                reqwest::Method::GET,
+                self.v1(&format!("namespaces/{}", self.namespace_path())),
+                None,
+                &[],
+            )
+            .await?;
+        if get.status().is_success() {
+            if let Ok(text) = get.text().await {
+                self.harvest_ns_location(&text);
+            }
+        }
+        if self.effective_base_location().is_none() {
+            return Err(self.missing_glue_location_err(first_missing_table, None));
+        }
         Ok(())
     }
 
     async fn ensure_namespace(&self) -> Result<()> {
         let get = self
-            .req(
+            .send_retry(
+                "iceberg catalog",
                 reqwest::Method::GET,
-                self.v1(&format!("namespaces/{}", enc_q(&self.namespace))),
+                self.v1(&format!("namespaces/{}", self.namespace_path())),
+                None,
+                &[],
             )
-            .send()
-            .await
-            .map_err(|e| Error::Transfer(format!("iceberg catalog: {}", crate::http::why(e))))?;
+            .await?;
         if get.status().is_success() {
+            if let Ok(text) = get.text().await {
+                self.harvest_ns_location(&text);
+            }
             return Ok(());
         }
-        let r = self
-            .req(reqwest::Method::POST, self.v1("namespaces"))
-            .json(&serde_json::json!({"namespace": [self.namespace], "properties": {}}))
-            .send()
-            .await
-            .map_err(|e| Error::Transfer(format!("iceberg catalog: {}", crate::http::why(e))))?;
-        // 409 = raced another creator; that is success for "ensure".
-        if r.status().is_success() || r.status().as_u16() == 409 {
-            Ok(())
-        } else {
-            Self::body_ok(r, "create namespace").await.map(|_| ())
+        // Create missing levels top-down for multi-level namespaces (e.g. BigLake/Polaris).
+        for depth in 1..=self.namespace.len() {
+            let levels = &self.namespace[..depth];
+            let props = if depth == self.namespace.len() {
+                if let Some(loc) = &self.base_location {
+                    serde_json::json!({"location": loc})
+                } else {
+                    serde_json::json!({})
+                }
+            } else {
+                serde_json::json!({})
+            };
+            let body = serde_json::json!({"namespace": levels, "properties": props});
+            let r = self
+                .send_retry(
+                    "iceberg catalog",
+                    reqwest::Method::POST,
+                    self.v1("namespaces"),
+                    Some(&body),
+                    &[],
+                )
+                .await?;
+            // 409 = already exists or raced another creator; success for "ensure".
+            if r.status().as_u16() == 409 {
+                if depth == self.namespace.len() && self.base_location.is_none() {
+                    if let Ok(g2) = self
+                        .send_retry(
+                            "iceberg catalog",
+                            reqwest::Method::GET,
+                            self.v1(&format!("namespaces/{}", self.namespace_path())),
+                            None,
+                            &[],
+                        )
+                        .await
+                    {
+                        if g2.status().is_success() {
+                            if let Ok(text) = g2.text().await {
+                                self.harvest_ns_location(&text);
+                            }
+                        }
+                    }
+                }
+            } else if !r.status().is_success() {
+                Self::body_ok(r, "create namespace").await?;
+            }
         }
+        Ok(())
     }
 
-    /// `None` when the table doesn't exist.
-    async fn load_table(&self, table: &str) -> Result<Option<TableMetadata>> {
+    /// `None` when the table doesn't exist. Returns `TableMetadata` + vended
+    /// `config` / `storage-credentials` when the catalog provides them.
+    async fn load_table(&self, table: &str) -> Result<Option<LoadedTable>> {
         let r = self
-            .req(
+            .send_retry(
+                "iceberg catalog",
                 reqwest::Method::GET,
                 self.v1(&format!(
                     "namespaces/{}/tables/{}",
-                    enc_q(&self.namespace),
+                    self.namespace_path(),
                     enc_q(table)
                 )),
+                None,
+                self.delegation_headers(),
             )
-            .send()
-            .await
-            .map_err(|e| Error::Transfer(format!("iceberg catalog: {}", crate::http::why(e))))?;
+            .await?;
         if r.status().as_u16() == 404 {
             return Ok(None);
         }
         if r.status().is_success() {
-            #[derive(serde::Deserialize)]
-            struct LoadTableResp {
-                metadata: TableMetadata,
-            }
             let bytes = r.bytes().await.map_err(|e| {
                 Error::Transfer(format!("iceberg catalog load table: {}", crate::http::why(e)))
             })?;
-            let parsed: LoadTableResp = serde_json::from_slice(&bytes).map_err(|e| {
+            let parsed: TableRestResp = serde_json::from_slice(&bytes).map_err(|e| {
                 Error::Transfer(format!("iceberg: table metadata didn't parse: {e}"))
             })?;
-            return Ok(Some(parsed.metadata));
+            return Ok(Some(LoadedTable {
+                metadata: parsed.metadata,
+                vended: VendedConfig {
+                    config: parsed.config,
+                    storage_credentials: parsed.storage_credentials,
+                },
+            }));
         }
         let v = Self::body_ok(r, "load table").await?;
-        let meta: TableMetadata = serde_json::from_value(v["metadata"].clone())
+        let parsed: TableRestResp = serde_json::from_value(v)
             .map_err(|e| Error::Transfer(format!("iceberg: table metadata didn't parse: {e}")))?;
-        Ok(Some(meta))
+        Ok(Some(LoadedTable {
+            metadata: parsed.metadata,
+            vended: VendedConfig {
+                config: parsed.config,
+                storage_credentials: parsed.storage_credentials,
+            },
+        }))
     }
 
     /// `DELETE …/tables/{t}` (no purge: the caller only drops a table that
     /// never had a snapshot, so it references no data).
     async fn drop_table(&self, table: &str) -> Result<()> {
         let r = self
-            .req(
+            .send_retry(
+                "iceberg catalog",
                 reqwest::Method::DELETE,
                 self.v1(&format!(
                     "namespaces/{}/tables/{}",
-                    enc_q(&self.namespace),
+                    self.namespace_path(),
                     enc_q(table)
                 )),
+                None,
+                &[],
             )
-            .send()
-            .await
-            .map_err(|e| Error::Transfer(format!("iceberg catalog: {}", crate::http::why(e))))?;
+            .await?;
         if r.status().is_success() || r.status().as_u16() == 404 {
             Ok(())
         } else {
@@ -386,8 +1052,12 @@ impl IcebergConn {
         }
     }
 
-    async fn create_table(&self, table: &str, schema: &Schema) -> Result<TableMetadata> {
-        let body = serde_json::json!({
+    async fn create_table(&self, table: &str, schema: &Schema) -> Result<LoadedTable> {
+        let base_loc = self.effective_base_location();
+        if base_loc.is_none() && self.is_aws_glue_datacatalog() {
+            return Err(self.missing_glue_location_err(table, None));
+        }
+        let mut body = serde_json::json!({
             "name": table,
             "schema": serde_json::to_value(schema)
                 .map_err(|e| Error::Transfer(format!("iceberg: schema serialize: {e}")))?,
@@ -400,24 +1070,55 @@ impl IcebergConn {
                 "format-version": "2",
             },
         });
+        if let Some(base) = &base_loc {
+            body["location"] =
+                serde_json::Value::String(format!("{}/{}", base.trim_end_matches('/'), table));
+        }
         let r = self
-            .req(
+            .send_retry(
+                "iceberg catalog",
                 reqwest::Method::POST,
-                self.v1(&format!("namespaces/{}/tables", enc_q(&self.namespace))),
+                self.v1(&format!("namespaces/{}/tables", self.namespace_path())),
+                Some(&body),
+                self.delegation_headers(),
             )
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| Error::Transfer(format!("iceberg catalog: {}", crate::http::why(e))))?;
+            .await?;
         if r.status().as_u16() == 409 {
             // Raced another creator — load what won.
             return self.load_table(table).await?.ok_or_else(|| {
                 Error::Transfer("iceberg: create raced but table then vanished".into())
             });
         }
-        let v = Self::body_ok(r, "create table").await?;
-        serde_json::from_value(v["metadata"].clone())
-            .map_err(|e| Error::Transfer(format!("iceberg: created metadata didn't parse: {e}")))
+        let status = r.status();
+        let text = r.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let excerpt = super::char_excerpt(&text, 500);
+            if status.as_u16() == 400 && base_loc.is_none() && !self.is_s3_tables_warehouse() {
+                let tl = text.to_ascii_lowercase();
+                if (self.is_glue_sigv4() && tl.contains("location"))
+                    || tl.contains("location information cannot be null")
+                {
+                    return Err(self.missing_glue_location_err(
+                        table,
+                        Some(&format!("{status} {excerpt}")),
+                    ));
+                }
+            }
+            return Err(Error::Transfer(format!(
+                "iceberg catalog create table: {status} {excerpt}"
+            )));
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| Error::Transfer(format!("iceberg catalog create table: bad JSON: {e}")))?;
+        let parsed: TableRestResp = serde_json::from_value(v)
+            .map_err(|e| Error::Transfer(format!("iceberg: created metadata didn't parse: {e}")))?;
+        Ok(LoadedTable {
+            metadata: parsed.metadata,
+            vended: VendedConfig {
+                config: parsed.config,
+                storage_credentials: parsed.storage_credentials,
+            },
+        })
     }
 
     /// One optimistic-concurrency commit attempt. The three outcomes the
@@ -432,9 +1133,22 @@ impl IcebergConn {
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
     ) -> Result<CommitTry> {
+        Ok(match self.commit_table_meta(table, requirements, updates).await? {
+            CommitTryMeta::Done(_) => CommitTry::Done,
+            CommitTryMeta::Conflict => CommitTry::Conflict,
+            CommitTryMeta::Unknown(e) => CommitTry::Unknown(e),
+        })
+    }
+
+    async fn commit_table_meta(
+        &self,
+        table: &str,
+        requirements: &[TableRequirement],
+        updates: &[TableUpdate],
+    ) -> Result<CommitTryMeta> {
         #[derive(serde::Serialize)]
         struct CommitIdent<'a> {
-            namespace: [&'a str; 1],
+            namespace: &'a [String],
             name: &'a str,
         }
         #[derive(serde::Serialize)]
@@ -443,49 +1157,62 @@ impl IcebergConn {
             requirements: &'a [TableRequirement],
             updates: &'a [TableUpdate],
         }
-        let body = CommitTableReq {
+        #[derive(serde::Deserialize)]
+        struct CommitTableResp {
+            metadata: TableMetadata,
+        }
+        let body = serde_json::to_value(CommitTableReq {
             identifier: CommitIdent {
-                namespace: [&self.namespace],
+                namespace: &self.namespace,
                 name: table,
             },
             requirements,
             updates,
-        };
-        let r = match self
-            .req(
+        })
+        .map_err(|e| Error::Transfer(format!("iceberg commit serialize: {e}")))?;
+        let req = self
+            .build_req(
                 reqwest::Method::POST,
                 self.v1(&format!(
                     "namespaces/{}/tables/{}",
-                    enc_q(&self.namespace),
+                    self.namespace_path(),
                     enc_q(table)
                 )),
+                Some(&body),
+                &[],
             )
-            .json(&body)
-            .send()
-            .await
-        {
+            .await?;
+        let r = match req.send().await {
             Ok(r) => r,
             // A transport error after the POST was sent is the ambiguous
             // case: the request may have been applied. The caller settles it
             // against the table's own metadata, never by assuming failure.
             Err(e) => {
-                return Ok(CommitTry::Unknown(Error::Transfer(format!(
+                return Ok(CommitTryMeta::Unknown(Error::Transfer(format!(
                     "iceberg commit: {e}"
                 ))))
             }
         };
         match commit_status_class(r.status().as_u16()) {
-            // A 2xx IS done: the body is informational, and a proxy's
-            // truncated/empty 200 must not turn a landed commit into a
-            // failure the sweep then acts on (review P0-5).
-            CommitClass::Done => Ok(CommitTry::Done),
-            CommitClass::Conflict => Ok(CommitTry::Conflict),
-            CommitClass::Unknown => Ok(CommitTry::Unknown(
+            // A 2xx IS done (P0-5): harvest the returned TableMetadata when
+            // present so consecutive CDC windows skip a redundant GET; an
+            // empty/truncated 2xx body still succeeds with `None`.
+            CommitClass::Done => {
+                let meta = r
+                    .bytes()
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<CommitTableResp>(&b).ok())
+                    .map(|resp| resp.metadata);
+                Ok(CommitTryMeta::Done(meta))
+            }
+            CommitClass::Conflict => Ok(CommitTryMeta::Conflict),
+            CommitClass::Unknown => Ok(CommitTryMeta::Unknown(
                 Self::body_ok(r, "commit").await.unwrap_err(),
             )),
             CommitClass::Failed => {
                 Self::body_ok(r, "commit").await?;
-                Ok(CommitTry::Done)
+                Ok(CommitTryMeta::Done(None))
             }
         }
     }
@@ -501,12 +1228,23 @@ enum CommitEnd {
     Unknown(Error),
 }
 
+enum CdcCommitEnd {
+    Done(Option<TableMetadata>),
+    Unknown(Error),
+}
+
 /// What one commit attempt told us.
 enum CommitTry {
     Done,
     Conflict,
     /// The request may or may not have landed; the client-chosen snapshot id
     /// decides (see `snapshot_landed`).
+    Unknown(Error),
+}
+
+enum CommitTryMeta {
+    Done(Option<TableMetadata>),
+    Conflict,
     Unknown(Error),
 }
 
@@ -642,19 +1380,317 @@ fn conform_ids(
     Ok((ids, required))
 }
 
-/// `s3://bucket/key…` (or s3a) → (bucket, key-without-leading-slash).
-fn split_s3_uri(uri: &str) -> Result<(String, String)> {
-    let rest = uri
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageScheme {
+    S3,
+    Gcs,
+}
+
+/// `s3://` / `s3a://` / `s3n://` / `gs://` / `gcs://` → (scheme, bucket, key-without-leading-slash).
+fn split_storage_uri(uri: &str) -> Result<(StorageScheme, String, String)> {
+    let (scheme, rest) = if let Some(r) = uri
         .strip_prefix("s3://")
         .or_else(|| uri.strip_prefix("s3a://"))
-        .ok_or_else(|| {
-            Error::InvalidInput(format!(
-                "iceberg: table location '{uri}' isn't s3:// — only S3-compatible \
-                 storage is supported for now"
-            ))
-        })?;
+        .or_else(|| uri.strip_prefix("s3n://"))
+    {
+        (StorageScheme::S3, r)
+    } else if let Some(r) = uri
+        .strip_prefix("gs://")
+        .or_else(|| uri.strip_prefix("gcs://"))
+    {
+        (StorageScheme::Gcs, r)
+    } else {
+        return Err(Error::InvalidInput(format!(
+            "iceberg: table location '{uri}' isn't s3:// or gs:// — only S3-compatible \
+             and Google Cloud Storage (GCS) backends are supported"
+        )));
+    };
     let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
-    Ok((bucket.to_string(), key.trim_matches('/').to_string()))
+    if bucket.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "iceberg: table location '{uri}' has an empty bucket name"
+        )));
+    }
+    Ok((scheme, bucket.to_string(), key.trim_matches('/').to_string()))
+}
+
+/// Table-property prefix used by `IceGuard` on Amazon S3 Tables (where vended
+/// S3 credentials deny `s3:DeleteObject`, so object-based claim markers cannot
+/// be dropped after a run).
+const RUN_CLAIM_PROP_PREFIX: &str = "apitap.run.";
+
+/// Detect Amazon S3 Tables managed storage (direct `s3tables` REST endpoint,
+/// AWS Glue federated `s3tablescatalog` warehouse, or S3 Tables' internal
+/// `--table-s3` backing bucket suffix). On S3-Tables-managed storage, vended
+/// S3 credentials deny `s3:DeleteObject` (`403 AccessDenied`) because AWS S3
+/// Tables manages object GC internally.
+fn is_s3_tables_managed(conn: &IcebergConn, bucket: &str) -> bool {
+    let svc_is_s3t = matches!(
+        &conn.auth,
+        CatalogAuth::SigV4 { service, .. } if service.eq_ignore_ascii_case("s3tables")
+    );
+    let wh_is_s3t = conn.warehouse.as_deref().is_some_and(|w| {
+        let wl = w.to_ascii_lowercase();
+        wl.contains(":s3tables:") || wl.contains("s3tablescatalog")
+    });
+    svc_is_s3t || wh_is_s3t || bucket.ends_with("--table-s3")
+}
+
+/// Unified object-storage handle for an Iceberg table (`s3://` or `gs://`).
+/// Static enum dispatch keeps the S3 hot path identical with zero vtable or
+/// extra allocation overhead.
+#[derive(Clone)]
+pub(crate) enum IceStorage {
+    S3 {
+        conn: S3Conn,
+        /// `false` on Amazon S3 Tables managed buckets, where vended creds deny
+        /// `s3:DeleteObject` and S3 Tables' own maintenance GCs unreferenced files.
+        delete_supported: bool,
+    },
+    Gcs(GcsConn),
+}
+
+impl IceStorage {
+    pub(crate) async fn put_object(&self, key: &str, body: Vec<u8>) -> Result<()> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.put_object(key, body).await,
+            IceStorage::Gcs(gcs) => gcs.simple_upload(key, body).await,
+        }
+    }
+
+    pub(crate) async fn put_object_unsigned(&self, key: &str, body: Vec<u8>) -> Result<()> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.put_object_unsigned(key, body).await,
+            IceStorage::Gcs(gcs) => gcs.simple_upload(key, body).await,
+        }
+    }
+
+    pub(crate) async fn put_object_unsigned_recycle(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.put_object_unsigned_recycle(key, body).await,
+            IceStorage::Gcs(gcs) => gcs.simple_upload_recycle(key, body).await,
+        }
+    }
+
+    pub(crate) async fn get_object(&self, key: &str) -> Result<Vec<u8>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.get_object(key).await,
+            IceStorage::Gcs(gcs) => gcs.get_object(key).await,
+        }
+    }
+
+    pub(crate) async fn get_range(&self, key: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.get_range(key, start, len).await,
+            IceStorage::Gcs(gcs) => gcs.get_range(key, start, len).await,
+        }
+    }
+
+    pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.list(prefix).await,
+            IceStorage::Gcs(gcs) => gcs.list(prefix).await,
+        }
+    }
+
+    pub(crate) async fn delete(&self, key: &str) -> Result<()> {
+        match self {
+            IceStorage::S3 {
+                delete_supported: false,
+                ..
+            } => Ok(()),
+            IceStorage::S3 { conn: s3, .. } => s3.delete(key).await,
+            IceStorage::Gcs(gcs) => gcs.delete(key).await,
+        }
+    }
+
+    async fn abort_stale_uploads(&self, prefix: &str) {
+        if let IceStorage::S3 {
+            conn: s3,
+            delete_supported: true,
+        } = self
+        {
+            if let Ok(ups) = s3.list_multipart_uploads(prefix).await {
+                for (k, id) in ups {
+                    let _ = s3.abort_multipart(&k, &id).await;
+                }
+            }
+        }
+    }
+}
+
+struct DoneUpload {
+    key: String,
+    bytes: u64,
+}
+
+struct GcsMultipart {
+    key: String,
+    session: Option<String>,
+    offset: u64,
+    /// Unaligned remainder (< 256 KiB) carried between resumable chunks.
+    tail: Vec<u8>,
+}
+
+impl GcsMultipart {
+    fn lazy(key: String) -> Self {
+        Self {
+            key,
+            session: None,
+            offset: 0,
+            tail: Vec::new(),
+        }
+    }
+
+    async fn put_recycled(
+        &mut self,
+        gcs: &GcsConn,
+        mut b: Vec<u8>,
+        out: &crate::wire::bqparquet::SharedBuf,
+    ) -> Result<()> {
+        if b.is_empty() {
+            out.give_back(b);
+            return Ok(());
+        }
+        let total_avail = self.tail.len() + b.len();
+        let aligned = (total_avail / GCS_UPLOAD_ALIGN) * GCS_UPLOAD_ALIGN;
+        if aligned == 0 {
+            self.tail.extend_from_slice(&b);
+            b.clear();
+            out.give_back(b);
+            return Ok(());
+        }
+        if self.session.is_none() {
+            self.session = Some(gcs.begin_resumable(&self.key).await?);
+        }
+        let session = self.session.as_deref().expect("resumable session");
+        let chunk = if self.tail.is_empty() && aligned == b.len() {
+            std::mem::take(&mut b)
+        } else {
+            let take_from_b = aligned - self.tail.len();
+            let mut c = Vec::with_capacity(aligned);
+            c.extend_from_slice(&self.tail);
+            c.extend_from_slice(&b[..take_from_b]);
+            self.tail.clear();
+            self.tail.extend_from_slice(&b[take_from_b..]);
+            b.clear();
+            out.give_back(b);
+            c
+        };
+        gcs.put_chunk(session, self.offset, chunk, None, None)
+            .await?;
+        self.offset += aligned as u64;
+        Ok(())
+    }
+
+    async fn complete(mut self, gcs: &GcsConn, tail_bytes: Vec<u8>) -> Result<DoneUpload> {
+        let last = if self.tail.is_empty() {
+            tail_bytes
+        } else {
+            self.tail.extend_from_slice(&tail_bytes);
+            std::mem::take(&mut self.tail)
+        };
+        match self.session {
+            None => {
+                let bytes = last.len() as u64;
+                gcs.simple_upload(&self.key, last).await?;
+                Ok(DoneUpload {
+                    key: self.key,
+                    bytes,
+                })
+            }
+            Some(session) => {
+                let total = self.offset + last.len() as u64;
+                gcs.put_chunk(&session, self.offset, last, Some(total), None)
+                    .await?;
+                Ok(DoneUpload {
+                    key: self.key,
+                    bytes: total,
+                })
+            }
+        }
+    }
+
+    async fn abort(&self, gcs: &GcsConn) {
+        if let Some(session) = &self.session {
+            gcs.cancel(session).await;
+        }
+    }
+}
+
+enum IceMultipart {
+    S3(Multipart),
+    Gcs(GcsMultipart),
+}
+
+impl IceMultipart {
+    fn lazy(store: &IceStorage, key: String) -> Self {
+        match store {
+            IceStorage::S3 { .. } => IceMultipart::S3(Multipart::lazy(key)),
+            IceStorage::Gcs(_) => IceMultipart::Gcs(GcsMultipart::lazy(key)),
+        }
+    }
+
+    async fn put_recycled_with_crc32(
+        &mut self,
+        store: &IceStorage,
+        b: Vec<u8>,
+        crc: String,
+        out: &crate::wire::bqparquet::SharedBuf,
+    ) -> Result<()> {
+        match (self, store) {
+            (IceMultipart::S3(mp), IceStorage::S3 { conn: s3, .. }) => {
+                mp.put_recycled_with_crc32(s3, b, crc, out).await
+            }
+            (IceMultipart::Gcs(gm), IceStorage::Gcs(gcs)) => gm.put_recycled(gcs, b, out).await,
+            _ => unreachable!("IceMultipart variant matches IceStorage variant"),
+        }
+    }
+
+    async fn complete_with_crc32(
+        self,
+        store: &IceStorage,
+        tail: Vec<u8>,
+        crc: String,
+    ) -> Result<DoneUpload> {
+        match (self, store) {
+            (IceMultipart::S3(mp), IceStorage::S3 { conn: s3, .. }) => {
+                let d = mp.complete_with_crc32(s3, tail, crc).await?;
+                Ok(DoneUpload {
+                    key: d.key,
+                    bytes: d.bytes,
+                })
+            }
+            (IceMultipart::Gcs(gm), IceStorage::Gcs(gcs)) => gm.complete(gcs, tail).await,
+            _ => unreachable!("IceMultipart variant matches IceStorage variant"),
+        }
+    }
+
+    async fn complete(self, store: &IceStorage, tail: Vec<u8>) -> Result<DoneUpload> {
+        match (self, store) {
+            (IceMultipart::S3(mp), IceStorage::S3 { conn: s3, .. }) => {
+                let d = mp.complete(s3, tail).await?;
+                Ok(DoneUpload {
+                    key: d.key,
+                    bytes: d.bytes,
+                })
+            }
+            (IceMultipart::Gcs(gm), IceStorage::Gcs(gcs)) => gm.complete(gcs, tail).await,
+            _ => unreachable!("IceMultipart variant matches IceStorage variant"),
+        }
+    }
+
+    async fn abort(&self, store: &IceStorage) {
+        match (self, store) {
+            (IceMultipart::S3(mp), IceStorage::S3 { conn: s3, .. }) => mp.abort(s3).await,
+            (IceMultipart::Gcs(gm), IceStorage::Gcs(gcs)) => gm.abort(gcs).await,
+            _ => unreachable!("IceMultipart variant matches IceStorage variant"),
+        }
+    }
 }
 
 // ============================================================================
@@ -743,11 +1779,27 @@ fn split_s3_uri(uri: &str) -> Result<(String, String)> {
 /// expensive half of that lane is covered; the incremental windows are not.
 /// That is the same coverage the Postgres sink has, whose check also lives
 /// in `prepare`.
+enum IceGuardBackend {
+    /// Standard S3/MinIO/R2/GCS catalogs: claim markers are tiny objects under
+    /// `<table location>/metadata/apitap-runs/` (preserving 0.55.x+ compatibility).
+    ObjectStore {
+        s3: IceStorage,
+        /// `<table location>/metadata/apitap-runs/` — its own prefix, not
+        /// `metadata/` itself, which holds every manifest the table ever had.
+        prefix: String,
+    },
+    /// Amazon S3 Tables managed storage: vended S3 creds deny `s3:DeleteObject`
+    /// (`403 AccessDenied`), so claim markers live in catalog table properties
+    /// (`apitap.run.<marker>`) updated via Iceberg REST `set-properties` /
+    /// `remove-properties` (no S3 delete ever required).
+    CatalogProperties {
+        conn: IcebergConn,
+        table: String,
+    },
+}
+
 pub(crate) struct IceGuard {
-    s3: S3Conn,
-    /// `<table location>/metadata/apitap-runs/` — its own prefix, not
-    /// `metadata/` itself, which holds every manifest the table ever had.
-    prefix: String,
+    backend: IceGuardBackend,
     label: String,
 }
 
@@ -775,40 +1827,151 @@ impl crate::guard::GuardStore for IceGuard {
         _bare: &str,
         _kinds: &[crate::naming::Artifact],
     ) -> Result<Vec<crate::guard::Listed>> {
-        Ok(self
-            .s3
-            .list(&self.prefix)
-            .await?
-            .into_iter()
-            .map(|key| crate::guard::Listed {
-                canonical: key.rsplit('/').next().unwrap_or(&key).to_string(),
-                raw: key,
-            })
-            .collect())
+        match &self.backend {
+            IceGuardBackend::ObjectStore { s3, prefix } => Ok(s3
+                .list(prefix)
+                .await?
+                .into_iter()
+                .map(|key| crate::guard::Listed {
+                    canonical: key.rsplit('/').next().unwrap_or(&key).to_string(),
+                    raw: key,
+                })
+                .collect()),
+            IceGuardBackend::CatalogProperties { conn, table } => {
+                let Some(loaded) = conn.load_table(table).await? else {
+                    return Ok(Vec::new());
+                };
+                Ok(loaded
+                    .metadata
+                    .properties()
+                    .keys()
+                    .filter_map(|k| k.strip_prefix(RUN_CLAIM_PROP_PREFIX))
+                    .map(crate::guard::Listed::same)
+                    .collect())
+            }
+        }
     }
 
-    /// A one-line object whose NAME is the claim; the body only tells a human
-    /// who finds one what it is.
+    /// A one-line marker whose NAME is the claim; the body/value only tells a
+    /// human who finds one what it is.
     async fn create_marker(&self, raw: &str) -> Result<()> {
-        self.s3
-            .put_object(
-                &format!("{}{raw}", self.prefix),
-                format!(
-                    "apitap run claim for {} — safe to delete once no run is loading this table\n",
-                    self.label
+        match &self.backend {
+            IceGuardBackend::ObjectStore { s3, prefix } => {
+                s3.put_object(
+                    &format!("{prefix}{raw}"),
+                    format!(
+                        "apitap run claim for {} — safe to delete once no run is loading this table\n",
+                        self.label
+                    )
+                    .into_bytes(),
                 )
-                .into_bytes(),
-            )
-            .await
+                .await
+            }
+            IceGuardBackend::CatalogProperties { conn, table } => {
+                let marker = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
+                let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker}");
+                let prop_val = format!(
+                    "apitap run claim for {} — safe to unset once no run is loading this table",
+                    self.label
+                );
+                let mut last_err: Option<Error> = None;
+                for attempt in 0..4u32 {
+                    let loaded = conn.load_table(table).await?.ok_or_else(|| {
+                        Error::Transfer(format!(
+                            "iceberg: table '{table}' vanished before run claim"
+                        ))
+                    })?;
+                    if loaded.metadata.properties().contains_key(&prop_key) {
+                        return Ok(());
+                    }
+                    let reqs = vec![TableRequirement::UuidMatch {
+                        uuid: loaded.metadata.uuid(),
+                    }];
+                    let upds = vec![TableUpdate::SetProperties {
+                        updates: HashMap::from([(prop_key.clone(), prop_val.clone())]),
+                    }];
+                    match conn.commit_table(table, &reqs, &upds).await? {
+                        CommitTry::Done => return Ok(()),
+                        CommitTry::Conflict => {
+                            last_err = Some(Error::Transfer(format!(
+                                "iceberg: run claim property conflict on '{table}'"
+                            )));
+                        }
+                        CommitTry::Unknown(e) => {
+                            if let Ok(Some(fresh)) = conn.load_table(table).await {
+                                if fresh.metadata.properties().contains_key(&prop_key) {
+                                    return Ok(());
+                                }
+                            }
+                            last_err = Some(e);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50u64 << attempt)).await;
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    Error::Transfer(format!("iceberg: could not set run claim on '{table}'"))
+                }))
+            }
+        }
     }
 
     async fn drop_object(&self, raw: &str) -> Result<()> {
-        let key = if raw.starts_with(&self.prefix) {
-            raw.to_string()
-        } else {
-            format!("{}{raw}", self.prefix)
-        };
-        self.s3.delete(&key).await
+        match &self.backend {
+            IceGuardBackend::ObjectStore { s3, prefix } => {
+                let key = if raw.starts_with(prefix) {
+                    raw.to_string()
+                } else {
+                    format!("{prefix}{raw}")
+                };
+                s3.delete(&key).await
+            }
+            IceGuardBackend::CatalogProperties { conn, table } => {
+                let marker = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
+                let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker}");
+                let mut last_err: Option<Error> = None;
+                for attempt in 0..4u32 {
+                    // Table gone (e.g. discard dropped a 0-snapshot created table)
+                    // or property already removed atomically inside commit_inner:
+                    // observed gone -> Ok.
+                    let Some(loaded) = conn.load_table(table).await? else {
+                        return Ok(());
+                    };
+                    if !loaded.metadata.properties().contains_key(&prop_key) {
+                        return Ok(());
+                    }
+                    let reqs = vec![TableRequirement::UuidMatch {
+                        uuid: loaded.metadata.uuid(),
+                    }];
+                    let upds = vec![TableUpdate::RemoveProperties {
+                        removals: vec![prop_key.clone()],
+                    }];
+                    match conn.commit_table(table, &reqs, &upds).await? {
+                        CommitTry::Done => return Ok(()),
+                        CommitTry::Conflict => {
+                            last_err = Some(Error::Transfer(format!(
+                                "iceberg: run claim removal conflict on '{table}'"
+                            )));
+                        }
+                        CommitTry::Unknown(e) => {
+                            match conn.load_table(table).await {
+                                Ok(None) => return Ok(()),
+                                Ok(Some(fresh))
+                                    if !fresh.metadata.properties().contains_key(&prop_key) =>
+                                {
+                                    return Ok(());
+                                }
+                                _ => {}
+                            }
+                            last_err = Some(e);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50u64 << attempt)).await;
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    Error::Transfer(format!("iceberg: could not clear run claim on '{table}'"))
+                }))
+            }
+        }
     }
 
     async fn lease_get(&self, _key: &str, _token: &str) -> Result<Option<crate::lease::Lease>> {
@@ -839,8 +2002,11 @@ pub(crate) struct IcebergSink {
     announced: std::sync::Mutex<Option<crate::guard::Announced>>,
     // Resolved by dest_state/prepare (both run before loaders):
     meta: Option<TableMetadata>,
-    s3: Option<S3Conn>,
-    /// Table location, no trailing slash (`s3://bucket/…/table`).
+    s3: Option<IceStorage>,
+    /// `true` for Amazon S3 Tables managed storage (`s3:DeleteObject` denied),
+    /// where `IceGuard` uses catalog table properties instead of S3 marker objects.
+    s3_tables_managed: bool,
+    /// Table location, no trailing slash (`s3://bucket/…/table` or `gs://bucket/…/table`).
     location: String,
     /// Key prefix inside the bucket for `location` ("" or "…/", '/'-terminated).
     key_prefix: String,
@@ -867,7 +2033,7 @@ pub(crate) struct IcebergSink {
     ns_ok: bool,
     /// The table `dest_state` loaded, handed to `prepare` (the commit's
     /// requirements catch a table that moved in between).
-    loaded: Option<TableMetadata>,
+    loaded: Option<LoadedTable>,
     /// The footer bootstrap of the last `dest_state`: (snapshot, cursor,
     /// result). The post-claim re-read reuses it when the snapshot is the
     /// same — the footers it read cannot have changed.
@@ -899,6 +2065,7 @@ impl IcebergSink {
             announced: std::sync::Mutex::new(None),
             meta: None,
             s3: None,
+            s3_tables_managed: false,
             location: String::new(),
             key_prefix: String::new(),
             names: Arc::new(Vec::new()),
@@ -939,15 +2106,23 @@ impl IcebergSink {
         format!("{}metadata/apitap-runs/", self.key_prefix)
     }
 
-    /// This destination as the guard sees it: the claim prefix under the
-    /// table's own location, which only the catalog knows — so it exists only
-    /// once `bind_storage` has run.
+    /// This destination as the guard sees it: S3-Tables-managed tables store
+    /// claim markers in catalog table properties (zero `s3:DeleteObject`),
+    /// while standard S3/GCS tables use `<table location>/metadata/apitap-runs/`.
     fn guard(&self) -> IceGuard {
-        IceGuard {
-            s3: self.s3.clone().expect("storage bound before the claim"),
-            prefix: self.claim_prefix(),
-            label: format!("{}.{}", self.conn.namespace, self.table),
-        }
+        let label = format!("{}.{}", self.conn.namespace_display(), self.table);
+        let backend = if self.s3_tables_managed {
+            IceGuardBackend::CatalogProperties {
+                conn: self.conn.clone(),
+                table: self.table.clone(),
+            }
+        } else {
+            IceGuardBackend::ObjectStore {
+                s3: self.s3.clone().expect("storage bound before the claim"),
+                prefix: self.claim_prefix(),
+            }
+        };
+        IceGuard { backend, label }
     }
 
     /// Drop this run's claim. Best effort on purpose: the transfer is already
@@ -974,13 +2149,16 @@ impl IcebergSink {
         cur_prop_for(self.source_id.as_deref().unwrap_or("default"))
     }
 
-    /// Bind the S3 side from the catalog-assigned table location.
-    fn bind_storage(&mut self, meta: &TableMetadata) -> Result<()> {
-        let (s3, location, key_prefix) = storage_for(&self.conn, meta)?;
+    /// Bind the object-storage client (`s3://` or `gs://`) from the
+    /// catalog-assigned table location and any vended credentials.
+    fn bind_storage(&mut self, loaded: &LoadedTable) -> Result<()> {
+        let (s3, location, key_prefix, s3_tables_managed) =
+            storage_for(&self.conn, &loaded.metadata, &loaded.vended)?;
         self.key_prefix = key_prefix;
         self.s3 = Some(s3);
+        self.s3_tables_managed = s3_tables_managed;
         self.location = location;
-        self.meta = Some(meta.clone());
+        self.meta = Some(loaded.metadata.clone());
         Ok(())
     }
 
@@ -1042,8 +2220,13 @@ fn snapshot_ts(meta: &TableMetadata) -> i64 {
         .max(meta.last_updated_ms() + 1)
 }
 
-/// (S3 client, table location, '/'-terminated key prefix) from catalog metadata.
-fn storage_for(conn: &IcebergConn, meta: &TableMetadata) -> Result<(S3Conn, String, String)> {
+/// (object-storage client, table location, '/'-terminated key prefix,
+/// `s3_tables_managed`) from catalog metadata + any vended storage credentials.
+fn storage_for(
+    conn: &IcebergConn,
+    meta: &TableMetadata,
+    vended: &VendedConfig,
+) -> Result<(IceStorage, String, String, bool)> {
     // v2 only: a v3 table passed the old v1-only check and got v2 manifest
     // lists and snapshots without row lineage — a rejected commit or a
     // spec-violating table, depending on the catalog (P2, R2-25).
@@ -1055,24 +2238,109 @@ fn storage_for(conn: &IcebergConn, meta: &TableMetadata) -> Result<(S3Conn, Stri
         )));
     }
     let location = meta.location().trim_end_matches('/').to_string();
-    let (bucket, key) = split_s3_uri(&location)?;
+    let (scheme, bucket, key) = split_storage_uri(&location)?;
     let key_prefix = if key.is_empty() {
         String::new()
     } else {
         format!("{key}/")
     };
-    let s3 = S3Conn::from_parts_with_client(
-        bucket,
-        conn.s3_endpoint.clone(),
-        conn.region.clone(),
-        conn.creds.clone(),
-        conn.http.clone(),
-    )?;
-    Ok((s3, location, key_prefix))
+    let vcfg = vended.merged_for(&location);
+    let mut s3_tables_managed = false;
+    let storage = match scheme {
+        StorageScheme::S3 => {
+            s3_tables_managed = is_s3_tables_managed(conn, &bucket);
+            let vended_creds = match (
+                vcfg.get("s3.access-key-id"),
+                vcfg.get("s3.secret-access-key"),
+            ) {
+                (Some(ak), Some(sk)) if !ak.is_empty() && !sk.is_empty() => Some(AwsCreds {
+                    access_key_id: ak.clone(),
+                    secret_access_key: sk.clone(),
+                    session_token: vcfg
+                        .get("s3.session-token")
+                        .filter(|t| !t.is_empty())
+                        .cloned(),
+                }),
+                _ => None,
+            };
+            let creds = vended_creds
+                .or_else(|| conn.creds.clone())
+                .ok_or_else(|| {
+                    Error::InvalidInput(
+                        "iceberg: s3:// table location has no credentials — catalog did not vend \
+                         s3.access-key-id/s3.secret-access-key, and neither ?access_key_id=…&\
+                         secret_access_key=… nor AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY is set"
+                            .into(),
+                    )
+                })?;
+            let vended_region = vcfg
+                .get("s3.region")
+                .or_else(|| vcfg.get("client.region"))
+                .filter(|r| !r.is_empty())
+                .cloned();
+            let region = if conn.region_explicit {
+                conn.region.clone()
+            } else {
+                vended_region
+                    .or_else(|| conn.config_region.clone())
+                    .unwrap_or_else(|| conn.region.clone())
+            };
+            let endpoint = conn
+                .s3_endpoint
+                .clone()
+                .or_else(|| vcfg.get("s3.endpoint").filter(|e| !e.is_empty()).cloned())
+                .or_else(|| conn.config_s3_endpoint.clone());
+            let s3 = S3Conn::from_parts_with_client(
+                bucket,
+                endpoint,
+                region,
+                creds,
+                conn.http.clone(),
+            )?;
+            IceStorage::S3 {
+                conn: s3,
+                delete_supported: !s3_tables_managed,
+            }
+        }
+        StorageScheme::Gcs => {
+            let endpoint = conn.s3_endpoint.clone();
+            let gcs = if let Some(tok) = vcfg
+                .get("gcs.oauth2.token")
+                .filter(|t| !t.is_empty())
+                .cloned()
+            {
+                GcsConn::from_static_token(conn.http.clone(), bucket, tok, endpoint)
+            } else {
+                match &conn.auth {
+                    CatalogAuth::Gcp { credentials, token } => GcsConn::from_service_account(
+                        conn.http.clone(),
+                        bucket,
+                        credentials.clone(),
+                        crate::gcp::CLOUD_PLATFORM_SCOPE,
+                        token.clone(),
+                        endpoint,
+                    ),
+                    CatalogAuth::Bearer(tok) => {
+                        GcsConn::from_static_token(conn.http.clone(), bucket, tok.clone(), endpoint)
+                    }
+                    _ => {
+                        return Err(Error::InvalidInput(
+                            "iceberg: gs:// table location has no GCS credentials — catalog did \
+                             not vend gcs.oauth2.token; pass ?credentials=/path/sa.json (or set \
+                             GOOGLE_APPLICATION_CREDENTIALS) or ?token=…"
+                                .into(),
+                        ))
+                    }
+                }
+            };
+            IceStorage::Gcs(gcs)
+        }
+    };
+    Ok((storage, location, key_prefix, s3_tables_managed))
 }
 
 fn uri_key(uri: &str) -> Result<String> {
-    split_s3_uri(uri).map(|(_, k)| k)
+    split_storage_uri(uri).map(|(_, _, k)| k)
 }
 
 /// Micros-since-epoch xor'd with fresh randomness, masked positive — unique
@@ -1150,7 +2418,7 @@ impl IcebergSink {
     /// The cursor column's max in one parquet file, read from its footer.
     async fn footer_cursor_max(
         &self,
-        s3: &S3Conn,
+        s3: &IceStorage,
         path: &str,
         size: u64,
         cursor: &str,
@@ -1375,13 +2643,14 @@ impl crate::sink::Sink for IcebergSink {
             }
         }
         self.ensure_namespace_once().await?;
-        let Some(meta) = self.conn.load_table(&self.table).await? else {
+        let Some(loaded) = self.conn.load_table(&self.table).await? else {
             self.loaded = None;
             return Ok(DestState {
                 exists: false,
                 watermark: None,
             });
         };
+        let meta = &loaded.metadata;
         // Name-level drift check now (types conform in prepare, where the
         // lane's delivered types exist): a mis-append must fail before bytes move.
         let theirs = meta.current_schema().as_struct().fields().to_vec();
@@ -1422,8 +2691,8 @@ impl crate::sink::Sink for IcebergSink {
             match &self.boot {
                 Some((s, c, max)) if *s == snap && c == cursor => max.clone(),
                 _ => {
-                    self.bind_storage(&meta)?;
-                    let max = self.dest_data_max(&meta, cursor).await?;
+                    self.bind_storage(&loaded)?;
+                    let max = self.dest_data_max(&loaded.metadata, cursor).await?;
                     self.boot = Some((snap, cursor.to_string(), max.clone()));
                     max
                 }
@@ -1431,7 +2700,6 @@ impl crate::sink::Sink for IcebergSink {
         } else {
             None
         };
-        self.loaded = Some(meta.clone());
         let stateless = own.is_none() && !sibling;
         // The watermark property lands in the SAME catalog commit as the data
         // — state alone is authoritative, like the Postgres sink.
@@ -1452,6 +2720,7 @@ impl crate::sink::Sink for IcebergSink {
         } else {
             None
         };
+        self.loaded = Some(loaded);
         Ok(DestState {
             exists: true,
             watermark,
@@ -1483,7 +2752,7 @@ impl crate::sink::Sink for IcebergSink {
             Some(m) => Some(m),
             None => self.conn.load_table(&self.table).await?,
         };
-        let meta = match found {
+        let loaded = match found {
             Some(m) => {
                 // The bulk commit writes `partition(Struct::empty())`; an
                 // EXISTING partitioned table would instead fail inside
@@ -1491,7 +2760,7 @@ impl crate::sink::Sink for IcebergSink {
                 // panic) AFTER the whole load, leaving the claim behind and
                 // every later run refused (review round 2 R2-5). Same rule
                 // cdc_bind applies, moved up front where it costs nothing.
-                if !m.default_partition_spec().is_unpartitioned() {
+                if !m.metadata.default_partition_spec().is_unpartitioned() {
                     return Err(Error::InvalidInput(format!(
                         "iceberg table '{}' is partitioned — apitap writes unpartitioned tables only; land into an unpartitioned table, or export and partition it on the warehouse side",
                         self.table
@@ -1502,11 +2771,11 @@ impl crate::sink::Sink for IcebergSink {
             None => {
                 let schema = build_schema(&names, &delivered)?;
                 let m = self.conn.create_table(&self.table, &schema).await?;
-                self.created = Some(m.uuid());
+                self.created = Some(m.metadata.uuid());
                 m
             }
         };
-        let (ids, required) = conform_ids(&meta, &names, &delivered)?;
+        let (ids, required) = conform_ids(&loaded.metadata, &names, &delivered)?;
         // The encoder tracks the cursor max per ROW (render + compare), and
         // only a run that stores a watermark needs it: a replace names the
         // single int PK as its cursor just to split its read, and paid that
@@ -1538,7 +2807,7 @@ impl crate::sink::Sink for IcebergSink {
             })?;
             self.merge_key = Some((idx, ids[idx]));
         }
-        self.bind_storage(&meta)?;
+        self.bind_storage(&loaded)?;
         // Before a single byte moves, and after storage is bound (the marker
         // lives under the table's own location, which only the catalog knows).
         let a = crate::guard::announce(&self.guard(), &self.table, &self.run).await?;
@@ -1571,7 +2840,7 @@ impl crate::sink::Sink for IcebergSink {
             // Lazy: nothing is requested until a part is full, and a file under
             // one part lands as a single PUT — a 0-row pipe costs no request
             // (F3; 0.68.0 created and aborted 2 uploads on every idle run).
-            let data = Multipart::lazy(key);
+            let data = IceMultipart::lazy(&s3, key);
             // Merge only: a second multipart streams the equality-delete keys in
             // lockstep with the data file (one delete file per data file, I6).
             let del = if self.merge_key.is_some() {
@@ -1583,7 +2852,7 @@ impl crate::sink::Sink for IcebergSink {
                     "{}/data/{}-{n:05}-deletes.parquet",
                     self.location, self.run_id
                 );
-                Some((Multipart::lazy(dkey), dpath))
+                Some((IceMultipart::lazy(&s3, dkey), dpath))
             } else {
                 None
             };
@@ -1687,11 +2956,7 @@ impl crate::sink::Sink for IcebergSink {
         // run's data/delete-file uploads all carry its run id under data/, and
         // an incomplete one has no completed object for `sweep` to reach.
         let prefix = format!("{}data/{}-", self.key_prefix, self.run_id);
-        if let Ok(ups) = s3.list_multipart_uploads(&prefix).await {
-            for (k, id) in ups {
-                let _ = s3.abort_multipart(&k, &id).await;
-            }
-        }
+        s3.abort_stale_uploads(&prefix).await;
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
         sweep(&s3, &files).await;
         if let Some(uuid) = self.created {
@@ -1699,7 +2964,7 @@ impl crate::sink::Sink for IcebergSink {
             // run's claim is held until the release below, so no peer can
             // have committed into it. Best-effort, like the sweep.
             if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
-                if m.uuid() == uuid && m.snapshots().next().is_none() {
+                if m.metadata.uuid() == uuid && m.metadata.snapshots().next().is_none() {
                     let _ = self.conn.drop_table(&self.table).await;
                 }
             }
@@ -1798,7 +3063,7 @@ fn merged_tie(files: &[FileDone], numeric: bool) -> (Option<String>, (u64, u128)
 /// Delete every object this run completed but never committed — the data file
 /// and, in merge mode, its streamed key companion. Written once so no cleanup
 /// path can forget the companion (0.56.0's leak).
-async fn sweep(s3: &S3Conn, files: &[FileDone]) {
+async fn sweep(s3: &IceStorage, files: &[FileDone]) {
     for f in files {
         let _ = s3.delete(&f.key).await;
         if let Some(d) = &f.delete {
@@ -1812,7 +3077,7 @@ impl IcebergSink {
     /// attempt answered ambiguously, ANY later failure (a manifest GET, a
     /// PUT) is Unknown too — that attempt may still land and reference these
     /// files, so the caller must not sweep them (MASTER review M-14).
-    async fn commit(&self, s3: &S3Conn, files: &[FileDone], mode: Mode) -> Result<CommitEnd> {
+    async fn commit(&self, s3: &IceStorage, files: &[FileDone], mode: Mode) -> Result<CommitEnd> {
         let mut ambiguous = false;
         match self.commit_inner(s3, files, mode, &mut ambiguous).await {
             Err(e) if ambiguous => Ok(CommitEnd::Unknown(e)),
@@ -1822,7 +3087,7 @@ impl IcebergSink {
 
     async fn commit_inner(
         &self,
-        s3: &S3Conn,
+        s3: &IceStorage,
         files: &[FileDone],
         mode: Mode,
         ambiguous: &mut bool,
@@ -2061,24 +3326,37 @@ impl IcebergSink {
             // source's state and writes none (house semantics: a replace run
             // never seeds state; the next incremental bootstraps from data —
             // here, footer statistics). Append/merge write their own key.
+            let mut prop_removals: Vec<String> = Vec::new();
             if mode == Mode::Replace {
-                let stale: Vec<String> = meta
-                    .properties()
-                    .keys()
-                    .filter(|k| {
-                        k.starts_with("apitap.watermark.")
-                            || k.starts_with("apitap.watermark-cursor.")
-                            || k.starts_with("apitap.watermark-tie.")
-                            || k.starts_with("apitap.watermark-rows.")
-                    })
-                    // A flipped bootstrap sets its own keys below; removing
-                    // and setting one key in a single commit is not ordered.
-                    .filter(|k| !(flipped && (**k == self.wm_prop() || **k == self.cur_prop())))
-                    .cloned()
-                    .collect();
-                if !stale.is_empty() {
-                    updates.push(TableUpdate::RemoveProperties { removals: stale });
+                prop_removals.extend(
+                    meta.properties()
+                        .keys()
+                        .filter(|k| {
+                            k.starts_with("apitap.watermark.")
+                                || k.starts_with("apitap.watermark-cursor.")
+                                || k.starts_with("apitap.watermark-tie.")
+                                || k.starts_with("apitap.watermark-rows.")
+                        })
+                        // A flipped bootstrap sets its own keys below; removing
+                        // and setting one key in a single commit is not ordered.
+                        .filter(|k| !(flipped && (**k == self.wm_prop() || **k == self.cur_prop())))
+                        .cloned(),
+                );
+            }
+            if self.s3_tables_managed {
+                if let Some(a) = self.announced.lock().expect("announcement").as_ref() {
+                    for n in a.names() {
+                        let k = format!("{RUN_CLAIM_PROP_PREFIX}{n}");
+                        if !prop_removals.contains(&k) {
+                            prop_removals.push(k);
+                        }
+                    }
                 }
+            }
+            if !prop_removals.is_empty() {
+                updates.push(TableUpdate::RemoveProperties {
+                    removals: prop_removals,
+                });
             }
             // A flipped bootstrap is a first incremental run: it seeds its own
             // state like any append, or run 2 must rebuild the watermark from
@@ -2150,7 +3428,7 @@ impl IcebergSink {
                     // P0-5b): the sweep must not run on a maybe-committed
                     // snapshot either.
                     let fresh = match self.conn.load_table(&self.table).await {
-                        Ok(Some(t)) => t,
+                        Ok(Some(t)) => t.metadata,
                         Ok(None) => {
                             return Ok(CommitEnd::Unknown(Error::Transfer(
                                 "iceberg: table vanished after an ambiguous commit".into(),
@@ -2171,7 +3449,7 @@ impl IcebergSink {
                 }
             }
             meta = match self.conn.load_table(&self.table).await {
-                Ok(Some(t)) => t,
+                Ok(Some(t)) => t.metadata,
                 // Ambiguous like the Unknown arm: don't claim failure.
                 Ok(None) => {
                     return Ok(CommitEnd::Unknown(Error::Transfer(
@@ -2436,7 +3714,7 @@ fn state_row_of(
 pub(crate) async fn cdc_load_table(
     conn: &IcebergConn,
     table: &str,
-) -> Result<Option<TableMetadata>> {
+) -> Result<Option<LoadedTable>> {
     conn.load_table(table).await
 }
 
@@ -2469,10 +3747,10 @@ pub(crate) async fn cdc_read_state(
     table: &str,
     source_id: &str,
 ) -> Result<Option<crate::naming::StateRow>> {
-    let Some(meta) = conn.load_table(table).await? else {
+    let Some(loaded) = conn.load_table(table).await? else {
         return Ok(None);
     };
-    Ok(state_row_of(meta.properties(), source_id))
+    Ok(state_row_of(loaded.metadata.properties(), source_id))
 }
 
 /// Props-only watermark write (bootstrap finish, and windows with no traffic
@@ -2484,9 +3762,10 @@ pub(crate) async fn cdc_clear_watermark(
     table: &str,
     source_id: &str,
 ) -> Result<()> {
-    let Some(meta) = conn.load_table(table).await? else {
+    let Some(loaded) = conn.load_table(table).await? else {
         return Ok(());
     };
+    let meta = loaded.metadata;
     let removals: Vec<String> = [
         wm_prop_for(source_id),
         cur_prop_for(source_id),
@@ -2523,18 +3802,22 @@ pub(crate) async fn cdc_set_watermarks(
     table: &str,
     cached: Option<TableMetadata>,
     marks: &[(String, u64, u64)],
-) -> Result<()> {
+) -> Result<Option<TableMetadata>> {
     if marks.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let meta = match cached {
         Some(m) => m,
-        None => conn.load_table(table).await?.ok_or_else(|| {
-            Error::Transfer(format!(
-                "log_based: iceberg table '{table}' is GONE — dropped mid-run? \
-                 The next run re-bootstraps with a full load"
-            ))
-        })?,
+        None => conn
+            .load_table(table)
+            .await?
+            .map(|l| l.metadata)
+            .ok_or_else(|| {
+                Error::Transfer(format!(
+                    "log_based: iceberg table '{table}' is GONE — dropped mid-run? \
+                     The next run re-bootstraps with a full load"
+                ))
+            })?,
     };
     let mut prop_updates = HashMap::with_capacity(marks.len() * 3);
     for (source_id, lsn, rows) in marks {
@@ -2546,9 +3829,9 @@ pub(crate) async fn cdc_set_watermarks(
         updates: prop_updates,
     }];
     let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
-    match conn.commit_table(table, &requirements, &updates).await? {
-        CommitTry::Done => Ok(()),
-        CommitTry::Conflict => {
+    match conn.commit_table_meta(table, &requirements, &updates).await? {
+        CommitTryMeta::Done(new_meta) => Ok(new_meta),
+        CommitTryMeta::Conflict => {
             // UuidMatch only fails when the table was dropped and recreated —
             // stamping an LSN onto a stranger's table would corrupt it.
             Err(Error::Transfer(format!(
@@ -2558,7 +3841,7 @@ pub(crate) async fn cdc_set_watermarks(
         }
         // Props-only commit: no snapshot id exists to settle an ambiguous
         // answer. Fail loudly; the caller's next run retries the stamp.
-        CommitTry::Unknown(e) => Err(e),
+        CommitTryMeta::Unknown(e) => Err(e),
     }
 }
 
@@ -2569,7 +3852,9 @@ pub(crate) async fn cdc_set_watermark(
     source_id: &str,
     lsn: u64,
 ) -> Result<()> {
-    cdc_set_watermarks(conn, table, None, &[(source_id.to_string(), lsn, 0)]).await
+    cdc_set_watermarks(conn, table, None, &[(source_id.to_string(), lsn, 0)])
+        .await
+        .map(|_| ())
 }
 
 /// The source relation oid a CDC table was bootstrapped from (N7) — on
@@ -2583,10 +3868,11 @@ pub(crate) async fn cdc_source_rel(
     table: &str,
     source_id: &str,
 ) -> Result<Option<u32>> {
-    let Some(meta) = conn.load_table(table).await? else {
+    let Some(loaded) = conn.load_table(table).await? else {
         return Ok(None);
     };
-    Ok(meta
+    Ok(loaded
+        .metadata
         .properties()
         .get(&relid_prop_for(source_id))
         .and_then(|v| v.parse().ok()))
@@ -2598,11 +3884,15 @@ pub(crate) async fn cdc_set_source_rel(
     source_id: &str,
     relid: u32,
 ) -> Result<()> {
-    let meta = conn.load_table(table).await?.ok_or_else(|| {
-        Error::Transfer(format!(
-            "log_based: iceberg table '{table}' is GONE — dropped mid-run?"
-        ))
-    })?;
+    let meta = conn
+        .load_table(table)
+        .await?
+        .map(|l| l.metadata)
+        .ok_or_else(|| {
+            Error::Transfer(format!(
+                "log_based: iceberg table '{table}' is GONE — dropped mid-run?"
+            ))
+        })?;
     let updates = vec![TableUpdate::SetProperties {
         updates: HashMap::from([(relid_prop_for(source_id), relid.to_string())]),
     }];
@@ -2656,7 +3946,7 @@ pub(crate) struct CdcBound {
     conn: IcebergConn,
     table: String,
     meta: TableMetadata,
-    s3: S3Conn,
+    s3: IceStorage,
     location: String,
     key_prefix: String,
     names: Vec<String>,
@@ -2701,10 +3991,14 @@ fn ice_field_delivered(col: &str, ty: &IceType) -> Result<Delivered> {
 pub(crate) fn cdc_bind_from_meta(
     conn: &IcebergConn,
     table: &str,
-    meta: TableMetadata,
+    loaded: LoadedTable,
     wal_cols: &[String],
     wal_oids: &[u32],
 ) -> Result<CdcBound> {
+    let LoadedTable {
+        metadata: meta,
+        vended,
+    } = loaded;
     if !meta.default_partition_spec().is_unpartitioned() {
         return Err(Error::InvalidInput(format!(
             "log_based: iceberg table '{table}' is partitioned — the log_based \
@@ -2761,7 +4055,7 @@ pub(crate) fn cdc_bind_from_meta(
         })
         .collect::<Result<_>>()?;
     let (field_ids, field_required) = conform_ids(&meta, wal_cols, &delivered)?;
-    let (s3, location, key_prefix) = storage_for(conn, &meta)?;
+    let (s3, location, key_prefix, _) = storage_for(conn, &meta, &vended)?;
     Ok(CdcBound {
         conn: conn.clone(),
         table: table.to_string(),
@@ -2776,15 +4070,17 @@ pub(crate) fn cdc_bind_from_meta(
     })
 }
 
-/// Bind an already-loaded [`TableMetadata`] against an explicit `delivered`
+/// Bind an already-loaded [`LoadedTable`] against an explicit `delivered`
 /// vector (used by `mysnap` to verify exact 1-to-1 MySQL→Iceberg schema match).
 pub(crate) fn cdc_bind_delivered_from_meta(
     conn: &IcebergConn,
     table: &str,
-    meta: TableMetadata,
+    loaded: LoadedTable,
     cols: &[String],
     delivered: Vec<Delivered>,
 ) -> Result<CdcBound> {
+    let meta = loaded.metadata;
+    let vended = loaded.vended;
     if !meta.default_partition_spec().is_unpartitioned() {
         return Err(Error::InvalidInput(format!(
             "log_based: iceberg table '{table}' is partitioned — the log_based \
@@ -2792,7 +4088,7 @@ pub(crate) fn cdc_bind_delivered_from_meta(
         )));
     }
     let (field_ids, field_required) = conform_ids(&meta, cols, &delivered)?;
-    let (s3, location, key_prefix) = storage_for(conn, &meta)?;
+    let (s3, location, key_prefix, _) = storage_for(conn, &meta, &vended)?;
     Ok(CdcBound {
         conn: conn.clone(),
         table: table.to_string(),
@@ -2814,13 +4110,13 @@ pub(crate) async fn cdc_bind(
     wal_cols: &[String],
     wal_oids: &[u32],
 ) -> Result<CdcBound> {
-    let meta = conn.load_table(table).await?.ok_or_else(|| {
+    let loaded = conn.load_table(table).await?.ok_or_else(|| {
         Error::Transfer(format!(
             "log_based: iceberg table '{table}' has a watermark but is GONE — \
              dropped? The state went with it; the next run re-bootstraps"
         ))
     })?;
-    cdc_bind_from_meta(conn, table, meta, wal_cols, wal_oids)
+    cdc_bind_from_meta(conn, table, loaded, wal_cols, wal_oids)
 }
 
 /// One collapsed window, rendered: the data-file bytes plus the delete-key
@@ -2836,7 +4132,7 @@ pub(crate) struct CdcWindow {
 }
 
 impl CdcBound {
-    pub(crate) fn s3(&self) -> &S3Conn {
+    pub(crate) fn storage(&self) -> &IceStorage {
         &self.s3
     }
 
@@ -2864,7 +4160,7 @@ impl CdcBound {
         w: CdcWindow,
         rows: u64,
         extra_marks: &[(String, u64, u64)],
-    ) -> Result<()> {
+    ) -> Result<Option<TableMetadata>> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let mut uploaded: Vec<String> = Vec::new();
         // Same rule as `commit` (M-14): a failure after an ambiguous attempt
@@ -2883,12 +4179,12 @@ impl CdcBound {
             )
             .await
         {
-            Err(e) if ambiguous => Ok(CommitEnd::Unknown(e)),
+            Err(e) if ambiguous => Ok(CdcCommitEnd::Unknown(e)),
             other => other,
         };
         match r {
-            Ok(CommitEnd::Done) => Ok(()),
-            Ok(CommitEnd::Unknown(e)) => {
+            Ok(CdcCommitEnd::Done(new_meta)) => Ok(new_meta),
+            Ok(CdcCommitEnd::Unknown(e)) => {
                 // Maybe-committed: leave the uploaded objects (review P0-5).
                 Err(e)
             }
@@ -3122,7 +4418,7 @@ impl CdcBound {
                 }
                 CommitTry::Unknown(e) => {
                     let fresh = match self.conn.load_table(&self.table).await {
-                        Ok(Some(t)) => t,
+                        Ok(Some(t)) => t.metadata,
                         Ok(None) => {
                             return Ok(CommitEnd::Unknown(Error::Transfer(
                                 "iceberg: table vanished after an ambiguous commit".into(),
@@ -3143,7 +4439,7 @@ impl CdcBound {
                 }
             }
             meta = match self.conn.load_table(&self.table).await {
-                Ok(Some(t)) => t,
+                Ok(Some(t)) => t.metadata,
                 Ok(None) => {
                     return Ok(CommitEnd::Unknown(Error::Transfer(
                         "iceberg: table vanished mid-commit".into(),
@@ -3180,7 +4476,7 @@ impl CdcBound {
         run_id: &str,
         uploaded: &mut Vec<String>,
         ambiguous: &mut bool,
-    ) -> Result<CommitEnd> {
+    ) -> Result<CdcCommitEnd> {
         let CdcWindow {
             data,
             delete_ints,
@@ -3188,97 +4484,53 @@ impl CdcBound {
             truncate,
             end_lsn,
         } = w;
-        let data_prep = data.map(|(bytes, rows)| {
-            let key = format!("{}data/{run_id}-cdc.parquet", self.key_prefix);
-            let path = format!("{}/data/{run_id}-cdc.parquet", self.location);
-            let size = bytes.len() as u64;
-            (key, path, bytes, rows, size)
-        });
+        let pval = partition_value(self.meta.default_partition_spec());
+        let (data_file, added_rows, added_bytes, mut pending_data) = match data {
+            Some((dbytes, drows)) => {
+                let dkey = format!("{}data/{run_id}-cdc.parquet", self.key_prefix);
+                let dpath = format!("{}/data/{run_id}-cdc.parquet", self.location);
+                let dsize = dbytes.len() as u64;
+                let df = DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path(dpath)
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(pval.clone())
+                    .record_count(drows)
+                    .file_size_in_bytes(dsize)
+                    .build()
+                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
+                uploaded.push(dkey.clone());
+                (Some(df), drows, dsize, Some((dkey, dbytes)))
+            }
+            None => (None, 0, 0, None),
+        };
         let n_del = delete_ints.len() + delete_texts.len();
-        let del_prep = if n_del > 0 {
+        let (delete_file, mut pending_del) = if n_del > 0 {
             let fid = self.field_ids[pk_idx];
-            let bytes = write_delete_parquet(
+            let lbytes = write_delete_parquet(
                 &self.names[pk_idx],
                 &self.delivered[pk_idx],
                 fid,
                 &delete_ints,
                 &delete_texts,
             )?;
-            let key = format!("{}data/{run_id}-deletes.parquet", self.key_prefix);
-            let path = format!("{}/data/{run_id}-deletes.parquet", self.location);
-            let size = bytes.len() as u64;
-            Some((key, path, bytes, n_del as u64, size, fid))
+            let lkey = format!("{}data/{run_id}-deletes.parquet", self.key_prefix);
+            let lpath = format!("{}/data/{run_id}-deletes.parquet", self.location);
+            let lsize = lbytes.len() as u64;
+            let lf = DataFileBuilder::default()
+                .content(DataContentType::EqualityDeletes)
+                .file_path(lpath)
+                .file_format(DataFileFormat::Parquet)
+                .partition(pval)
+                .record_count(n_del as u64)
+                .file_size_in_bytes(lsize)
+                .equality_ids(Some(vec![fid]))
+                .build()
+                .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
+            uploaded.push(lkey.clone());
+            (Some(lf), Some((lkey, lbytes)))
         } else {
-            None
-        };
-
-        // Record both keys before uploading so a partial failure during
-        // concurrent PUT still sweeps both objects (`s3.delete` ignores 404).
-        if let Some((key, ..)) = &data_prep {
-            uploaded.push(key.clone());
-        }
-        if let Some((key, ..)) = &del_prep {
-            uploaded.push(key.clone());
-        }
-
-        let (data_file, added_rows, added_bytes, delete_file) = match (data_prep, del_prep) {
-            (
-                Some((dkey, dpath, dbytes, drows, dsize)),
-                Some((lkey, lpath, lbytes, lrows, lsize, fid)),
-            ) => {
-                tokio::try_join!(
-                    self.s3.put_object_unsigned(&dkey, dbytes),
-                    self.s3.put_object_unsigned(&lkey, lbytes),
-                )?;
-                let df = DataFileBuilder::default()
-                    .content(DataContentType::Data)
-                    .file_path(dpath)
-                    .file_format(DataFileFormat::Parquet)
-                    .partition(partition_value(self.meta.default_partition_spec()))
-                    .record_count(drows)
-                    .file_size_in_bytes(dsize)
-                    .build()
-                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
-                let lf = DataFileBuilder::default()
-                    .content(DataContentType::EqualityDeletes)
-                    .file_path(lpath)
-                    .file_format(DataFileFormat::Parquet)
-                    .partition(partition_value(self.meta.default_partition_spec()))
-                    .record_count(lrows)
-                    .file_size_in_bytes(lsize)
-                    .equality_ids(Some(vec![fid]))
-                    .build()
-                    .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
-                (Some(df), drows, dsize, Some(lf))
-            }
-            (Some((dkey, dpath, dbytes, drows, dsize)), None) => {
-                self.s3.put_object_unsigned(&dkey, dbytes).await?;
-                let df = DataFileBuilder::default()
-                    .content(DataContentType::Data)
-                    .file_path(dpath)
-                    .file_format(DataFileFormat::Parquet)
-                    .partition(partition_value(self.meta.default_partition_spec()))
-                    .record_count(drows)
-                    .file_size_in_bytes(dsize)
-                    .build()
-                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
-                (Some(df), drows, dsize, None)
-            }
-            (None, Some((lkey, lpath, lbytes, lrows, lsize, fid))) => {
-                self.s3.put_object_unsigned(&lkey, lbytes).await?;
-                let lf = DataFileBuilder::default()
-                    .content(DataContentType::EqualityDeletes)
-                    .file_path(lpath)
-                    .file_format(DataFileFormat::Parquet)
-                    .partition(partition_value(self.meta.default_partition_spec()))
-                    .record_count(lrows)
-                    .file_size_in_bytes(lsize)
-                    .equality_ids(Some(vec![fid]))
-                    .build()
-                    .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
-                (None, 0, 0, Some(lf))
-            }
-            (None, None) => (None, 0, 0, None),
+            (None, None)
         };
 
         let schema = self.meta.current_schema().clone();
@@ -3314,7 +4566,7 @@ impl CdcBound {
                     meta.default_partition_spec_id()
                 ));
                 if *ambiguous {
-                    return Ok(CommitEnd::Unknown(e));
+                    return Ok(CdcCommitEnd::Unknown(e));
                 }
                 return Err(e);
             }
@@ -3326,34 +4578,128 @@ impl CdcBound {
             let seq = meta.next_sequence_number();
             let parent = meta.current_snapshot_id();
 
-            let mut manifests: Vec<ManifestFile> = Vec::new();
-            if !truncate {
-                if let Some(snap) = meta.current_snapshot() {
-                    let bytes = self.s3.get_object(&uri_key(snap.manifest_list())?).await?;
-                    let list = ManifestList::parse_with_version(&bytes, meta.format_version())
-                        .map_err(|e| {
-                            Error::Transfer(format!("iceberg: manifest list didn't parse: {e}"))
-                        })?;
-                    manifests.extend(list.consume_entries());
-                }
-            }
-            for (df, deletes, tag) in [(&data_file, false, "m0"), (&delete_file, true, "m1")] {
-                let Some(df) = df else { continue };
+            // Build m0/m1 manifests in memory before Wave 1 so ALL 5 independent
+            // S3 calls (PUT data, PUT deletes, PUT m0, PUT m1, GET prev list)
+            // run concurrently in ONE RTT instead of 4 sequential WAN RTTs.
+            let m0_prep = if let Some(df) = &data_file {
                 let (mut mf, bytes) = write_manifest_avro(
                     &io,
                     schema.clone(),
                     pspec.clone(),
                     snapshot_id,
-                    deletes,
+                    false,
                     std::slice::from_ref(df),
-                    &format!("memory://{run_id}-{tag}-a{attempt}.avro"),
+                    &format!("memory://{run_id}-m0-a{attempt}.avro"),
                 )
                 .await?;
-                let key = format!("{}metadata/{run_id}-a{attempt}-{tag}.avro", self.key_prefix);
-                self.s3.put_object(&key, bytes).await?;
-                written.push(key);
+                let key = format!("{}metadata/{run_id}-a{attempt}-m0.avro", self.key_prefix);
                 mf.manifest_path =
-                    format!("{}/metadata/{run_id}-a{attempt}-{tag}.avro", self.location);
+                    format!("{}/metadata/{run_id}-a{attempt}-m0.avro", self.location);
+                written.push(key.clone());
+                Some((mf, key, bytes))
+            } else {
+                None
+            };
+            let m1_prep = if let Some(df) = &delete_file {
+                let (mut mf, bytes) = write_manifest_avro(
+                    &io,
+                    schema.clone(),
+                    pspec.clone(),
+                    snapshot_id,
+                    true,
+                    std::slice::from_ref(df),
+                    &format!("memory://{run_id}-m1-a{attempt}.avro"),
+                )
+                .await?;
+                let key = format!("{}metadata/{run_id}-a{attempt}-m1.avro", self.key_prefix);
+                mf.manifest_path =
+                    format!("{}/metadata/{run_id}-a{attempt}-m1.avro", self.location);
+                written.push(key.clone());
+                Some((mf, key, bytes))
+            } else {
+                None
+            };
+            let prev_list_key = if !truncate {
+                meta.current_snapshot()
+                    .map(|snap| uri_key(snap.manifest_list()))
+                    .transpose()?
+            } else {
+                None
+            };
+            let d_up = pending_data.take();
+            let l_up = pending_del.take();
+            let (m0_mf, m0_up) = match m0_prep {
+                Some((mf, k, b)) => (Some(mf), Some((k, b))),
+                None => (None, None),
+            };
+            let (m1_mf, m1_up) = match m1_prep {
+                Some((mf, k, b)) => (Some(mf), Some((k, b))),
+                None => (None, None),
+            };
+
+            // Wave 1 (1 RTT): PUT data.parquet + PUT deletes.parquet + PUT m0.avro + PUT m1.avro + GET prev snap.avro
+            let wave1 = tokio::try_join!(
+                async {
+                    if let Some((k, b)) = d_up {
+                        self.s3.put_object_unsigned(&k, b).await
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    if let Some((k, b)) = l_up {
+                        self.s3.put_object_unsigned(&k, b).await
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    if let Some((k, b)) = m0_up {
+                        self.s3.put_object(&k, b).await
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    if let Some((k, b)) = m1_up {
+                        self.s3.put_object(&k, b).await
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    if let Some(ref k) = prev_list_key {
+                        Ok(Some(self.s3.get_object(k).await?))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            );
+            let prev_bytes = match wave1 {
+                Ok((_, _, _, _, prev)) => prev,
+                Err(e) => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                    if *ambiguous {
+                        return Ok(CdcCommitEnd::Unknown(e));
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut manifests: Vec<ManifestFile> = Vec::new();
+            if let Some(bytes) = prev_bytes {
+                let list = ManifestList::parse_with_version(&bytes, meta.format_version())
+                    .map_err(|e| {
+                        Error::Transfer(format!("iceberg: manifest list didn't parse: {e}"))
+                    })?;
+                manifests.extend(list.consume_entries());
+            }
+            if let Some(mf) = m0_mf {
+                manifests.push(mf);
+            }
+            if let Some(mf) = m1_mf {
                 manifests.push(mf);
             }
 
@@ -3380,7 +4726,16 @@ impl CdcBound {
                 self.location
             );
             let list_bytes = std::mem::take(&mut *list_buf.lock().expect("list buf"));
-            self.s3.put_object(&list_key, list_bytes).await?;
+            // Wave 2 (1 RTT): PUT snap-{snapshot_id}.avro
+            if let Err(e) = self.s3.put_object(&list_key, list_bytes).await {
+                for k in &written {
+                    let _ = self.s3.delete(k).await;
+                }
+                if *ambiguous {
+                    return Ok(CdcCommitEnd::Unknown(e));
+                }
+                return Err(e);
+            }
             written.push(list_key.clone());
 
             let mut props = HashMap::from([
@@ -3445,9 +4800,10 @@ impl CdcBound {
                     snapshot_id: parent,
                 },
             ];
+            // Wave 3 (1 RTT): POST /v1/.../tables/{t} returning updated TableMetadata
             let commit_try = match self
                 .conn
-                .commit_table(&self.table, &requirements, &updates)
+                .commit_table_meta(&self.table, &requirements, &updates)
                 .await
             {
                 Ok(t) => t,
@@ -3456,19 +4812,19 @@ impl CdcBound {
                         let _ = self.s3.delete(k).await;
                     }
                     if *ambiguous {
-                        return Ok(CommitEnd::Unknown(e));
+                        return Ok(CdcCommitEnd::Unknown(e));
                     }
                     return Err(e);
                 }
             };
             match commit_try {
-                CommitTry::Done => return Ok(CommitEnd::Done),
-                CommitTry::Conflict => {
+                CommitTryMeta::Done(new_meta) => return Ok(CdcCommitEnd::Done(new_meta)),
+                CommitTryMeta::Conflict => {
                     for k in &written {
                         let _ = self.s3.delete(k).await;
                     }
                 }
-                CommitTry::Unknown(e) => {
+                CommitTryMeta::Unknown(e) => {
                     // The snapshot id is OURS: the table's metadata decides
                     // whether the ambiguous answer was a landed commit, and a
                     // landed one must never be reported as a failure — the
@@ -3476,20 +4832,20 @@ impl CdcBound {
                     // snapshot references (system review 2026-10-07, H1). A
                     // failing reload is unknown, not failed (review P0-5b).
                     let fresh = match self.conn.load_table(&self.table).await {
-                        Ok(Some(t)) => t,
+                        Ok(Some(t)) => t.metadata,
                         Ok(None) => {
-                            return Ok(CommitEnd::Unknown(Error::Transfer(
+                            return Ok(CdcCommitEnd::Unknown(Error::Transfer(
                                 "iceberg: table vanished after an ambiguous commit".into(),
                             )))
                         }
-                        Err(re) => return Ok(CommitEnd::Unknown(re)),
+                        Err(re) => return Ok(CdcCommitEnd::Unknown(re)),
                     };
                     if tried.iter().any(|id| snapshot_landed(&fresh, *id)) {
-                        return Ok(CommitEnd::Done);
+                        return Ok(CdcCommitEnd::Done(Some(fresh)));
                     }
                     *ambiguous = true;
                     if attempt == 2 {
-                        return Ok(CommitEnd::Unknown(e));
+                        return Ok(CdcCommitEnd::Unknown(e));
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250u64 << attempt)).await;
                     meta = fresh;
@@ -3497,23 +4853,23 @@ impl CdcBound {
                 }
             }
             meta = match self.conn.load_table(&self.table).await {
-                Ok(Some(t)) => t,
+                Ok(Some(t)) => t.metadata,
                 // Ambiguous like the Unknown arm: don't claim failure.
                 Ok(None) => {
-                    return Ok(CommitEnd::Unknown(Error::Transfer(
+                    return Ok(CdcCommitEnd::Unknown(Error::Transfer(
                         "iceberg: table vanished mid-commit".into(),
                     )))
                 }
-                Err(re) => return Ok(CommitEnd::Unknown(re)),
+                Err(re) => return Ok(CdcCommitEnd::Unknown(re)),
             };
             // A conflict can mask a LATE landing of an earlier attempt (the
             // late-504 double-commit, review P0-5c).
             if tried.iter().any(|id| snapshot_landed(&meta, *id)) {
-                return Ok(CommitEnd::Done);
+                return Ok(CdcCommitEnd::Done(Some(meta)));
             }
         }
         if *ambiguous {
-            return Ok(CommitEnd::Unknown(Error::Transfer(
+            return Ok(CdcCommitEnd::Unknown(Error::Transfer(
                 "iceberg: commit conflicted 3 times (after an ambiguous attempt) — \
                  another writer is racing this table; a re-run settles it"
                     .into(),
@@ -3532,12 +4888,12 @@ impl CdcBound {
 // ============================================================================
 
 struct IceUploads {
-    data: Multipart,
-    del: Option<(Multipart, String)>,
+    data: IceMultipart,
+    del: Option<(IceMultipart, String)>,
 }
 
 pub(crate) struct SharedIceWriter {
-    s3: S3Conn,
+    s3: IceStorage,
     path: String,
     enc: Mutex<ParquetEncoder>,
     pg_plan: Option<Arc<crate::wire::bqparquet::PgPqPlan>>,
@@ -3657,7 +5013,7 @@ impl SharedIceWriter {
             return Ok(());
         }
 
-        let data_mp = std::mem::replace(&mut up.data, Multipart::lazy(String::new()));
+        let data_mp = std::mem::replace(&mut up.data, IceMultipart::lazy(&self.s3, String::new()));
         let del_mp = up.del.take();
         drop(up);
 
@@ -3746,6 +5102,7 @@ impl crate::sink::Loader for IcebergLoader {
                     self.pg_budget = pq.rg_budget_rem();
                     drop(pq);
                     self.own_rows += batch_n;
+                    crate::progress::add_rows(batch_n);
                 }
                 match stop {
                     PgStageStop::Full | PgStageStop::Trailer => {}
@@ -3769,6 +5126,9 @@ impl crate::sink::Loader for IcebergLoader {
             pq.push_pg_framed(&mut self.framer, win)?
         };
         self.own_rows += rows;
+        if rows > 0 {
+            crate::progress::add_rows(rows);
+        }
         self.slot.drain_parts().await?;
         Ok((consumed, state))
     }
@@ -4000,16 +5360,100 @@ mod tests {
     }
 
     #[test]
-    fn s3_uri_split_handles_shapes() {
+    fn storage_uri_split_handles_s3_and_gcs() {
         assert_eq!(
-            split_s3_uri("s3://lake/wh/ns/t").unwrap(),
-            ("lake".into(), "wh/ns/t".into())
+            split_storage_uri("s3://lake/wh/ns/t").unwrap(),
+            (StorageScheme::S3, "lake".into(), "wh/ns/t".into())
         );
         assert_eq!(
-            split_s3_uri("s3a://lake").unwrap(),
-            ("lake".into(), "".into())
+            split_storage_uri("s3a://lake").unwrap(),
+            (StorageScheme::S3, "lake".into(), "".into())
         );
-        assert!(split_s3_uri("gs://nope").is_err());
+        assert_eq!(
+            split_storage_uri("s3n://lake/p/").unwrap(),
+            (StorageScheme::S3, "lake".into(), "p".into())
+        );
+        assert_eq!(
+            split_storage_uri("gs://my-bucket/wh/ns/t").unwrap(),
+            (StorageScheme::Gcs, "my-bucket".into(), "wh/ns/t".into())
+        );
+        assert_eq!(
+            split_storage_uri("gcs://my-bucket").unwrap(),
+            (StorageScheme::Gcs, "my-bucket".into(), "".into())
+        );
+        assert!(split_storage_uri("abfs://nope/x").is_err());
+        assert!(split_storage_uri("http://nope/x").is_err());
+        assert!(split_storage_uri("gs:///empty-bucket").is_err());
+    }
+
+    #[test]
+    fn cloud_host_autodetection_s3tables_glue_and_biglake() {
+        let s3t = parse_iceberg_url_parts(
+            "iceberg://s3tables.us-west-2.amazonaws.com/analytics\
+             ?warehouse=arn%3Aaws%3As3tables%3Aus-west-2%3A123456789012%3Abucket%2Fmy-bkt\
+             &access_key_id=AK&secret_access_key=SK&session_token=ST",
+        )
+        .unwrap();
+        assert_eq!(s3t.base, "https://s3tables.us-west-2.amazonaws.com/iceberg");
+        assert_eq!(s3t.auth_mode.as_deref(), Some("sigv4"));
+        assert_eq!(s3t.signing_name.as_deref(), Some("s3tables"));
+        assert_eq!(s3t.region, "us-west-2");
+        assert_eq!(s3t.signing_region.as_deref(), Some("us-west-2"));
+        assert_eq!(s3t.namespace, vec!["analytics"]);
+        assert!(s3t.vended_credentials);
+
+        let glue = parse_iceberg_url_parts(
+            "iceberg://glue.eu-west-1.amazonaws.com/sales\
+             ?warehouse=123456789012&access_key_id=AK&secret_access_key=SK",
+        )
+        .unwrap();
+        assert_eq!(glue.base, "https://glue.eu-west-1.amazonaws.com/iceberg");
+        assert_eq!(glue.auth_mode.as_deref(), Some("sigv4"));
+        assert_eq!(glue.signing_name.as_deref(), Some("glue"));
+        assert_eq!(glue.region, "eu-west-1");
+        assert!(glue.vended_credentials);
+
+        let bl = parse_iceberg_url_parts(
+            "iceberg://biglake.googleapis.com/org/analytics\
+             ?warehouse=gs%3A%2F%2Fmy-lake&token=tok123&project=my-gcp-proj",
+        )
+        .unwrap();
+        assert_eq!(
+            bl.base,
+            "https://biglake.googleapis.com/iceberg/v1/restcatalog"
+        );
+        assert_eq!(bl.auth_mode.as_deref(), Some("bearer"));
+        assert_eq!(bl.namespace, vec!["org", "analytics"]);
+        assert_eq!(bl.gcp_project.as_deref(), Some("my-gcp-proj"));
+        assert!(bl.vended_credentials);
+        if std::env::var("AWS_ACCESS_KEY_ID").is_err() {
+            assert!(bl.creds.is_none());
+        }
+
+        // Longest storage-credentials prefix wins over table-level config.
+        let v = VendedConfig {
+            config: HashMap::from([
+                ("s3.access-key-id".into(), "BASE_AK".into()),
+                ("client.region".into(), "us-east-1".into()),
+            ]),
+            storage_credentials: vec![
+                StorageCredential {
+                    prefix: "s3://bucket".into(),
+                    config: HashMap::from([("s3.access-key-id".into(), "SHORT_AK".into())]),
+                },
+                StorageCredential {
+                    prefix: "s3://bucket/wh/orders".into(),
+                    config: HashMap::from([
+                        ("s3.access-key-id".into(), "LONG_AK".into()),
+                        ("s3.session-token".into(), "LONG_TOK".into()),
+                    ]),
+                },
+            ],
+        };
+        let merged = v.merged_for("s3://bucket/wh/orders");
+        assert_eq!(merged.get("s3.access-key-id").map(String::as_str), Some("LONG_AK"));
+        assert_eq!(merged.get("s3.session-token").map(String::as_str), Some("LONG_TOK"));
+        assert_eq!(merged.get("client.region").map(String::as_str), Some("us-east-1"));
     }
 
     #[test]
@@ -4226,5 +5670,1609 @@ mod tests {
         // and replace property sweeps remove it automatically.
         let rp = rows_prop_for("server-identity:mysnap-meta:src1");
         assert!(rp.starts_with("apitap.watermark-rows."), "rp={rp}");
+    }
+
+    // ========================================================================
+    // Mock-server E2E tests: AWS S3 Tables, AWS Glue REST, GCP BigLake (gs://)
+    // ========================================================================
+
+    #[derive(Clone)]
+    struct MockReq {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    async fn read_http_req(stream: &mut tokio::net::TcpStream) -> Option<MockReq> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = std::str::from_utf8(&buf[..header_end - 4]).ok()?;
+        let mut lines = head.split("\r\n");
+        let first = lines.next()?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some(MockReq {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    async fn write_http_resp(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let mut resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        for (k, v) in extra_headers {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp.push_str("\r\n");
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.write_all(body).await;
+    }
+
+    fn pgcopy_int_text_rows(rows: &[(i64, &str)]) -> Vec<u8> {
+        let mut out = b"PGCOPY\n\xff\r\n\0".to_vec();
+        out.extend_from_slice(&[0u8; 8]);
+        for (id, name) in rows {
+            out.extend_from_slice(&2i16.to_be_bytes());
+            out.extend_from_slice(&8i32.to_be_bytes());
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(&(name.len() as i32).to_be_bytes());
+            out.extend_from_slice(name.as_bytes());
+        }
+        out.extend_from_slice(&(-1i16).to_be_bytes());
+        out
+    }
+
+    fn make_table_metadata_json(location: &str, uuid_str: &str, snapshots: &[serde_json::Value], current_snap: Option<i64>, props: &HashMap<String, String>) -> serde_json::Value {
+        let mut refs = serde_json::Map::new();
+        if let Some(sid) = current_snap {
+            refs.insert(
+                "main".into(),
+                serde_json::json!({"snapshot-id": sid, "type": "branch"}),
+            );
+        }
+        let mut obj = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": uuid_str,
+            "location": location,
+            "last-sequence-number": snapshots.len() as i64,
+            "last-updated-ms": 1700000000000i64,
+            "last-column-id": 2,
+            "current-schema-id": 0,
+            "schemas": [{
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "id", "required": false, "type": "long"},
+                    {"id": 2, "name": "name", "required": false, "type": "string"}
+                ]
+            }],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": props,
+            "snapshots": snapshots,
+            "refs": refs
+        });
+        if let Some(sid) = current_snap {
+            obj["current-snapshot-id"] = serde_json::json!(sid);
+        }
+        obj
+    }
+
+    fn apply_mock_commit(
+        state: &mut (Vec<serde_json::Value>, Option<i64>, HashMap<String, String>),
+        body: &[u8],
+    ) {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        for upd in v["updates"].as_array().unwrap() {
+            match upd["action"].as_str().unwrap_or("") {
+                "add-snapshot" => {
+                    state.0.push(upd["snapshot"].clone());
+                }
+                "set-snapshot-ref" => {
+                    state.1 = upd["snapshot-id"].as_i64();
+                }
+                "set-properties" => {
+                    if let Some(map) = upd["updates"].as_object() {
+                        for (k, val) in map {
+                            if let Some(s) = val.as_str() {
+                                state.2.insert(k.clone(), s.to_string());
+                            }
+                        }
+                    }
+                }
+                "remove-properties" => {
+                    if let Some(arr) = upd["removals"].as_array() {
+                        for k in arr {
+                            if let Some(s) = k.as_str() {
+                                state.2.remove(s);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_aws_s3tables_and_glue_sigv4_vended_creds_e2e() {
+        use crate::plan::{ColumnPlan, LaneCol, TablePlan};
+        use crate::sink::{Loader, Sink};
+
+        for (signing_name, prefix_val, warehouse_val, loc_val, deny_s3_delete) in [
+            (
+                "s3tables",
+                "arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fmy-tables",
+                "arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fmy-tables",
+                "s3://63a8e430-uuid--table-s3/wh/orders",
+                true,
+            ),
+            (
+                "glue",
+                "",
+                "123456789012%3As3tablescatalog%2Fmy-tables",
+                "s3://63a8e430-uuid--table-s3/wh/orders",
+                true,
+            ),
+            (
+                "glue",
+                "",
+                "123456789012",
+                "s3://vended-bkt/wh/orders",
+                false,
+            ),
+        ] {
+            let cat_creds = AwsCreds {
+                access_key_id: "CAT_AKID".into(),
+                secret_access_key: "CAT_SECRET".into(),
+                session_token: Some("CAT_SESS".into()),
+            };
+            // Mock S3 server: captures every auth header & stores objects in memory.
+            // On S3-Tables-managed legs (`deny_s3_delete = true`), reproduces real
+            // Amazon S3 Tables behavior: `s3:DeleteObject` returns `403 AccessDenied`.
+            let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let s3_port = s3_listener.local_addr().unwrap().port();
+            let s3_objs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+            let s3_auths: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+            let s3_delete_calls = Arc::new(AtomicU64::new(0));
+            let s3_objs_srv = s3_objs.clone();
+            let s3_auths_srv = s3_auths.clone();
+            let s3_del_srv = s3_delete_calls.clone();
+            let s3_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = s3_listener.accept().await {
+                    let objs = s3_objs_srv.clone();
+                    let auths = s3_auths_srv.clone();
+                    let del_calls = s3_del_srv.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_req(&mut sock).await else {
+                            return;
+                        };
+                        auths.lock().unwrap().push((
+                            req.headers.get("authorization").cloned().unwrap_or_default(),
+                            req.headers.get("x-amz-security-token").cloned(),
+                        ));
+                        let (path, query) = req
+                            .target
+                            .split_once('?')
+                            .unwrap_or((req.target.as_str(), ""));
+                        let key = path.trim_start_matches('/');
+                        match req.method.as_str() {
+                            "GET" if query.contains("list-type=2") => {
+                                let prefix = query
+                                    .split('&')
+                                    .find_map(|p| p.strip_prefix("prefix="))
+                                    .and_then(|v| dec(v).ok())
+                                    .unwrap_or_default();
+                                let bkt = key.trim_end_matches('/');
+                                let full_prefix = format!("{bkt}/{prefix}");
+                                let keys: Vec<String> = objs
+                                    .lock()
+                                    .unwrap()
+                                    .keys()
+                                    .filter(|k| k.starts_with(&full_prefix))
+                                    .map(|k| k.strip_prefix(&format!("{bkt}/")).unwrap_or(k).to_string())
+                                    .collect();
+                                let mut xml = String::from(
+                                    "<ListBucketResult><IsTruncated>false</IsTruncated>",
+                                );
+                                for k in keys {
+                                    xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+                                }
+                                xml.push_str("</ListBucketResult>");
+                                write_http_resp(&mut sock, "200 OK", &[], xml.as_bytes()).await;
+                            }
+                            "GET" => {
+                                let found = objs.lock().unwrap().get(key).cloned();
+                                if let Some(data) = found {
+                                    if let Some(rng) = req.headers.get("range") {
+                                        let span = rng.strip_prefix("bytes=").unwrap();
+                                        let (a, b) = span.split_once('-').unwrap();
+                                        let start: usize = a.parse().unwrap();
+                                        let end: usize = b.parse().unwrap();
+                                        let slice = &data[start..=end.min(data.len() - 1)];
+                                        write_http_resp(&mut sock, "206 Partial Content", &[], slice).await;
+                                    } else {
+                                        write_http_resp(&mut sock, "200 OK", &[], &data).await;
+                                    }
+                                } else {
+                                    write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                                }
+                            }
+                            "PUT" => {
+                                objs.lock().unwrap().insert(key.to_string(), req.body);
+                                write_http_resp(
+                                    &mut sock,
+                                    "200 OK",
+                                    &[("ETag", "\"mock-etag\"")],
+                                    b"",
+                                )
+                                .await;
+                            }
+                            "DELETE" => {
+                                del_calls.fetch_add(1, Ordering::SeqCst);
+                                if deny_s3_delete {
+                                    write_http_resp(
+                                        &mut sock,
+                                        "403 Forbidden",
+                                        &[],
+                                        b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+                                    )
+                                    .await;
+                                } else {
+                                    objs.lock().unwrap().remove(key);
+                                    write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                                }
+                            }
+                            _ => write_http_resp(&mut sock, "405 Method Not Allowed", &[], b"").await,
+                        }
+                    });
+                }
+            });
+
+            // Mock AWS Iceberg REST Catalog server: cryptographically verifies SigV4 on every call!
+            let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cat_port = cat_listener.local_addr().unwrap().port();
+            let table_state = Arc::new(Mutex::new((
+                false, // exists
+                Vec::<serde_json::Value>::new(),
+                None::<i64>,
+                HashMap::<String, String>::new(),
+            )));
+            let cat_sig_ok = Arc::new(AtomicU64::new(0));
+            let cat_delegation_seen = Arc::new(AtomicU64::new(0));
+            let ts_srv = table_state.clone();
+            let sig_ok_srv = cat_sig_ok.clone();
+            let del_srv = cat_delegation_seen.clone();
+            let cat_creds_srv = cat_creds.clone();
+            let svc_owned = signing_name.to_string();
+            let pref_owned = prefix_val.to_string();
+            let loc_owned = loc_val.to_string();
+            let cat_task = tokio::spawn(async move {
+                let uuid = "11111111-2222-3333-4444-555555555555";
+                let loc = loc_owned;
+                let s3_ep = format!("http://127.0.0.1:{s3_port}");
+                while let Ok((mut sock, _)) = cat_listener.accept().await {
+                    let ts = ts_srv.clone();
+                    let sig_ok = sig_ok_srv.clone();
+                    let del = del_srv.clone();
+                    let creds = cat_creds_srv.clone();
+                    let svc = svc_owned.clone();
+                    let pref = pref_owned.clone();
+                    let loc = loc.clone();
+                    let s3_ep = s3_ep.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_req(&mut sock).await else {
+                            return;
+                        };
+                        let (path, raw_q) = req
+                            .target
+                            .split_once('?')
+                            .unwrap_or((req.target.as_str(), ""));
+                        // Cryptographically verify SigV4 header against expected signature!
+                        let amz_date = req.headers.get("x-amz-date").cloned().unwrap_or_default();
+                        let host = req.headers.get("host").cloned().unwrap_or_default();
+                        let body_hash = payload_hash(&req.body);
+                        assert_eq!(
+                            req.headers.get("x-amz-content-sha256").map(String::as_str),
+                            Some(body_hash.as_str()),
+                            "x-amz-content-sha256 mismatch on {} {}",
+                            req.method,
+                            req.target
+                        );
+                        let mut qpairs = Vec::new();
+                        for pair in raw_q.split('&').filter(|p| !p.is_empty()) {
+                            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                            qpairs.push((dec(k).unwrap(), dec(v).unwrap()));
+                        }
+                        let expected = sigv4_headers_for_service(
+                            &creds,
+                            &svc,
+                            &req.method,
+                            &host,
+                            &sigv4_canonical_uri(path, &svc),
+                            &qpairs,
+                            "us-west-2",
+                            &amz_date,
+                            &body_hash,
+                            &[],
+                        );
+                        assert_eq!(
+                            req.headers.get("authorization").map(String::as_str),
+                            Some(expected[0].1.as_str()),
+                            "SigV4 mismatch on {} {} (service={})",
+                            req.method,
+                            req.target,
+                            svc
+                        );
+                        sig_ok.fetch_add(1, Ordering::SeqCst);
+
+                        if req.method == "GET" && path.ends_with("/v1/config") {
+                            let body = serde_json::json!({
+                                "overrides": {"prefix": pref},
+                                "defaults": {}
+                            })
+                            .to_string();
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], body.as_bytes()).await;
+                        } else if req.method == "GET" && path.ends_with("/namespaces/analytics") {
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], b"{\"namespace\":[\"analytics\"]}").await;
+                        } else if req.method == "GET" && path.ends_with("/tables/orders") {
+                            if req.headers.get("x-iceberg-access-delegation").map(String::as_str) == Some("vended-credentials") {
+                                del.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let resp_opt = {
+                                let st = ts.lock().unwrap();
+                                if !st.0 {
+                                    None
+                                } else {
+                                    Some(
+                                        serde_json::json!({
+                                            "metadata": make_table_metadata_json(&loc, uuid, &st.1, st.2, &st.3),
+                                            "config": {"s3.endpoint": s3_ep},
+                                            "storage-credentials": [{
+                                                "prefix": loc,
+                                                "config": {
+                                                    "s3.access-key-id": "VEND_AKID",
+                                                    "s3.secret-access-key": "VEND_SECRET",
+                                                    "s3.session-token": "VEND_SESS",
+                                                    "client.region": "eu-central-1"
+                                                }
+                                            }]
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            };
+                            if let Some(resp) = resp_opt {
+                                write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                            } else {
+                                write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                            }
+                        } else if req.method == "POST" && path.ends_with("/tables") {
+                            if req.headers.get("x-iceberg-access-delegation").map(String::as_str) == Some("vended-credentials") {
+                                del.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let resp = {
+                                let mut st = ts.lock().unwrap();
+                                st.0 = true;
+                                serde_json::json!({
+                                    "metadata": make_table_metadata_json(&loc, uuid, &st.1, st.2, &st.3),
+                                    "config": {
+                                        "s3.endpoint": s3_ep,
+                                        "s3.access-key-id": "VEND_AKID",
+                                        "s3.secret-access-key": "VEND_SECRET",
+                                        "s3.session-token": "VEND_SESS",
+                                        "client.region": "eu-central-1"
+                                    }
+                                })
+                                .to_string()
+                            };
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                        } else if req.method == "POST" && path.ends_with("/tables/orders") {
+                            let resp = {
+                                let mut st = ts.lock().unwrap();
+                                let mut inner = (st.1.clone(), st.2, st.3.clone());
+                                apply_mock_commit(&mut inner, &req.body);
+                                st.1 = inner.0;
+                                st.2 = inner.1;
+                                st.3 = inner.2;
+                                serde_json::json!({
+                                    "metadata": make_table_metadata_json(&loc, uuid, &st.1, st.2, &st.3)
+                                })
+                                .to_string()
+                            };
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                        }
+                    });
+                }
+            });
+
+            let url = format!(
+                "iceberg://127.0.0.1:{cat_port}/analytics\
+                 ?base=iceberg&warehouse={warehouse_val}\
+                 &auth=sigv4&signing_name={signing_name}&signing_region=us-west-2\
+                 &access_key_id=CAT_AKID&secret_access_key=CAT_SECRET&session_token=CAT_SESS"
+            );
+            let conn = IcebergConn::parse(&url).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+            let shape = crate::pipeline::PipeShape {
+                chunk: 64 << 10,
+                row_group: RowGroup::Mib8,
+                pipes: 1,
+            };
+            let mut sink = IcebergSink::bind(conn.clone(), "orders", shape, &run).unwrap();
+            let mut plan = TablePlan {
+                engine: "postgres",
+                cols: vec![
+                    ColumnPlan {
+                        name: "id".into(),
+                        nullable: false,
+                        int_pk: true,
+                        native_ddl: None,
+                        udt: "int8".into(),
+                        precision: None,
+                        scale: None,
+                        base: None,
+                    },
+                    ColumnPlan {
+                        name: "name".into(),
+                        nullable: true,
+                        int_pk: false,
+                        native_ddl: None,
+                        udt: "text".into(),
+                        precision: None,
+                        scale: None,
+                        base: None,
+                    },
+                ],
+                pk_cols: vec!["id".into()],
+                cursor: Some("id".into()),
+                cursor_col: None,
+            };
+            let lane = Lane {
+                format: WireFormat::PgCopyBinary,
+                cols: vec![
+                    LaneCol {
+                        delivered: Delivered::Int {
+                            bytes: 8,
+                            unsigned: false,
+                        },
+                        select: "\"id\"".into(),
+                    },
+                    LaneCol {
+                        delivered: Delivered::Text,
+                        select: "\"name\"".into(),
+                    },
+                ],
+                raw_frames: false,
+                push_where: None,
+            };
+            sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+            let mut loader = sink.loader().await.unwrap();
+            loader
+                .send(pgcopy_int_text_rows(&[(1, "alpha"), (2, "beta")]))
+                .await
+                .unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 2);
+            sink.finalize(2, Mode::Replace).await.unwrap();
+
+            // Run 2 (Append), Run 3 (0-row idle Append -> exercises drop_object RemoveProperties),
+            // and Run 4 (Merge) MUST all succeed cleanly with zero leftover claim markers!
+            let run2 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+            let mut sink2 = IcebergSink::bind(conn.clone(), "orders", shape, &run2).unwrap();
+            let ds2 = sink2
+                .dest_state(&mut plan, Mode::Append, "id", "src1")
+                .await
+                .unwrap();
+            assert!(ds2.exists && ds2.watermark.as_deref() == Some("2"));
+            sink2.prepare(&plan, &lane, false, Mode::Append).await.unwrap();
+            let mut l2 = sink2.loader().await.unwrap();
+            l2.send(pgcopy_int_text_rows(&[(3, "gamma")])).await.unwrap();
+            assert_eq!(l2.finish().await.unwrap(), 1);
+            sink2.finalize(1, Mode::Append).await.unwrap();
+
+            // Run 3: 0-row idle append (commit_inner doesn't run -> release() drops claim property!)
+            let run3 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+            let mut sink3 = IcebergSink::bind(conn.clone(), "orders", shape, &run3).unwrap();
+            let ds3 = sink3
+                .dest_state(&mut plan, Mode::Append, "id", "src1")
+                .await
+                .unwrap();
+            assert_eq!(ds3.watermark.as_deref(), Some("3"));
+            sink3.prepare(&plan, &lane, false, Mode::Append).await.unwrap();
+            sink3.finalize(0, Mode::Append).await.unwrap();
+
+            // Run 4: Merge (exercises equality-delete + atomic claim cleanup on merge commit)
+            let run4 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+            let mut sink4 = IcebergSink::bind(conn.clone(), "orders", shape, &run4).unwrap();
+            let ds4 = sink4
+                .dest_state(&mut plan, Mode::Merge, "id", "src1")
+                .await
+                .unwrap();
+            assert_eq!(ds4.watermark.as_deref(), Some("3"));
+            sink4.prepare(&plan, &lane, false, Mode::Merge).await.unwrap();
+            let mut l4 = sink4.loader().await.unwrap();
+            l4.send(pgcopy_int_text_rows(&[(3, "gamma2"), (4, "delta")])).await.unwrap();
+            assert_eq!(l4.finish().await.unwrap(), 2);
+            sink4.finalize(2, Mode::Merge).await.unwrap();
+
+            // Assertions:
+            // 1. Every catalog call passed cryptographic SigV4 verification.
+            assert!(cat_sig_ok.load(Ordering::SeqCst) >= 5);
+            // 2. X-Iceberg-Access-Delegation: vended-credentials was sent on load/create.
+            assert!(cat_delegation_seen.load(Ordering::SeqCst) >= 2);
+            // 3. Every S3 call used VENDED creds + VENDED session token + eu-central-1, NEVER CAT_AKID!
+            let auths = s3_auths.lock().unwrap();
+            assert!(!auths.is_empty());
+            for (auth_hdr, tok) in auths.iter() {
+                assert!(
+                    auth_hdr.contains("Credential=VEND_AKID/") && auth_hdr.contains("/eu-central-1/s3/aws4_request"),
+                    "expected vended S3 creds & region, got: {auth_hdr}"
+                );
+                assert_eq!(tok.as_deref(), Some("VEND_SESS"));
+            }
+            // 4. On S3-Tables-managed legs, ZERO s3:DeleteObject calls were ever sent,
+            //    ZERO metadata/apitap-runs/ S3 objects were written, and ZERO apitap.run.*
+            //    properties remain in table metadata.
+            if deny_s3_delete {
+                assert_eq!(
+                    s3_delete_calls.load(Ordering::SeqCst),
+                    0,
+                    "S3 Tables leg must never call s3:DeleteObject"
+                );
+                assert!(
+                    !s3_objs.lock().unwrap().keys().any(|k| k.contains("apitap-runs/")),
+                    "S3 Tables leg must not place claim markers in S3"
+                );
+            }
+            {
+                let st = table_state.lock().unwrap();
+                assert_eq!(st.1.len(), 3, "expected 3 snapshots (replace, append, merge)");
+                assert!(
+                    !st.3.keys().any(|k| k.starts_with("apitap.run.")),
+                    "leftover apitap.run.* properties: {:?}",
+                    st.3
+                );
+            }
+            assert!(s3_objs.lock().unwrap().keys().any(|k| k.ends_with(".parquet")));
+
+            cat_task.abort();
+            s3_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_gcp_biglake_gcs_vended_token_and_resumable_e2e() {
+        use crate::plan::{ColumnPlan, LaneCol, TablePlan};
+        use crate::sink::{Loader, Sink};
+
+        // Mock GCS server: enforces vended bearer token, 256 KiB resumable chunk alignment,
+        // range GET for parquet footer watermark bootstrap, list & delete.
+        let gcs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gcs_port = gcs_listener.local_addr().unwrap().port();
+        let gcs_objs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let gcs_sessions: Arc<Mutex<HashMap<String, (String, Vec<u8>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let gcs_resumable_chunks = Arc::new(AtomicU64::new(0));
+        let gcs_range_gets = Arc::new(AtomicU64::new(0));
+        let objs_srv = gcs_objs.clone();
+        let sess_srv = gcs_sessions.clone();
+        let chunks_srv = gcs_resumable_chunks.clone();
+        let rgets_srv = gcs_range_gets.clone();
+        let gcs_task = tokio::spawn(async move {
+            let next_sess = Arc::new(AtomicU64::new(1));
+            while let Ok((mut sock, _)) = gcs_listener.accept().await {
+                let objs = objs_srv.clone();
+                let sess = sess_srv.clone();
+                let chunks = chunks_srv.clone();
+                let rgets = rgets_srv.clone();
+                let ns = next_sess.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, raw_q) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    if req.method == "PUT" && path.starts_with("/upload/session/") {
+                        let sid = path.trim_start_matches("/upload/session/");
+                        let cr = req.headers.get("content-range").cloned().unwrap_or_default();
+                        let range_part = cr.strip_prefix("bytes ").unwrap();
+                        let (span, total_str) = range_part.split_once('/').unwrap();
+                        let outcome: std::result::Result<(String, Vec<u8>), String> = {
+                            let mut s = sess.lock().unwrap();
+                            let (obj_name, buf) = s.get_mut(sid).unwrap();
+                            if span != "*" {
+                                let (start_s, end_s) = span.split_once('-').unwrap();
+                                let start: usize = start_s.parse().unwrap();
+                                let end: usize = end_s.parse().unwrap();
+                                assert_eq!(start, buf.len(), "resumable offset mismatch");
+                                assert_eq!(end - start + 1, req.body.len());
+                                buf.extend_from_slice(&req.body);
+                            }
+                            chunks.fetch_add(1, Ordering::SeqCst);
+                            if total_str == "*" {
+                                // GCS requires every non-final chunk to be 256 KiB-aligned!
+                                assert_eq!(req.body.len() % GCS_UPLOAD_ALIGN, 0, "non-final chunk must be 256 KiB aligned");
+                                Err(format!("bytes=0-{}", buf.len() - 1))
+                            } else {
+                                let total: usize = total_str.parse().unwrap();
+                                assert_eq!(buf.len(), total);
+                                let name = obj_name.clone();
+                                let data = std::mem::take(buf);
+                                s.remove(sid);
+                                Ok((name, data))
+                            }
+                        };
+                        match outcome {
+                            Err(range_hdr) => {
+                                write_http_resp(
+                                    &mut sock,
+                                    "308 Resume Incomplete",
+                                    &[("Range", &range_hdr)],
+                                    b"",
+                                )
+                                .await;
+                            }
+                            Ok((name, data)) => {
+                                objs.lock().unwrap().insert(name, data);
+                                write_http_resp(&mut sock, "200 OK", &[], b"{}").await;
+                            }
+                        }
+                        return;
+                    }
+                    // Every non-session-PUT GCS call MUST carry the vended GCS bearer token!
+                    assert_eq!(
+                        req.headers.get("authorization").map(String::as_str),
+                        Some("Bearer vended-gcs-tok"),
+                        "GCS call missing vended token: {} {}",
+                        req.method,
+                        req.target
+                    );
+                    if req.method == "POST" && raw_q.contains("uploadType=media") {
+                        let name = raw_q
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("name="))
+                            .and_then(|v| dec(v).ok())
+                            .unwrap();
+                        objs.lock().unwrap().insert(name, req.body);
+                        write_http_resp(&mut sock, "200 OK", &[], b"{}").await;
+                    } else if req.method == "POST" && raw_q.contains("uploadType=resumable") {
+                        let name = raw_q
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("name="))
+                            .and_then(|v| dec(v).ok())
+                            .unwrap();
+                        let id = ns.fetch_add(1, Ordering::SeqCst);
+                        sess.lock().unwrap().insert(id.to_string(), (name, Vec::new()));
+                        let loc = format!("http://127.0.0.1:{gcs_port}/upload/session/{id}");
+                        write_http_resp(&mut sock, "200 OK", &[("Location", &loc)], b"").await;
+                    } else if req.method == "GET" && raw_q.contains("alt=media") {
+                        let obj_enc = path.rsplit("/o/").next().unwrap();
+                        let name = dec(obj_enc).unwrap();
+                        let found = objs.lock().unwrap().get(&name).cloned();
+                        if let Some(data) = found {
+                            if let Some(rng) = req.headers.get("range") {
+                                rgets.fetch_add(1, Ordering::SeqCst);
+                                let span = rng.strip_prefix("bytes=").unwrap();
+                                let (a, b) = span.split_once('-').unwrap();
+                                let start: usize = a.parse().unwrap();
+                                let end: usize = b.parse().unwrap();
+                                let slice = &data[start..=end.min(data.len() - 1)];
+                                write_http_resp(&mut sock, "206 Partial Content", &[], slice).await;
+                            } else {
+                                write_http_resp(&mut sock, "200 OK", &[], &data).await;
+                            }
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    } else if req.method == "GET" && path.ends_with("/o") {
+                        let prefix = raw_q
+                            .split('&')
+                            .find_map(|p| p.strip_prefix("prefix="))
+                            .and_then(|v| dec(v).ok())
+                            .unwrap_or_default();
+                        let items: Vec<serde_json::Value> = objs
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .filter(|k| k.starts_with(&prefix))
+                            .map(|k| serde_json::json!({"name": k}))
+                            .collect();
+                        let body = serde_json::json!({"items": items}).to_string();
+                        write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], body.as_bytes()).await;
+                    } else if req.method == "DELETE" {
+                        let obj_enc = path.rsplit("/o/").next().unwrap();
+                        let name = dec(obj_enc).unwrap();
+                        objs.lock().unwrap().remove(&name);
+                        write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                    }
+                });
+            }
+        });
+
+        // 1. Direct GcsMultipart unaligned chunking + 256 KiB alignment + Range GET verification.
+        let gcs_conn = GcsConn::from_static_token(
+            crate::http::client(),
+            "my-lake".into(),
+            "vended-gcs-tok".into(),
+            Some(format!("http://127.0.0.1:{gcs_port}")),
+        );
+        let shared = crate::wire::bqparquet::SharedBuf::default();
+        let mut gm = GcsMultipart::lazy("test/resumable.bin".into());
+        let p1 = vec![0xAAu8; 300 * 1024]; // unaligned > 256 KiB
+        let p2 = vec![0xBBu8; 300 * 1024]; // carries 44 KiB tail -> 344 KiB -> 256 KiB chunk + 88 KiB tail
+        let tail = vec![0xCCu8; 100 * 1024]; // final chunk = 188 KiB
+        gm.put_recycled(&gcs_conn, p1.clone(), &shared).await.unwrap();
+        gm.put_recycled(&gcs_conn, p2.clone(), &shared).await.unwrap();
+        let done = gm.complete(&gcs_conn, tail.clone()).await.unwrap();
+        assert_eq!(done.bytes, (700 * 1024) as u64);
+        assert_eq!(gcs_resumable_chunks.load(Ordering::SeqCst), 3);
+        let got = gcs_conn.get_object("test/resumable.bin").await.unwrap();
+        assert_eq!(got.len(), 700 * 1024);
+        assert_eq!(&got[..300 * 1024], p1.as_slice());
+        assert_eq!(&got[300 * 1024..600 * 1024], p2.as_slice());
+        assert_eq!(&got[600 * 1024..], tail.as_slice());
+        let ranged = gcs_conn.get_range("test/resumable.bin", (600 * 1024) as u64, 16).await.unwrap();
+        assert_eq!(ranged, vec![0xCCu8; 16]);
+        gcs_conn.delete("test/resumable.bin").await.unwrap();
+
+        // 2. Full BigLake REST catalog + gs:// IcebergSink (Replace + Merge + CDC window).
+        let bl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bl_port = bl_listener.local_addr().unwrap().port();
+        let bl_state = Arc::new(Mutex::new((
+            false,
+            Vec::<serde_json::Value>::new(),
+            None::<i64>,
+            HashMap::<String, String>::new(),
+        )));
+        let bl_created_ns: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let bl_state_srv = bl_state.clone();
+        let bl_ns_srv = bl_created_ns.clone();
+        let bl_task = tokio::spawn(async move {
+            let uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+            let loc = "gs://my-lake/org/analytics/orders";
+            while let Ok((mut sock, _)) = bl_listener.accept().await {
+                let st_arc = bl_state_srv.clone();
+                let ns_arc = bl_ns_srv.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    // BigLake enforces Bearer token + x-goog-user-project on every REST call.
+                    assert_eq!(
+                        req.headers.get("authorization").map(String::as_str),
+                        Some("Bearer cat-gcp-tok")
+                    );
+                    assert_eq!(
+                        req.headers.get("x-goog-user-project").map(String::as_str),
+                        Some("my-gcp-proj")
+                    );
+                    let (path, _) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    if req.method == "GET" && path == "/iceberg/v1/restcatalog/v1/config" {
+                        let body = r#"{"overrides":{"prefix":"projects/my-gcp-proj/catalogs/my-lake"},"defaults":{}}"#;
+                        write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], body.as_bytes()).await;
+                    } else if req.method == "GET"
+                        && path == "/iceberg/v1/restcatalog/v1/projects/my-gcp-proj/catalogs/my-lake/namespaces/org%1Fanalytics"
+                    {
+                        let has_ns = ns_arc
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|n| n == &vec!["org".to_string(), "analytics".to_string()]);
+                        if has_ns {
+                            write_http_resp(&mut sock, "200 OK", &[], b"{}").await;
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                        }
+                    } else if req.method == "POST"
+                        && path == "/iceberg/v1/restcatalog/v1/projects/my-gcp-proj/catalogs/my-lake/namespaces"
+                    {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let lvls: Vec<String> = v["namespace"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|x| x.as_str().unwrap().to_string())
+                            .collect();
+                        ns_arc.lock().unwrap().push(lvls);
+                        write_http_resp(&mut sock, "200 OK", &[], b"{}").await;
+                    } else if req.method == "GET"
+                        && path == "/iceberg/v1/restcatalog/v1/projects/my-gcp-proj/catalogs/my-lake/namespaces/org%1Fanalytics/tables/orders"
+                    {
+                        assert_eq!(
+                            req.headers.get("x-iceberg-access-delegation").map(String::as_str),
+                            Some("vended-credentials")
+                        );
+                        let resp_opt = {
+                            let st = st_arc.lock().unwrap();
+                            if !st.0 {
+                                None
+                            } else {
+                                Some(
+                                    serde_json::json!({
+                                        "metadata": make_table_metadata_json(loc, uuid, &st.1, st.2, &st.3),
+                                        "config": {"gcs.oauth2.token": "vended-gcs-tok"}
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        };
+                        if let Some(resp) = resp_opt {
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                        }
+                    } else if req.method == "POST"
+                        && path == "/iceberg/v1/restcatalog/v1/projects/my-gcp-proj/catalogs/my-lake/namespaces/org%1Fanalytics/tables"
+                    {
+                        assert_eq!(
+                            req.headers.get("x-iceberg-access-delegation").map(String::as_str),
+                            Some("vended-credentials")
+                        );
+                        let resp = {
+                            let mut st = st_arc.lock().unwrap();
+                            st.0 = true;
+                            serde_json::json!({
+                                "metadata": make_table_metadata_json(loc, uuid, &st.1, st.2, &st.3),
+                                "config": {"gcs.oauth2.token": "vended-gcs-tok"}
+                            })
+                            .to_string()
+                        };
+                        write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                    } else if req.method == "POST"
+                        && path == "/iceberg/v1/restcatalog/v1/projects/my-gcp-proj/catalogs/my-lake/namespaces/org%1Fanalytics/tables/orders"
+                    {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        assert_eq!(
+                            v["identifier"]["namespace"],
+                            serde_json::json!(["org", "analytics"])
+                        );
+                        let resp = {
+                            let mut st = st_arc.lock().unwrap();
+                            let mut inner = (st.1.clone(), st.2, st.3.clone());
+                            apply_mock_commit(&mut inner, &req.body);
+                            st.1 = inner.0;
+                            st.2 = inner.1;
+                            st.3 = inner.2;
+                            serde_json::json!({
+                                "metadata": make_table_metadata_json(loc, uuid, &st.1, st.2, &st.3)
+                            })
+                            .to_string()
+                        };
+                        write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    }
+                });
+            }
+        });
+
+        let url = format!(
+            "iceberg://127.0.0.1:{bl_port}/org/analytics\
+             ?base=iceberg/v1/restcatalog&warehouse=gs%3A%2F%2Fmy-lake\
+             &token=cat-gcp-tok&project=my-gcp-proj\
+             &endpoint=http%3A%2F%2F127.0.0.1%3A{gcs_port}"
+        );
+        let conn = IcebergConn::parse(&url).await.unwrap();
+        let mut plan = TablePlan {
+            engine: "postgres",
+            cols: vec![
+                ColumnPlan {
+                    name: "id".into(),
+                    nullable: false,
+                    int_pk: true,
+                    native_ddl: None,
+                    udt: "int8".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+                ColumnPlan {
+                    name: "name".into(),
+                    nullable: true,
+                    int_pk: false,
+                    native_ddl: None,
+                    udt: "text".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+            ],
+            pk_cols: vec!["id".into()],
+            cursor: Some("id".into()),
+            cursor_col: None,
+        };
+        let lane = Lane {
+            format: WireFormat::PgCopyBinary,
+            cols: vec![
+                LaneCol {
+                    delivered: Delivered::Int {
+                        bytes: 8,
+                        unsigned: false,
+                    },
+                    select: "\"id\"".into(),
+                },
+                LaneCol {
+                    delivered: Delivered::Text,
+                    select: "\"name\"".into(),
+                },
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+
+        // Replace run creates multi-level namespace ["org"], ["org", "analytics"] and lands snapshot 1.
+        let run1 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink1 = IcebergSink::bind(conn.clone(), "orders", shape, &run1).unwrap();
+        sink1.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut l1 = sink1.loader().await.unwrap();
+        l1.send(pgcopy_int_text_rows(&[(1, "one"), (2, "two")])).await.unwrap();
+        assert_eq!(l1.finish().await.unwrap(), 2);
+        sink1.finalize(2, Mode::Replace).await.unwrap();
+        assert_eq!(
+            *bl_created_ns.lock().unwrap(),
+            vec![vec!["org".to_string()], vec!["org".to_string(), "analytics".to_string()]]
+        );
+
+        // Merge run bootstraps watermark via GCS Range GET on parquet footer, writes data + delete file, lands snapshot 2.
+        let run2 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+        let mut sink2 = IcebergSink::bind(conn.clone(), "orders", shape, &run2).unwrap();
+        let ds = sink2.dest_state(&mut plan, Mode::Merge, "id", "src1").await.unwrap();
+        assert!(ds.exists);
+        assert_eq!(ds.watermark.as_deref(), Some("2"));
+        assert!(gcs_range_gets.load(Ordering::SeqCst) >= 2, "expected parquet footer range GET on GCS");
+        sink2.prepare(&plan, &lane, false, Mode::Merge).await.unwrap();
+        let mut l2 = sink2.loader().await.unwrap();
+        l2.send(pgcopy_int_text_rows(&[(2, "two-updated"), (3, "three")])).await.unwrap();
+        assert_eq!(l2.finish().await.unwrap(), 2);
+        sink2.finalize(2, Mode::Merge).await.unwrap();
+        assert_eq!(bl_state.lock().unwrap().1.len(), 2);
+
+        // CDC commit over BigLake gs:// with vended GCS token lands snapshot 3!
+        let loaded = cdc_load_table(&conn, "orders").await.unwrap().unwrap();
+        let bound = cdc_bind_from_meta(
+            &conn,
+            "orders",
+            loaded,
+            &["id".into(), "name".into()],
+            &[20, 25],
+        )
+        .unwrap();
+        bound
+            .cdc_commit(
+                "src1",
+                0,
+                CdcWindow {
+                    data: None,
+                    delete_ints: vec![1],
+                    delete_texts: Vec::new(),
+                    truncate: false,
+                    end_lsn: 42,
+                },
+                1,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(bl_state.lock().unwrap().1.len(), 3);
+        assert!(gcs_objs.lock().unwrap().keys().any(|k| k.ends_with("-deletes.parquet")));
+
+        bl_task.abort();
+        gcs_task.abort();
+    }
+
+    #[tokio::test]
+    async fn load_table_retries_once_when_pooled_keepalive_closes_mid_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let retry_had_sigv4 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retry_sigv4_srv = retry_had_sigv4.clone();
+
+        let srv = tokio::spawn(async move {
+            // Connection #1: serve GET /v1/config with keep-alive, then drop socket
+            // as soon as the client sends request #2 on the pooled keep-alive socket.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 8192];
+            let mut n = 0usize;
+            while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                let k = s1.read(&mut buf[n..]).await.unwrap();
+                assert!(k > 0);
+                n += k;
+            }
+            let body = r#"{"defaults":{},"overrides":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s1.write_all(resp.as_bytes()).await.unwrap();
+            s1.flush().await.unwrap();
+
+            // Wait for the client to start sending request #2 on the pooled socket,
+            // then close immediately without responding (simulating AWS S3 Tables
+            // closing an idle keep-alive socket mid-SendRequest).
+            let mut b2 = [0u8; 64];
+            let _ = s1.read(&mut b2).await;
+            drop(s1);
+
+            // Connection #2: retry on a fresh socket with fresh SigV4 auth -> 404.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf2 = vec![0u8; 8192];
+            let mut n2 = 0usize;
+            while !buf2[..n2].windows(4).any(|w| w == b"\r\n\r\n") {
+                let k = s2.read(&mut buf2[n2..]).await.unwrap();
+                assert!(k > 0);
+                n2 += k;
+            }
+            let hdrs = String::from_utf8_lossy(&buf2[..n2]).to_ascii_lowercase();
+            if hdrs.contains("authorization: aws4-hmac-sha256 ") {
+                retry_sigv4_srv.store(true, Ordering::SeqCst);
+            }
+            let resp2 = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+            s2.flush().await.unwrap();
+        });
+
+        let url = format!(
+            "iceberg://{addr}/ns?tls=false&auth=sigv4&signing_name=s3tables&region=ap-southeast-2&access_key_id=AKID&secret_access_key=SECRET"
+        );
+        let conn = IcebergConn::parse(&url).await.unwrap();
+        let res = conn.load_table("orders").await.unwrap();
+        assert!(res.is_none(), "expected 404 -> Ok(None)");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2, "must reconnect once on stale socket");
+        assert!(
+            retry_had_sigv4.load(Ordering::SeqCst),
+            "retry request must carry freshly signed SigV4 authorization"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cdc_commit_harvests_updated_metadata_and_skips_next_window_load_table() {
+        use crate::lease::{Fence as _, Watermark};
+        use crate::logbased::dest_ice::IceStore;
+        use std::sync::atomic::AtomicUsize;
+
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_port = s3_listener.local_addr().unwrap().port();
+        let s3_objs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let s3_objs_srv = s3_objs.clone();
+        let s3_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = s3_listener.accept().await else {
+                    break;
+                };
+                let objs = s3_objs_srv.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let key = req
+                        .target
+                        .split('?')
+                        .next()
+                        .unwrap()
+                        .trim_start_matches("/bkt/")
+                        .to_string();
+                    match req.method.as_str() {
+                        "PUT" => {
+                            objs.lock().unwrap().insert(key, req.body);
+                            write_http_resp(&mut sock, "200 OK", &[("ETag", "\"ok\"")], b"").await;
+                        }
+                        "GET" => {
+                            let found = objs.lock().unwrap().get(&key).cloned();
+                            if let Some(data) = found {
+                                write_http_resp(&mut sock, "200 OK", &[], &data).await;
+                            } else {
+                                write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                            }
+                        }
+                        _ => write_http_resp(&mut sock, "204 No Content", &[], b"").await,
+                    }
+                });
+            }
+        });
+
+        let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cat_port = cat_listener.local_addr().unwrap().port();
+        let table_gets = Arc::new(AtomicUsize::new(0));
+        let table_gets_srv = table_gets.clone();
+        let uuid_str = uuid::Uuid::new_v4().to_string();
+        let loc = "s3://bkt/orders".to_string();
+        let cat_state: Arc<Mutex<(Vec<serde_json::Value>, Option<i64>, HashMap<String, String>)>> =
+            Arc::new(Mutex::new((Vec::new(), None, HashMap::new())));
+        let cat_state_srv = cat_state.clone();
+        let uuid_srv = uuid_str.clone();
+        let loc_srv = loc.clone();
+        let cat_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cat_listener.accept().await else {
+                    break;
+                };
+                let gets = table_gets_srv.clone();
+                let st = cat_state_srv.clone();
+                let u = uuid_srv.clone();
+                let l = loc_srv.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let path = req.target.split('?').next().unwrap();
+                    if req.method == "GET" && path == "/v1/config" {
+                        let body = r#"{"defaults":{},"overrides":{}}"#;
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            body.as_bytes(),
+                        )
+                        .await;
+                    } else if req.method == "GET" && path == "/v1/namespaces/ns/tables/orders" {
+                        gets.fetch_add(1, Ordering::SeqCst);
+                        let resp = {
+                            let s = st.lock().unwrap();
+                            serde_json::json!({
+                                "metadata": make_table_metadata_json(&l, &u, &s.0, s.1, &s.2)
+                            })
+                            .to_string()
+                        };
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else if req.method == "POST" && path == "/v1/namespaces/ns/tables/orders" {
+                        let resp = {
+                            let mut s = st.lock().unwrap();
+                            apply_mock_commit(&mut s, &req.body);
+                            serde_json::json!({
+                                "metadata": make_table_metadata_json(&l, &u, &s.0, s.1, &s.2)
+                            })
+                            .to_string()
+                        };
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    }
+                });
+            }
+        });
+
+        let url = format!(
+            "iceberg://127.0.0.1:{cat_port}/ns?tls=false&endpoint=http://127.0.0.1:{s3_port}&access_key_id=AK&secret_access_key=SK"
+        );
+        let store = IceStore::connect(&url).await.unwrap();
+        let wal_cols = vec!["id".to_string(), "name".to_string()];
+        let oids = vec![20u32, 25u32];
+
+        // Window 1: loads table metadata once, commits snapshot 1.
+        let mut u1 = store.open_unit(&["orders".into()], "tok1").await.unwrap();
+        let b1 = u1.bind("orders", &wal_cols, &oids).await.unwrap();
+        u1.stage(
+            "orders",
+            b1,
+            0,
+            CdcWindow {
+                data: None,
+                delete_ints: vec![1],
+                delete_texts: Vec::new(),
+                truncate: false,
+                end_lsn: 100,
+            },
+        )
+        .unwrap();
+        store
+            .close_unit(
+                u1,
+                "tok1",
+                vec![Watermark::Set {
+                    table: "orders".into(),
+                    source_id: "src1".into(),
+                    lsn: 100,
+                    rows: 1,
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Window 2: must reuse the TableMetadata harvested from Window 1's commit
+        // response — ZERO extra GET /tables/orders!
+        let mut u2 = store.open_unit(&["orders".into()], "tok1").await.unwrap();
+        let b2 = u2.bind("orders", &wal_cols, &oids).await.unwrap();
+        u2.stage(
+            "orders",
+            b2,
+            0,
+            CdcWindow {
+                data: None,
+                delete_ints: vec![2],
+                delete_texts: Vec::new(),
+                truncate: false,
+                end_lsn: 200,
+            },
+        )
+        .unwrap();
+        store
+            .close_unit(
+                u2,
+                "tok1",
+                vec![Watermark::Set {
+                    table: "orders".into(),
+                    source_id: "src1".into(),
+                    lsn: 200,
+                    rows: 1,
+                }],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(cat_state.lock().unwrap().0.len(), 2, "both snapshots must land");
+        assert_eq!(
+            table_gets.load(Ordering::SeqCst),
+            1,
+            "window 2 must reuse TableMetadata harvested from window 1's commit response (0 extra GETs)"
+        );
+
+        cat_task.abort();
+        s3_task.abort();
+    }
+
+    #[tokio::test]
+    async fn aws_glue_create_table_propagates_url_or_namespace_location_and_refuses_null_location() {
+        use crate::plan::{ColumnPlan, LaneCol, TablePlan};
+        use crate::sink::Sink;
+
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_port = s3_listener.local_addr().unwrap().port();
+        let s3_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = s3_listener.accept().await {
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    match req.method.as_str() {
+                        "PUT" => {
+                            write_http_resp(&mut sock, "200 OK", &[("ETag", "\"ok\"")], b"").await;
+                        }
+                        "GET" if req.target.contains("list-type=2") => {
+                            write_http_resp(
+                                &mut sock,
+                                "200 OK",
+                                &[],
+                                b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                            )
+                            .await;
+                        }
+                        _ => {
+                            write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cat_port = cat_listener.local_addr().unwrap().port();
+        let posted_ns: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let posted_table_locs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let posted_ns_srv = posted_ns.clone();
+        let posted_tbl_srv = posted_table_locs.clone();
+        let cat_task = tokio::spawn(async move {
+            let uuid = "22222222-3333-4444-5555-666666666666";
+            let s3_ep = format!("http://127.0.0.1:{s3_port}");
+            while let Ok((mut sock, _)) = cat_listener.accept().await {
+                let ns_log = posted_ns_srv.clone();
+                let tbl_log = posted_tbl_srv.clone();
+                let s3_ep = s3_ep.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let path = req.target.split('?').next().unwrap_or("");
+                    if req.method == "GET" && path == "/iceberg/v1/config" {
+                        let body = r#"{"overrides":{"prefix":"catalogs/111122223333"},"defaults":{}}"#;
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            body.as_bytes(),
+                        )
+                        .await;
+                    } else if req.method == "GET"
+                        && path == "/iceberg/v1/catalogs/111122223333/namespaces/new_ns"
+                    {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    } else if req.method == "POST"
+                        && path == "/iceberg/v1/catalogs/111122223333/namespaces"
+                    {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        ns_log.lock().unwrap().push(v);
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            b"{}",
+                        )
+                        .await;
+                    } else if req.method == "GET"
+                        && path == "/iceberg/v1/catalogs/111122223333/namespaces/existing_ns"
+                    {
+                        let body = r#"{"namespace":["existing_ns"],"properties":{"location":"s3://test-bkt/db_pref/"}}"#;
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            body.as_bytes(),
+                        )
+                        .await;
+                    } else if req.method == "GET"
+                        && path == "/iceberg/v1/catalogs/111122223333/namespaces/noloc_ns"
+                    {
+                        let body = r#"{"namespace":["noloc_ns"],"properties":{}}"#;
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            body.as_bytes(),
+                        )
+                        .await;
+                    } else if req.method == "GET" && path.ends_with("/tables/orders") {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    } else if req.method == "POST" && path.ends_with("/tables") {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let loc = v
+                            .get("location")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        match loc {
+                            Some(req_loc) => {
+                                tbl_log.lock().unwrap().push(req_loc.to_string());
+                                let resp = serde_json::json!({
+                                    "metadata": make_table_metadata_json(
+                                        req_loc,
+                                        uuid,
+                                        &[],
+                                        None,
+                                        &HashMap::new()
+                                    ),
+                                    "config": {"s3.endpoint": s3_ep}
+                                })
+                                .to_string();
+                                write_http_resp(
+                                    &mut sock,
+                                    "200 OK",
+                                    &[("Content-Type", "application/json")],
+                                    resp.as_bytes(),
+                                )
+                                .await;
+                            }
+                            None => {
+                                let err = r#"{"error":{"code":400,"message":"Location information cannot be null while creating an iceberg table","type":"InvalidInputException"}}"#;
+                                write_http_resp(
+                                    &mut sock,
+                                    "400 Bad Request",
+                                    &[("Content-Type", "application/json")],
+                                    err.as_bytes(),
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    }
+                });
+            }
+        });
+
+        let plan = TablePlan {
+            engine: "postgres",
+            cols: vec![
+                ColumnPlan {
+                    name: "id".into(),
+                    nullable: false,
+                    int_pk: true,
+                    native_ddl: None,
+                    udt: "int8".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+                ColumnPlan {
+                    name: "name".into(),
+                    nullable: true,
+                    int_pk: false,
+                    native_ddl: None,
+                    udt: "text".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+            ],
+            pk_cols: vec!["id".into()],
+            cursor: Some("id".into()),
+            cursor_col: None,
+        };
+        let lane = Lane {
+            format: WireFormat::PgCopyBinary,
+            cols: vec![
+                LaneCol {
+                    delivered: Delivered::Int {
+                        bytes: 8,
+                        unsigned: false,
+                    },
+                    select: "\"id\"".into(),
+                },
+                LaneCol {
+                    delivered: Delivered::Text,
+                    select: "\"name\"".into(),
+                },
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+
+        // 1. Explicit URL &location= creates missing namespace with properties.location
+        //    and creates the table with location="<base>/<table>".
+        let url_with_loc = format!(
+            "iceberg://127.0.0.1:{cat_port}/new_ns\
+             ?base=iceberg&warehouse=111122223333\
+             &location=s3%3A%2F%2Ftest-bkt%2Fglue_pref\
+             &auth=sigv4&signing_name=glue&signing_region=ap-southeast-2\
+             &access_key_id=AKID&secret_access_key=SECRET&tls=0"
+        );
+        let conn1 = IcebergConn::parse(&url_with_loc).await.unwrap();
+        let run1 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink1 = IcebergSink::bind(conn1, "orders", shape, &run1).unwrap();
+        sink1.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        sink1.finalize(0, Mode::Replace).await.unwrap();
+        {
+            let ns_posts = posted_ns.lock().unwrap();
+            assert_eq!(ns_posts.len(), 1);
+            assert_eq!(
+                ns_posts[0]["properties"]["location"].as_str(),
+                Some("s3://test-bkt/glue_pref")
+            );
+        }
+        assert_eq!(
+            posted_table_locs.lock().unwrap().as_slice(),
+            &["s3://test-bkt/glue_pref/orders".to_string()]
+        );
+
+        // 2. Omitted URL &location= falls back to existing namespace properties.location
+        //    returned by GET /namespaces/existing_ns (stripping trailing '/').
+        let url_from_ns = format!(
+            "iceberg://127.0.0.1:{cat_port}/existing_ns\
+             ?base=iceberg&warehouse=111122223333\
+             &auth=sigv4&signing_name=glue&signing_region=ap-southeast-2\
+             &access_key_id=AKID&secret_access_key=SECRET&tls=0"
+        );
+        let conn2 = IcebergConn::parse(&url_from_ns).await.unwrap();
+        let run2 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink2 = IcebergSink::bind(conn2, "orders", shape, &run2).unwrap();
+        sink2.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        sink2.finalize(0, Mode::Replace).await.unwrap();
+        assert_eq!(
+            posted_table_locs.lock().unwrap().as_slice(),
+            &[
+                "s3://test-bkt/glue_pref/orders".to_string(),
+                "s3://test-bkt/db_pref/orders".to_string(),
+            ]
+        );
+
+        // 3. Neither URL &location= nor namespace properties.location -> actionable InvalidInput.
+        let url_no_loc = format!(
+            "iceberg://127.0.0.1:{cat_port}/noloc_ns\
+             ?base=iceberg&warehouse=111122223333\
+             &auth=sigv4&signing_name=glue&signing_region=ap-southeast-2\
+             &access_key_id=AKID&secret_access_key=SECRET&tls=0"
+        );
+        let conn3 = IcebergConn::parse(&url_no_loc).await.unwrap();
+        let run3 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink3 = IcebergSink::bind(conn3, "orders", shape, &run3).unwrap();
+        let err = sink3
+            .prepare(&plan, &lane, false, Mode::Replace)
+            .await
+            .unwrap_err();
+        match err {
+            Error::InvalidInput(msg) => {
+                assert!(
+                    msg.contains("&location=s3://") && msg.contains("noloc_ns"),
+                    "expected actionable Glue location hint, got: {msg}"
+                );
+            }
+            other => panic!("expected Error::InvalidInput, got: {other:?}"),
+        }
+
+        // 4. Malformed &location= values are rejected immediately at URL parse time.
+        assert!(matches!(
+            parse_iceberg_url_parts(
+                "iceberg://glue.ap-southeast-2.amazonaws.com/db?location=&access_key_id=A&secret_access_key=B"
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_iceberg_url_parts(
+                "iceberg://glue.ap-southeast-2.amazonaws.com/db?location=https://example.com/foo&access_key_id=A&secret_access_key=B"
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+
+        cat_task.abort();
+        s3_task.abort();
     }
 }

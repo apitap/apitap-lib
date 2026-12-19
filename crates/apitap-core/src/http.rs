@@ -51,10 +51,10 @@ fn env_secs(key: &str, default: u64) -> Duration {
 /// Falls back to a default client if the builder somehow fails, so a timeout
 /// setting can never be the reason a transfer refuses to start.
 pub(crate) fn client() -> reqwest::Client {
-    // A pooled connection an idle scheduler kept for an hour is usually dead
-    // on the other side; dropping it early turns a mysterious reset
-    // mid-request into a clean reconnect.
-    client_idle(Duration::from_secs(90))
+    // AWS S3 Tables, ALB, API Gateway, and cloud load balancers close idle
+    // keep-alive connections at 60 s; evicting idle pooled sockets at 25 s
+    // prevents reusing a server-closed socket after >60 s of Parquet uploads.
+    client_idle(Duration::from_secs(25))
 }
 
 /// `client()` for a server whose own keep-alive is SHORTER than 90 s, with
@@ -105,7 +105,7 @@ pub(crate) fn client_idle(idle: Duration) -> reqwest::Client {
 /// files are served from elsewhere: GitHub release assets and raw files, and
 /// a Sheets export, answer with a redirect to their storage host.
 pub(crate) fn client_follow() -> reqwest::Client {
-    builder(Duration::from_secs(90)).build().unwrap_or_default()
+    builder(Duration::from_secs(25)).build().unwrap_or_default()
 }
 
 fn builder(idle: Duration) -> reqwest::ClientBuilder {
@@ -113,10 +113,10 @@ fn builder(idle: Duration) -> reqwest::ClientBuilder {
         .connect_timeout(env_secs("APITAP_HTTP_CONNECT_TIMEOUT", CONNECT_SECS))
         .pool_idle_timeout(idle)
         .tcp_nodelay(true)
-        // The one deadline that asks the right question. Probes start after a
-        // minute of silence, and the socket errors when nobody answers them —
+        // The one deadline that asks the right question. Probes start after
+        // 30 s of silence, and the socket errors when nobody answers them —
         // a transfer that is merely slow keeps sending and is never probed.
-        .tcp_keepalive(Duration::from_secs(60));
+        .tcp_keepalive(Duration::from_secs(30));
     // Opt-in only, and it is a TOTAL request deadline despite its name in
     // reqwest — see the module note. A deployment that sets it is choosing to
     // fail long loads, which is sometimes what you want and never a default.

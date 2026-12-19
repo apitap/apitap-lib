@@ -1,4 +1,4 @@
-# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.69.11`)
+# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.70.0`)
 
 ## 1. All Supported Connection URLs
 
@@ -42,8 +42,15 @@ pw = quote(raw_password, safe="")  # encodes '/', '@', ':', '?', '#'
 - **S3-Compatible Object Storage (AWS S3, MinIO, Cloudflare R2, OVH, Hetzner, Scaleway)**:
   - `s3://<bucket>[/prefix]?format=parquet&endpoint=http://127.0.0.1:9000&region=us-east-1&access_key_id=...&secret_access_key=...`
   - Falls back to `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`. SigV4 signed in Rust (no `boto3`). `mode="replace"` only (publishes generational `part-<gen>-NNNNN.parquet`).
-- **Apache Iceberg (Any REST Catalog: Lakekeeper, Polaris, Nessie, Glue REST, R2 Data Catalog, S3 Tables)**:
-  - `iceberg://<catalog-host:port>/<namespace>?warehouse=<wh>&endpoint=<s3-endpoint>&region=us-east-1&access_key_id=...&secret_access_key=...&token=<bearer>&base=<prefix>&tls=0|1&int_encoding=plain|delta`
+- **Apache Iceberg (Any REST Catalog: AWS S3 Tables, AWS Glue REST, GCP BigLake, Lakekeeper, Polaris, Nessie, R2 Data Catalog)**:
+  - Generic / self-hosted: `iceberg://<catalog-host:port>/<namespace>[/<child>]?warehouse=<wh>&endpoint=<s3-endpoint>&region=us-east-1&access_key_id=...&secret_access_key=...&token=<bearer>&base=<prefix>&tls=0|1&int_encoding=plain|delta`
+  - **AWS S3 Tables** (auto-detects `auth=sigv4`, `signing_name=s3tables`, `region`, `base=iceberg`, and `X-Iceberg-Access-Delegation: vended-credentials`):
+    `iceberg://s3tables.<region>.amazonaws.com/<namespace>?warehouse=arn:aws:s3tables:<region>:<account>:bucket/<table-bucket>` (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` from env or URL params).
+  - **AWS Glue Iceberg REST** (auto-detects `auth=sigv4`, `signing_name=glue`, `region`, `base=iceberg`, and vended S3 credentials):
+    `iceberg://glue.<region>.amazonaws.com/<namespace>?warehouse=<account_id_or_catalog>[&location=s3://<bucket>/<prefix>]` (when creating new tables on Glue Data Catalog, `&location=s3://...` sets the namespace/table S3 prefix, or falls back automatically to an existing Glue database's `LocationUri` / `properties.location`).
+  - **GCP BigLake Iceberg REST (`gs://`)** (auto-detects `base=iceberg/v1/restcatalog`, OAuth2 `cloud-platform` Bearer auth, `x-goog-user-project`, vended `gcs.oauth2.token`, `gs://` storage, and multi-level namespaces):
+    `iceberg://biglake.googleapis.com/<namespace>[/<child>]?warehouse=gs://<bucket>&credentials=/path/sa.json[&project=<gcp-project-id>]` (or `&project=<gcp-project-id>&token=<oauth2-token>`).
+  - Explicit cloud auth overrides: `auth=none|bearer|sigv4|gcp`, `signing_name=s3tables|glue|execute-api`, `signing_region=<region>`, `access_delegation=vended-credentials|none`.
   - Modes: `replace` (overwrite snapshot), `append` (append snapshot), `merge` (equality-delete row-delta snapshot; single-column int/text/uuid PK), `log_based` (CDC snapshot commits).
   - Watermarks commit inside Iceberg snapshot properties (`apitap.watermark.<source>`). Leave `int_encoding=plain` (default) if Spark with Iceberg < 1.10 reads the table; `int_encoding=delta` is opt-in for DuckDB/PyIceberg/PyArrow/Iceberg >= 1.10.
 

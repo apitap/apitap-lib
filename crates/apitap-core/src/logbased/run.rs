@@ -561,8 +561,8 @@ impl Dest {
             Dest::Bq(_) => cdc_full_window_budget(),
             // Keep the M-61 `/ 2` split for two overlapped drain/apply windows
             // up to 64 MiB so repeated updates to the same PKs collapse in
-            // memory before flushing to ClickHouse (keeps 0.5c/256m at 14.5 MiB).
-            Dest::Ch(_) => env_window_override()
+            // memory before flushing to ClickHouse/Iceberg (keeps 0.5c/256m at 14.5 MiB).
+            Dest::Ch(_) | Dest::Ice(_) => env_window_override()
                 .unwrap_or_else(|| (window_budget() / 2).clamp(1 << 20, 64 << 20)),
             _ => cdc_window_budget(),
         }
@@ -598,6 +598,7 @@ impl Dest {
                 crate::pipeline::mem_limit_bytes(),
                 crate::pipeline::cpu_limit_cores(),
             ),
+            Dest::Ice(_) => ice_apply_lanes(crate::pipeline::mem_limit_bytes()),
             // CPU-bound paths default to serial until a measured win says
             // otherwise — at 0.5 core, concurrent CPU work shares the same
             // quota; only the round-trip waits can overlap.
@@ -619,6 +620,21 @@ impl Dest {
             Dest::Bq(_) => bq_bootstrap_lanes(),
             _ => 1,
         }
+    }
+}
+
+/// Concurrent Iceberg applies per window, bounded by the container's memory
+/// limit so multi-table WAN CDC (e.g. 10 dirty tables to AWS S3 Tables) overlaps
+/// S3/catalog RTTs without breaching the 256 MB cage ceiling (<= 205 MB peak).
+/// Each lane encodes only its own table's slice of the ONE shared window.
+fn ice_apply_lanes(mem: Option<u64>) -> usize {
+    const CAP: usize = 16;
+    match mem {
+        Some(m) if m <= (320 << 20) => {
+            ((m.saturating_sub(96 << 20) / (24 << 20)) as usize).clamp(2, 6)
+        }
+        Some(m) => ((m.saturating_sub(96 << 20) / (24 << 20)) as usize).clamp(2, CAP),
+        None => 12,
     }
 }
 
@@ -1279,6 +1295,7 @@ async fn run_group(
         // sharing the source and the destination table name could force
         // production to re-bootstrap and lose the changelog across the gap.
         let slot_owned = if have.is_empty() {
+            preflight_pg_bootstrap(&src, &dest, &ctxs).await?;
             slot_new.clone()
         } else {
             let existing = existing_slots(&src, &[slot_new.as_str(), slot_legacy.as_str()]).await?;
@@ -1580,6 +1597,7 @@ async fn run_group_mysql(
         }
 
         if present == 0 {
+            preflight_my_bootstrap(&dest, &ctxs).await?;
             // The full load is a nested run, exactly as on the Postgres path:
             // the tenure is held through the load and every finish, and the
             // release below is the only one.
@@ -1987,6 +2005,94 @@ fn bootstrap_lanes_for(lanes: usize, groups: usize) -> usize {
     (lanes / groups.max(1)).max(1)
 }
 
+/// Pre-flight Iceberg schema & PK check across ALL tables of a Postgres
+/// `log_based` group in ONE batched catalog query (<5 ms) BEFORE creating any
+/// publication, replication slot, or uploading a single byte.
+async fn preflight_pg_bootstrap(src: &PgPool, dest: &Dest, ctxs: &[TableCtx]) -> Result<()> {
+    let Dest::Ice(ice) = dest else {
+        return Ok(());
+    };
+    if ctxs.is_empty() {
+        return Ok(());
+    }
+    // Check single-column PK first (0 round-trips).
+    for c in ctxs {
+        crate::logbased::dest_ice::preflight_table_schema(
+            "postgres",
+            &c.qualified,
+            &c.pk_cols,
+            std::iter::empty(),
+        )?;
+    }
+    let relids: Vec<i64> = ctxs.iter().map(|c| c.relid as i64).collect();
+    let rows: Vec<(i64, String, String, Option<i32>)> = sqlx::query_as(
+        "SELECT a.attrelid::bigint AS relid, \
+                a.attname AS name, \
+                t.typname AS udt, \
+                CASE WHEN t.typname = 'numeric' AND a.atttypmod >= 4 \
+                     THEN (((a.atttypmod - 4) >> 16) & 65535) END::int4 AS p \
+         FROM pg_attribute a \
+         JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attrelid::bigint = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attrelid, a.attnum",
+    )
+    .bind(&relids)
+    .fetch_all(src)
+    .await
+    .map_err(db_err)?;
+
+    let mut by_rel: HashMap<u32, Vec<(String, String, Option<i32>)>> =
+        HashMap::with_capacity(ctxs.len());
+    for (relid, name, udt, prec) in rows {
+        by_rel
+            .entry(relid as u32)
+            .or_default()
+            .push((name, udt, prec));
+    }
+    for c in ctxs {
+        let cols = by_rel.get(&c.relid).map(Vec::as_slice).unwrap_or(&[]);
+        crate::logbased::dest_ice::preflight_table_schema(
+            "postgres",
+            &c.qualified,
+            &c.pk_cols,
+            cols.iter()
+                .map(|(name, udt, prec)| (name.as_str(), udt.as_str(), *prec, None)),
+        )?;
+    }
+    let dest_tables: Vec<&str> = ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+    ice.preflight_bootstrap_location(&dest_tables).await?;
+    Ok(())
+}
+
+/// Pre-flight Iceberg schema & PK check across ALL tables of a MySQL `log_based`
+/// group purely in memory (`0` extra queries) BEFORE uploading a single byte.
+async fn preflight_my_bootstrap(
+    dest: &Dest,
+    ctxs: &[crate::logbased::myrun::MyCtx],
+) -> Result<()> {
+    let Dest::Ice(ice) = dest else {
+        return Ok(());
+    };
+    for c in ctxs {
+        crate::logbased::dest_ice::preflight_table_schema(
+            "mysql",
+            &c.qualified,
+            &c.pk_cols,
+            c.schema.cols.iter().map(|col| {
+                (
+                    col.name.as_str(),
+                    col.udt.as_str(),
+                    col.precision,
+                    col.native_ddl.as_deref(),
+                )
+            }),
+        )?;
+    }
+    let dest_tables: Vec<&str> = ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+    ice.preflight_bootstrap_location(&dest_tables).await?;
+    Ok(())
+}
+
 async fn bootstrap_group(
     src_url: &str,
     dst_url: &str,
@@ -2102,6 +2208,7 @@ async fn bootstrap_group(
             }
             dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
             let _turn = bootstrap_turn(dest).await;
+            crate::progress::set_label(&c.table_arg);
             // Divide the container budget by BOTH concurrent bootstrap lanes
             // (e.g. BigQuery's 2-table overlap) AND any sibling draining groups.
             let denom = bootstrap_budget_denom(concurrency, draining_groups());
@@ -2114,6 +2221,12 @@ async fn bootstrap_group(
                 denom,
             ))
             .await?;
+            // Iceberg, ClickHouse, and BigQuery count rows live in flight during
+            // transfer_within; Postgres raw COPY passthrough and MySQL TSV relay do not.
+            if matches!(dest, Dest::Pg(_) | Dest::My(_)) && r.rows > 0 {
+                crate::progress::add_rows(r.rows);
+            }
+            crate::progress::table_done();
             Ok((r.rows, r.parallel))
         }
     }))
@@ -3078,6 +3191,9 @@ async fn apply_windows(
         let _ = applied_tx.send(o.id.end());
         drop(o);
         drop(guard);
+        if lanes > 1 && members.len() > 1 {
+            crate::trim_heap();
+        }
         let total: u64 = rows_per.iter().sum();
         crate::progress::add_rows(total - reported_rows);
         reported_rows = total;
@@ -4186,5 +4302,14 @@ mod tests {
         assert_eq!(bootstrap_budget_denom(2, 0), 2);
         assert_eq!(bootstrap_budget_denom(2, 1), 4);
         assert_eq!(bootstrap_budget_denom(1, 0), 1);
+    }
+
+    #[test]
+    fn iceberg_apply_lanes_scale_safely_within_256m_cage() {
+        assert_eq!(ice_apply_lanes(Some(256 << 20)), 6);
+        assert_eq!(ice_apply_lanes(Some(192 << 20)), 4);
+        assert_eq!(ice_apply_lanes(Some(128 << 20)), 2);
+        assert_eq!(ice_apply_lanes(Some(512 << 20)), 16);
+        assert_eq!(ice_apply_lanes(None), 12);
     }
 }

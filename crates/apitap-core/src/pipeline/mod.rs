@@ -1038,6 +1038,7 @@ where
     });
 
     let n_jobs = jobs.len();
+    crate::progress::set_tables_total_if_unset(n_jobs);
     let sem = tokio::sync::Semaphore::new(budget);
     let mut futs = FuturesUnordered::new();
     for job in jobs {

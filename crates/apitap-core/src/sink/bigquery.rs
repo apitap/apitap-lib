@@ -3167,6 +3167,7 @@ impl Loader for BqLoader {
                     pq_l.pg_budget = st.pq.rg_budget_rem();
                     drop(st);
                     pq_l.own_rows += batch_n;
+                    crate::progress::add_rows(batch_n);
                 }
                 match stop {
                     PgStageStop::Full | PgStageStop::Trailer => {}
@@ -3205,6 +3206,9 @@ impl Loader for BqLoader {
             (consumed, state, added)
         };
         pq_l.own_rows += added;
+        if added > 0 {
+            crate::progress::add_rows(added);
+        }
         pq_l.slot.t_transcode_ns.fetch_add(
             t0.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -4778,9 +4782,11 @@ mod tests {
         assert!(!super::bq_bytes_col("mysql", &col("geometry")));
         assert!(!super::bq_parquet_col_ok("mysql", &col("geometry")));
         assert!(!super::bq_bytes_col("github+api", &col("bytea")));
-        // The shared gate is unchanged.
-        assert!(!crate::wire::bqparquet::parquet_col_ok("postgres", "bytea", None));
-        assert!(!crate::wire::bqparquet::parquet_col_ok("mysql", "blob", None));
+        // The shared parquet gate now encodes PG bytea & MySQL binary/blob as BYTE_ARRAY too.
+        assert!(crate::wire::bqparquet::parquet_col_ok("postgres", "bytea", None));
+        assert!(crate::wire::bqparquet::parquet_col_ok("mysql", "blob", None));
+        assert!(!crate::wire::bqparquet::parquet_col_ok("postgres", "bit", None));
+        assert!(!crate::wire::bqparquet::parquet_col_ok("mysql", "geometry", None));
     }
 
     /// D19: the state rows a load job carried, as one INSERT with the same
