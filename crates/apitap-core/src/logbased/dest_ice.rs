@@ -136,12 +136,33 @@ impl IceDest {
         self.store.set_batch_commits(on);
     }
 
-    /// Commit all pending pre-uploaded CDC window batches (1 REST POST per table).
+    /// Whether batched Iceberg REST commits are currently active.
+    pub(crate) fn is_batch_commits(&self) -> bool {
+        self.store.is_batch_commits()
+    }
+
+    /// Seed the Postgres slot group's durable member watermarks before a drain.
+    pub(crate) fn seed_durable_watermarks<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a str, u64)>,
+    ) {
+        self.store.seed_durable_watermarks(entries);
+    }
+
+    /// Clamp a candidate slot-confirmation LSN to the minimum durably committed
+    /// watermark across all seeded members of this group.
+    pub(crate) fn clamp_slot_lsn(&self, candidate: u64) -> u64 {
+        self.store.clamp_slot_lsn(candidate)
+    }
+
+    /// Commit all pending pre-uploaded CDC window batches and deferred idle
+    /// watermarks (1 REST POST per table).
     pub(crate) async fn flush_pending_commits(&self) -> Result<()> {
         self.store.flush_pending_commits().await
     }
 
-    /// Whether any table has pre-uploaded windows awaiting batched commit.
+    /// Whether any table has pre-uploaded windows or deferred watermarks
+    /// awaiting commit.
     pub(crate) async fn has_pending_commits(&self) -> bool {
         self.store.has_pending_commits().await
     }
@@ -855,6 +876,15 @@ mod store {
         /// batched Iceberg REST `AddSnapshot` commit on drain completion.
         batch_commits: AtomicBool,
         pending_batches: tokio::sync::Mutex<HashMap<String, (CdcBound, Vec<UploadedCdcWindow>)>>,
+        /// Deferred props-only watermarks for idle tables (keyed by bare table ->
+        /// source_id -> `(raw_table, lsn, rows)`), flushed on drain completion so
+        /// every group member reaches `last_end` before the Postgres slot advances.
+        pending_watermarks: tokio::sync::Mutex<
+            HashMap<String, std::collections::BTreeMap<String, (String, u64, u64)>>,
+        >,
+        /// Minimum durably committed watermark per `(bare_table, source_id)` in a
+        /// seeded Postgres slot group, used to clamp `standby_status` LSNs.
+        durable_watermarks: std::sync::Mutex<HashMap<(String, String), u64>>,
     }
 
     /// Vended credential cache TTL: 20 min is well under AWS STS / GCP OAuth2
@@ -1051,6 +1081,8 @@ mod store {
                 meta_cache: Default::default(),
                 batch_commits: AtomicBool::new(false),
                 pending_batches: tokio::sync::Mutex::new(HashMap::new()),
+                pending_watermarks: tokio::sync::Mutex::new(HashMap::new()),
+                durable_watermarks: Default::default(),
             })
         }
 
@@ -1058,58 +1090,165 @@ mod store {
             self.batch_commits.store(on, Ordering::Release);
         }
 
-        pub(crate) async fn has_pending_commits(&self) -> bool {
-            !self.pending_batches.lock().await.is_empty()
+        pub(crate) fn is_batch_commits(&self) -> bool {
+            self.batch_commits.load(Ordering::Acquire)
         }
 
-        /// Commit any queued pre-uploaded windows for `dest_table` in ONE REST POST.
+        pub(crate) fn seed_durable_watermarks<'a>(
+            &self,
+            entries: impl IntoIterator<Item = (&'a str, &'a str, u64)>,
+        ) {
+            let mut map = self.durable_watermarks.lock().expect("durable watermarks");
+            map.clear();
+            for (dest_table, source_id, lsn) in entries {
+                map.insert((bare(dest_table).to_string(), source_id.to_string()), lsn);
+            }
+        }
+
+        pub(crate) fn clamp_slot_lsn(&self, candidate: u64) -> u64 {
+            let map = self.durable_watermarks.lock().expect("durable watermarks");
+            map.values()
+                .copied()
+                .min()
+                .map_or(candidate, |floor| candidate.min(floor))
+        }
+
+        fn record_durable_watermark(&self, bare_table: &str, source_id: &str, lsn: u64) {
+            let mut map = self.durable_watermarks.lock().expect("durable watermarks");
+            if let Some(v) = map.get_mut(&(bare_table.to_string(), source_id.to_string())) {
+                *v = (*v).max(lsn);
+            }
+        }
+
+        fn record_batch_durable(&self, bare_table: &str, marks: &[(String, u64)]) {
+            let mut map = self.durable_watermarks.lock().expect("durable watermarks");
+            for (sid, lsn) in marks {
+                if let Some(v) = map.get_mut(&(bare_table.to_string(), sid.clone())) {
+                    *v = (*v).max(*lsn);
+                }
+            }
+        }
+
+        pub(crate) async fn has_pending_commits(&self) -> bool {
+            !self.pending_batches.lock().await.is_empty()
+                || !self.pending_watermarks.lock().await.is_empty()
+        }
+
+        /// Commit any queued pre-uploaded windows (and/or deferred idle watermarks)
+        /// for `dest_table` in ONE REST POST.
         pub(crate) async fn flush_table_pending(&self, dest_table: &str) -> Result<()> {
             let bt = bare(dest_table).to_string();
             let entry = self.pending_batches.lock().await.remove(&bt);
-            let Some((bound, windows)) = entry else {
-                return Ok(());
-            };
-            if windows.is_empty() {
-                return Ok(());
-            }
-            match bound.cdc_commit_batch(windows).await {
-                Ok(new_meta) => {
-                    self.update_cached_meta(&bt, new_meta);
-                    Ok(())
+            let wm_entry = self.pending_watermarks.lock().await.remove(&bt);
+            if let Some((bound, mut windows)) = entry {
+                if !windows.is_empty() {
+                    if let Some(wm_map) = wm_entry {
+                        fold_pending_wm_into_windows(&mut windows, wm_map);
+                    }
+                    let marks = collect_window_marks(&windows);
+                    return match bound.cdc_commit_batch(windows).await {
+                        Ok(new_meta) => {
+                            self.update_cached_meta(&bt, new_meta);
+                            self.record_batch_durable(&bt, &marks);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            self.invalidate_table(&bt);
+                            Err(e)
+                        }
+                    };
                 }
-                Err(e) => {
-                    self.invalidate_table(&bt);
-                    Err(e)
+            }
+            if let Some(wm_map) = wm_entry {
+                if !wm_map.is_empty() {
+                    let batch: Vec<(String, String, u64, u64)> = wm_map
+                        .into_iter()
+                        .map(|(sid, (rt, lsn, r))| (rt, sid, lsn, r))
+                        .collect();
+                    self.commit_set_batch(&bt, batch).await?;
                 }
             }
+            Ok(())
         }
 
-        /// Commit all queued pre-uploaded window batches across all tables (concurrently,
-        /// up to 6 tables at once, 1 REST POST per table).
+        /// Commit all queued pre-uploaded window batches and deferred idle
+        /// watermarks across all tables (concurrently, up to 6 tables at once,
+        /// 1 REST POST per table).
         pub(crate) async fn flush_pending_commits(&self) -> Result<()> {
-            let drained: Vec<(String, CdcBound, Vec<UploadedCdcWindow>)> = {
+            let mut drained_batches: Vec<(String, CdcBound, Vec<UploadedCdcWindow>)> = {
                 let mut map = self.pending_batches.lock().await;
                 map.drain().map(|(k, (b, ws))| (k, b, ws)).collect()
             };
-            if drained.is_empty() {
+            let mut drained_wms: HashMap<
+                String,
+                std::collections::BTreeMap<String, (String, u64, u64)>,
+            > = {
+                let mut map = self.pending_watermarks.lock().await;
+                map.drain().collect()
+            };
+            for (bt, _, windows) in &mut drained_batches {
+                if let Some(wm_map) = drained_wms.remove(bt) {
+                    if !windows.is_empty() {
+                        fold_pending_wm_into_windows(windows, wm_map);
+                    } else if !wm_map.is_empty() {
+                        drained_wms.insert(bt.clone(), wm_map);
+                    }
+                }
+            }
+            drained_batches.retain(|(_, _, ws)| !ws.is_empty());
+            drained_wms.retain(|_, m| !m.is_empty());
+            if drained_batches.is_empty() && drained_wms.is_empty() {
                 return Ok(());
             }
             use futures::stream::{self, StreamExt};
-            let results: Vec<(String, Result<Option<iceberg::spec::TableMetadata>>)> =
-                stream::iter(drained)
+            let mut first_err = None;
+            if !drained_batches.is_empty() {
+                let results: Vec<(
+                    String,
+                    Vec<(String, u64)>,
+                    Result<Option<iceberg::spec::TableMetadata>>,
+                )> = stream::iter(drained_batches)
                     .map(|(bt, bound, windows)| async move {
+                        let marks = collect_window_marks(&windows);
                         let r = bound.cdc_commit_batch(windows).await;
-                        (bt, r)
+                        (bt, marks, r)
                     })
                     .buffer_unordered(6)
                     .collect()
                     .await;
-            let mut first_err = None;
-            for (bt, r) in results {
-                match r {
-                    Ok(new_meta) => self.update_cached_meta(&bt, new_meta),
-                    Err(e) => {
-                        self.invalidate_table(&bt);
+                for (bt, marks, r) in results {
+                    match r {
+                        Ok(new_meta) => {
+                            self.update_cached_meta(&bt, new_meta);
+                            self.record_batch_durable(&bt, &marks);
+                        }
+                        Err(e) => {
+                            self.invalidate_table(&bt);
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            if !drained_wms.is_empty() {
+                let wm_jobs: Vec<(String, Vec<(String, String, u64, u64)>)> = drained_wms
+                    .into_iter()
+                    .map(|(bt, m)| {
+                        let batch = m
+                            .into_iter()
+                            .map(|(sid, (rt, lsn, r))| (rt, sid, lsn, r))
+                            .collect();
+                        (bt, batch)
+                    })
+                    .collect();
+                let wm_results: Vec<Result<()>> = stream::iter(wm_jobs)
+                    .map(|(bt, batch)| async move { self.commit_set_batch(&bt, batch).await })
+                    .buffer_unordered(6)
+                    .collect()
+                    .await;
+                for r in wm_results {
+                    if let Err(e) = r {
                         if first_err.is_none() {
                             first_err = Some(e);
                         }
@@ -1122,8 +1261,10 @@ mod store {
             }
         }
 
-        /// Sweep all uncommitted pre-uploaded Parquet objects on drain error.
+        /// Sweep all uncommitted pre-uploaded Parquet objects and drop deferred
+        /// watermarks on drain error.
         pub(crate) async fn abort_pending_commits(&self) {
+            self.pending_watermarks.lock().await.clear();
             let drained: Vec<(CdcBound, Vec<UploadedCdcWindow>)> = {
                 let mut map = self.pending_batches.lock().await;
                 map.drain().map(|(_, v)| v).collect()
@@ -1360,8 +1501,24 @@ mod store {
                             window,
                             ..
                         } = staged.take().expect("the carried window");
+                        let bt = bare(&table).to_string();
+                        if let Some(wm_map) = self.pending_watermarks.lock().await.remove(&bt) {
+                            for (psid, (_rt, plsn, prows)) in wm_map {
+                                if psid == source_id && plsn <= lsn {
+                                    continue;
+                                }
+                                if let Some(ex) =
+                                    staged_extras.iter_mut().find(|(s, _, _)| *s == psid)
+                                {
+                                    if plsn > ex.1 {
+                                        *ex = (psid, plsn, prows);
+                                    }
+                                } else {
+                                    staged_extras.push((psid, plsn, prows));
+                                }
+                            }
+                        }
                         if self.batch_commits.load(Ordering::Acquire) {
-                            let bt = bare(&table).to_string();
                             // Upload data/deletes Parquet immediately and drop RAM buffers right
                             // away; keep only lightweight (~500 B) metadata until drain end or
                             // 64-window checkpoint.
@@ -1417,7 +1574,13 @@ mod store {
                                 )
                                 .await
                             {
-                                Ok(new_meta) => self.update_cached_meta(&table, new_meta),
+                                Ok(new_meta) => {
+                                    self.update_cached_meta(&table, new_meta);
+                                    self.record_durable_watermark(&bt, &source_id, lsn);
+                                    for (esid, elsn, _) in &staged_extras {
+                                        self.record_durable_watermark(&bt, esid, *elsn);
+                                    }
+                                }
                                 Err(e) => {
                                     self.invalidate_table(&table);
                                     return Err(e);
@@ -1433,13 +1596,36 @@ mod store {
                     } => {
                         let bt = bare(&table).to_string();
                         if self.batch_commits.load(Ordering::Acquire) {
-                            let mut map = self.pending_batches.lock().await;
-                            if let Some((_, ws)) = map.get_mut(&bt) {
-                                if let Some(last) = ws.last_mut() {
-                                    last.extra_marks.push((source_id, lsn, rows));
-                                    continue;
+                            let folded = {
+                                let mut map = self.pending_batches.lock().await;
+                                if let Some((_, ws)) = map.get_mut(&bt) {
+                                    if let Some(last) = ws.last_mut() {
+                                        if let Some(ex) = last
+                                            .extra_marks
+                                            .iter_mut()
+                                            .find(|(s, _, _)| *s == source_id)
+                                        {
+                                            *ex = (source_id.clone(), lsn, rows);
+                                        } else {
+                                            last.extra_marks.push((source_id.clone(), lsn, rows));
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
                                 }
+                            };
+                            if !folded {
+                                self.pending_watermarks
+                                    .lock()
+                                    .await
+                                    .entry(bt)
+                                    .or_default()
+                                    .insert(source_id, (table, lsn, rows));
                             }
+                            continue;
                         }
                         let key = (table.clone(), source_id.clone());
                         let due = rows > 0
@@ -1450,18 +1636,49 @@ mod store {
                                 .get(&key)
                                 .is_none_or(|at| at.elapsed() >= IDLE_STAMP_EVERY);
                         if due {
+                            let mut extra_pending = Vec::new();
+                            if let Some(wm_map) = self.pending_watermarks.lock().await.remove(&bt) {
+                                for (psid, (ptbl, plsn, prows)) in wm_map {
+                                    if psid != source_id {
+                                        extra_pending.push((ptbl, psid, plsn, prows));
+                                    }
+                                }
+                            }
                             if let Some((_, batch)) =
                                 pending_sets.iter_mut().find(|(t, _)| *t == bt)
                             {
+                                batch.extend(extra_pending);
                                 batch.push((table, source_id, lsn, rows));
                             } else {
-                                pending_sets.push((bt, vec![(table, source_id, lsn, rows)]));
+                                extra_pending.push((table, source_id, lsn, rows));
+                                pending_sets.push((bt, extra_pending));
                             }
+                        } else {
+                            self.pending_watermarks
+                                .lock()
+                                .await
+                                .entry(bt)
+                                .or_default()
+                                .insert(source_id, (table, lsn, rows));
                         }
                     }
                     Watermark::Clear { table, source_id } => {
                         for (bt, batch) in flush_sets(&mut pending_sets) {
                             self.commit_set_batch(&bt, batch).await?;
+                        }
+                        {
+                            let bt = bare(&table);
+                            let mut pmap = self.pending_watermarks.lock().await;
+                            if let Some(m) = pmap.get_mut(bt) {
+                                m.remove(&source_id);
+                                if m.is_empty() {
+                                    pmap.remove(bt);
+                                }
+                            }
+                            self.durable_watermarks
+                                .lock()
+                                .expect("durable watermarks")
+                                .remove(&(bt.to_string(), source_id.clone()));
                         }
                         self.flush_table_pending(&table).await?;
                         self.invalidate_table(&table);
@@ -1497,7 +1714,12 @@ mod store {
                 .map(|(_, sid, lsn, rows)| (sid.clone(), *lsn, *rows))
                 .collect();
             match cdc_set_watermarks(&self.conn, bare_table, cached, &args).await {
-                Ok(new_meta) => self.update_cached_meta(bare_table, new_meta),
+                Ok(new_meta) => {
+                    self.update_cached_meta(bare_table, new_meta);
+                    for (_, sid, lsn, _) in &batch {
+                        self.record_durable_watermark(bare_table, sid, *lsn);
+                    }
+                }
                 Err(e) => {
                     self.invalidate_table(bare_table);
                     return Err(e);
@@ -1514,6 +1736,48 @@ mod store {
             }
             Ok(())
         }
+    }
+
+    fn fold_pending_wm_into_windows(
+        windows: &mut [UploadedCdcWindow],
+        wm_map: std::collections::BTreeMap<String, (String, u64, u64)>,
+    ) {
+        if windows.is_empty() {
+            return;
+        }
+        for (psid, (_rt, plsn, prows)) in wm_map {
+            let max_existing = windows
+                .iter()
+                .flat_map(|w| {
+                    let main = (w.source_id == psid).then_some(w.end_lsn);
+                    let extras = w
+                        .extra_marks
+                        .iter()
+                        .filter(|(s, _, _)| *s == psid)
+                        .map(|(_, l, _)| *l);
+                    main.into_iter().chain(extras)
+                })
+                .max();
+            if max_existing.is_none_or(|m| plsn > m) {
+                let last = windows.last_mut().expect("non-empty windows");
+                if let Some(ex) = last.extra_marks.iter_mut().find(|(s, _, _)| *s == psid) {
+                    *ex = (psid, plsn, prows);
+                } else {
+                    last.extra_marks.push((psid, plsn, prows));
+                }
+            }
+        }
+    }
+
+    fn collect_window_marks(windows: &[UploadedCdcWindow]) -> Vec<(String, u64)> {
+        let mut out = Vec::with_capacity(windows.len());
+        for w in windows {
+            out.push((w.source_id.clone(), w.end_lsn));
+            for (sid, lsn, _) in &w.extra_marks {
+                out.push((sid.clone(), *lsn));
+            }
+        }
+        out
     }
 }
 
@@ -1946,5 +2210,298 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// Stateful mock Iceberg REST catalog for testing multi-window idle watermark
+    /// flushing and slot LSN safety without external services.
+    async fn stateful_catalog(
+        tables: &[&str],
+    ) -> (
+        String,
+        std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<
+                    String,
+                    (std::collections::HashMap<String, String>, usize),
+                >,
+            >,
+        >,
+    ) {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state: Arc<Mutex<HashMap<String, (HashMap<String, String>, usize)>>> = Arc::new(
+            Mutex::new(
+                tables
+                    .iter()
+                    .map(|t| (t.to_string(), (HashMap::new(), 0usize)))
+                    .collect(),
+            ),
+        );
+        let st_srv = state.clone();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let st = st_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                for ln in hdr.lines() {
+                                    if let Some((k, v)) = ln.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let he = match header_end {
+                        Some(h) => h,
+                        None => return,
+                    };
+                    let head = String::from_utf8_lossy(&raw[..he]);
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                    let body = &raw[he..he + content_len.min(raw.len() - he)];
+
+                    let (status, resp_body) = if path.ends_with("/config") {
+                        ("200 OK", "{}".to_string())
+                    } else if let Some(tbl) = path.rsplit("/tables/").next().filter(|_| path.contains("/tables/")) {
+                        let mut guard = st.lock().unwrap();
+                        if let Some((props, commits)) = guard.get_mut(tbl) {
+                            if method == "POST" {
+                                *commits += 1;
+                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                                    if let Some(upds) = v["updates"].as_array() {
+                                        for upd in upds {
+                                            if upd["action"].as_str() == Some("set-properties") {
+                                                if let Some(m) = upd["updates"].as_object() {
+                                                    for (k, val) in m {
+                                                        if let Some(sv) = val.as_str() {
+                                                            props.insert(k.clone(), sv.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let meta = serde_json::json!({
+                                "format-version": 2,
+                                "table-uuid": "11111111-2222-3333-4444-555555555555",
+                                "location": format!("s3://mock-bkt/wh/ns/{tbl}"),
+                                "last-sequence-number": 0,
+                                "last-updated-ms": 1700000000000i64,
+                                "last-column-id": 1,
+                                "current-schema-id": 0,
+                                "schemas": [{
+                                    "type": "struct",
+                                    "schema-id": 0,
+                                    "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+                                }],
+                                "default-spec-id": 0,
+                                "partition-specs": [{"spec-id": 0, "fields": []}],
+                                "last-partition-id": 999,
+                                "default-sort-order-id": 0,
+                                "sort-orders": [{"order-id": 0, "fields": []}],
+                                "properties": props.clone(),
+                                "snapshots": [],
+                                "refs": {}
+                            });
+                            let wrap = serde_json::json!({
+                                "metadata-location": format!("s3://mock-bkt/wh/ns/{tbl}/metadata/v1.json"),
+                                "metadata": meta,
+                            });
+                            ("200 OK", wrap.to_string())
+                        } else {
+                            ("404 Not Found", r#"{"error":{"message":"not found"}}"#.to_string())
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (
+            format!("iceberg://127.0.0.1:{port}/ns?access_key_id=k&secret_access_key=s"),
+            state,
+        )
+    }
+
+    /// Regression test for multi-table batched Iceberg CDC where an idle sibling
+    /// (or a table that just flushed at a 64-window checkpoint) sees trailing
+    /// 0-row windows within 60s before `ws.standby_status(last_end)` confirms
+    /// the shared Postgres replication slot.
+    #[test]
+    fn batched_idle_sibling_watermarks_flush_to_last_end() {
+        use crate::lease::Fence;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (url, state) = stateful_catalog(&["orders_01", "orders_02"]).await;
+                let store = IceStore::connect(&url).await.unwrap();
+                store.seed_durable_watermarks([
+                    ("orders_01", "src1", 10_000_000_000),
+                    ("orders_02", "src1", 10_000_000_000),
+                ]);
+                store.set_batch_commits(true);
+
+                // 5 trailing idle windows on orders_01 within <60s (after a mid-drain
+                // checkpoint or when only sibling orders_02 has row changes).
+                for lsn in [
+                    10_048_633_040u64,
+                    10_100_000_000,
+                    10_150_000_000,
+                    10_200_000_000,
+                    10_290_482_464,
+                ] {
+                    let u = store.open_unit(&["orders_01".into()], "tok").await.unwrap();
+                    store
+                        .close_unit(
+                            u,
+                            "tok",
+                            vec![Watermark::Set {
+                                table: "orders_01".into(),
+                                source_id: "src1".into(),
+                                lsn,
+                                rows: 0,
+                            }],
+                        )
+                        .await
+                        .unwrap();
+                }
+
+                // Zero mid-drain REST commits before flush_pending_commits(), and slot LSN
+                // stays clamped at the seeded durable floor until both tables flush.
+                assert_eq!(
+                    state.lock().unwrap()["orders_01"].1,
+                    0,
+                    "batched mode must not fire mid-drain idle REST commits"
+                );
+                assert!(
+                    store.has_pending_commits().await,
+                    "unflushed idle sibling watermarks must keep has_pending_commits() true"
+                );
+                assert_eq!(store.clamp_slot_lsn(10_290_482_464), 10_000_000_000);
+
+                // Also queue orders_02 at last_end so both group members reach last_end.
+                let u2 = store.open_unit(&["orders_02".into()], "tok").await.unwrap();
+                store
+                    .close_unit(
+                        u2,
+                        "tok",
+                        vec![Watermark::Set {
+                            table: "orders_02".into(),
+                            source_id: "src1".into(),
+                            lsn: 10_290_482_464,
+                            rows: 0,
+                        }],
+                    )
+                    .await
+                    .unwrap();
+
+                store.flush_pending_commits().await.unwrap();
+
+                let (props, commits) = state.lock().unwrap()["orders_01"].clone();
+                assert_eq!(commits, 1, "expected exactly 1 final watermark POST on flush");
+                assert_eq!(
+                    props.get("apitap.watermark.src1").map(String::as_str),
+                    Some("10290482464"),
+                    "orders_01 watermark must reach last_end before Postgres slot confirms it"
+                );
+                assert_eq!(store.clamp_slot_lsn(10_290_482_464), 10_290_482_464);
+                assert!(!store.has_pending_commits().await);
+
+                // Non-batched (follow) mode: IDLE_STAMP_EVERY throttles window 2 (<60s),
+                // clamping slot confirmation until flush_pending_commits() on follow exit.
+                store.set_batch_commits(false);
+                for (tbl, lsn) in [
+                    ("orders_01", 10_300_000_000u64),
+                    ("orders_02", 10_300_000_000),
+                ] {
+                    let u = store.open_unit(&[tbl.into()], "tok").await.unwrap();
+                    store
+                        .close_unit(
+                            u,
+                            "tok",
+                            vec![Watermark::Set {
+                                table: tbl.into(),
+                                source_id: "src1".into(),
+                                lsn,
+                                rows: 1,
+                            }],
+                        )
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(store.clamp_slot_lsn(10_300_000_000), 10_300_000_000);
+
+                // Window 1 (idle) stamps orders_02 immediately (idle_stamped cleared by rows=1 above);
+                // Window 2 (idle, <60s) is throttled and held in pending_watermarks while orders_01
+                // advances with rows=1.
+                for (tbl, lsn, rows) in [
+                    ("orders_01", 10_350_000_000u64, 1u64),
+                    ("orders_02", 10_350_000_000, 0),
+                    ("orders_01", 10_400_000_000, 1),
+                    ("orders_02", 10_400_000_000, 0),
+                ] {
+                    let u = store.open_unit(&[tbl.into()], "tok").await.unwrap();
+                    store
+                        .close_unit(
+                            u,
+                            "tok",
+                            vec![Watermark::Set {
+                                table: tbl.into(),
+                                source_id: "src1".into(),
+                                lsn,
+                                rows,
+                            }],
+                        )
+                        .await
+                        .unwrap();
+                }
+                // Before flush_pending_commits(), orders_02 is still durably at 10_350_000_000.
+                assert_eq!(store.clamp_slot_lsn(10_400_000_000), 10_350_000_000);
+                store.flush_pending_commits().await.unwrap();
+                assert_eq!(
+                    state.lock().unwrap()["orders_02"]
+                        .0
+                        .get("apitap.watermark.src1")
+                        .map(String::as_str),
+                    Some("10400000000")
+                );
+                assert_eq!(store.clamp_slot_lsn(10_400_000_000), 10_400_000_000);
+            });
     }
 }

@@ -1772,6 +1772,7 @@ async fn run_group_mysql(
             .collect();
         let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
         let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
+        let (durable_tx, _durable_rx) = tokio::sync::watch::channel::<u64>(wm);
         let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
         let inflight = raw_binlog.then(|| {
             (
@@ -1789,6 +1790,7 @@ async fn run_group_mysql(
             floors,
             win_rx,
             applied_tx,
+            durable_tx,
             inflight.clone(),
         ));
         let drained = run_overlapped(
@@ -2543,7 +2545,8 @@ async fn drain_group(
 
     let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
     let (applied_tx, applied_rx) = tokio::sync::watch::channel::<u64>(wm);
-    let applied_rx_end = applied_rx.clone();
+    let (durable_tx, durable_rx) = tokio::sync::watch::channel::<u64>(wm);
+    let durable_rx_end = durable_rx.clone();
     let members: Vec<crate::logbased::dest_bq::Member> = ctxs
         .iter()
         .map(|c| {
@@ -2559,6 +2562,11 @@ async fn drain_group(
         .map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
     let batch_ice = matches!(tenure.dest(), Dest::Ice(_)) && follow.is_none();
     if let Dest::Ice(ice) = tenure.dest() {
+        ice.seed_durable_watermarks(
+            ctxs.iter()
+                .zip(floors.iter())
+                .map(|(c, &f)| (c.dest_table.as_str(), c.source_id.as_str(), f)),
+        );
         ice.set_batch_commits(batch_ice);
     }
     let apply = AbortOnDrop::spawn(apply_windows(
@@ -2568,6 +2576,7 @@ async fn drain_group(
         floors,
         win_rx,
         applied_tx,
+        durable_tx,
         None,
     ));
     let drained = run_overlapped(
@@ -2575,6 +2584,7 @@ async fn drain_group(
             &mut ws,
             win_tx,
             applied_rx,
+            durable_rx,
             wm,
             stop_line,
             &key_cols,
@@ -2596,10 +2606,11 @@ async fn drain_group(
             ice.abort_pending_commits().await;
         }
     }
-    let final_wm = *applied_rx_end.borrow();
+    let final_wm = *durable_rx_end.borrow();
     if drained.is_ok() && final_wm > wm && matches!(tenure.dest(), Dest::Ice(_)) {
-        // Batched Iceberg commits only advance `applied_tx` AFTER `flush_pending_commits()`
-        // lands durably; report the final confirmed LSN before stopping replication.
+        // Batched / throttled Iceberg commits only advance `durable_tx` AFTER
+        // `flush_pending_commits()` lands durably across every group member;
+        // report the final confirmed LSN before stopping replication.
         let _ = ws.standby_status(final_wm, false).await;
     }
     ws.stop_replication().await.ok();
@@ -2674,6 +2685,7 @@ async fn drain_loop(
     ws: &mut Walsender,
     win_tx: tokio::sync::mpsc::Sender<DrainOutcome>,
     mut applied_rx: tokio::sync::watch::Receiver<u64>,
+    durable_rx: tokio::sync::watch::Receiver<u64>,
     wm: u64,
     stop_line: u64,
     key_cols: &HashMap<String, Vec<String>>,
@@ -2718,7 +2730,7 @@ async fn drain_loop(
             key_cols,
             window_max_secs(),
             budget,
-            &applied_rx,
+            &durable_rx,
             changelog,
             follow_ctx,
             keep_binary,
@@ -2742,7 +2754,7 @@ async fn drain_loop(
         // every window but a spilled transaction's chunk: that one holds the
         // watermark (`end` == `cur`) while its rows move on (`ver`), and was
         // dropped here when only `end` was compared.
-        if ver > cur_ver && send_window(ws, &win_tx, &mut applied_rx, outcome).await.is_err() {
+        if ver > cur_ver && send_window(ws, &win_tx, &durable_rx, outcome).await.is_err() {
             // Apply task died — its JoinHandle carries the real error.
             break;
         }
@@ -2762,10 +2774,10 @@ async fn drain_loop(
         // LSN stays strictly behind commits.
         while pending.len() > depth {
             let p = pending.pop_front().expect("depth >= 1 keeps one");
-            if wait_for_apply(ws, &mut applied_rx, p).await.is_err() {
+            if wait_for_apply(ws, &mut applied_rx, &durable_rx, p).await.is_err() {
                 break 'windows;
             }
-            ws.standby_status(p, false).await?;
+            ws.standby_status(p.min(*durable_rx.borrow()), false).await?;
         }
         if !hit {
             let Some(deadline) = follow else { break };
@@ -2791,8 +2803,8 @@ async fn drain_loop(
     // `drain`, and the seven gate legs that went red when this was a bare
     // confirmation.
     while let Some(p) = pending.pop_front() {
-        if wait_for_apply(ws, &mut applied_rx, p).await.is_ok() {
-            ws.standby_status(p, false).await?;
+        if wait_for_apply(ws, &mut applied_rx, &durable_rx, p).await.is_ok() {
+            ws.standby_status(p.min(*durable_rx.borrow()), false).await?;
         }
     }
     Ok(())
@@ -2806,7 +2818,7 @@ async fn drain_loop(
 async fn send_window(
     ws: &mut crate::wire::walsender::Walsender,
     win_tx: &tokio::sync::mpsc::Sender<DrainOutcome>,
-    applied_rx: &mut tokio::sync::watch::Receiver<u64>,
+    durable_rx: &tokio::sync::watch::Receiver<u64>,
     outcome: DrainOutcome,
 ) -> std::result::Result<(), ()> {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -2820,7 +2832,7 @@ async fn send_window(
                 return Ok(());
             }
             _ = tick.tick() => {
-                let _ = ws.standby_status(*applied_rx.borrow(), false).await;
+                let _ = ws.standby_status(*durable_rx.borrow(), false).await;
             }
         }
     }
@@ -2830,13 +2842,14 @@ async fn send_window(
 /// fed: a bare watch wait sent nothing, so an apply longer than the server's
 /// `wal_sender_timeout` (60 s default) got the walsender killed mid-run — in
 /// every run whose apply outlasted its drain (system review 2026-10-07,
-/// G0.4). While waiting, a standby status with the LATEST APPLIED lsn goes
-/// out every ≤10 s. A failed keepalive write is not a run error: the apply
+/// G0.4). While waiting, a standby status with the LATEST DURABLY APPLIED lsn
+/// goes out every ≤10 s. A failed keepalive write is not a run error: the apply
 /// still owns the result, and a dead socket is reported by the next window.
 /// `Err` means the watch closed — the apply task died.
 async fn wait_for_apply(
     ws: &mut crate::wire::walsender::Walsender,
     applied_rx: &mut tokio::sync::watch::Receiver<u64>,
+    durable_rx: &tokio::sync::watch::Receiver<u64>,
     p: u64,
 ) -> std::result::Result<(), ()> {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -2851,7 +2864,7 @@ async fn wait_for_apply(
                 return r.map(|_| ()).map_err(|_| ());
             }
             _ = tick.tick() => {
-                let _ = ws.standby_status(*applied_rx.borrow(), false).await;
+                let _ = ws.standby_status(*durable_rx.borrow(), false).await;
             }
         }
     }
@@ -2864,6 +2877,7 @@ async fn wait_for_apply(
 /// deadline and write their marks — the group-close shape, reused by the
 /// parallel insert-only path so the state advances on the contiguous prefix
 /// (design §14.21 item 1).
+#[allow(clippy::too_many_arguments)]
 async fn close_prefix_window(
     t: &Tenure<Dest>,
     dest: &Dest,
@@ -2871,6 +2885,7 @@ async fn close_prefix_window(
     per: Vec<(u64, Option<Watermark>, u64)>,
     rows_per: &mut [u64],
     applied_tx: &tokio::sync::watch::Sender<u64>,
+    durable_tx: &tokio::sync::watch::Sender<u64>,
     end: u64,
 ) -> Result<()> {
     // Members that skipped the window (already past it) carry no mark.
@@ -2888,6 +2903,7 @@ async fn close_prefix_window(
     for (i, (n, _, _)) in per.into_iter().enumerate() {
         rows_per[i] += n;
     }
+    let _ = durable_tx.send(end);
     let _ = applied_tx.send(end);
     Ok(())
 }
@@ -2909,6 +2925,7 @@ impl Drop for InflightApplyGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_windows(
     tenure: Arc<Tenure<Dest>>,
     src: Option<PgPool>,
@@ -2920,6 +2937,7 @@ async fn apply_windows(
     floors: Vec<u64>,
     mut win_rx: tokio::sync::mpsc::Receiver<DrainOutcome>,
     applied_tx: tokio::sync::watch::Sender<u64>,
+    durable_tx: tokio::sync::watch::Sender<u64>,
     inflight_track: Option<(
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<tokio::sync::Notify>,
@@ -3139,6 +3157,7 @@ async fn apply_windows(
                             per,
                             &mut rows_per,
                             &applied_tx,
+                            &durable_tx,
                             end,
                         )
                         .await?;
@@ -3222,15 +3241,22 @@ async fn apply_windows(
                 t_apply.elapsed().as_secs_f64(),
             );
         }
-        // Only advance the PG slot's `applied_tx` once data is durably committed.
-        // In batched Iceberg mode, `applied_tx` advances right after
-        // `flush_pending_commits()` below (or after a 64-window checkpoint).
-        let can_advance = match dest {
-            Dest::Ice(ice) => !ice.has_pending_commits().await,
-            _ => true,
-        };
-        if can_advance {
-            let _ = applied_tx.send(o.id.end());
+        // Only advance the PG slot's `durable_tx` once EVERY member table in the
+        // group has durably persisted that LSN. In follow mode (`!batch_commits`),
+        // `applied_tx` still advances so `wait_for_apply` never blocks on an idle
+        // sibling throttled by `IDLE_STAMP_EVERY`, while `durable_tx` clamps
+        // `standby_status` to the minimum durable member watermark.
+        match dest {
+            Dest::Ice(ice) => {
+                let _ = durable_tx.send(ice.clamp_slot_lsn(o.id.end()));
+                if !ice.is_batch_commits() || !ice.has_pending_commits().await {
+                    let _ = applied_tx.send(o.id.end());
+                }
+            }
+            _ => {
+                let _ = durable_tx.send(o.id.end());
+                let _ = applied_tx.send(o.id.end());
+            }
         }
         drop(o);
         drop(guard);
@@ -3244,6 +3270,7 @@ async fn apply_windows(
     if let Dest::Ice(ice) = dest {
         ice.flush_pending_commits().await?;
         if last_end > 0 {
+            let _ = durable_tx.send(ice.clamp_slot_lsn(last_end));
             let _ = applied_tx.send(last_end);
         }
     }
