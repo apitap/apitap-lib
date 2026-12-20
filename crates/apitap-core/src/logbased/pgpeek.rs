@@ -1064,6 +1064,9 @@ pub(crate) async fn try_parallel_peek_drain(
         floors[0],
     )
     .await?;
+    if let Dest::Ice(ice) = tenure.dest() {
+        ice.flush_pending_commits().await?;
+    }
     crate::progress::add_rows(applied_rows);
 
     // O(1) ~2 ms slot confirmation via Walsender standby status (exact u64 match
