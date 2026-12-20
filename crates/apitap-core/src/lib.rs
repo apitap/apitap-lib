@@ -34,6 +34,7 @@ mod error;
 mod gcp;
 mod guard;
 mod http;
+pub(crate) mod ice_read;
 mod lease;
 mod logbased;
 mod naming;

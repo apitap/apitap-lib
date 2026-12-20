@@ -11,14 +11,14 @@ description: >-
   ClickHouse/Iceberg/BigQuery/S3/Parquet in Python with low memory, or wants to
   join tables across Postgres and MySQL without staging.
 license: MIT
-compatibility: Python 3.9+, Linux x86_64 / aarch64 & macOS arm64. pip install apitap (latest 0.72.0).
+compatibility: Python 3.9+, Linux x86_64 / aarch64 & macOS arm64. pip install apitap (latest 0.73.0).
 metadata:
   author: apitap
-  version: "0.72.0"
+  version: "0.73.0"
   homepage: https://apitap.dev
 ---
 
-# apitap — Wire-Speed Data Movement, Batch CDC & Cross-DB SQL (`0.72.0`)
+# apitap — Wire-Speed Data Movement, Batch CDC & Cross-DB SQL (`0.73.0`)
 
 `apitap` is a Rust data-movement and cross-database SQL engine with a one-line Python API (`pip install apitap`, zero mandatory Python dependencies). Peak RAM is bounded by `pipes × chunk_bytes` (auto-clamped to cgroup memory limits, designed for `0.5 vCPU / 256 MB` containers), never table size.
 
@@ -42,11 +42,11 @@ metadata:
    • Upsert changed rows into Postgres or Iceberg                → mode="merge", cursor="updated_at"
    • Capture INSERT/UPDATE/DELETE/TRUNCATE via PG WAL / binlog   → mode="log_based" (cron/Airflow, no daemon)
    • Keep append-only CDC audit history in ClickHouse / BigQuery → mode="log_based", changelog=True
-2. Stream a Postgres or MySQL table into Polars / Arrow / Parquet → apitap.read(src, table=...)
+2. Stream Postgres, MySQL, or Iceberg (`iceberg://`) into Polars/Arrow/Parquet → apitap.read(src, table=...)
    • Fits in RAM                                                 → .to_polars() / .to_arrow()
-   • Larger than RAM (pushes column projection + safe WHERE)     → .lazy() ... .collect(engine="streaming")
+   • Larger than RAM (pushes column projection + sparse Range)   → .lazy() ... .collect(engine="streaming")
    • Dump table straight to Parquet in constant 256 MB RAM       → .to_parquet("out.parquet")
-3. Join & aggregate across different servers (e.g. PG × MySQL)    → apitap.sql(query, sources={"pg": ..., "my": ...})
+3. Join & aggregate across servers (e.g. PG × MySQL, PG × Iceberg/S3 Tables) → apitap.sql(query, sources={"pg": ..., "ice": ...})
    • Return DataFrame / Arrow stream                             → .to_polars() (or pass to DuckDB)
    • Materialize result atomically into a destination table      → dest="clickhouse://...", table="rollup"
    • Maintain incremental cross-DB view via CDC                  → dest=..., table=..., mode="log_based"
