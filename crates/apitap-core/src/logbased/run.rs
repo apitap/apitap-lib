@@ -1779,6 +1779,9 @@ async fn run_group_mysql(
                 Arc::new(tokio::sync::Notify::new()),
             )
         });
+        if let Dest::Ice(ice) = tenure.dest() {
+            ice.set_batch_commits(true);
+        }
         let apply = AbortOnDrop::spawn(apply_windows(
             tenure.clone(),
             None,
@@ -1810,7 +1813,14 @@ async fn run_group_mysql(
             },
             apply,
         )
-        .await?;
+        .await;
+        if let Dest::Ice(ice) = tenure.dest() {
+            ice.set_batch_commits(false);
+            if drained.is_err() {
+                ice.abort_pending_commits().await;
+            }
+        }
+        let drained = drained?;
 
         stamp(&tenure, &adopt, server).await?;
         Ok::<Vec<(u64, usize)>, Error>(drained.into_iter().map(|r| (r, 1)).collect())
@@ -2544,6 +2554,13 @@ async fn drain_group(
             )
         })
         .collect();
+    let follow = follow_secs()
+        .filter(|_| cap.is_none())
+        .map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
+    let batch_ice = matches!(tenure.dest(), Dest::Ice(_)) && follow.is_none();
+    if let Dest::Ice(ice) = tenure.dest() {
+        ice.set_batch_commits(batch_ice);
+    }
     let apply = AbortOnDrop::spawn(apply_windows(
         tenure.clone(),
         Some(src.clone()),
@@ -2553,9 +2570,6 @@ async fn drain_group(
         applied_tx,
         None,
     ));
-    let follow = follow_secs()
-        .filter(|_| cap.is_none())
-        .map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
     let drained = run_overlapped(
         drain_loop(
             &mut ws,
@@ -2571,13 +2585,25 @@ async fn drain_group(
             src,
             keep_binary,
             window_depth(),
+            batch_ice,
         ),
         apply,
     )
     .await;
+    if let Dest::Ice(ice) = tenure.dest() {
+        ice.set_batch_commits(false);
+        if drained.is_err() {
+            ice.abort_pending_commits().await;
+        }
+    }
+    let final_wm = *applied_rx_end.borrow();
+    if drained.is_ok() && final_wm > wm && matches!(tenure.dest(), Dest::Ice(_)) {
+        // Batched Iceberg commits only advance `applied_tx` AFTER `flush_pending_commits()`
+        // lands durably; report the final confirmed LSN before stopping replication.
+        let _ = ws.standby_status(final_wm, false).await;
+    }
     ws.stop_replication().await.ok();
     let rows = drained?;
-    let final_wm = *applied_rx_end.borrow();
     if let Some((pre_xmin, pre_xmax)) = pre_drain_xid {
         if final_wm > wm && cap.is_none() {
             crate::logbased::pgsnap::refresh_markers_after_drain(
@@ -2658,6 +2684,7 @@ async fn drain_loop(
     src: &sqlx::PgPool,
     keep_binary: bool,
     depth: usize,
+    batch_ice: bool,
 ) -> Result<()> {
     let mut stop_line = stop_line;
     let dbg = std::env::var("APITAP_DEBUG").is_ok();
@@ -2721,7 +2748,13 @@ async fn drain_loop(
         }
         cur_ver = cur_ver.max(ver);
         if end > cur {
-            pending.push_back(end);
+            if !batch_ice {
+                // Batched Iceberg commits intentionally withhold `applied_tx`
+                // until `win_tx` drops and `flush_pending_commits()` lands;
+                // waiting on `applied_rx` here would deadlock, and `drain_group`
+                // sends `standby_status(final_wm)` right after `apply.join()`.
+                pending.push_back(end);
+            }
             cur = end;
         }
         // Confirm the OLDEST windows once applied, keeping at most `depth`
@@ -2909,7 +2942,9 @@ async fn apply_windows(
                 bytes: o.ram_bytes_est(),
             })
     };
+    let mut last_end = 0u64;
     while let Some(o) = win_rx.recv().await {
+        last_end = o.id.end();
         let guard = make_guard(&o);
         let t_apply = std::time::Instant::now();
         let lanes = dest.apply_lanes();
@@ -3187,8 +3222,16 @@ async fn apply_windows(
                 t_apply.elapsed().as_secs_f64(),
             );
         }
-        // Receiver may be gone on a drain-side abort — nothing to do.
-        let _ = applied_tx.send(o.id.end());
+        // Only advance the PG slot's `applied_tx` once data is durably committed.
+        // In batched Iceberg mode, `applied_tx` advances right after
+        // `flush_pending_commits()` below (or after a 64-window checkpoint).
+        let can_advance = match dest {
+            Dest::Ice(ice) => !ice.has_pending_commits().await,
+            _ => true,
+        };
+        if can_advance {
+            let _ = applied_tx.send(o.id.end());
+        }
         drop(o);
         drop(guard);
         if lanes > 1 && members.len() > 1 {
@@ -3197,6 +3240,12 @@ async fn apply_windows(
         let total: u64 = rows_per.iter().sum();
         crate::progress::add_rows(total - reported_rows);
         reported_rows = total;
+    }
+    if let Dest::Ice(ice) = dest {
+        ice.flush_pending_commits().await?;
+        if last_end > 0 {
+            let _ = applied_tx.send(last_end);
+        }
     }
     Ok(rows_per)
 }

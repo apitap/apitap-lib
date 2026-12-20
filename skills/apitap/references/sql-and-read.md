@@ -1,4 +1,4 @@
-# `apitap.sql()` & `apitap.read()` Grammar and Rewrite Guide (`0.71.0`)
+# `apitap.sql()` & `apitap.read()` Grammar and Rewrite Guide (`0.72.0`)
 
 ## 1. `apitap.sql()` — Supported SQL vs Mandatory Rewrites
 

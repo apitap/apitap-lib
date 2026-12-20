@@ -228,6 +228,7 @@ const ENV_NUMBERS: &[(&str, EnvNum)] = &[
     ("APITAP_TX_BUF_BYTES", EnvNum::Size),
     ("APITAP_CH_MAX_BODY", EnvNum::Size),
     ("APITAP_MEM_BUDGET", EnvNum::SizeMG),
+    ("APITAP_MEM_LIMIT_MB", EnvNum::IntTrim),
     ("APITAP_PROGRESS_INTERVAL", EnvNum::Float),
     ("APITAP_READ_COALESCE_US", EnvNum::IntOrOff),
 ];
