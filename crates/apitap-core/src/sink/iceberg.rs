@@ -97,11 +97,106 @@ struct FileDone {
 // Connection: URL parse + hand-rolled REST catalog client
 // ============================================================================
 
+/// Cached OAuth2 client_credentials bearer token with auto-refresh 5 min before expiry.
+struct CachedOAuthToken {
+    access_token: String,
+    refresh_at: std::time::Instant,
+}
+
+/// Iceberg REST OAuth2 `client_credentials` token manager (`/v1/oauth/tokens`).
+struct OAuth2Client {
+    http: reqwest::Client,
+    token_url: String,
+    client_id: String,
+    client_secret: String,
+    scope: Option<String>,
+    cached: tokio::sync::Mutex<Option<CachedOAuthToken>>,
+}
+
+impl OAuth2Client {
+    fn new(
+        http: reqwest::Client,
+        token_url: String,
+        client_id: String,
+        client_secret: String,
+        scope: Option<String>,
+    ) -> Self {
+        Self {
+            http,
+            token_url,
+            client_id,
+            client_secret,
+            scope,
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn bearer_token(&self) -> Result<String> {
+        let mut guard = self.cached.lock().await;
+        let now = std::time::Instant::now();
+        if let Some(tok) = guard.as_ref() {
+            if now < tok.refresh_at {
+                return Ok(tok.access_token.clone());
+            }
+        }
+        let mut form = format!(
+            "grant_type=client_credentials&client_id={}&client_secret={}",
+            enc_q(&self.client_id),
+            enc_q(&self.client_secret)
+        );
+        if let Some(sc) = self.scope.as_deref().filter(|s| !s.is_empty()) {
+            form.push_str("&scope=");
+            form.push_str(&enc_q(sc));
+        }
+        let resp = self
+            .http
+            .post(&self.token_url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("accept", "application/json")
+            .body(form)
+            .send()
+            .await
+            .map_err(|e| {
+                Error::Transfer(format!(
+                    "iceberg oauth2 token request to {}: {}",
+                    self.token_url,
+                    crate::http::why(e)
+                ))
+            })?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let excerpt = super::char_excerpt(&text, 300);
+            return Err(Error::Transfer(format!(
+                "iceberg oauth2 token exchange failed ({status}): {excerpt}"
+            )));
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| Error::Transfer(format!("iceberg oauth2 token response bad JSON: {e}")))?;
+        let access_token = v["access_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::Transfer("iceberg oauth2 response missing 'access_token'".into())
+            })?
+            .to_string();
+        let expires_in = v["expires_in"].as_u64().unwrap_or(3600);
+        // Refresh 5 minutes before expiry (if expires_in <= 300s, refresh on next call).
+        let refresh_at = now + std::time::Duration::from_secs(expires_in.saturating_sub(300));
+        *guard = Some(CachedOAuthToken {
+            access_token: access_token.clone(),
+            refresh_at,
+        });
+        Ok(access_token)
+    }
+}
+
 /// Catalog authentication mode for Iceberg REST API calls.
 #[derive(Clone)]
 enum CatalogAuth {
     None,
     Bearer(String),
+    OAuth2(Arc<OAuth2Client>),
     SigV4 {
         creds: AwsCredProvider,
         service: String,
@@ -285,6 +380,10 @@ struct ParsedIceUrl {
     signing_name: Option<String>,
     signing_region: Option<String>,
     token: Option<String>,
+    oauth2_client_id: Option<String>,
+    oauth2_client_secret: Option<String>,
+    oauth2_scope: Option<String>,
+    oauth2_token_url: Option<String>,
     credentials_path: Option<String>,
     gcp_project: Option<String>,
     access_delegation: Option<bool>,
@@ -301,6 +400,16 @@ struct ParsedIceUrl {
 
 fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     let u = reqwest::Url::parse(url).map_err(|e| crate::urlerr::bad_url("iceberg url", url, e))?;
+    let scheme_tls: Option<bool> = match u.scheme() {
+        "iceberg" => None,
+        "iceberg+http" => Some(false),
+        "iceberg+https" => Some(true),
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "iceberg url has unsupported scheme '{other}' (expected iceberg://, iceberg+http://, or iceberg+https://)"
+            )))
+        }
+    };
     let host = u
         .host_str()
         .filter(|s| !s.is_empty())
@@ -335,6 +444,8 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     let (mut key_id, mut secret, mut session) = (None, None, None);
     let (mut auth_mode, mut signing_name, mut signing_region) = (None, None, None);
     let (mut credentials_path, mut gcp_project, mut access_delegation) = (None, None, None);
+    let (mut oauth_credential, mut oauth_client_id, mut oauth_client_secret) = (None, None, None);
+    let (mut oauth_scope, mut oauth_server_uri): (Option<String>, Option<String>) = (None, None);
     let mut base_location = None;
     let mut int_delta = false;
 
@@ -345,6 +456,11 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
             "warehouse" => warehouse = Some(v),
             "base" => base = Some(v.trim_matches('/').to_string()),
             "token" => token = Some(v),
+            "credential" => oauth_credential = Some(v),
+            "client_id" => oauth_client_id = Some(v),
+            "client_secret" => oauth_client_secret = Some(v),
+            "scope" => oauth_scope = Some(v),
+            "oauth2_server_uri" => oauth_server_uri = Some(v),
             "tls" => tls = Some(v == "1" || v == "true"),
             "endpoint" => endpoint = Some(v),
             "region" => region = Some(v),
@@ -354,11 +470,11 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
             "auth" => {
                 let norm = v.to_ascii_lowercase();
                 match norm.as_str() {
-                    "none" | "sigv4" | "gcp" | "bearer" => auth_mode = Some(norm),
+                    "none" | "sigv4" | "gcp" | "bearer" | "oauth2" => auth_mode = Some(norm),
                     bad => {
                         return Err(Error::InvalidInput(format!(
                             "iceberg url parameter auth='{bad}' isn't supported — \
-                             use none, bearer, sigv4, or gcp"
+                             use none, bearer, oauth2, sigv4, or gcp"
                         )))
                     }
                 }
@@ -411,7 +527,8 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unknown iceberg url parameter '{other}' (supported: warehouse, base, \
-                     token, tls, endpoint, region, access_key_id, secret_access_key, \
+                     token, credential, client_id, client_secret, scope, oauth2_server_uri, \
+                     tls, endpoint, region, access_key_id, secret_access_key, \
                      session_token, auth, signing_name, signing_region, credentials, \
                      project, access_delegation, location, int_encoding)"
                 )))
@@ -419,22 +536,89 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
         }
     }
 
+    // Parse OAuth2 credentials (`credential=CLIENT_ID:CLIENT_SECRET` split on first ':'
+    // OR `client_id=...&client_secret=...`).
+    let (oauth2_client_id, oauth2_client_secret) = if let Some(cred) = oauth_credential {
+        let Some((cid, csec)) = cred.split_once(':') else {
+            return Err(Error::InvalidInput(
+                "iceberg url parameter 'credential' must be '<client_id>:<client_secret>'".into(),
+            ));
+        };
+        if cid.is_empty() || csec.is_empty() {
+            return Err(Error::InvalidInput(
+                "iceberg url parameter 'credential' requires non-empty client_id and client_secret"
+                    .into(),
+            ));
+        }
+        (Some(cid.to_string()), Some(csec.to_string()))
+    } else {
+        match (oauth_client_id, oauth_client_secret) {
+            (Some(cid), Some(csec)) if !cid.is_empty() && !csec.is_empty() => {
+                (Some(cid), Some(csec))
+            }
+            (None, None) => (None, None),
+            _ => {
+                return Err(Error::InvalidInput(
+                    "iceberg url: pass both client_id and client_secret (or credential=<id>:<secret>)"
+                        .into(),
+                ));
+            }
+        }
+    };
+    let has_oauth2_creds = oauth2_client_id.is_some() && oauth2_client_secret.is_some();
+
     let aws_detected = aws_cloud_catalog(&host);
     let biglake_detected = is_biglake_host(&host);
+    let host_lower = host.to_ascii_lowercase();
+    let is_r2_catalog = host_lower == "catalog.cloudflarestorage.com"
+        || host_lower.ends_with(".catalog.cloudflarestorage.com");
 
-    // Default REST path base for managed cloud endpoints when `?base=` is omitted.
+    // Auto-normalize legacy path-embedded REST bases when `?base=` is omitted:
+    // - /polaris/api/catalog/<ns>
+    // - /api/2.1/unity-catalog/iceberg-rest/<ns>
+    // - /api/2.1/unity-catalog/iceberg/<ns>
+    // - catalog.cloudflarestorage.com/<acct>/<bucket>/<ns>
     if base.is_none() {
-        if aws_detected.is_some() {
+        let ns_refs: Vec<&str> = namespace.iter().map(String::as_str).collect();
+        if ns_refs.len() >= 4
+            && ns_refs[0].eq_ignore_ascii_case("polaris")
+            && ns_refs[1].eq_ignore_ascii_case("api")
+            && ns_refs[2].eq_ignore_ascii_case("catalog")
+        {
+            base = Some("polaris/api/catalog".to_string());
+            namespace = namespace.split_off(3);
+        } else if ns_refs.len() >= 5
+            && ns_refs[0].eq_ignore_ascii_case("api")
+            && ns_refs[1] == "2.1"
+            && ns_refs[2].eq_ignore_ascii_case("unity-catalog")
+            && ns_refs[3].eq_ignore_ascii_case("iceberg-rest")
+        {
+            base = Some("api/2.1/unity-catalog/iceberg-rest".to_string());
+            namespace = namespace.split_off(4);
+        } else if ns_refs.len() >= 5
+            && ns_refs[0].eq_ignore_ascii_case("api")
+            && ns_refs[1] == "2.1"
+            && ns_refs[2].eq_ignore_ascii_case("unity-catalog")
+            && ns_refs[3].eq_ignore_ascii_case("iceberg")
+        {
+            base = Some("api/2.1/unity-catalog/iceberg".to_string());
+            namespace = namespace.split_off(4);
+        } else if is_r2_catalog && namespace.len() >= 3 {
+            base = Some(format!("{}/{}", namespace[0], namespace[1]));
+            namespace = namespace.split_off(2);
+        } else if aws_detected.is_some() {
             base = Some("iceberg".to_string());
         } else if biglake_detected {
             base = Some("iceberg/v1/restcatalog".to_string());
         }
     }
 
-    // Resolve auth mode: explicit `?auth=` beats params (`signing_name`,
-    // `credentials`, `token`) which beat host auto-detection.
+    // Resolve auth mode: explicit `?auth=` beats params (`credential`/`client_id`,
+    // `signing_name`, `credentials`, `token`) which beat host auto-detection.
     if auth_mode.is_none() {
-        if signing_name.is_some() {
+        if has_oauth2_creds {
+            auth_mode = Some("oauth2".to_string());
+        } else if signing_name.is_some() {
             auth_mode = Some("sigv4".to_string());
         } else if credentials_path.is_some() {
             auth_mode = Some("gcp".to_string());
@@ -456,12 +640,14 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     }
 
     // Loopback catalogs default to http (dev: Lakekeeper/MinIO on one box);
-    // anything remote defaults to https. `tls=0/1` overrides either way.
+    // anything remote defaults to https. `iceberg+http://`/`iceberg+https://`
+    // and explicit `tls=0/1` override in order.
     let local = host == "localhost"
         || host.starts_with("127.")
         || host == "[::1]"
         || host.starts_with("host.docker.internal");
-    let scheme = match tls {
+    let effective_tls = tls.or(scheme_tls);
+    let scheme = match effective_tls {
         Some(true) => "https",
         Some(false) => "http",
         None if local => "http",
@@ -471,6 +657,28 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     let base = match base {
         Some(b) if !b.is_empty() => format!("{scheme}://{host}{port}/{b}"),
         _ => format!("{scheme}://{host}{port}"),
+    };
+
+    let oauth2_scope = if has_oauth2_creds {
+        match oauth_scope {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(s),
+            None => Some("PRINCIPAL_ROLE:ALL".to_string()),
+        }
+    } else {
+        oauth_scope.filter(|s| !s.is_empty())
+    };
+    let oauth2_token_url = if has_oauth2_creds || auth_mode.as_deref() == Some("oauth2") {
+        let resolved = match oauth_server_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u_str) if u_str.starts_with("http://") || u_str.starts_with("https://") => {
+                u_str.to_string()
+            }
+            Some(rel) => format!("{base}/{}", rel.trim_start_matches('/')),
+            None => format!("{base}/v1/oauth/tokens"),
+        };
+        Some(resolved)
+    } else {
+        None
     };
 
     let region_explicit = region.is_some();
@@ -483,11 +691,12 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     }
 
     let is_sigv4 = auth_mode.as_deref() == Some("sigv4");
+    let is_oauth2 = auth_mode.as_deref() == Some("oauth2");
     let creds = try_read_credentials(key_id, secret, session)?;
 
     let is_gcp = auth_mode.as_deref() == Some("gcp");
     let vended_credentials = access_delegation
-        .unwrap_or_else(|| is_sigv4 || is_gcp || biglake_detected || creds.is_none());
+        .unwrap_or_else(|| is_sigv4 || is_gcp || is_oauth2 || biglake_detected || creds.is_none());
 
     let aws_glue_host = matches!(&aws_detected, Some(("glue", _)));
 
@@ -499,6 +708,10 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
         signing_name,
         signing_region,
         token,
+        oauth2_client_id,
+        oauth2_client_secret,
+        oauth2_scope,
+        oauth2_token_url,
         credentials_path,
         gcp_project,
         access_delegation,
@@ -524,11 +737,36 @@ impl IcebergConn {
         };
         let is_sigv4 = p.auth_mode.as_deref() == Some("sigv4");
         let is_gcp = p.auth_mode.as_deref() == Some("gcp");
+        let is_oauth2 = p.auth_mode.as_deref() == Some("oauth2");
         let vended_credentials = p
             .access_delegation
-            .unwrap_or_else(|| is_sigv4 || is_gcp || p.is_biglake || aws_provider.is_none());
+            .unwrap_or_else(|| {
+                is_sigv4 || is_gcp || is_oauth2 || p.is_biglake || aws_provider.is_none()
+            });
         let mut gcp_project = p.gcp_project;
         let auth = match p.auth_mode.as_deref() {
+            Some("oauth2") => {
+                let (cid, csec) = match (p.oauth2_client_id, p.oauth2_client_secret) {
+                    (Some(id), Some(sec)) => (id, sec),
+                    _ => {
+                        return Err(Error::InvalidInput(
+                            "iceberg: auth=oauth2 requires ?credential=<client_id>:<client_secret> \
+                             or ?client_id=…&client_secret=…"
+                                .into(),
+                        ))
+                    }
+                };
+                let token_url = p
+                    .oauth2_token_url
+                    .unwrap_or_else(|| format!("{}/v1/oauth/tokens", p.base));
+                CatalogAuth::OAuth2(Arc::new(OAuth2Client::new(
+                    http.clone(),
+                    token_url,
+                    cid,
+                    csec,
+                    p.oauth2_scope,
+                )))
+            }
             Some("sigv4") => CatalogAuth::SigV4 {
                 creds: aws_provider.clone().ok_or_else(|| {
                     Error::InvalidInput(
@@ -641,6 +879,10 @@ impl IcebergConn {
             CatalogAuth::None => {}
             CatalogAuth::Bearer(t) => {
                 r = r.bearer_auth(t);
+            }
+            CatalogAuth::OAuth2(oauth) => {
+                let tok = oauth.bearer_token().await?;
+                r = r.bearer_auth(tok);
             }
             CatalogAuth::Gcp(gcp_auth) => {
                 let tok = gcp_auth.bearer().await?;
@@ -2550,10 +2792,22 @@ fn storage_for(
     meta: &TableMetadata,
     vended: &VendedConfig,
 ) -> Result<(IceStorage, String, String, bool)> {
-    // v2 only: a v3 table passed the old v1-only check and got v2 manifest
-    // lists and snapshots without row lineage — a rejected commit or a
-    // spec-violating table, depending on the catalog (P2, R2-25).
-    if meta.format_version() != FormatVersion::V2 {
+    let (storage, _bucket, location, key_prefix, s3_tables_managed) =
+        storage_for_with_options(conn, meta, vended, false, None)?;
+    Ok((storage, location, key_prefix, s3_tables_managed))
+}
+
+/// Shared storage builder for both write (v2-only) and read (v1 + v2) paths.
+/// Returns `(storage, bucket, location, key_prefix, s3_tables_managed)`.
+fn storage_for_with_options(
+    conn: &IcebergConn,
+    meta: &TableMetadata,
+    vended: &VendedConfig,
+    allow_v1: bool,
+    oauth_gcs_fallback: Option<String>,
+) -> Result<(IceStorage, String, String, String, bool)> {
+    // Write path enforces v2 only (P2, R2-25); read path supports v1 and v2.
+    if !allow_v1 && meta.format_version() != FormatVersion::V2 {
         return Err(Error::InvalidInput(format!(
             "iceberg: this is a format-version {} table — apitap writes v2 tables \
              only (recreate the table as v2)",
@@ -2616,7 +2870,7 @@ fn storage_for(
                 .or_else(|| vcfg.get("s3.endpoint").filter(|e| !e.is_empty()).cloned())
                 .or_else(|| conn.config_s3_endpoint.clone());
             let s3 = S3Conn::from_parts_with_client(
-                bucket,
+                bucket.clone(),
                 endpoint,
                 region,
                 creds,
@@ -2634,17 +2888,37 @@ fn storage_for(
                 .filter(|t| !t.is_empty())
                 .cloned()
             {
-                GcsConn::from_static_token(conn.http.clone(), bucket, tok, endpoint)
+                GcsConn::from_static_token(conn.http.clone(), bucket.clone(), tok, endpoint)
             } else {
                 match &conn.auth {
                     CatalogAuth::Gcp(gcp_auth) => GcsConn::from_gcp_auth(
                         conn.http.clone(),
-                        bucket,
+                        bucket.clone(),
                         gcp_auth.clone(),
                         endpoint,
                     ),
-                    CatalogAuth::Bearer(tok) => {
-                        GcsConn::from_static_token(conn.http.clone(), bucket, tok.clone(), endpoint)
+                    CatalogAuth::Bearer(tok) => GcsConn::from_static_token(
+                        conn.http.clone(),
+                        bucket.clone(),
+                        tok.clone(),
+                        endpoint,
+                    ),
+                    CatalogAuth::OAuth2(_) => {
+                        if let Some(tok) = oauth_gcs_fallback {
+                            GcsConn::from_static_token(
+                                conn.http.clone(),
+                                bucket.clone(),
+                                tok,
+                                endpoint,
+                            )
+                        } else {
+                            return Err(Error::InvalidInput(
+                                "iceberg: gs:// table location has no GCS credentials — catalog \
+                                 did not vend gcs.oauth2.token; pass ?credentials=/path/sa.json \
+                                 or ?token=…"
+                                    .into(),
+                            ));
+                        }
                     }
                     _ => {
                         return Err(Error::InvalidInput(
@@ -2659,7 +2933,66 @@ fn storage_for(
             IceStorage::Gcs(gcs)
         }
     };
-    Ok((storage, location, key_prefix, s3_tables_managed))
+    Ok((storage, bucket, location, key_prefix, s3_tables_managed))
+}
+
+/// Open an Iceberg REST table for reading (supports both v1 and v2 tables).
+/// Returns `(conn, loaded_table, object_storage, storage_bucket)`.
+pub(crate) async fn open_for_read(
+    url: &str,
+    table: &str,
+) -> Result<(IcebergConn, LoadedTable, IceStorage, String)> {
+    let mut conn = IcebergConn::parse(url).await?;
+    let trimmed_table = table.trim();
+    if trimmed_table.is_empty() {
+        return Err(Error::InvalidInput(
+            "iceberg read: table name cannot be empty".into(),
+        ));
+    }
+    let leaf_table = if let Some((ns_prefix, tbl)) = trimmed_table.rsplit_once('.') {
+        let cur_ns = conn.namespace.join(".");
+        if !ns_prefix.eq_ignore_ascii_case(&cur_ns) {
+            let override_ns: Vec<String> = ns_prefix
+                .split('.')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !override_ns.is_empty() {
+                conn.namespace = override_ns;
+            }
+        }
+        tbl.trim()
+    } else {
+        trimmed_table
+    };
+
+    let loaded = conn.load_table(leaf_table).await?.ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "iceberg: table '{leaf_table}' not found in namespace '{}'",
+            conn.namespace_display()
+        ))
+    })?;
+    let oauth_gcs_fallback = match &conn.auth {
+        CatalogAuth::OAuth2(oauth) if loaded.metadata.location().starts_with("gs://") || loaded.metadata.location().starts_with("gcs://") => {
+            oauth.bearer_token().await.ok()
+        }
+        _ => None,
+    };
+    let (storage, bucket, _location, _prefix, _s3t) =
+        storage_for_with_options(&conn, &loaded.metadata, &loaded.vended, true, oauth_gcs_fallback)?;
+    Ok((conn, loaded, storage, bucket))
+}
+
+/// Validate that `uri` belongs to `bucket` and return its object key (no leading '/').
+pub(crate) fn object_key_for_uri(bucket: &str, uri: &str) -> Result<String> {
+    let (_scheme, uri_bucket, key) = split_storage_uri(uri)?;
+    if uri_bucket != bucket {
+        return Err(Error::InvalidInput(format!(
+            "iceberg: object URI '{uri}' is in bucket '{uri_bucket}', expected '{bucket}'"
+        )));
+    }
+    Ok(key)
 }
 
 fn uri_key(uri: &str) -> Result<String> {
@@ -8480,5 +8813,132 @@ mod tests {
         assert_eq!(df.upper_bounds().get(&2), Some(&Datum::double(9.5)));
         assert!(df.lower_bounds().contains_key(&3));
         assert!(df.upper_bounds().contains_key(&3));
+    }
+
+    #[test]
+    fn oauth2_and_path_base_normalization_parse() {
+        // Legacy Polaris path-embedded REST base + credential=id:secret
+        let p = parse_iceberg_url_parts(
+            "iceberg://acct.snowflakecomputing.com/polaris/api/catalog/analytics?warehouse=wh1&credential=my_cid:my:secret",
+        )
+        .expect("polaris oauth2 url must parse");
+        assert_eq!(p.base, "https://acct.snowflakecomputing.com/polaris/api/catalog");
+        assert_eq!(p.namespace, vec!["analytics"]);
+        assert_eq!(p.auth_mode.as_deref(), Some("oauth2"));
+
+        // Legacy Databricks Unity Catalog path-embedded REST base
+        let d = parse_iceberg_url_parts(
+            "iceberg://ws.cloud.databricks.com/api/2.1/unity-catalog/iceberg-rest/main/sales?client_id=cid&client_secret=csec",
+        )
+        .expect("databricks unity-catalog url must parse");
+        assert_eq!(d.base, "https://ws.cloud.databricks.com/api/2.1/unity-catalog/iceberg-rest");
+        assert_eq!(d.namespace, vec!["main", "sales"]);
+        assert_eq!(d.auth_mode.as_deref(), Some("oauth2"));
+
+        // Legacy Databricks /iceberg/ path
+        let d2 = parse_iceberg_url_parts(
+            "iceberg://ws.cloud.databricks.com/api/2.1/unity-catalog/iceberg/sales?token=dapi123",
+        )
+        .expect("databricks legacy /iceberg url must parse");
+        assert_eq!(d2.base, "https://ws.cloud.databricks.com/api/2.1/unity-catalog/iceberg");
+        assert_eq!(d2.namespace, vec!["sales"]);
+
+        // Legacy Cloudflare R2 path-embedded <acct>/<bucket>/<ns>
+        let r2 = parse_iceberg_url_parts(
+            "iceberg://catalog.cloudflarestorage.com/acct123/mybucket/default?token=r2tok",
+        )
+        .expect("r2 legacy path url must parse");
+        assert_eq!(r2.base, "https://catalog.cloudflarestorage.com/acct123/mybucket");
+        assert_eq!(r2.namespace, vec!["default"]);
+
+        // iceberg+http:// forces http unless tls=1
+        let http_u = parse_iceberg_url_parts("iceberg+http://lake.internal:8181/ns?warehouse=w")
+            .expect("iceberg+http must parse");
+        assert_eq!(http_u.base, "http://lake.internal:8181");
+        assert_eq!(p.oauth2_client_id.as_deref(), Some("my_cid"));
+        assert_eq!(p.oauth2_client_secret.as_deref(), Some("my:secret"));
+        assert_eq!(p.oauth2_scope.as_deref(), Some("PRINCIPAL_ROLE:ALL"));
+        assert_eq!(
+            p.oauth2_token_url.as_deref(),
+            Some("https://acct.snowflakecomputing.com/polaris/api/catalog/v1/oauth/tokens")
+        );
+
+        // Custom oauth2_server_uri + explicit scope
+        let custom = parse_iceberg_url_parts(
+            "iceberg://cat.example.com/ns?auth=oauth2&client_id=c1&client_secret=s1&scope=CATALOG:READ&oauth2_server_uri=https://idp.example.com/oauth/token",
+        )
+        .expect("custom oauth2 url must parse");
+        assert_eq!(custom.oauth2_scope.as_deref(), Some("CATALOG:READ"));
+        assert_eq!(
+            custom.oauth2_token_url.as_deref(),
+            Some("https://idp.example.com/oauth/token")
+        );
+
+        // Invalid credential without ':' must error
+        assert!(parse_iceberg_url_parts("iceberg://cat.example.com/ns?credential=nocolon").is_err());
+
+        // object_key_for_uri validation
+        assert_eq!(
+            object_key_for_uri("my-bucket", "s3://my-bucket/wh/tbl/data/0001.parquet").unwrap(),
+            "wh/tbl/data/0001.parquet"
+        );
+        assert!(object_key_for_uri("other-bucket", "s3://my-bucket/a.parquet").is_err());
+    }
+
+    #[tokio::test]
+    async fn oauth2_client_exchanges_caches_and_refreshes_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..2u64 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req.contains("POST /v1/oauth/tokens HTTP/1.1"), "{req}");
+                assert!(req.contains("grant_type=client_credentials"), "{req}");
+                assert!(req.contains("client_id=cid_1"), "{req}");
+                assert!(req.contains("client_secret=sec_1"), "{req}");
+                assert!(req.contains("scope=PRINCIPAL_ROLE%3AALL"), "{req}");
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let (tok, exp) = if idx == 0 {
+                    // First token expires in 200s (< 300s 5-min window) -> next call must refresh.
+                    ("tok_short", 200)
+                } else {
+                    // Second token expires in 3600s -> cached and reused.
+                    ("tok_long", 3600)
+                };
+                let body = format!("{{\"access_token\":\"{tok}\",\"expires_in\":{exp}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = OAuth2Client::new(
+            crate::http::client(),
+            format!("http://{addr}/v1/oauth/tokens"),
+            "cid_1".into(),
+            "sec_1".into(),
+            Some("PRINCIPAL_ROLE:ALL".into()),
+        );
+        assert_eq!(client.bearer_token().await.unwrap(), "tok_short");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Short expiry (<= 300s) triggers refresh immediately.
+        assert_eq!(client.bearer_token().await.unwrap(), "tok_long");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Long expiry (3600s) returns cached token without a 3rd HTTP request.
+        assert_eq!(client.bearer_token().await.unwrap(), "tok_long");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        srv.await.unwrap();
     }
 }

@@ -3523,11 +3523,22 @@ fn plan_with(
             Dialect::Pg
         } else if url.starts_with("mysql://") || url.starts_with("mariadb://") {
             Dialect::My
-        } else if ["github://", "github+api://", "gsheets://", mem::SCHEME].iter().any(|p| url.starts_with(p)) {
+        } else if [
+            "iceberg://",
+            "iceberg+http://",
+            "iceberg+https://",
+            "github://",
+            "github+api://",
+            "gsheets://",
+            mem::SCHEME,
+        ]
+        .iter()
+        .any(|p| url.starts_with(p))
+        {
             Dialect::Other
         } else {
             return Err(unsupported(format!(
-                "the source {} (postgres://, mysql://, github://, github+api://, gsheets:// today)",
+                "the source {} (postgres://, mysql://, iceberg://, github://, github+api://, gsheets:// today)",
                 parts[0]
             )));
         };
@@ -8137,6 +8148,8 @@ async fn row_estimate(url: &str, table: &str) -> Option<f64> {
         .await
         .ok()?;
         r.0
+    } else if crate::ice_read::is_iceberg_url(url) {
+        crate::ice_read::row_estimate(url, table).await
     } else {
         None
     }
@@ -10883,7 +10896,10 @@ async fn join_pass(
         } else {
             (between_of(bs, cur, chunk_hi), true)
         };
-        let bhint = (allow_bhint && p.sides[bs].dialect == Dialect::My && b_extra.is_some() && (cur, chunk_hi) != (i64::MIN, i64::MAX))
+        let bhint = (allow_bhint
+            && ((p.sides[bs].dialect == Dialect::My && b_extra.is_some())
+                || crate::ice_read::is_iceberg_url(&p.sides[bs].url))
+            && (cur, chunk_hi) != (i64::MIN, i64::MAX))
             .then(|| (bcol_name, cur, chunk_hi));
         let mut b_gates = Vec::new();
         let mut b_sparse = Vec::new();
@@ -11584,7 +11600,9 @@ async fn join_pass(
                 (Some(x.rows), x.buf)
             }
             None => {
-                let phint = (p.sides[ps].dialect == Dialect::My && (plo, p_cover_hi) != (i64::MIN, i64::MAX))
+                let phint = ((p.sides[ps].dialect == Dialect::My
+                    || crate::ice_read::is_iceberg_url(&p.sides[ps].url))
+                    && (plo, p_cover_hi) != (i64::MIN, i64::MAX))
                     .then(|| (pcol.clone(), plo, p_cover_hi));
                 (Some(open_gated_hint(&p.sides[ps], extra, parallel, filter, gates, phint).await?), Vec::new())
             }

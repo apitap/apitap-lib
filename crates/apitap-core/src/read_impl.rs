@@ -57,6 +57,8 @@ enum ReadDialect {
     Gh,
     GhApi,
     Gs,
+    /// Apache Iceberg REST catalog (`iceberg://`, `iceberg+http://`, `iceberg+https://`).
+    Iceberg,
 }
 
 fn read_dialect(src_url: &str) -> Result<ReadDialect> {
@@ -67,9 +69,10 @@ fn read_dialect(src_url: &str) -> Result<ReadDialect> {
         "github" => Ok(ReadDialect::Gh),
         "github+api" => Ok(ReadDialect::GhApi),
         "gsheets" => Ok(ReadDialect::Gs),
+        "iceberg" | "iceberg+http" | "iceberg+https" => Ok(ReadDialect::Iceberg),
         _ => Err(Error::InvalidInput(format!(
             "read: unsupported source scheme '{scheme}' — postgres://, mysql://, \
-             github://, github+api:// and gsheets:// today"
+             iceberg://, github://, github+api:// and gsheets:// today"
         ))),
     }
 }
@@ -89,6 +92,7 @@ pub(crate) async fn schema(src_url: &str, table: &str) -> Result<Vec<ArrowField>
             schema_with(&GithubApiSource::connect(src_url).await?, table, dialect).await
         }
         ReadDialect::Gs => schema_with(&GsheetsSource::connect(src_url).await?, table, dialect).await,
+        ReadDialect::Iceberg => crate::ice_read::schema(src_url, table).await,
     }
 }
 
@@ -266,7 +270,7 @@ fn column_kind(
             pg_send_decodable(&pc.udt, pc.precision)
                 && (pc.udt != "numeric" || matches!(lc.delivered, Delivered::Decimal { .. }))
         }
-        ReadDialect::My | ReadDialect::Gh | ReadDialect::GhApi | ReadDialect::Gs => true,
+        ReadDialect::My | ReadDialect::Gh | ReadDialect::GhApi | ReadDialect::Gs | ReadDialect::Iceberg => true,
     };
     arrow_kind(&lc.delivered).filter(|_| native)
 }
@@ -355,6 +359,10 @@ pub(crate) async fn start(src_url: &str, table: &str, opts: &ReadOptions) -> Res
         _ => None,
     };
 
+    if dialect == ReadDialect::Iceberg {
+        return crate::ice_read::start(src_url, table, opts, planned).await;
+    }
+
     let started: Result<ReadHandle> = async {
         match dialect {
             ReadDialect::Pg => {
@@ -399,6 +407,7 @@ pub(crate) async fn start(src_url: &str, table: &str, opts: &ReadOptions) -> Res
                 let rp = plan_read(&src, dialect, table, opts, 1).await?;
                 Ok(launch_loaders(src, rp, chunk))
             }
+            ReadDialect::Iceberg => unreachable!("iceberg handled above"),
         }
     }
     .await;
@@ -462,7 +471,7 @@ fn user_where(dialect: ReadDialect, w: &str) -> Result<String> {
     let d: &dyn Dialect = match dialect {
         ReadDialect::Pg => &pg,
         ReadDialect::My => &my,
-        ReadDialect::Gh | ReadDialect::GhApi | ReadDialect::Gs => {
+        ReadDialect::Gh | ReadDialect::GhApi | ReadDialect::Gs | ReadDialect::Iceberg => {
             return Err(Error::InvalidInput(
                 "read: where= needs a source with a SQL server (postgres://, mysql://); \
                  filter github/gsheets rows with .lazy() or apitap.sql()"
@@ -649,7 +658,7 @@ async fn plan_read<S: Source>(
                     }
                     // json/uuid cells of these sources arrive in their binary
                     // send form, which a text column would carry corrupted.
-                    ReadDialect::Gh | ReadDialect::GhApi | ReadDialect::Gs => {
+                    ReadDialect::Gh | ReadDialect::GhApi | ReadDialect::Gs | ReadDialect::Iceberg => {
                         return Err(Error::InvalidInput(format!(
                             "read: column {} ({}) of {table} cannot be read as Arrow yet; \
                              leave it out of columns=",
