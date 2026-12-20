@@ -1354,8 +1354,9 @@ async fn try_mysql_snapshot_catchup_ice(
             let mut first_err: Option<Error> = None;
             let mut verified_io_stat: Option<i64> = None;
 
+            type SnapDataSpec = (String, u64, u64, Vec<crate::wire::bqparquet::FileColStats>);
             type SnapUploadJoin =
-                tokio::task::JoinHandle<Result<((String, u64, u64), Vec<u8>)>>;
+                tokio::task::JoinHandle<Result<(SnapDataSpec, Vec<u8>)>>;
             let mut readers: FuturesUnordered<_> = FuturesUnordered::new();
             let mut uploads: FuturesUnordered<SnapUploadJoin> = FuturesUnordered::new();
             let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(2);
@@ -1475,19 +1476,20 @@ async fn try_mysql_snapshot_catchup_ice(
                 dpath: String,
                 frows: u64,
                 dsize: u64,
+                fstats: Vec<crate::wire::bqparquet::FileColStats>,
             ) -> SnapUploadJoin {
                 tokio::spawn(async move {
                     let recycled = s3.put_object_unsigned_recycle(&dkey, bytes).await?;
-                    Ok(((dpath, frows, dsize), recycled))
+                    Ok(((dpath, frows, dsize, fstats), recycled))
                 })
             }
 
             fn unpack_upload_join(
                 jr: std::result::Result<
-                    Result<((String, u64, u64), Vec<u8>)>,
+                    Result<(SnapDataSpec, Vec<u8>)>,
                     tokio::task::JoinError,
                 >,
-            ) -> Result<((String, u64, u64), Vec<u8>)> {
+            ) -> Result<(SnapDataSpec, Vec<u8>)> {
                 match jr {
                     Ok(r) => r,
                     Err(je) => Err(Error::Transfer(format!("mysnap s3 upload join: {je}"))),
@@ -1578,6 +1580,7 @@ async fn try_mysql_snapshot_catchup_ice(
                             let next_buf = free_bufs
                                 .pop()
                                 .unwrap_or_else(|| Vec::with_capacity(est_file_out));
+                            let fstats = enc.take_file_stats();
                             let bytes = enc.out.take_file_recycled(next_buf);
                             let dsize = bytes.len() as u64;
                             let fidx = next_file_idx;
@@ -1595,6 +1598,7 @@ async fn try_mysql_snapshot_catchup_ice(
                                 dpath,
                                 frows,
                                 dsize,
+                                fstats,
                             ));
                             for _ in 0..3 {
                                 tokio::task::yield_now().await;
@@ -1725,6 +1729,7 @@ async fn try_mysql_snapshot_catchup_ice(
                                     let next_buf = free_bufs
                                         .pop()
                                         .unwrap_or_else(|| Vec::with_capacity(est_file_out));
+                                    let fstats = enc.take_file_stats();
                                     let bytes = enc.out.take_file_recycled(next_buf);
                                     let dsize = bytes.len() as u64;
                                     let fidx = next_file_idx;
@@ -1744,6 +1749,7 @@ async fn try_mysql_snapshot_catchup_ice(
                                         dpath,
                                         frows,
                                         dsize,
+                                        fstats,
                                     ));
                                     for _ in 0..3 {
                                         tokio::task::yield_now().await;
@@ -1819,6 +1825,7 @@ async fn try_mysql_snapshot_catchup_ice(
                 if let Err(e) = enc.finish_file() {
                     first_err = Some(e);
                 } else {
+                    let fstats = enc.take_file_stats();
                     let bytes = enc.out.take_all();
                     // Free the shared encoder arenas before awaiting final S3 PUTs.
                     drop(enc);
@@ -1837,6 +1844,7 @@ async fn try_mysql_snapshot_catchup_ice(
                         dpath,
                         frows,
                         dsize,
+                        fstats,
                     ));
                 }
             } else {
@@ -1938,7 +1946,18 @@ async fn try_mysql_snapshot_catchup_ice(
                     let (sid, ncols) = w.prepare(&sql).await?;
                     if ncols != expected_ncols {
                         w.quit().await;
-                        return Ok::<Option<Option<(String, String, u64, u64)>>, Error>(None);
+                        return Ok::<
+                            Option<
+                                Option<(
+                                    String,
+                                    String,
+                                    u64,
+                                    u64,
+                                    Vec<crate::wire::bqparquet::FileColStats>,
+                                )>,
+                            >,
+                            Error,
+                        >(None);
                     }
                     w.execute(sid).await?;
 
@@ -2043,6 +2062,7 @@ async fn try_mysql_snapshot_catchup_ice(
                         return Ok(Some(None));
                     }
                     enc.finish_file()?;
+                    let fstats = enc.take_file_stats();
                     let bytes = enc.out.take_all();
                     drop(enc);
                     drop(stager);
@@ -2052,7 +2072,7 @@ async fn try_mysql_snapshot_catchup_ice(
                     let dkey = format!("{key_prefix_cl}data/{run_id_cl}-snap-{lane_idx}.parquet");
                     let dpath = format!("{location_cl}/data/{run_id_cl}-snap-{lane_idx}.parquet");
                     s3_cl.put_object_unsigned(&dkey, bytes).await?;
-                    Ok(Some(Some((dkey, dpath, lane_rows, dsize))))
+                    Ok(Some(Some((dkey, dpath, lane_rows, dsize, fstats))))
                 })
             })
             .collect();
@@ -2064,9 +2084,9 @@ async fn try_mysql_snapshot_catchup_ice(
 
         for jr in results {
             match jr {
-                Ok(Ok(Some(Some((dkey, dpath, rows, size))))) => {
+                Ok(Ok(Some(Some((dkey, dpath, rows, size, fstats))))) => {
                     uploaded_keys.push(dkey);
-                    data_specs.push((dpath, rows, size));
+                    data_specs.push((dpath, rows, size, fstats));
                     upserted_rows += rows;
                 }
                 Ok(Ok(Some(None))) => {}

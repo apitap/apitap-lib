@@ -50,12 +50,12 @@ use crate::plan::{
 use crate::sink::gcs::{GcsConn, UPLOAD_ALIGN as GCS_UPLOAD_ALIGN};
 use crate::sink::s3::{Multipart, S3Conn};
 use crate::wire::bqparquet::{
-    merge_key_ok, parquet_col_ok, parquet_field, ParquetEncoder, RowGroup,
+    merge_key_ok, parquet_col_ok, parquet_field, ColMinMax, FileColStats, ParquetEncoder, RowGroup,
 };
 use crate::Mode;
 use iceberg::io::{FileIO, FileWrite};
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, ManifestFile,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ManifestFile,
     ManifestList, ManifestListWriter, ManifestWriterBuilder, NestedField, Operation, PrimitiveType,
     Schema, Snapshot, SnapshotReference, SnapshotRetention, Struct, Summary, TableMetadata,
     Type as IceType, MAIN_BRANCH, UNASSIGNED_SEQUENCE_NUMBER,
@@ -89,6 +89,8 @@ struct FileDone {
     tie: (u64, u128),
     /// Merge only: the key companion committed in the same snapshot.
     delete: Option<DeleteDone>,
+    /// Per-column file-level counts and min/max bounds for Iceberg v2 manifests.
+    stats: Vec<FileColStats>,
 }
 
 // ============================================================================
@@ -1315,6 +1317,330 @@ fn build_schema(names: &[String], delivered: &[Delivered]) -> Result<Schema> {
         .map_err(|e| Error::Transfer(format!("iceberg schema: {e}")))
 }
 
+/// Iceberg v2 spec safe type promotion rules:
+/// - `int -> long`
+/// - `float -> double`
+/// - `decimal(P1, S) -> decimal(P2, S)` where `P2 > P1` (same scale)
+fn is_safe_iceberg_widening(from: &IceType, to: &IceType) -> bool {
+    matches!(
+        (from, to),
+        (
+            IceType::Primitive(PrimitiveType::Int),
+            IceType::Primitive(PrimitiveType::Long)
+        ) | (
+            IceType::Primitive(PrimitiveType::Float),
+            IceType::Primitive(PrimitiveType::Double)
+        )
+    ) || matches!(
+        (from, to),
+        (
+            IceType::Primitive(PrimitiveType::Decimal {
+                precision: p1,
+                scale: s1
+            }),
+            IceType::Primitive(PrimitiveType::Decimal {
+                precision: p2,
+                scale: s2
+            })
+        ) if s1 == s2 && p2 > p1
+    )
+}
+
+enum SchemaPlan {
+    Conforms {
+        ids: Vec<i32>,
+        required: Vec<bool>,
+    },
+    Evolve {
+        new_schema: Schema,
+        ids: Vec<i32>,
+        required: Vec<bool>,
+    },
+}
+
+/// Compare the existing Iceberg table schema against the incoming source
+/// `(names, delivered)`. Handles:
+/// - exact match (`SchemaPlan::Conforms`),
+/// - `ADD COLUMN` (assigning monotonic `field_id > max(last_column_id, all schema ids)`),
+/// - `DROP COLUMN` (omitting dropped columns from the new schema while never
+///   decreasing `last_column_id`, so re-adding a dropped name gets a fresh `field_id`),
+/// - safe Iceberg v2 type widening (`Int -> Long`, `Float -> Double`,
+///   `Decimal(p1, s) -> Decimal(p2, s)` for `p2 > p1`).
+/// Incompatible type drift (e.g., `Long -> String`, scale change, decimal
+/// precision shrink) is refused loudly as `"schema drift"`.
+fn plan_schema_evolution(
+    meta: &TableMetadata,
+    names: &[String],
+    delivered: &[Delivered],
+) -> Result<SchemaPlan> {
+    let cur_schema = meta.current_schema();
+    let theirs = cur_schema.as_struct().fields();
+    let mut max_id = meta.last_column_id();
+    for s in meta.schemas_iter() {
+        max_id = max_id.max(s.highest_field_id());
+    }
+    let mut next_id = max_id + 1;
+    let new_schema_id = meta
+        .schemas_iter()
+        .map(|s| s.schema_id())
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    let mut ids = Vec::with_capacity(names.len());
+    let mut required = Vec::with_capacity(names.len());
+    let mut new_fields = Vec::with_capacity(names.len());
+    let mut changed = false;
+
+    for (n, d) in names.iter().zip(delivered.iter()) {
+        let want = ice_type(d);
+        if let Some(f) = theirs.iter().find(|f| &f.name == n) {
+            if f.field_type.as_ref() == &want {
+                ids.push(f.id);
+                required.push(f.required);
+                new_fields.push(f.clone());
+            } else if is_safe_iceberg_widening(f.field_type.as_ref(), &want) {
+                changed = true;
+                ids.push(f.id);
+                required.push(f.required);
+                let widened = if f.required {
+                    NestedField::required(f.id, &f.name, want)
+                } else {
+                    NestedField::optional(f.id, &f.name, want)
+                };
+                new_fields.push(Arc::new(widened));
+            } else {
+                return Err(Error::InvalidInput(format!(
+                    "iceberg: column '{n}' is {} in the destination but the source delivers {} — \
+                     schema drift; drop the table or align it",
+                    f.field_type, want
+                )));
+            }
+        } else {
+            changed = true;
+            let id = next_id;
+            next_id += 1;
+            ids.push(id);
+            required.push(false);
+            new_fields.push(Arc::new(NestedField::optional(id, n, want)));
+        }
+    }
+
+    if theirs.iter().any(|f| !names.iter().any(|n| n == &f.name)) {
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(SchemaPlan::Conforms { ids, required });
+    }
+
+    let new_schema = Schema::builder()
+        .with_schema_id(new_schema_id)
+        .with_fields(new_fields)
+        .build()
+        .map_err(|e| Error::Transfer(format!("iceberg evolved schema: {e}")))?;
+    Ok(SchemaPlan::Evolve {
+        new_schema,
+        ids,
+        required,
+    })
+}
+
+/// Ensure `loaded` conforms to `(names, delivered)`, committing an atomic
+/// Iceberg REST schema evolution (`AddSchema` + `SetCurrentSchema(-1)`) with
+/// optimistic concurrency retry whenever safe evolution is required.
+/// Returns `(updated_loaded, field_ids, field_required, evolved)`.
+async fn evolve_or_conform_table(
+    conn: &IcebergConn,
+    table: &str,
+    mut loaded: LoadedTable,
+    names: &[String],
+    delivered: &[Delivered],
+) -> Result<(LoadedTable, Vec<i32>, Vec<bool>, bool)> {
+    for attempt in 0..3u32 {
+        match plan_schema_evolution(&loaded.metadata, names, delivered)? {
+            SchemaPlan::Conforms { ids, required } => {
+                return Ok((loaded, ids, required, attempt > 0));
+            }
+            SchemaPlan::Evolve {
+                new_schema,
+                ids,
+                required,
+            } => {
+                let reqs = vec![
+                    TableRequirement::UuidMatch {
+                        uuid: loaded.metadata.uuid(),
+                    },
+                    TableRequirement::CurrentSchemaIdMatch {
+                        current_schema_id: loaded.metadata.current_schema_id(),
+                    },
+                ];
+                let updates = vec![
+                    TableUpdate::AddSchema { schema: new_schema },
+                    TableUpdate::SetCurrentSchema { schema_id: -1 },
+                ];
+                match conn.commit_table_meta(table, &reqs, &updates).await? {
+                    CommitTryMeta::Done(Some(new_meta)) => {
+                        loaded.metadata = new_meta;
+                        return Ok((loaded, ids, required, true));
+                    }
+                    CommitTryMeta::Done(None) => {
+                        let fresh = conn.load_table(table).await?.ok_or_else(|| {
+                            Error::Transfer(format!(
+                                "iceberg: table '{table}' vanished after schema evolution"
+                            ))
+                        })?;
+                        loaded = fresh;
+                        return Ok((loaded, ids, required, true));
+                    }
+                    CommitTryMeta::Conflict => {
+                        loaded = conn.load_table(table).await?.ok_or_else(|| {
+                            Error::Transfer(format!(
+                                "iceberg: table '{table}' vanished during schema evolution"
+                            ))
+                        })?;
+                        continue;
+                    }
+                    CommitTryMeta::Unknown(e) => {
+                        let fresh = conn.load_table(table).await?.ok_or_else(|| {
+                            Error::Transfer(format!(
+                                "iceberg: table '{table}' vanished after ambiguous schema evolution"
+                            ))
+                        })?;
+                        loaded = fresh;
+                        if matches!(
+                            plan_schema_evolution(&loaded.metadata, names, delivered)?,
+                            SchemaPlan::Conforms { .. }
+                        ) {
+                            let SchemaPlan::Conforms { ids, required } =
+                                plan_schema_evolution(&loaded.metadata, names, delivered)?
+                            else {
+                                unreachable!()
+                            };
+                            return Ok((loaded, ids, required, true));
+                        }
+                        if attempt == 2 {
+                            return Err(e);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200u64 << attempt))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+    Err(Error::Transfer(format!(
+        "iceberg: schema evolution on '{table}' conflicted 3 times — re-run"
+    )))
+}
+
+/// Populate Iceberg v2 manifest column statistics (`value_counts`,
+/// `null_value_counts`, `nan_value_counts`, `lower_bounds`, `upper_bounds`)
+/// on a `DataFileBuilder` from the encoder's O(ncols) `FileColStats`.
+fn apply_col_stats_to_datafile(
+    b: &mut DataFileBuilder,
+    field_ids: &[i32],
+    delivered: &[Delivered],
+    stats: &[FileColStats],
+) {
+    if stats.len() != field_ids.len() || stats.len() != delivered.len() {
+        return;
+    }
+    let mut value_counts = HashMap::with_capacity(stats.len());
+    let mut null_value_counts = HashMap::with_capacity(stats.len());
+    let mut nan_value_counts = HashMap::new();
+    let mut lower_bounds = HashMap::with_capacity(stats.len());
+    let mut upper_bounds = HashMap::with_capacity(stats.len());
+
+    for ((&fid, d), st) in field_ids.iter().zip(delivered.iter()).zip(stats.iter()) {
+        value_counts.insert(fid, st.value_count);
+        null_value_counts.insert(fid, st.null_count);
+        if let Some(nans) = st.nan_count {
+            nan_value_counts.insert(fid, nans);
+        }
+        let Some(mm) = &st.min_max else {
+            continue;
+        };
+        match (mm, d) {
+            (ColMinMax::Bool(lo, hi), _) => {
+                lower_bounds.insert(fid, Datum::bool(*lo));
+                upper_bounds.insert(fid, Datum::bool(*hi));
+            }
+            (ColMinMax::I32(lo, hi), Delivered::Date) => {
+                lower_bounds.insert(fid, Datum::date(*lo));
+                upper_bounds.insert(fid, Datum::date(*hi));
+            }
+            (ColMinMax::I32(lo, hi), _) => {
+                lower_bounds.insert(fid, Datum::int(*lo));
+                upper_bounds.insert(fid, Datum::int(*hi));
+            }
+            (ColMinMax::I64(lo, hi), Delivered::DateTime { utc: true }) => {
+                lower_bounds.insert(fid, Datum::timestamptz_micros(*lo));
+                upper_bounds.insert(fid, Datum::timestamptz_micros(*hi));
+            }
+            (ColMinMax::I64(lo, hi), Delivered::DateTime { utc: false }) => {
+                lower_bounds.insert(fid, Datum::timestamp_micros(*lo));
+                upper_bounds.insert(fid, Datum::timestamp_micros(*hi));
+            }
+            (ColMinMax::I64(lo, hi), _) => {
+                lower_bounds.insert(fid, Datum::long(*lo));
+                upper_bounds.insert(fid, Datum::long(*hi));
+            }
+            (ColMinMax::F32(lo, hi), _) => {
+                if !lo.is_nan() && !hi.is_nan() {
+                    lower_bounds.insert(fid, Datum::float(*lo));
+                    upper_bounds.insert(fid, Datum::float(*hi));
+                }
+            }
+            (ColMinMax::F64(lo, hi), _) => {
+                if !lo.is_nan() && !hi.is_nan() {
+                    lower_bounds.insert(fid, Datum::double(*lo));
+                    upper_bounds.insert(fid, Datum::double(*hi));
+                }
+            }
+            (
+                ColMinMax::Dec128 {
+                    min,
+                    max,
+                    precision,
+                    scale,
+                },
+                _,
+            ) => {
+                let pt = PrimitiveType::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                };
+                if let (Ok(lo_d), Ok(hi_d)) = (
+                    Datum::try_from_bytes(&min.to_be_bytes(), pt.clone()),
+                    Datum::try_from_bytes(&max.to_be_bytes(), pt),
+                ) {
+                    lower_bounds.insert(fid, lo_d);
+                    upper_bounds.insert(fid, hi_d);
+                }
+            }
+            (ColMinMax::Utf8 { min, max }, _) => {
+                lower_bounds.insert(fid, Datum::string(min.as_str()));
+                if let Some(hi) = max {
+                    upper_bounds.insert(fid, Datum::string(hi.as_str()));
+                }
+            }
+            (ColMinMax::Binary { min, max }, _) => {
+                lower_bounds.insert(fid, Datum::binary(min.clone()));
+                if let Some(hi) = max {
+                    upper_bounds.insert(fid, Datum::binary(hi.clone()));
+                }
+            }
+        }
+    }
+
+    b.value_counts(value_counts)
+        .null_value_counts(null_value_counts)
+        .nan_value_counts(nan_value_counts)
+        .lower_bounds(lower_bounds)
+        .upper_bounds(upper_bounds);
+}
+
 /// Existing table: verify it matches what we deliver and return the table's
 /// own field id for each of OUR columns, in our column order — parquet field
 /// ids must be the TABLE's ids, whoever created it.
@@ -2001,8 +2327,9 @@ pub(crate) struct IcebergSink {
     field_ids: Arc<Vec<i32>>,
     field_required: Arc<Vec<bool>>,
     cursor: Option<(usize, bool)>,
-    /// Merge only: (column index, table field id).
-    merge_key: Option<(usize, i32)>,
+    /// Merge only: `1..K` (column index, table field id) pairs for single or
+    /// composite equality-delete merge keys.
+    merge_keys: Vec<(usize, i32)>,
     source_id: Option<String>,
     done: Arc<Mutex<Vec<FileDone>>>,
     next_file: AtomicU64,
@@ -2035,7 +2362,24 @@ impl IcebergSink {
         shape: crate::pipeline::PipeShape,
         run: &crate::naming::RunId,
     ) -> Result<Self> {
+        Self::bind_with_cap(conn, dest_table, shape, run, false)
+    }
+
+    pub(crate) fn bind_with_cap(
+        conn: IcebergConn,
+        dest_table: &str,
+        shape: crate::pipeline::PipeShape,
+        run: &crate::naming::RunId,
+        explicit_parallel: bool,
+    ) -> Result<Self> {
         let bare = dest_table.rsplit_once('.').map_or(dest_table, |(_, t)| t);
+        let max_writers = if !explicit_parallel
+            && crate::pipeline::cpu_limit_cores().is_some_and(|c| c <= 1.0)
+        {
+            shape.pipes.clamp(1, 4)
+        } else {
+            shape.pipes.max(1)
+        };
         Ok(Self {
             conn,
             table: bare.to_string(),
@@ -2050,13 +2394,13 @@ impl IcebergSink {
             names: Arc::new(Vec::new()),
             delivered: Arc::new(Vec::new()),
             row_group: shape.row_group,
-            max_writers: shape.pipes.max(1),
+            max_writers,
             writers: Mutex::new(Vec::new()),
             next_loader: std::sync::atomic::AtomicUsize::new(0),
             field_ids: Arc::new(Vec::new()),
             field_required: Arc::new(Vec::new()),
             cursor: None,
-            merge_key: None,
+            merge_keys: Vec::new(),
             source_id: None,
             done: Arc::new(Mutex::new(Vec::new())),
             next_file: AtomicU64::new(0),
@@ -2604,22 +2948,10 @@ impl crate::sink::Sink for IcebergSink {
         source_id: &str,
     ) -> Result<DestState> {
         self.source_id = Some(source_id.to_string());
-        if mode == Mode::Merge {
-            match plan.pk_cols.as_slice() {
-                [_single] => {}
-                [] => {
-                    return Err(Error::InvalidInput(
-                        "iceberg merge needs a primary key on the source table".into(),
-                    ))
-                }
-                many => {
-                    return Err(Error::InvalidInput(format!(
-                        "iceberg merge supports a single-column merge key for now — \
-                         the source PK is composite ({})",
-                        many.join(", ")
-                    )))
-                }
-            }
+        if mode == Mode::Merge && plan.pk_cols.is_empty() {
+            return Err(Error::InvalidInput(
+                "iceberg merge needs a primary key on the source table".into(),
+            ));
         }
         self.ensure_namespace_once().await?;
         let Some(loaded) = self.conn.load_table(&self.table).await? else {
@@ -2630,26 +2962,6 @@ impl crate::sink::Sink for IcebergSink {
             });
         };
         let meta = &loaded.metadata;
-        // Name-level drift check now (types conform in prepare, where the
-        // lane's delivered types exist): a mis-append must fail before bytes move.
-        let theirs = meta.current_schema().as_struct().fields().to_vec();
-        for c in &plan.cols {
-            if !theirs.iter().any(|f| f.name == c.name) {
-                return Err(Error::InvalidInput(format!(
-                    "iceberg: destination table has no column '{}' — schema drift; \
-                     drop the table or align it",
-                    c.name
-                )));
-            }
-        }
-        if theirs.len() != plan.cols.len() {
-            return Err(Error::InvalidInput(format!(
-                "iceberg: destination table has {} columns, the source delivers {} — \
-                 schema drift; drop the table or align it",
-                theirs.len(),
-                plan.cols.len()
-            )));
-        }
         let props = meta.properties();
         // The one verdict both lanes use: a drain's watermark (cursor `_lsn`)
         // and another cursor's are both refused. A cursor switch used to
@@ -2754,7 +3066,8 @@ impl crate::sink::Sink for IcebergSink {
                 m
             }
         };
-        let (ids, required) = conform_ids(&loaded.metadata, &names, &delivered)?;
+        let (loaded, ids, required, _evolved) =
+            evolve_or_conform_table(&self.conn, &self.table, loaded, &names, &delivered).await?;
         // The encoder tracks the cursor max per ROW (render + compare), and
         // only a run that stores a watermark needs it: a replace names the
         // single int PK as its cursor just to split its read, and paid that
@@ -2776,15 +3089,22 @@ impl crate::sink::Sink for IcebergSink {
                 )
             })
         });
+        self.merge_keys.clear();
         if mode == Mode::Merge {
-            let key =
-                plan.pk_cols.first().cloned().ok_or_else(|| {
-                    Error::InvalidInput("iceberg merge needs a primary key".into())
+            if plan.pk_cols.is_empty() {
+                return Err(Error::InvalidInput(
+                    "iceberg merge needs a primary key".into(),
+                ));
+            }
+            for key in &plan.pk_cols {
+                let idx = names.iter().position(|n| n == key).ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "iceberg merge: key column '{key}' not delivered"
+                    ))
                 })?;
-            let idx = names.iter().position(|n| n == &key).ok_or_else(|| {
-                Error::InvalidInput(format!("iceberg merge: key column '{key}' not delivered"))
-            })?;
-            self.merge_key = Some((idx, ids[idx]));
+                merge_key_ok(&delivered[idx])?;
+                self.merge_keys.push((idx, ids[idx]));
+            }
         }
         self.bind_storage(&loaded)?;
         // Before a single byte moves, and after storage is bound (the marker
@@ -2822,7 +3142,7 @@ impl crate::sink::Sink for IcebergSink {
             let data = IceMultipart::lazy(&s3, key);
             // Merge only: a second multipart streams the equality-delete keys in
             // lockstep with the data file (one delete file per data file, I6).
-            let del = if self.merge_key.is_some() {
+            let del = if !self.merge_keys.is_empty() {
                 let dkey = format!(
                     "{}data/{}-{n:05}-deletes.parquet",
                     self.key_prefix, self.run_id
@@ -2835,18 +3155,20 @@ impl crate::sink::Sink for IcebergSink {
             } else {
                 None
             };
+            let key_cols = (!self.merge_keys.is_empty())
+                .then(|| self.merge_keys.iter().map(|&(i, _)| i).collect());
             let mut pq = ParquetEncoder::new_ext(
                 self.names.as_ref().clone(),
                 self.delivered.as_ref().clone(),
                 self.cursor,
                 Some(self.field_ids.as_ref().clone()),
-                self.merge_key.map(|(i, _)| i),
+                key_cols,
                 self.row_group,
                 crate::wire::bqparquet::ParquetLane::Iceberg,
             )?;
             pq.require(&self.field_required);
             pq.int_delta(self.conn.int_delta);
-            let tie_on = self.merge_key.is_some();
+            let tie_on = !self.merge_keys.is_empty();
             if tie_on {
                 pq.track_ties();
             }
@@ -3081,24 +3403,31 @@ impl IcebergSink {
         let data_files: Vec<DataFile> = files
             .iter()
             .map(|f| {
-                DataFileBuilder::default()
-                    .content(DataContentType::Data)
+                let mut b = DataFileBuilder::default();
+                b.content(DataContentType::Data)
                     .file_path(f.path.clone())
                     .file_format(DataFileFormat::Parquet)
                     .partition(partition_value(&pspec))
                     .record_count(f.rows)
-                    .file_size_in_bytes(f.bytes)
-                    .build()
+                    .file_size_in_bytes(f.bytes);
+                apply_col_stats_to_datafile(
+                    &mut b,
+                    self.field_ids.as_ref(),
+                    self.delivered.as_ref(),
+                    &f.stats,
+                );
+                b.build()
                     .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))
             })
             .collect::<Result<_>>()?;
 
         // -- merge: one equality-delete file per data file, streamed by the
         // loaders (the delta's keys never gather in memory; I4/I6)
+        let merge_fids: Vec<i32> = self.merge_keys.iter().map(|&(_, fid)| fid).collect();
         let delete_files = delete_data_files(
             files,
             mode,
-            self.merge_key.map(|(_, fid)| fid),
+            &merge_fids,
             &partition_value(&pspec),
         )?;
 
@@ -3478,7 +3807,7 @@ fn partition_value(spec: &iceberg::spec::PartitionSpec) -> Struct {
 fn delete_data_files(
     files: &[FileDone],
     mode: Mode,
-    fid: Option<i32>,
+    fids: &[i32],
     part: &Struct,
 ) -> Result<Vec<DataFile>> {
     if mode != Mode::Merge {
@@ -3489,9 +3818,11 @@ fn delete_data_files(
         }
         return Ok(Vec::new());
     }
-    let fid = fid.ok_or_else(|| {
-        Error::Transfer("iceberg merge: no merge-key field id resolved in prepare".into())
-    })?;
+    if fids.is_empty() {
+        return Err(Error::Transfer(
+            "iceberg merge: no merge-key field id resolved in prepare".into(),
+        ));
+    }
     files
         .iter()
         .map(|f| {
@@ -3514,7 +3845,7 @@ fn delete_data_files(
                 .partition(part.clone())
                 .record_count(d.rows)
                 .file_size_in_bytes(d.bytes)
-                .equality_ids(Some(vec![fid]))
+                .equality_ids(Some(fids.to_vec()))
                 .build()
                 .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))
         })
@@ -3532,6 +3863,34 @@ async fn write_manifest_avro(
     dfs: &[DataFile],
     mem_path: &str,
 ) -> Result<(ManifestFile, Vec<u8>)> {
+    write_manifest_avro_seq(
+        io,
+        schema,
+        pspec,
+        snapshot_id,
+        UNASSIGNED_SEQUENCE_NUMBER,
+        deletes,
+        dfs,
+        mem_path,
+    )
+    .await
+}
+
+/// Like [`write_manifest_avro`], stamping an explicit Iceberg v2 sequence number
+/// (`seq != UNASSIGNED_SEQUENCE_NUMBER`) on both every `ManifestEntry` and the
+/// returned `ManifestFile` so multi-window batched commits preserve strict
+/// per-window delete-vs-data ordering across all readers.
+#[allow(clippy::too_many_arguments)]
+async fn write_manifest_avro_seq(
+    io: &FileIO,
+    schema: iceberg::spec::SchemaRef,
+    pspec: iceberg::spec::PartitionSpec,
+    snapshot_id: i64,
+    seq: i64,
+    deletes: bool,
+    dfs: &[DataFile],
+    mem_path: &str,
+) -> Result<(ManifestFile, Vec<u8>)> {
     let out = io
         .new_output(mem_path)
         .map_err(|e| Error::Transfer(format!("iceberg manifest io: {e}")))?;
@@ -3542,13 +3901,17 @@ async fn write_manifest_avro(
         b.build_v2_data()
     };
     for df in dfs {
-        w.add_file(df.clone(), UNASSIGNED_SEQUENCE_NUMBER)
+        w.add_file(df.clone(), seq)
             .map_err(|e| Error::Transfer(format!("iceberg manifest: {e}")))?;
     }
-    let mf = w
+    let mut mf = w
         .write_manifest_file()
         .await
         .map_err(|e| Error::Transfer(format!("iceberg manifest: {e}")))?;
+    if seq != UNASSIGNED_SEQUENCE_NUMBER {
+        mf.sequence_number = seq;
+        mf.min_sequence_number = seq;
+    }
     let bytes = io
         .new_input(mem_path)
         .map_err(|e| Error::Transfer(format!("iceberg manifest io: {e}")))?
@@ -3574,31 +3937,68 @@ impl FileWrite for SharedWrite {
     }
 }
 
-/// A one-column parquet file holding the merge keys (the equality-delete
-/// file). Field id must be the TABLE's id for that column.
+/// One column of equality-delete keys for single or composite PK Iceberg CDC.
+#[derive(Clone, Debug)]
+pub(crate) enum DeleteCol {
+    Int(Vec<i64>),
+    Text(Vec<String>),
+}
+
+impl DeleteCol {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            DeleteCol::Int(v) => v.len(),
+            DeleteCol::Text(v) => v.len(),
+        }
+    }
+}
+
+/// A 1..K-column parquet file holding the equality-delete key tuples.
+/// Every column's field id must be the TABLE's own field id for that column.
 fn write_delete_parquet(
-    name: &str,
-    d: &Delivered,
-    field_id: i32,
-    ints: &[i64],
-    texts: &[String],
+    names: &[&str],
+    delivered: &[&Delivered],
+    field_ids: &[i32],
+    cols: &[DeleteCol],
 ) -> Result<Vec<u8>> {
-    // The same gate the bulk encoder's key companion asks (I7/I5): one
-    // spelling for what a merge key may be.
-    merge_key_ok(d)?;
+    if names.is_empty()
+        || names.len() != delivered.len()
+        || names.len() != field_ids.len()
+        || names.len() != cols.len()
+    {
+        return Err(Error::Transfer(
+            "delete parquet: mismatched key column count".into(),
+        ));
+    }
+    let nrows = cols[0].len();
+    for c in cols {
+        if c.len() != nrows {
+            return Err(Error::Transfer(
+                "delete parquet: key column row counts differ".into(),
+            ));
+        }
+    }
     use parquet::basic::Compression;
     use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
     use parquet::file::properties::WriterProperties;
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::types::Type;
 
-    // The schema is spelled once for both lanes: the companion's field comes
-    // from the same `parquet_field`, so field id, physical type and logical
-    // type cannot drift.
-    let field = parquet_field(name, d, field_id, crate::wire::bqparquet::ParquetLane::Iceberg)?;
+    let mut fields = Vec::with_capacity(names.len());
+    for ((&name, &d), &fid) in names.iter().zip(delivered.iter()).zip(field_ids.iter()) {
+        // The same gate the bulk encoder's key companion asks (I7/I5): one
+        // spelling for what a merge key may be.
+        merge_key_ok(d)?;
+        fields.push(parquet_field(
+            name,
+            d,
+            fid,
+            crate::wire::bqparquet::ParquetLane::Iceberg,
+        )?);
+    }
     let schema = Arc::new(
         Type::group_type_builder("schema")
-            .with_fields(vec![field])
+            .with_fields(fields)
             .build()
             .map_err(|e| Error::Transfer(format!("delete parquet schema: {e}")))?,
     );
@@ -3613,42 +4013,47 @@ fn write_delete_parquet(
         let mut rg = w
             .next_row_group()
             .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
-        let mut col = rg
-            .next_column()
-            .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?
-            .expect("one column");
-        let defs: Vec<i16>;
-        match d {
-            Delivered::Int { .. } => {
-                defs = vec![1; ints.len()];
-                col.typed::<Int64Type>()
-                    .write_batch(ints, Some(&defs), None)
-                    .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
-            }
-            _ => {
-                // One buffer, sliced per key (a refcount bump each), instead
-                // of one allocation per key — the bulk encoder's arena rule.
-                let mut arena = Vec::with_capacity(texts.iter().map(|s| s.len()).sum());
-                for s in texts {
-                    arena.extend_from_slice(s.as_bytes());
+        let defs = vec![1i16; nrows];
+        for (d, dcol) in delivered.iter().zip(cols.iter()) {
+            let mut col = rg
+                .next_column()
+                .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?
+                .expect("delete key column");
+            match (d, dcol) {
+                (Delivered::Int { .. }, DeleteCol::Int(ints)) => {
+                    col.typed::<Int64Type>()
+                        .write_batch(ints, Some(&defs), None)
+                        .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
                 }
-                let arena = bytes::Bytes::from(arena);
-                let mut o = 0usize;
-                let vals: Vec<ByteArray> = texts
-                    .iter()
-                    .map(|s| {
-                        o += s.len();
-                        ByteArray::from(arena.slice(o - s.len()..o))
-                    })
-                    .collect();
-                defs = vec![1; vals.len()];
-                col.typed::<ByteArrayType>()
-                    .write_batch(&vals, Some(&defs), None)
-                    .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
+                (_, DeleteCol::Text(texts)) => {
+                    // One buffer, sliced per key (a refcount bump each), instead
+                    // of one allocation per key — the bulk encoder's arena rule.
+                    let mut arena = Vec::with_capacity(texts.iter().map(|s| s.len()).sum());
+                    for s in texts {
+                        arena.extend_from_slice(s.as_bytes());
+                    }
+                    let arena = bytes::Bytes::from(arena);
+                    let mut o = 0usize;
+                    let vals: Vec<ByteArray> = texts
+                        .iter()
+                        .map(|s| {
+                            o += s.len();
+                            ByteArray::from(arena.slice(o - s.len()..o))
+                        })
+                        .collect();
+                    col.typed::<ByteArrayType>()
+                        .write_batch(&vals, Some(&defs), None)
+                        .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
+                }
+                _ => {
+                    return Err(Error::Transfer(
+                        "delete parquet: key column type does not match DeleteCol variant".into(),
+                    ));
+                }
             }
+            col.close()
+                .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
         }
-        col.close()
-            .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
         rg.close()
             .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
     }
@@ -3940,6 +4345,10 @@ pub(crate) struct CdcBound {
 fn ice_field_delivered(col: &str, ty: &IceType) -> Result<Delivered> {
     match ty {
         IceType::Primitive(PrimitiveType::Boolean) => Ok(Delivered::Bool),
+        IceType::Primitive(PrimitiveType::Int) => Ok(Delivered::Int {
+            bytes: 4,
+            unsigned: false,
+        }),
         IceType::Primitive(PrimitiveType::Long) => Ok(Delivered::Int {
             bytes: 8,
             unsigned: false,
@@ -3964,31 +4373,23 @@ fn ice_field_delivered(col: &str, ty: &IceType) -> Result<Delivered> {
     }
 }
 
-/// Bind an already-loaded [`TableMetadata`] to the stream's column layout without
-/// an extra catalog GET. `wal_oids[i] == 0` derives [`Delivered`] from the
-/// table's Iceberg schema (MySQL/MariaDB binlog lane).
-pub(crate) fn cdc_bind_from_meta(
-    conn: &IcebergConn,
-    table: &str,
-    loaded: LoadedTable,
+/// Resolve each WAL/binlog column's `Delivered` type, preferring explicit
+/// `wal_delivered[i]` (from PG `RelationCol.type_mod` or MySQL catalog
+/// `ColumnPlan`) and falling back to existing Iceberg schema / OID lookup.
+fn resolve_cdc_delivered(
+    schema: &Schema,
     wal_cols: &[String],
     wal_oids: &[u32],
-) -> Result<CdcBound> {
-    let LoadedTable {
-        metadata: meta,
-        vended,
-    } = loaded;
-    if !meta.default_partition_spec().is_unpartitioned() {
-        return Err(Error::InvalidInput(format!(
-            "log_based: iceberg table '{table}' is partitioned — the log_based \
-             apply writes unpartitioned tables only (same as merge)"
-        )));
-    }
-    let schema = meta.current_schema();
-    let delivered: Vec<Delivered> = wal_cols
+    wal_delivered: &[Option<Delivered>],
+) -> Result<Vec<Delivered>> {
+    wal_cols
         .iter()
         .zip(wal_oids.iter())
-        .map(|(n, &oid)| {
+        .enumerate()
+        .map(|(i, (n, &oid))| {
+            if let Some(d) = wal_delivered.get(i).and_then(|x| x.clone()) {
+                return Ok(d);
+            }
             if oid == 0 {
                 let f = schema
                     .as_struct()
@@ -4032,7 +4433,91 @@ pub(crate) fn cdc_bind_from_meta(
                 ))
             })
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// Check whether `loaded` requires an automatic Iceberg schema evolution for
+/// `(wal_cols, wal_oids, wal_delivered)` without performing any network I/O.
+pub(crate) fn cdc_needs_schema_evolution(
+    loaded: &LoadedTable,
+    wal_cols: &[String],
+    wal_oids: &[u32],
+    wal_delivered: &[Option<Delivered>],
+) -> Result<bool> {
+    let delivered =
+        resolve_cdc_delivered(loaded.metadata.current_schema(), wal_cols, wal_oids, wal_delivered)?;
+    Ok(matches!(
+        plan_schema_evolution(&loaded.metadata, wal_cols, &delivered)?,
+        SchemaPlan::Evolve { .. }
+    ))
+}
+
+/// Bind an already-loaded [`LoadedTable`] to the stream's column layout,
+/// automatically evolving the Iceberg table schema (`ADD COLUMN`, `DROP COLUMN`,
+/// or safe Iceberg v2 widening) when needed. Returns `(bound, Some(new_meta))`
+/// when schema evolution committed a new schema so callers update their cache.
+pub(crate) async fn cdc_bind_or_evolve(
+    conn: &IcebergConn,
+    table: &str,
+    loaded: LoadedTable,
+    wal_cols: &[String],
+    wal_oids: &[u32],
+    wal_delivered: &[Option<Delivered>],
+) -> Result<(CdcBound, Option<TableMetadata>)> {
+    if !loaded.metadata.default_partition_spec().is_unpartitioned() {
+        return Err(Error::InvalidInput(format!(
+            "log_based: iceberg table '{table}' is partitioned — the log_based \
+             apply writes unpartitioned tables only (same as merge)"
+        )));
+    }
+    let delivered =
+        resolve_cdc_delivered(loaded.metadata.current_schema(), wal_cols, wal_oids, wal_delivered)?;
+    let (updated, field_ids, field_required, evolved) =
+        evolve_or_conform_table(conn, table, loaded, wal_cols, &delivered).await?;
+    let LoadedTable {
+        metadata: meta,
+        vended,
+    } = updated;
+    let evolved_meta = evolved.then(|| meta.clone());
+    let (s3, location, key_prefix, _) = storage_for(conn, &meta, &vended)?;
+    Ok((
+        CdcBound {
+            conn: conn.clone(),
+            table: table.to_string(),
+            meta,
+            s3,
+            location,
+            key_prefix,
+            names: wal_cols.to_vec(),
+            delivered,
+            field_ids,
+            field_required,
+        },
+        evolved_meta,
+    ))
+}
+
+/// Bind an already-loaded [`TableMetadata`] to the stream's column layout without
+/// an extra catalog GET. `wal_oids[i] == 0` derives [`Delivered`] from the
+/// table's Iceberg schema (MySQL/MariaDB binlog lane).
+pub(crate) fn cdc_bind_from_meta(
+    conn: &IcebergConn,
+    table: &str,
+    loaded: LoadedTable,
+    wal_cols: &[String],
+    wal_oids: &[u32],
+) -> Result<CdcBound> {
+    let LoadedTable {
+        metadata: meta,
+        vended,
+    } = loaded;
+    if !meta.default_partition_spec().is_unpartitioned() {
+        return Err(Error::InvalidInput(format!(
+            "log_based: iceberg table '{table}' is partitioned — the log_based \
+             apply writes unpartitioned tables only (same as merge)"
+        )));
+    }
+    let delivered = resolve_cdc_delivered(meta.current_schema(), wal_cols, wal_oids, &[])?;
     let (field_ids, field_required) = conform_ids(&meta, wal_cols, &delivered)?;
     let (s3, location, key_prefix, _) = storage_for(conn, &meta, &vended)?;
     Ok(CdcBound {
@@ -4098,16 +4583,31 @@ pub(crate) async fn cdc_bind(
     cdc_bind_from_meta(conn, table, loaded, wal_cols, wal_oids)
 }
 
-/// One collapsed window, rendered: the data-file bytes plus the delete-key
-/// set (exactly one of `delete_ints`/`delete_texts` is populated — the PK's
-/// type picks the arm, like the merge path's streamed key companion).
+/// One collapsed window, rendered: the data-file bytes (with O(ncols) column
+/// stats) plus the `1..K` equality-delete key columns.
 pub(crate) struct CdcWindow {
-    /// Finished parquet bytes + row count (`None`: delete-only/truncate window).
-    pub(crate) data: Option<(Vec<u8>, u64)>,
-    pub(crate) delete_ints: Vec<i64>,
-    pub(crate) delete_texts: Vec<String>,
+    /// Finished parquet bytes, row count, and column stats (`None`: delete-only/truncate window).
+    pub(crate) data: Option<(Vec<u8>, u64, Vec<FileColStats>)>,
+    pub(crate) delete_cols: Vec<DeleteCol>,
     pub(crate) truncate: bool,
     pub(crate) end_lsn: u64,
+}
+
+/// Lightweight (`~500 B`) metadata for a CDC window whose Parquet files are
+/// already uploaded to S3/GCS and whose byte buffers have been dropped, waiting
+/// for a single batched Iceberg REST `AddSnapshot` commit.
+pub(crate) struct UploadedCdcWindow {
+    pub(crate) data_file: Option<DataFile>,
+    pub(crate) delete_file: Option<DataFile>,
+    pub(crate) uploaded_keys: Vec<String>,
+    pub(crate) added_rows: u64,
+    pub(crate) added_bytes: u64,
+    pub(crate) delete_rows: u64,
+    pub(crate) truncate: bool,
+    pub(crate) source_id: String,
+    pub(crate) end_lsn: u64,
+    pub(crate) rows: u64,
+    pub(crate) extra_marks: Vec<(String, u64, u64)>,
 }
 
 impl CdcBound {
@@ -4127,6 +4627,500 @@ impl CdcBound {
         self.conn.int_delta
     }
 
+    pub(crate) fn schema_id(&self) -> i32 {
+        self.meta.current_schema_id()
+    }
+
+    /// Upload a rendered CDC window's `data.parquet` and `deletes.parquet` to
+    /// S3/GCS immediately and drop all byte buffers before returning lightweight
+    /// `UploadedCdcWindow` metadata (~500 B) for batched catalog commit.
+    pub(crate) async fn upload_cdc_window(
+        &self,
+        source_id: &str,
+        pk_indices: &[usize],
+        w: CdcWindow,
+        rows: u64,
+        extra_marks: Vec<(String, u64, u64)>,
+    ) -> Result<UploadedCdcWindow> {
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let CdcWindow {
+            data,
+            delete_cols,
+            truncate,
+            end_lsn,
+        } = w;
+        let pval = partition_value(self.meta.default_partition_spec());
+        let mut uploaded_keys: Vec<String> = Vec::with_capacity(2);
+        let (data_file, added_rows, added_bytes, d_up) = match data {
+            Some((dbytes, drows, dstats)) => {
+                let dkey = format!("{}data/{run_id}-cdc.parquet", self.key_prefix);
+                let dpath = format!("{}/data/{run_id}-cdc.parquet", self.location);
+                let dsize = dbytes.len() as u64;
+                let mut b = DataFileBuilder::default();
+                b.content(DataContentType::Data)
+                    .file_path(dpath)
+                    .file_format(DataFileFormat::Parquet)
+                    .partition(pval.clone())
+                    .record_count(drows)
+                    .file_size_in_bytes(dsize);
+                apply_col_stats_to_datafile(&mut b, &self.field_ids, &self.delivered, &dstats);
+                let df = b
+                    .build()
+                    .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
+                uploaded_keys.push(dkey.clone());
+                (Some(df), drows, dsize, Some((dkey, dbytes)))
+            }
+            None => (None, 0, 0, None),
+        };
+        let n_del = delete_cols.first().map_or(0, DeleteCol::len);
+        let (delete_file, l_up) = if n_del > 0 {
+            let pk_names: Vec<&str> = pk_indices
+                .iter()
+                .map(|&i| self.names[i].as_str())
+                .collect();
+            let pk_deliv: Vec<&Delivered> = pk_indices.iter().map(|&i| &self.delivered[i]).collect();
+            let pk_fids: Vec<i32> = pk_indices.iter().map(|&i| self.field_ids[i]).collect();
+            let lbytes = write_delete_parquet(&pk_names, &pk_deliv, &pk_fids, &delete_cols)?;
+            let lkey = format!("{}data/{run_id}-deletes.parquet", self.key_prefix);
+            let lpath = format!("{}/data/{run_id}-deletes.parquet", self.location);
+            let lsize = lbytes.len() as u64;
+            let lf = DataFileBuilder::default()
+                .content(DataContentType::EqualityDeletes)
+                .file_path(lpath)
+                .file_format(DataFileFormat::Parquet)
+                .partition(pval)
+                .record_count(n_del as u64)
+                .file_size_in_bytes(lsize)
+                .equality_ids(Some(pk_fids))
+                .build()
+                .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
+            uploaded_keys.push(lkey.clone());
+            (Some(lf), Some((lkey, lbytes)))
+        } else {
+            (None, None)
+        };
+
+        let d_key_opt = d_up.as_ref().map(|(k, _)| k.clone());
+        let l_key_opt = l_up.as_ref().map(|(k, _)| k.clone());
+        let (r_d, r_l) = tokio::join!(
+            async {
+                if let Some((k, b)) = d_up {
+                    self.s3.put_object_unsigned(&k, b).await
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if let Some((k, b)) = l_up {
+                    self.s3.put_object_unsigned(&k, b).await
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        match (r_d, r_l) {
+            (Ok(()), Ok(())) => Ok(UploadedCdcWindow {
+                data_file,
+                delete_file,
+                uploaded_keys,
+                added_rows,
+                added_bytes,
+                delete_rows: n_del as u64,
+                truncate,
+                source_id: source_id.to_string(),
+                end_lsn,
+                rows,
+                extra_marks,
+            }),
+            (Err(e), Ok(())) => {
+                if let Some(k) = l_key_opt {
+                    let _ = self.s3.delete(&k).await;
+                }
+                Err(e)
+            }
+            (Ok(()), Err(e)) => {
+                if let Some(k) = d_key_opt {
+                    let _ = self.s3.delete(&k).await;
+                }
+                Err(e)
+            }
+            (Err(e), Err(_)) => Err(e),
+        }
+    }
+
+    /// Sweep pre-uploaded Parquet objects for a batch that aborted before commit.
+    pub(crate) async fn sweep_uploaded_windows(&self, windows: &[UploadedCdcWindow]) {
+        for w in windows {
+            for k in &w.uploaded_keys {
+                let _ = self.s3.delete(k).await;
+            }
+        }
+    }
+
+    /// Commit `1..W` pre-uploaded CDC windows in **ONE** Iceberg REST
+    /// `AddSnapshot` POST while assigning strictly monotonic per-window
+    /// sequence numbers (`base_seq + k`) to each window's data & delete
+    /// manifests so cross-window `INSERT -> UPDATE -> DELETE -> INSERT` chains
+    /// resolve identically across DuckDB, Spark, Trino, and PyIceberg.
+    pub(crate) async fn cdc_commit_batch(
+        &self,
+        windows: Vec<UploadedCdcWindow>,
+    ) -> Result<Option<TableMetadata>> {
+        if windows.is_empty() {
+            return Ok(None);
+        }
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let all_uploaded: Vec<String> = windows
+            .iter()
+            .flat_map(|w| w.uploaded_keys.iter().cloned())
+            .collect();
+        let mut ambiguous = false;
+        let r = match self
+            .cdc_commit_batch_inner(&windows, &run_id, &mut ambiguous)
+            .await
+        {
+            Err(e) if ambiguous => Ok(CdcCommitEnd::Unknown(e)),
+            other => other,
+        };
+        match r {
+            Ok(CdcCommitEnd::Done(new_meta)) => Ok(new_meta),
+            Ok(CdcCommitEnd::Unknown(e)) => Err(e),
+            Err(e) => {
+                for k in &all_uploaded {
+                    let _ = self.s3.delete(k).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn cdc_commit_batch_inner(
+        &self,
+        windows: &[UploadedCdcWindow],
+        run_id: &str,
+        ambiguous: &mut bool,
+    ) -> Result<CdcCommitEnd> {
+        let last_trunc = windows.iter().rposition(|w| w.truncate);
+        let active = match last_trunc {
+            Some(idx) => &windows[idx..],
+            None => windows,
+        };
+        let has_truncate = last_trunc.is_some();
+
+        let schema = self.meta.current_schema().clone();
+        let pspec = self.meta.default_partition_spec().as_ref().clone();
+        let (schema_id0, spec_id0) = (
+            self.meta.current_schema_id(),
+            self.meta.default_partition_spec_id(),
+        );
+        let mut meta = self.meta.clone();
+        let mut tried: Vec<i64> = Vec::new();
+
+        for attempt in 0..3u32 {
+            if meta.current_schema_id() != schema_id0
+                || meta.default_partition_spec_id() != spec_id0
+            {
+                let e = Error::Transfer(format!(
+                    "iceberg: the table's schema or partition spec changed during this load \
+                     (schema {} -> {}, spec {} -> {}); its files were written for the old one, \
+                     so nothing is committed. Re-run against the new schema.",
+                    schema_id0,
+                    meta.current_schema_id(),
+                    spec_id0,
+                    meta.default_partition_spec_id()
+                ));
+                if *ambiguous {
+                    return Ok(CdcCommitEnd::Unknown(e));
+                }
+                return Err(e);
+            }
+            let io = FileIO::new_with_memory();
+            let mut written: Vec<String> = Vec::new();
+            let snapshot_id = fresh_snapshot_id(&meta);
+            tried.push(snapshot_id);
+            let base_seq = meta.next_sequence_number();
+            let snap_seq = if active.len() <= 1 {
+                base_seq
+            } else {
+                base_seq + active.len() as i64 - 1
+            };
+            let parent = meta.current_snapshot_id();
+
+            let mut new_mfs: Vec<ManifestFile> = Vec::with_capacity(active.len() * 2);
+            let mut mf_uploads: Vec<(String, Vec<u8>)> = Vec::with_capacity(active.len() * 2);
+            let mut added_data_files = 0usize;
+            let mut added_del_files = 0usize;
+            let mut added_rows = 0u64;
+            let mut added_bytes = 0u64;
+            let mut added_eq_deletes = 0u64;
+
+            for (k, w) in active.iter().enumerate() {
+                let win_seq = base_seq + k as i64;
+                if let Some(df) = &w.data_file {
+                    let (mut mf, bytes) = write_manifest_avro_seq(
+                        &io,
+                        schema.clone(),
+                        pspec.clone(),
+                        snapshot_id,
+                        win_seq,
+                        false,
+                        std::slice::from_ref(df),
+                        &format!("memory://{run_id}-w{k}-m0-a{attempt}.avro"),
+                    )
+                    .await?;
+                    let key =
+                        format!("{}metadata/{run_id}-a{attempt}-w{k}-m0.avro", self.key_prefix);
+                    mf.manifest_path =
+                        format!("{}/metadata/{run_id}-a{attempt}-w{k}-m0.avro", self.location);
+                    written.push(key.clone());
+                    new_mfs.push(mf);
+                    mf_uploads.push((key, bytes));
+                    added_data_files += 1;
+                    added_rows += w.added_rows;
+                    added_bytes += w.added_bytes;
+                }
+                if let Some(df) = &w.delete_file {
+                    let (mut mf, bytes) = write_manifest_avro_seq(
+                        &io,
+                        schema.clone(),
+                        pspec.clone(),
+                        snapshot_id,
+                        win_seq,
+                        true,
+                        std::slice::from_ref(df),
+                        &format!("memory://{run_id}-w{k}-m1-a{attempt}.avro"),
+                    )
+                    .await?;
+                    let key =
+                        format!("{}metadata/{run_id}-a{attempt}-w{k}-m1.avro", self.key_prefix);
+                    mf.manifest_path =
+                        format!("{}/metadata/{run_id}-a{attempt}-w{k}-m1.avro", self.location);
+                    written.push(key.clone());
+                    new_mfs.push(mf);
+                    mf_uploads.push((key, bytes));
+                    added_del_files += 1;
+                    added_eq_deletes += w.delete_rows;
+                }
+            }
+
+            let prev_list_key = if !has_truncate {
+                meta.current_snapshot()
+                    .map(|snap| uri_key(snap.manifest_list()))
+                    .transpose()?
+            } else {
+                None
+            };
+
+            // Wave 1 (1 RTT): upload all manifests concurrently alongside GET prev snap.avro
+            use futures::stream::{self, TryStreamExt};
+            let s3_ref = &self.s3;
+            let wave1 = tokio::try_join!(
+                async move {
+                    stream::iter(mf_uploads.into_iter().map(Ok))
+                        .try_for_each_concurrent(8, |(k, b)| async move {
+                            s3_ref.put_object(&k, b).await
+                        })
+                        .await
+                },
+                async {
+                    if let Some(ref k) = prev_list_key {
+                        Ok(Some(self.s3.get_object(k).await?))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            );
+            let prev_bytes = match wave1 {
+                Ok(((), prev)) => prev,
+                Err(e) => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                    if *ambiguous {
+                        return Ok(CdcCommitEnd::Unknown(e));
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut manifests: Vec<ManifestFile> = Vec::new();
+            if let Some(bytes) = prev_bytes {
+                let list = ManifestList::parse_with_version(&bytes, meta.format_version())
+                    .map_err(|e| {
+                        Error::Transfer(format!("iceberg: manifest list didn't parse: {e}"))
+                    })?;
+                manifests.extend(list.consume_entries());
+            }
+            manifests.extend(new_mfs);
+
+            let list_buf = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut lw = ManifestListWriter::v2(
+                    Box::new(SharedWrite(list_buf.clone())),
+                    snapshot_id,
+                    parent,
+                    snap_seq,
+                );
+                lw.add_manifests(manifests.into_iter())
+                    .map_err(|e| Error::Transfer(format!("iceberg manifest list: {e}")))?;
+                lw.close()
+                    .await
+                    .map_err(|e| Error::Transfer(format!("iceberg manifest list: {e}")))?;
+            }
+            let list_key = format!(
+                "{}metadata/snap-{snapshot_id}-{attempt}-{run_id}.avro",
+                self.key_prefix
+            );
+            let list_path = format!(
+                "{}/metadata/snap-{snapshot_id}-{attempt}-{run_id}.avro",
+                self.location
+            );
+            let list_bytes = std::mem::take(&mut *list_buf.lock().expect("list buf"));
+            if let Err(e) = self.s3.put_object(&list_key, list_bytes).await {
+                for k in &written {
+                    let _ = self.s3.delete(k).await;
+                }
+                if *ambiguous {
+                    return Ok(CdcCommitEnd::Unknown(e));
+                }
+                return Err(e);
+            }
+            written.push(list_key.clone());
+
+            let mut props = HashMap::from([
+                ("added-data-files".to_string(), added_data_files.to_string()),
+                ("added-records".to_string(), added_rows.to_string()),
+                ("added-files-size".to_string(), added_bytes.to_string()),
+            ]);
+            if added_del_files > 0 {
+                props.insert("added-delete-files".to_string(), added_del_files.to_string());
+                props.insert(
+                    "added-equality-deletes".to_string(),
+                    added_eq_deletes.to_string(),
+                );
+            }
+            let snapshot = Snapshot::builder()
+                .with_manifest_list(list_path)
+                .with_snapshot_id(snapshot_id)
+                .with_parent_snapshot_id(parent)
+                .with_sequence_number(snap_seq)
+                .with_summary(Summary {
+                    operation: Operation::Overwrite,
+                    additional_properties: props,
+                })
+                .with_schema_id(meta.current_schema_id())
+                .with_timestamp_ms(snapshot_ts(&meta))
+                .build();
+
+            let mut prop_updates = HashMap::new();
+            for w in windows {
+                prop_updates.insert(wm_prop_for(&w.source_id), w.end_lsn.to_string());
+                prop_updates.insert(cur_prop_for(&w.source_id), CDC_CURSOR.to_string());
+                prop_updates.insert(rows_prop_for(&w.source_id), w.rows.to_string());
+                for (sid, lsn, r) in &w.extra_marks {
+                    prop_updates.insert(wm_prop_for(sid), lsn.to_string());
+                    prop_updates.insert(cur_prop_for(sid), CDC_CURSOR.to_string());
+                    prop_updates.insert(rows_prop_for(sid), r.to_string());
+                }
+            }
+            let updates = vec![
+                TableUpdate::AddSnapshot { snapshot },
+                TableUpdate::SetSnapshotRef {
+                    ref_name: MAIN_BRANCH.to_string(),
+                    reference: SnapshotReference::new(
+                        snapshot_id,
+                        SnapshotRetention::branch(None, None, None),
+                    ),
+                },
+                TableUpdate::SetProperties {
+                    updates: prop_updates,
+                },
+            ];
+            let requirements = vec![
+                TableRequirement::UuidMatch { uuid: meta.uuid() },
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: schema_id0,
+                },
+                TableRequirement::DefaultSpecIdMatch {
+                    default_spec_id: spec_id0,
+                },
+                TableRequirement::RefSnapshotIdMatch {
+                    r#ref: MAIN_BRANCH.to_string(),
+                    snapshot_id: parent,
+                },
+            ];
+            let commit_try = match self
+                .conn
+                .commit_table_meta(&self.table, &requirements, &updates)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                    if *ambiguous {
+                        return Ok(CdcCommitEnd::Unknown(e));
+                    }
+                    return Err(e);
+                }
+            };
+            match commit_try {
+                CommitTryMeta::Done(new_meta) => return Ok(CdcCommitEnd::Done(new_meta)),
+                CommitTryMeta::Conflict => {
+                    for k in &written {
+                        let _ = self.s3.delete(k).await;
+                    }
+                }
+                CommitTryMeta::Unknown(e) => {
+                    let fresh = match self.conn.load_table(&self.table).await {
+                        Ok(Some(t)) => t.metadata,
+                        Ok(None) => {
+                            return Ok(CdcCommitEnd::Unknown(Error::Transfer(
+                                "iceberg: table vanished after an ambiguous commit".into(),
+                            )))
+                        }
+                        Err(re) => return Ok(CdcCommitEnd::Unknown(re)),
+                    };
+                    if tried.iter().any(|id| snapshot_landed(&fresh, *id)) {
+                        return Ok(CdcCommitEnd::Done(Some(fresh)));
+                    }
+                    *ambiguous = true;
+                    if attempt == 2 {
+                        return Ok(CdcCommitEnd::Unknown(e));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250u64 << attempt)).await;
+                    meta = fresh;
+                    continue;
+                }
+            }
+            meta = match self.conn.load_table(&self.table).await {
+                Ok(Some(t)) => t.metadata,
+                Ok(None) => {
+                    return Ok(CdcCommitEnd::Unknown(Error::Transfer(
+                        "iceberg: table vanished mid-commit".into(),
+                    )))
+                }
+                Err(re) => return Ok(CdcCommitEnd::Unknown(re)),
+            };
+            if tried.iter().any(|id| snapshot_landed(&meta, *id)) {
+                return Ok(CdcCommitEnd::Done(Some(meta)));
+            }
+        }
+        if *ambiguous {
+            return Ok(CdcCommitEnd::Unknown(Error::Transfer(
+                "iceberg: commit conflicted 3 times (after an ambiguous attempt) — \
+                 another writer is racing this table; a re-run settles it"
+                    .into(),
+            )));
+        }
+        Err(Error::Transfer(
+            "iceberg: commit conflicted 3 times — another writer is racing this \
+             table; re-run the transfer"
+                .into(),
+        ))
+    }
+
     /// ONE snapshot carries the window's data file, its equality-delete file
     /// and the LSN watermark(s) — the same all-or-nothing story as the Postgres
     /// dest's single transaction. Same-snapshot data is exempt from its own
@@ -4135,7 +5129,7 @@ impl CdcBound {
     pub(crate) async fn cdc_commit(
         &self,
         source_id: &str,
-        pk_idx: usize,
+        pk_indices: &[usize],
         w: CdcWindow,
         rows: u64,
         extra_marks: &[(String, u64, u64)],
@@ -4148,7 +5142,7 @@ impl CdcBound {
         let r = match self
             .cdc_commit_inner(
                 source_id,
-                pk_idx,
+                pk_indices,
                 w,
                 rows,
                 extra_marks,
@@ -4186,7 +5180,7 @@ impl CdcBound {
         &self,
         run_id: &str,
         uploaded_keys: &[String],
-        data_specs: Vec<(String, u64, u64)>,
+        data_specs: Vec<(String, u64, u64, Vec<FileColStats>)>,
         marks: &[(String, u64, u64)],
     ) -> Result<()> {
         let mut ambiguous = false;
@@ -4212,7 +5206,7 @@ impl CdcBound {
     async fn cdc_commit_preuploaded_overwrite_inner(
         &self,
         run_id: &str,
-        data_specs: Vec<(String, u64, u64)>,
+        data_specs: Vec<(String, u64, u64, Vec<FileColStats>)>,
         marks: &[(String, u64, u64)],
         ambiguous: &mut bool,
     ) -> Result<CommitEnd> {
@@ -4220,14 +5214,16 @@ impl CdcBound {
         let mut added_rows = 0u64;
         let mut added_bytes = 0u64;
         let pval = partition_value(self.meta.default_partition_spec());
-        for (dpath, drows, dsize) in data_specs {
-            let df = DataFileBuilder::default()
-                .content(DataContentType::Data)
+        for (dpath, drows, dsize, dstats) in data_specs {
+            let mut b = DataFileBuilder::default();
+            b.content(DataContentType::Data)
                 .file_path(dpath)
                 .file_format(DataFileFormat::Parquet)
                 .partition(pval.clone())
                 .record_count(drows)
-                .file_size_in_bytes(dsize)
+                .file_size_in_bytes(dsize);
+            apply_col_stats_to_datafile(&mut b, &self.field_ids, &self.delivered, &dstats);
+            let df = b
                 .build()
                 .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
             data_files.push(df);
@@ -4448,7 +5444,7 @@ impl CdcBound {
     async fn cdc_commit_inner(
         &self,
         source_id: &str,
-        pk_idx: usize,
+        pk_indices: &[usize],
         w: CdcWindow,
         rows: u64,
         extra_marks: &[(String, u64, u64)],
@@ -4458,24 +5454,25 @@ impl CdcBound {
     ) -> Result<CdcCommitEnd> {
         let CdcWindow {
             data,
-            delete_ints,
-            delete_texts,
+            delete_cols,
             truncate,
             end_lsn,
         } = w;
         let pval = partition_value(self.meta.default_partition_spec());
         let (data_file, added_rows, added_bytes, mut pending_data) = match data {
-            Some((dbytes, drows)) => {
+            Some((dbytes, drows, dstats)) => {
                 let dkey = format!("{}data/{run_id}-cdc.parquet", self.key_prefix);
                 let dpath = format!("{}/data/{run_id}-cdc.parquet", self.location);
                 let dsize = dbytes.len() as u64;
-                let df = DataFileBuilder::default()
-                    .content(DataContentType::Data)
+                let mut b = DataFileBuilder::default();
+                b.content(DataContentType::Data)
                     .file_path(dpath)
                     .file_format(DataFileFormat::Parquet)
                     .partition(pval.clone())
                     .record_count(drows)
-                    .file_size_in_bytes(dsize)
+                    .file_size_in_bytes(dsize);
+                apply_col_stats_to_datafile(&mut b, &self.field_ids, &self.delivered, &dstats);
+                let df = b
                     .build()
                     .map_err(|e| Error::Transfer(format!("iceberg data file: {e}")))?;
                 uploaded.push(dkey.clone());
@@ -4483,16 +5480,15 @@ impl CdcBound {
             }
             None => (None, 0, 0, None),
         };
-        let n_del = delete_ints.len() + delete_texts.len();
+        let n_del = delete_cols.first().map_or(0, DeleteCol::len);
         let (delete_file, mut pending_del) = if n_del > 0 {
-            let fid = self.field_ids[pk_idx];
-            let lbytes = write_delete_parquet(
-                &self.names[pk_idx],
-                &self.delivered[pk_idx],
-                fid,
-                &delete_ints,
-                &delete_texts,
-            )?;
+            let pk_names: Vec<&str> = pk_indices
+                .iter()
+                .map(|&i| self.names[i].as_str())
+                .collect();
+            let pk_deliv: Vec<&Delivered> = pk_indices.iter().map(|&i| &self.delivered[i]).collect();
+            let pk_fids: Vec<i32> = pk_indices.iter().map(|&i| self.field_ids[i]).collect();
+            let lbytes = write_delete_parquet(&pk_names, &pk_deliv, &pk_fids, &delete_cols)?;
             let lkey = format!("{}data/{run_id}-deletes.parquet", self.key_prefix);
             let lpath = format!("{}/data/{run_id}-deletes.parquet", self.location);
             let lsize = lbytes.len() as u64;
@@ -4503,7 +5499,7 @@ impl CdcBound {
                 .partition(pval)
                 .record_count(n_del as u64)
                 .file_size_in_bytes(lsize)
-                .equality_ids(Some(vec![fid]))
+                .equality_ids(Some(pk_fids))
                 .build()
                 .map_err(|e| Error::Transfer(format!("iceberg delete file: {e}")))?;
             uploaded.push(lkey.clone());
@@ -4969,10 +5965,11 @@ impl SharedIceWriter {
                 let key_tail = pq.key_file.as_ref().map(|k| k.out.take_all_with_crc32());
                 let tie = pq.tie();
                 let wm = pq.wm.take();
-                (key_rows, data_tail, key_tail, tie, wm)
+                let stats = pq.take_file_stats();
+                (key_rows, data_tail, key_tail, tie, wm, stats)
             })
         };
-        let (key_rows, data_tail, key_tail, tie, wm) = match finish_res {
+        let (key_rows, data_tail, key_tail, tie, wm, stats) = match finish_res {
             Ok(v) => v,
             Err(e) => {
                 up.data.abort(&self.s3).await;
@@ -5044,6 +6041,7 @@ impl SharedIceWriter {
             tie,
             wm,
             delete,
+            stats,
         });
         Ok(())
     }
@@ -5494,17 +6492,12 @@ mod tests {
 
     #[test]
     fn delete_parquet_is_a_readable_file() {
-        let bytes = write_delete_parquet(
-            "id",
-            &Delivered::Int {
-                bytes: 8,
-                unsigned: false,
-            },
-            1,
-            &[1, 2, 3],
-            &[],
-        )
-        .unwrap();
+        let d = Delivered::Int {
+            bytes: 8,
+            unsigned: false,
+        };
+        let bytes = write_delete_parquet(&["id"], &[&d], &[1], &[DeleteCol::Int(vec![1, 2, 3])])
+            .unwrap();
         // PAR1 magic at both ends — a structurally complete file.
         assert_eq!(&bytes[..4], b"PAR1");
         assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
@@ -5535,7 +6528,13 @@ mod tests {
     fn delete_file_schema_is_the_data_columns_own() {
         use parquet::basic::{LogicalType, Type as PhysicalType};
         let uuid = "0f14d0ab-9605-4a62-a9e4-5ed26688389b".to_string();
-        let bytes = write_delete_parquet("id", &Delivered::Uuid, 7, &[], &[uuid]).unwrap();
+        let bytes = write_delete_parquet(
+            &["id"],
+            &[&Delivered::Uuid],
+            &[7],
+            &[DeleteCol::Text(vec![uuid])],
+        )
+        .unwrap();
         assert_eq!(
             key_col_schema(bytes),
             (PhysicalType::BYTE_ARRAY, 7, Some(LogicalType::String))
@@ -5547,7 +6546,7 @@ mod tests {
             vec![Delivered::Uuid],
             None,
             Some(vec![7]),
-            Some(0),
+            Some(vec![0]),
             RowGroup::Mib24,
             crate::wire::bqparquet::ParquetLane::Iceberg,
         )
@@ -5581,6 +6580,7 @@ mod tests {
                 rows,
                 bytes: rows,
             }),
+            stats: Vec::new(),
         }
     }
 
@@ -5594,7 +6594,7 @@ mod tests {
             done("d1", 4, true),
             done("d2", 5, true),
         ];
-        let dfs = delete_data_files(&files, Mode::Merge, Some(7), &Struct::empty()).unwrap();
+        let dfs = delete_data_files(&files, Mode::Merge, &[7], &Struct::empty()).unwrap();
         assert_eq!(dfs.len(), 3);
         for (df, f) in dfs.iter().zip(&files) {
             assert_eq!(df.content_type(), DataContentType::EqualityDeletes);
@@ -5605,21 +6605,21 @@ mod tests {
         }
         // A data file without its companion cannot commit.
         let missing = vec![done("d0", 3, true), done("d1", 4, false)];
-        assert!(delete_data_files(&missing, Mode::Merge, Some(7), &Struct::empty()).is_err());
+        assert!(delete_data_files(&missing, Mode::Merge, &[7], &Struct::empty()).is_err());
         // ...and neither can a record-count mismatch.
         let mut bad = vec![done("d0", 3, true)];
         bad[0].delete.as_mut().unwrap().rows = 2;
-        assert!(delete_data_files(&bad, Mode::Merge, Some(7), &Struct::empty()).is_err());
+        assert!(delete_data_files(&bad, Mode::Merge, &[7], &Struct::empty()).is_err());
         // Merge without a key id is a prepare bug, not an empty commit.
-        assert!(delete_data_files(&files, Mode::Merge, None, &Struct::empty()).is_err());
+        assert!(delete_data_files(&files, Mode::Merge, &[], &Struct::empty()).is_err());
         // Replace/append carry no delete files.
         let replaced = vec![done("d0", 3, false)];
         assert!(
-            delete_data_files(&replaced, Mode::Replace, None, &Struct::empty())
+            delete_data_files(&replaced, Mode::Replace, &[], &Struct::empty())
                 .unwrap()
                 .is_empty()
         );
-        assert!(delete_data_files(&files, Mode::Replace, None, &Struct::empty()).is_err());
+        assert!(delete_data_files(&files, Mode::Replace, &[], &Struct::empty()).is_err());
     }
 
     #[test]
@@ -6675,11 +7675,10 @@ mod tests {
         bound
             .cdc_commit(
                 "src1",
-                0,
+                &[0],
                 CdcWindow {
                     data: None,
-                    delete_ints: vec![1],
-                    delete_texts: Vec::new(),
+                    delete_cols: vec![DeleteCol::Int(vec![1])],
                     truncate: false,
                     end_lsn: 42,
                 },
@@ -6895,15 +7894,14 @@ mod tests {
 
         // Window 1: loads table metadata once, commits snapshot 1.
         let mut u1 = store.open_unit(&["orders".into()], "tok1").await.unwrap();
-        let b1 = u1.bind("orders", &wal_cols, &oids).await.unwrap();
+        let b1 = u1.bind("orders", &wal_cols, &oids, &[]).await.unwrap();
         u1.stage(
             "orders",
             b1,
-            0,
+            vec![0],
             CdcWindow {
                 data: None,
-                delete_ints: vec![1],
-                delete_texts: Vec::new(),
+                delete_cols: vec![DeleteCol::Int(vec![1])],
                 truncate: false,
                 end_lsn: 100,
             },
@@ -6926,15 +7924,14 @@ mod tests {
         // Window 2: must reuse the TableMetadata harvested from Window 1's commit
         // response — ZERO extra GET /tables/orders!
         let mut u2 = store.open_unit(&["orders".into()], "tok1").await.unwrap();
-        let b2 = u2.bind("orders", &wal_cols, &oids).await.unwrap();
+        let b2 = u2.bind("orders", &wal_cols, &oids, &[]).await.unwrap();
         u2.stage(
             "orders",
             b2,
-            0,
+            vec![0],
             CdcWindow {
                 data: None,
-                delete_ints: vec![2],
-                delete_texts: Vec::new(),
+                delete_cols: vec![DeleteCol::Int(vec![2])],
                 truncate: false,
                 end_lsn: 200,
             },
@@ -7253,5 +8250,235 @@ mod tests {
 
         cat_task.abort();
         s3_task.abort();
+    }
+
+    #[test]
+    fn plan_schema_evolution_add_drop_readd_widen_and_refuse_incompatible() {
+        use iceberg::spec::TableMetadataBuilder;
+
+        let init_schema = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::optional(1, "id", IceType::Primitive(PrimitiveType::Int))),
+                Arc::new(NestedField::optional(2, "name", IceType::Primitive(PrimitiveType::String))),
+                Arc::new(NestedField::optional(3, "score", IceType::Primitive(PrimitiveType::Float))),
+                Arc::new(NestedField::optional(
+                    4,
+                    "amount",
+                    IceType::Primitive(PrimitiveType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    }),
+                )),
+            ])
+            .build()
+            .unwrap();
+        let meta0 = TableMetadataBuilder::new(
+            init_schema,
+            iceberg::spec::UnboundPartitionSpec::builder().build(),
+            iceberg::spec::SortOrder::unsorted_order(),
+            "s3://b/t".to_string(),
+            FormatVersion::V2,
+            HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        // 1. Safe widening (Int->Long, Float->Double, Decimal(10,2)->Decimal(18,2)) + ADD COLUMN.
+        let plan1 = plan_schema_evolution(
+            &meta0,
+            &["id".into(), "name".into(), "score".into(), "amount".into(), "tier".into()],
+            &[
+                Delivered::Int { bytes: 8, unsigned: false },
+                Delivered::Text,
+                Delivered::Float64,
+                Delivered::Decimal { p: 18, s: 2 },
+                Delivered::Text,
+            ],
+        )
+        .unwrap();
+        let (schema1, ids1) = match plan1 {
+            SchemaPlan::Evolve { new_schema, ids, .. } => (new_schema, ids),
+            SchemaPlan::Conforms { .. } => panic!("expected evolution"),
+        };
+        assert_eq!(ids1, vec![1, 2, 3, 4, 5]);
+        assert_eq!(schema1.schema_id(), 1);
+        let meta1 = TableMetadataBuilder::new_from_metadata(meta0, None)
+            .add_schema(schema1)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(meta1.last_column_id(), 5);
+
+        // 2. DROP COLUMN (`name`) keeps monotonic last_column_id == 5.
+        let plan2 = plan_schema_evolution(
+            &meta1,
+            &["id".into(), "score".into(), "amount".into(), "tier".into()],
+            &[
+                Delivered::Int { bytes: 8, unsigned: false },
+                Delivered::Float64,
+                Delivered::Decimal { p: 18, s: 2 },
+                Delivered::Text,
+            ],
+        )
+        .unwrap();
+        let (schema2, ids2) = match plan2 {
+            SchemaPlan::Evolve { new_schema, ids, .. } => (new_schema, ids),
+            SchemaPlan::Conforms { .. } => panic!("expected drop evolution"),
+        };
+        assert_eq!(ids2, vec![1, 3, 4, 5]);
+        let meta2 = TableMetadataBuilder::new_from_metadata(meta1, None)
+            .add_schema(schema2)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(meta2.last_column_id(), 5);
+
+        // 3. Re-adding dropped column name (`name` as BIGINT) gets brand-new field_id 6!
+        let plan3 = plan_schema_evolution(
+            &meta2,
+            &["id".into(), "score".into(), "amount".into(), "tier".into(), "name".into()],
+            &[
+                Delivered::Int { bytes: 8, unsigned: false },
+                Delivered::Float64,
+                Delivered::Decimal { p: 18, s: 2 },
+                Delivered::Text,
+                Delivered::Int { bytes: 8, unsigned: false },
+            ],
+        )
+        .unwrap();
+        let (schema3, ids3) = match plan3 {
+            SchemaPlan::Evolve { new_schema, ids, .. } => (new_schema, ids),
+            SchemaPlan::Conforms { .. } => panic!("expected re-add evolution"),
+        };
+        assert_eq!(ids3, vec![1, 3, 4, 5, 6]);
+        let meta3 = TableMetadataBuilder::new_from_metadata(meta2, None)
+            .add_schema(schema3)
+            .unwrap()
+            .set_current_schema(-1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(meta3.last_column_id(), 6);
+
+        // 4. Incompatible drift refused loudly: Long -> String, decimal scale change, decimal shrink.
+        for bad_delivered in [
+            vec![
+                Delivered::Text,
+                Delivered::Float64,
+                Delivered::Decimal { p: 18, s: 2 },
+                Delivered::Text,
+                Delivered::Int { bytes: 8, unsigned: false },
+            ],
+            vec![
+                Delivered::Int { bytes: 8, unsigned: false },
+                Delivered::Float64,
+                Delivered::Decimal { p: 18, s: 4 },
+                Delivered::Text,
+                Delivered::Int { bytes: 8, unsigned: false },
+            ],
+            vec![
+                Delivered::Int { bytes: 8, unsigned: false },
+                Delivered::Float64,
+                Delivered::Decimal { p: 12, s: 2 },
+                Delivered::Text,
+                Delivered::Int { bytes: 8, unsigned: false },
+            ],
+        ] {
+            let err = plan_schema_evolution(
+                &meta3,
+                &["id".into(), "score".into(), "amount".into(), "tier".into(), "name".into()],
+                &bad_delivered,
+            )
+            .err()
+            .expect("must refuse incompatible drift")
+            .to_string();
+            assert!(err.contains("schema drift"), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_col_delete_parquet_and_datafile_col_stats() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let d_int = Delivered::Int { bytes: 8, unsigned: false };
+        let bytes = write_delete_parquet(
+            &["tenant_id", "order_id"],
+            &[&Delivered::Text, &d_int],
+            &[11, 22],
+            &[
+                DeleteCol::Text(vec!["t1".into(), "t2".into()]),
+                DeleteCol::Int(vec![100, 200]),
+            ],
+        )
+        .unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+        let sdescr = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(sdescr.num_columns(), 2);
+        assert_eq!(sdescr.column(0).self_type().get_basic_info().id(), 11);
+        assert_eq!(sdescr.column(1).self_type().get_basic_info().id(), 22);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
+
+        // Verify apply_col_stats_to_datafile populates counts & bounds incl. 38-digit decimal & float NaN.
+        let mut b = DataFileBuilder::default();
+        b.content(DataContentType::Data)
+            .file_path("s3://b/d.parquet".into())
+            .file_format(DataFileFormat::Parquet)
+            .partition(Struct::empty())
+            .record_count(3)
+            .file_size_in_bytes(512);
+        let stats = vec![
+            FileColStats {
+                value_count: 3,
+                null_count: 0,
+                nan_count: None,
+                min_max: Some(ColMinMax::I32(20_000, 20_500)),
+            },
+            FileColStats {
+                value_count: 3,
+                null_count: 0,
+                nan_count: Some(1),
+                min_max: Some(ColMinMax::F64(0.0, 9.5)),
+            },
+            FileColStats {
+                value_count: 3,
+                null_count: 1,
+                nan_count: None,
+                min_max: Some(ColMinMax::Dec128 {
+                    min: -123456789012345678901234567890i128,
+                    max: 123456789012345678901234567890i128,
+                    precision: 38,
+                    scale: 2,
+                }),
+            },
+        ];
+        apply_col_stats_to_datafile(
+            &mut b,
+            &[1, 2, 3],
+            &[
+                Delivered::Date,
+                Delivered::Float64,
+                Delivered::Decimal { p: 38, s: 2 },
+            ],
+            &stats,
+        );
+        let df = b.build().unwrap();
+        assert_eq!(df.value_counts().get(&1), Some(&3));
+        assert_eq!(df.null_value_counts().get(&3), Some(&1));
+        assert_eq!(df.nan_value_counts().get(&2), Some(&1));
+        assert_eq!(df.lower_bounds().get(&1), Some(&Datum::date(20_000)));
+        assert_eq!(df.upper_bounds().get(&1), Some(&Datum::date(20_500)));
+        assert_eq!(df.lower_bounds().get(&2), Some(&Datum::double(0.0)));
+        assert_eq!(df.upper_bounds().get(&2), Some(&Datum::double(9.5)));
+        assert!(df.lower_bounds().contains_key(&3));
+        assert!(df.upper_bounds().contains_key(&3));
     }
 }

@@ -5385,6 +5385,7 @@ pub(crate) struct PrimCol64 {
     min_f: f64,
     max_f: f64,
     has_minmax: bool,
+    has_nan: bool,
 }
 
 impl Default for PrimCol64 {
@@ -5422,6 +5423,7 @@ impl PrimCol64 {
             min_f: f64::INFINITY,
             max_f: f64::NEG_INFINITY,
             has_minmax: false,
+            has_nan: false,
         }
     }
 
@@ -5702,6 +5704,8 @@ impl PrimCol64 {
                         self.max_f = v;
                     }
                 }
+            } else {
+                self.has_nan = true;
             }
             self.last_bits = bits;
             self.last_id = id;
@@ -5832,6 +5836,8 @@ impl PrimCol64 {
                     self.max_f = v;
                 }
             }
+        } else {
+            self.has_nan = true;
         }
         self.put_cache64(slot, id, bits);
         self.last_bits = bits;
@@ -6107,6 +6113,8 @@ impl PrimCol64 {
                         self.max_f = v;
                     }
                 }
+            } else {
+                self.has_nan = true;
             }
             self.count += 1;
             8
@@ -6141,6 +6149,8 @@ impl PrimCol64 {
                         self.max_f = v;
                     }
                 }
+            } else {
+                self.has_nan = true;
             }
             self.count += run;
             byte_len
@@ -6246,6 +6256,7 @@ impl PrimCol64 {
                         self.max_f = Self::ord_i64_to_f64(max_ord);
                         self.has_minmax = true;
                     } else {
+                        self.has_nan = true;
                         for &(k16, run16) in runs {
                             if run16 == 0 {
                                 continue;
@@ -6323,6 +6334,7 @@ impl PrimCol64 {
                 self.max_f = Self::ord_i64_to_f64(max_ord);
                 self.has_minmax = true;
             } else {
+                self.has_nan = true;
                 for &(k16, run16) in runs {
                     if run16 == 0 {
                         continue;
@@ -6407,6 +6419,7 @@ impl PrimCol64 {
             self.max_f = Self::ord_i64_to_f64(max_ord);
             self.has_minmax = true;
         } else {
+            self.has_nan = true;
             for &v in vals {
                 if !v.is_nan() {
                     if !self.has_minmax {
@@ -6488,6 +6501,7 @@ impl PrimCol64 {
             self.max_f = Self::ord_i64_to_f64(max_ord);
             self.has_minmax = true;
         } else {
+            self.has_nan = true;
             for &b in raw_vals {
                 let v = f64::from_bits(b as u64);
                 if !v.is_nan() {
@@ -6674,6 +6688,40 @@ impl PrimCol64 {
         self.has_minmax.then_some((self.min_f, self.max_f))
     }
 
+    /// Exact count of IEEE-754 `NaN` values in the current row group.
+    /// O(1) when no `NaN` was seen (`!self.has_nan`).
+    pub(crate) fn count_nans_f64(&self) -> u64 {
+        if !self.has_nan {
+            return 0;
+        }
+        let is_nan = |bits: u64| (bits & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000;
+        if self.use_dict {
+            let mut n = 0u64;
+            if self.id_runs_len > 0 {
+                for &(id, cnt) in &self.id_runs[..self.id_runs_len] {
+                    if is_nan(Self::dict_val(&self.dict_plain, id)) {
+                        n += cnt as u64;
+                    }
+                }
+            } else {
+                for &id in &self.ids {
+                    if is_nan(Self::dict_val(&self.dict_plain, id)) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        } else {
+            let mut n = 0u64;
+            for ch in self.active_body().chunks_exact(8) {
+                if is_nan(u64::from_le_bytes(ch.try_into().unwrap())) {
+                    n += 1;
+                }
+            }
+            n
+        }
+    }
+
     /// Materialize decoded `i64` values for fallback `parquet-rs` writers (`int_encoding=delta` / `Always`).
     pub(crate) fn to_i64_vec(&self) -> Vec<i64> {
         if self.use_dict {
@@ -6767,6 +6815,7 @@ impl PrimCol64 {
         self.min_f = f64::INFINITY;
         self.max_f = f64::NEG_INFINITY;
         self.has_minmax = false;
+        self.has_nan = false;
     }
 }
 
@@ -6797,6 +6846,7 @@ pub(crate) struct PrimCol32 {
     min_f: f32,
     max_f: f32,
     has_minmax: bool,
+    has_nan: bool,
 }
 
 impl Default for PrimCol32 {
@@ -6825,6 +6875,7 @@ impl Default for PrimCol32 {
             min_f: f32::INFINITY,
             max_f: f32::NEG_INFINITY,
             has_minmax: false,
+            has_nan: false,
         }
     }
 }
@@ -7087,6 +7138,8 @@ impl PrimCol32 {
                     self.max_f = v;
                 }
             }
+        } else {
+            self.has_nan = true;
         }
         self.last_bits = bits;
         self.last_id = id;
@@ -7333,6 +7386,8 @@ impl PrimCol32 {
                         self.max_f = v;
                     }
                 }
+            } else {
+                self.has_nan = true;
             }
             self.count += 1;
             4
@@ -7370,6 +7425,8 @@ impl PrimCol32 {
                         self.max_f = v;
                     }
                 }
+            } else {
+                self.has_nan = true;
             }
             self.count += run;
             byte_len
@@ -7473,6 +7530,7 @@ impl PrimCol32 {
             self.max_f = Self::ord_i32_to_f32(max_ord);
             self.has_minmax = true;
         } else {
+            self.has_nan = true;
             for &v in vals {
                 if !v.is_nan() {
                     if !self.has_minmax {
@@ -7555,6 +7613,7 @@ impl PrimCol32 {
             self.max_f = Self::ord_i32_to_f32(max_ord);
             self.has_minmax = true;
         } else {
+            self.has_nan = true;
             for &b in raw_vals {
                 let v = f32::from_bits(b as u32);
                 if !v.is_nan() {
@@ -7735,6 +7794,40 @@ impl PrimCol32 {
         self.has_minmax.then_some((self.min_f, self.max_f))
     }
 
+    /// Exact count of IEEE-754 `NaN` values in the current row group.
+    /// O(1) when no `NaN` was seen (`!self.has_nan`).
+    pub(crate) fn count_nans_f32(&self) -> u64 {
+        if !self.has_nan {
+            return 0;
+        }
+        let is_nan = |bits: u32| (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+        if self.use_dict {
+            let mut n = 0u64;
+            if !self.id_runs.is_empty() {
+                for &(id, cnt) in &self.id_runs {
+                    if is_nan(Self::dict_val(&self.dict_plain, id)) {
+                        n += cnt as u64;
+                    }
+                }
+            } else {
+                for &id in &self.ids {
+                    if is_nan(Self::dict_val(&self.dict_plain, id)) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        } else {
+            let mut n = 0u64;
+            for ch in self.active_body().chunks_exact(4) {
+                if is_nan(u32::from_le_bytes(ch.try_into().unwrap())) {
+                    n += 1;
+                }
+            }
+            n
+        }
+    }
+
     pub(crate) fn to_i32_vec(&self) -> Vec<i32> {
         if self.use_dict {
             if !self.id_runs.is_empty() {
@@ -7812,6 +7905,7 @@ impl PrimCol32 {
         self.min_f = f32::INFINITY;
         self.max_f = f32::NEG_INFINITY;
         self.has_minmax = false;
+        self.has_nan = false;
     }
 }
 

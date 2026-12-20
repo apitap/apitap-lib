@@ -1026,8 +1026,9 @@ pub(crate) async fn drain_binlog(
                     // information_schema (binlog metadata omits both) — stamp
                     // them onto the column defs by POSITION.
                     let mut map = map;
+                    let mut prefix_layout: Option<Arc<Layout>> = None;
                     if let Some(sc) = sess.st.schemas.get(&q) {
-                        if sc.names.len() != map.cols.len() {
+                        if map.cols.len() > sc.names.len() {
                             return Err(Error::InvalidInput(format!(
                                 "log_based: {q} has {} columns in the source catalog \
                                  but the binlog events in this window describe {} — \
@@ -1070,11 +1071,45 @@ pub(crate) async fn drain_binlog(
                             c.binary = sc.binaries.get(i).copied().unwrap_or(false);
                             c.labels = sc.labels.get(i).cloned().flatten();
                         }
+                        if map.cols.len() < sc.names.len() {
+                            // Pre-ALTER ADD COLUMN events in the backlog: prefix 0..map.cols.len()
+                            // matched every catalog type above. Require all PK columns to sit
+                            // inside this prefix and build a matching prefix layout; the subsequent
+                            // DDL QUERY event will cut the window and refresh the full layout.
+                            let keys = sess.tracked.get(&q).ok_or_else(|| {
+                                Error::Transfer(format!("log_based: {q} is not tracked"))
+                            })?;
+                            let psc = sc.prefix(map.cols.len());
+                            let pl = Arc::new(Layout::from_mysql(&q, &psc, keys).map_err(|_| {
+                                Error::InvalidInput(format!(
+                                    "log_based: {q} has {} columns in the source catalog \
+                                     but the binlog events in this window describe {} and do not \
+                                     cover the primary key ({}) — clear this table's apitap state \
+                                     and re-run to bootstrap from its current schema.",
+                                    sc.names.len(),
+                                    map.cols.len(),
+                                    keys.join(", ")
+                                ))
+                            })?);
+                            prefix_layout = Some(pl);
+                        }
                     }
                     // Registered only with its layout: a rows event can only
                     // decode against a map, so every op of a table reaches
                     // `drain_tx` with a layout for it.
-                    let layout = layout_for(sess, pool, &q).await?;
+                    let layout = if let Some(pl) = prefix_layout {
+                        sess.layouts.insert(q.clone(), pl.clone());
+                        pl
+                    } else {
+                        if sess
+                            .layouts
+                            .get(&q)
+                            .is_some_and(|l| l.cols().len() != map.cols.len())
+                        {
+                            sess.layouts.remove(&q);
+                        }
+                        layout_for(sess, pool, &q).await?
+                    };
                     let pk_mask: Arc<Vec<bool>> = Arc::new(
                         (0..layout.cols().len())
                             .map(|i| layout.key_idx().contains(&i))

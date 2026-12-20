@@ -189,6 +189,23 @@ pub(crate) struct TableSchema {
     pub cols: Vec<crate::plan::ColumnPlan>,
 }
 
+impl TableSchema {
+    /// Slice this catalog schema to its first `n` columns (used when a
+    /// pre-`ALTER TABLE ADD COLUMN` binlog `TABLE_MAP` precedes the DDL in the
+    /// same backlog).
+    pub(crate) fn prefix(&self, n: usize) -> Self {
+        Self {
+            names: self.names[..n.min(self.names.len())].to_vec(),
+            kinds: self.kinds[..n.min(self.kinds.len())].to_vec(),
+            binaries: self.binaries[..n.min(self.binaries.len())].to_vec(),
+            key: self.key[..n.min(self.key.len())].to_vec(),
+            unsigned: self.unsigned[..n.min(self.unsigned.len())].to_vec(),
+            labels: self.labels[..n.min(self.labels.len())].to_vec(),
+            cols: self.cols[..n.min(self.cols.len())].to_vec(),
+        }
+    }
+}
+
 /// Decoder state across one replication session: the table-id map plus the
 /// schema facts fetched out of band.
 #[derive(Default)]

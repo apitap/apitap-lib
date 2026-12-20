@@ -1,4 +1,4 @@
-# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.71.0`)
+# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.72.0`)
 
 ## 1. All Supported Connection URLs
 
@@ -51,7 +51,7 @@ pw = quote(raw_password, safe="")  # encodes '/', '@', ':', '?', '#'
   - **GCP BigLake Iceberg REST (`gs://`)** (auto-detects `base=iceberg/v1/restcatalog`, OAuth2 `cloud-platform` Bearer auth, `x-goog-user-project`, vended `gcs.oauth2.token`, `gs://` storage, and multi-level namespaces):
     `iceberg://biglake.googleapis.com/<namespace>[/<child>]?warehouse=gs://<bucket>[&credentials=/path/sa.json][&project=<gcp-project-id>]` (or `&project=<gcp-project-id>&token=<oauth2-token>`, or zero-key on Cloud Run / GCE via Metadata Server ADC with automatic `project-id` discovery).
   - Explicit cloud auth overrides: `auth=none|bearer|sigv4|gcp`, `signing_name=s3tables|glue|execute-api`, `signing_region=<region>`, `access_delegation=vended-credentials|none`.
-  - Modes: `replace` (overwrite snapshot), `append` (append snapshot), `merge` (equality-delete row-delta snapshot; single-column int/text/uuid PK), `log_based` (CDC snapshot commits).
+  - Modes: `replace` (overwrite snapshot), `append` (append snapshot), `merge` (equality-delete row-delta snapshot; single- or composite-column PK), `log_based` (CDC snapshot commits: single- or composite-column PK multi-column `equality_ids` deletes, automatic schema evolution for `ADD COLUMN`, `DROP COLUMN`, and safe Iceberg v2 widenings `int→long`, `float→double`, `decimal(p1,s)→decimal(p2,s)`, 1-commit batched multi-window drains inside `256 MB`, and Iceberg v2 manifest column `lower_bounds`/`upper_bounds` + `value_counts`/`null_value_counts`/`nan_value_counts`).
   - Watermarks commit inside Iceberg snapshot properties (`apitap.watermark.<source>`). Leave `int_encoding=plain` (default) if Spark with Iceberg < 1.10 reads the table; `int_encoding=delta` is opt-in for DuckDB/PyIceberg/PyArrow/Iceberg >= 1.10.
 
 ---
@@ -75,10 +75,10 @@ pw = quote(raw_password, safe="")  # encodes '/', '@', ':', '?', '#'
 - **ClickHouse port**: Always HTTP `:8123` (`clickhouse://`) or HTTPS `:8443`/`:443` (`clickhouse+https://`), **never** TCP `:9000`.
 - **Iceberg REST catalog TLS**: Named Docker hosts like `iceberg://icecat:8181/ns` default to HTTPS; pass `&tls=0` for plaintext HTTP catalogs.
 - **Generated columns in `log_based`**: Refused on Postgres (`pgoutput` omits them); supported on MySQL (`binlog_row_image=FULL` carries both `VIRTUAL` and `STORED`).
-- **`ADD COLUMN` in `log_based`**: Auto-evolves destination on Postgres; on MySQL refuses schema drift while preserving watermark until `ALTER TABLE ... ADD COLUMN` is applied on destination.
+- **Schema evolution in `log_based` / `merge` / `append` / `replace`**: `ADD COLUMN` auto-evolves Postgres destinations; **Apache Iceberg** destinations (`0.72.0+`) automatically evolve `ADD COLUMN` (monotonic `field_id`), `DROP COLUMN`, and safe Iceberg v2 widenings (`int→long`, `float→double`, `decimal(p1,s)→decimal(p2,s)`), while loudly refusing incompatible type changes. On MySQL destinations, schema drift refuses safely while preserving the watermark until destination `ALTER TABLE` is applied.
 - **MySQL destination `mode="replace"` guard**: Refuses before copying if existing MySQL destination table has `AUTO_INCREMENT` or `DEFAULT CURRENT_TIMESTAMP` (drop destination table first or use `mode="append"`).
 - **Canonical ClickHouse CDC**: Either `mode="log_based", engine="ReplacingMergeTree(updated_at)", order_by="id", slots="auto"` (verify exact parity with `SELECT ... FROM tbl FINAL`) or `mode="log_based", changelog=True` (zero mutations, query `<table>__current`).
-- **Iceberg interop & equality-delete verification**: Do not mix DuckDB Iceberg CTAS (`int32`) with `apitap` (`int64`) on the same table without dropping first. Do not verify Iceberg v2 equality-delete tables (`merge`/`log_based`) with DuckDB 1.4.x `iceberg_scan` (upstream DuckDB under-read bug) or `pyiceberg`; use Iceberg >= 1.10 (Spark/Trino) or raw data minus equality-delete Parquet counts.
+- **Iceberg interop & equality-delete verification**: Do not mix DuckDB Iceberg CTAS (`int32`) with `apitap` (`int64`) on the same table without dropping first. For Iceberg v2 equality-delete tables (`merge`/`log_based`, single- or composite-column PK), use DuckDB `>= 1.5` `iceberg_scan`, Spark/Trino with Iceberg `>= 1.10`, or raw data minus equality-delete Parquet counts (avoid DuckDB `1.4.x` `iceberg_scan`, which had an upstream under-read bug).
 
 ---
 
@@ -86,7 +86,7 @@ pw = quote(raw_password, safe="")  # encodes '/', '@', ':', '?', '#'
 
 - `APITAP_PROGRESS`: `json` (structured 1-line JSON logs including `retained_bytes` WAL gauge), `on`, or `0`/`off`.
 - `APITAP_PROGRESS_INTERVAL`: seconds between progress lines (`2` on TTY, `30` non-TTY).
-- `APITAP_MEM_BUDGET`: override memory budget in shared containers (e.g. `256M`, `512M`).
+- `APITAP_MEM_BUDGET`: override memory budget in shared containers (e.g. `256M`, `512M`); `APITAP_MEM_LIMIT_MB`: integer-MiB container memory limit fallback when cgroup files are unavailable (e.g. `256`).
 - `APITAP_CH_MAX_BODY`: cap ClickHouse HTTP POST body size behind reverse proxies (e.g. `512K`, `4M`).
 - `APITAP_SLOT_WAL_WARN`: retained WAL warning threshold (default `4G`).
 - `APITAP_LEASE_TTL_SECS`: table lease TTL for SIGKILLed CDC drains (default `300`, range `30..3600`).

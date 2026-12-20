@@ -2410,10 +2410,14 @@ pub(crate) struct ParquetEncoder {
     /// repetitive dictionary-encoded column still cuts row groups at `rg_bytes`
     /// uncompressed logical size rather than packing millions of rows into one group.
     wire_rg_bytes: usize,
-    // -- merge-key companion: a one-column parquet file written in lockstep
+    // -- merge-key companion: a 1..K-column parquet file written in lockstep
     // with the data file, row group by row group. Nothing survives a flush,
     // so a merge's memory is flat in the delta (I4).
     pub(crate) key_file: Option<KeyFile>,
+    /// Per-column file-level statistics (`value_count`, `null_count`, `nan_count`,
+    /// 16-char/16-byte truncated `min_max`) accumulated once per row group in O(ncols)
+    /// RAM (`< 1 KiB`) and drained by Iceberg sinks after `finish_file()`.
+    file_stats: Vec<FileColStats>,
     /// Per column: the destination declares it REQUIRED, so a NULL refuses
     /// the load (empty: every column optional, the tables apitap creates).
     required: Vec<bool>,
@@ -2443,14 +2447,127 @@ pub(crate) struct ParquetEncoder {
 /// Hash folded per tuple; `tie_pending` folds above this many bytes.
 const TIE_FOLD: usize = 256 << 10;
 
-/// A one-column parquet file written IN LOCKSTEP with the data file. Every
-/// data row group is followed by a key row group built from the same builder
-/// (`cols[col]`), before the builders clear. Nothing is copied and nothing
-/// survives a flush.
+/// Per-column file-level statistics accumulated once per row group during
+/// Parquet encoding (O(ncols) RAM, `< 1 KiB` total), used to populate
+/// Iceberg v2 manifest `DataFile` bounds & counts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct FileColStats {
+    pub(crate) value_count: u64,
+    pub(crate) null_count: u64,
+    pub(crate) nan_count: Option<u64>,
+    pub(crate) min_max: Option<ColMinMax>,
+}
+
+/// File-level min/max bounds for a single column, already normalized and
+/// truncated to Iceberg's 16-char UTF-8 / 16-byte binary bound convention.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ColMinMax {
+    Bool(bool, bool),
+    I32(i32, i32),
+    I64(i64, i64),
+    F32(f32, f32),
+    F64(f64, f64),
+    Dec128 {
+        min: i128,
+        max: i128,
+        precision: u32,
+        scale: u32,
+    },
+    Utf8 {
+        min: String,
+        max: Option<String>,
+    },
+    Binary {
+        min: Vec<u8>,
+        max: Option<Vec<u8>>,
+    },
+}
+
+const BOUND_TRUNC_LEN: usize = 16;
+
+#[inline]
+fn norm_f32(v: f32) -> f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn norm_f64(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Truncate a UTF-8 string to at most `max_chars` Unicode scalar values for an
+/// Iceberg lower bound (`<=` the original string in UTF-8 lexicographic order).
+pub(crate) fn truncate_utf8_lower(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Truncate a UTF-8 string to at most `max_chars` Unicode scalar values and,
+/// when truncated, increment the rightmost scalar `< U+10FFFF` (skipping the
+/// surrogate range `U+D800..=U+DFFF`) so the result is strictly `>` the
+/// original string. Returns `None` if all `max_chars` code points are `U+10FFFF`.
+pub(crate) fn truncate_utf8_upper(s: &str, max_chars: usize) -> Option<String> {
+    let mut chars: Vec<char> = Vec::with_capacity(max_chars);
+    let mut iter = s.chars();
+    for _ in 0..max_chars {
+        match iter.next() {
+            Some(c) => chars.push(c),
+            None => return Some(chars.into_iter().collect()),
+        }
+    }
+    if iter.next().is_none() {
+        return Some(chars.into_iter().collect());
+    }
+    while let Some(c) = chars.pop() {
+        let cp = c as u32;
+        if cp < 0x10_FFFF {
+            let next_cp = if cp == 0xD7FF { 0xE000 } else { cp + 1 };
+            if let Some(nc) = char::from_u32(next_cp) {
+                chars.push(nc);
+                return Some(chars.into_iter().collect());
+            }
+        }
+    }
+    None
+}
+
+/// Truncate a byte slice to at most `max_bytes` for an Iceberg binary lower bound.
+pub(crate) fn truncate_binary_lower(b: &[u8], max_bytes: usize) -> Vec<u8> {
+    b[..b.len().min(max_bytes)].to_vec()
+}
+
+/// Truncate a byte slice to at most `max_bytes` and, when truncated, increment
+/// the rightmost byte `< 0xFF` so the result is strictly `>` the original.
+/// Returns `None` if all `max_bytes` leading bytes are `0xFF`.
+pub(crate) fn truncate_binary_upper(b: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if b.len() <= max_bytes {
+        return Some(b.to_vec());
+    }
+    let mut out = b[..max_bytes].to_vec();
+    while let Some(last) = out.pop() {
+        if last < 0xFF {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// A 1..K-column parquet key companion written IN LOCKSTEP with the data file.
+/// Every data row group is followed by a key row group built from the same
+/// builders (`cols[kc]`), before the builders clear. Nothing is copied and
+/// nothing survives a flush.
 pub(crate) struct KeyFile {
-    pub(crate) col: usize,
-    /// `group("schema"){ parquet_field(&names[col], &delivered[col], id) }`,
-    /// id = ids[col] or col+1 — the data column's own fn, so the two schemas
+    pub(crate) cols: Vec<usize>,
+    /// `group("schema"){ parquet_field(&names[kc], &delivered[kc], id) ... }`,
+    /// id = ids[kc] or kc+1 — the data column's own fn, so the two schemas
     /// cannot drift.
     schema: Arc<Type>,
     schema_descr: SchemaDescPtr,
@@ -2460,7 +2577,7 @@ pub(crate) struct KeyFile {
     pub(crate) out: SharedBuf,
     /// Rows in the OPEN key file; reset when `finish_file` closes it.
     rows: u64,
-    skip_snappy: Option<bool>,
+    skip_snappy: Vec<Option<bool>>,
 }
 
 impl ParquetEncoder {
@@ -2534,7 +2651,7 @@ impl ParquetEncoder {
         delivered: Vec<Delivered>,
         cursor: Option<(usize, bool)>,
         ids: Option<Vec<i32>>,
-        key_col: Option<usize>,
+        key_cols: Option<Vec<usize>>,
         row_group: RowGroup,
         layout: ParquetLane,
     ) -> Result<Self> {
@@ -2547,22 +2664,31 @@ impl ParquetEncoder {
                 )));
             }
         }
-        let key_file = match key_col {
+        let key_file = match key_cols {
             None => None,
-            Some(i) => {
-                // The type gate is shared with the Iceberg CDC delete file.
-                merge_key_ok(&delivered[i])?;
-                let id = ids.as_ref().map_or(i as i32 + 1, |v| v[i]);
-                let field = parquet_field(&names[i], &delivered[i], id, layout)?;
+            Some(kcols) => {
+                if kcols.is_empty() {
+                    return Err(Error::InvalidInput(
+                        "merge key column list cannot be empty".into(),
+                    ));
+                }
+                let mut key_fields = Vec::with_capacity(kcols.len());
+                for &i in &kcols {
+                    // The type gate is shared with the Iceberg CDC delete file.
+                    merge_key_ok(&delivered[i])?;
+                    let id = ids.as_ref().map_or(i as i32 + 1, |v| v[i]);
+                    key_fields.push(parquet_field(&names[i], &delivered[i], id, layout)?);
+                }
                 let schema = Arc::new(
                     Type::group_type_builder("schema")
-                        .with_fields(vec![field])
+                        .with_fields(key_fields)
                         .build()
                         .map_err(|e| Error::Transfer(format!("parquet key schema: {e}")))?,
                 );
                 let schema_descr = Arc::new(SchemaDescriptor::new(schema.clone()));
+                let klen = kcols.len();
                 Some(KeyFile {
-                    col: i,
+                    cols: kcols,
                     schema,
                     schema_descr,
                     direct_off: 0,
@@ -2570,7 +2696,7 @@ impl ParquetEncoder {
                     writer: None,
                     out: SharedBuf::default(),
                     rows: 0,
-                    skip_snappy: None,
+                    skip_snappy: vec![None; klen],
                 })
             }
         };
@@ -2636,6 +2762,7 @@ impl ParquetEncoder {
             group_bytes: 0,
             wire_rg_bytes: 0,
             key_file,
+            file_stats: vec![FileColStats::default(); ncols],
             required: Vec::new(),
             scratch: Vec::new(),
             scratch_fixed: Vec::new(),
@@ -2654,6 +2781,18 @@ impl ParquetEncoder {
     #[inline]
     pub(crate) fn ncols(&self) -> usize {
         self.cols.len()
+    }
+
+    #[inline]
+    fn is_key_col(&self, i: usize) -> bool {
+        self.key_file.as_ref().is_some_and(|k| k.cols.contains(&i))
+    }
+
+    /// Drain and reset the per-column file statistics accumulated across all
+    /// row groups of the just-finished file. Call right after `finish_file()`.
+    pub(crate) fn take_file_stats(&mut self) -> Vec<FileColStats> {
+        let n = self.cols.len();
+        std::mem::replace(&mut self.file_stats, vec![FileColStats::default(); n])
     }
 
     #[inline]
@@ -3064,7 +3203,7 @@ impl ParquetEncoder {
             let len = i32::from_be_bytes(b[o..o + 4].try_into().unwrap());
             o += 4;
             if len == -1 {
-                if self.key_file.as_ref().is_some_and(|k| k.col == i) {
+                if self.is_key_col(i) {
                     return Err(Error::Transfer(
                         "merge key column contains NULL — a merge key must \
                          identify its row"
@@ -3157,7 +3296,7 @@ impl ParquetEncoder {
         for (i, cell) in row.views().enumerate() {
             match cell {
                 Cellv::Null => {
-                    if self.key_file.as_ref().is_some_and(|k| k.col == i) {
+                    if self.is_key_col(i) {
                         return Err(Error::Transfer(
                             "merge key column contains NULL — a merge key must \
                              identify its row"
@@ -3208,6 +3347,185 @@ impl ParquetEncoder {
             self.flush_row_group()?;
         }
         Ok(())
+    }
+
+    /// Decode and push one non-NULL text-encoded CDC cell directly into
+    /// `self.cols[i]` without building an intermediate `PgCopyBinary` buffer
+    /// or Postgres base-10000 `NUMERIC` wire representation.
+    fn push_text_cell_inner(&mut self, i: usize, t: &[u8], is_mysql: bool) -> Result<()> {
+        let bad_cell = |what: &str| {
+            Error::Transfer(format!(
+                "log_based: {what} value '{}' didn't parse for the iceberg lane",
+                String::from_utf8_lossy(t)
+            ))
+        };
+        let as_str = || {
+            std::str::from_utf8(t)
+                .map_err(|_| Error::Transfer("log_based: non-UTF8 text cell".into()))
+        };
+        let d = &self.delivered[i];
+        let (res_add, wire_add) = match &mut self.cols[i] {
+            ColBuf::I64(c) => {
+                let v: i64 = as_str()?.parse().map_err(|_| bad_cell("integer"))?;
+                (c.push_i64(v), 8)
+            }
+            ColBuf::F32(c) => {
+                let v: f32 = as_str()?.parse().map_err(|_| bad_cell("float4"))?;
+                (c.push_f32(v), 4)
+            }
+            ColBuf::F64(c) => {
+                let v: f64 = as_str()?.parse().map_err(|_| bad_cell("float8"))?;
+                (c.push_f64(v), 8)
+            }
+            ColBuf::Bool(c) => {
+                let v = match t {
+                    b"t" | b"true" => true,
+                    b"f" | b"false" => false,
+                    b"1" if is_mysql => true,
+                    b"0" if is_mysql => false,
+                    _ => return Err(bad_cell("bool")),
+                };
+                (c.push(v), 1)
+            }
+            ColBuf::Dec32 { col, scale } => {
+                let x = parse_decimal_scaled_i128(as_str()?, *scale)?;
+                let v = i32::try_from(x).map_err(|_| dec_overflow(x))?;
+                (col.push_i32(v), 4)
+            }
+            ColBuf::Dec64 { col, scale } => {
+                let x = parse_decimal_scaled_i128(as_str()?, *scale)?;
+                let v = i64::try_from(x).map_err(|_| dec_overflow(x))?;
+                (col.push_i64(v), 8)
+            }
+            ColBuf::DecFixed { col, scale } => {
+                let x = parse_decimal_scaled_i128(as_str()?, *scale)?;
+                let len = col.len;
+                if len < 16 {
+                    let lim = 1i128 << (8 * len - 1);
+                    if x < -lim || x >= lim {
+                        return Err(dec_overflow(x));
+                    }
+                }
+                (col.push_i128(x), len)
+            }
+            ColBuf::Date(c) => {
+                let unix_days = if let Some(days) = parse_iso_date_days_fast(t) {
+                    days
+                } else {
+                    let nd = chrono::NaiveDate::parse_from_str(as_str()?, "%Y-%m-%d")
+                        .map_err(|_| bad_cell("date"))?;
+                    nd.signed_duration_since(
+                        chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch"),
+                    )
+                    .num_days() as i32
+                };
+                (c.push_i32(unix_days), 4)
+            }
+            ColBuf::Ts(c) => {
+                let utc = matches!(d, Delivered::DateTime { utc: true });
+                let s = if utc {
+                    if is_mysql {
+                        t.strip_suffix(b"+00:00")
+                            .or_else(|| t.strip_suffix(b"+00"))
+                            .or_else(|| t.strip_suffix(b"Z"))
+                            .unwrap_or(t)
+                    } else {
+                        crate::logbased::rowtext::strip_utc_offset(t)?
+                    }
+                } else {
+                    t
+                };
+                let unix_us = if let Some(us) = parse_iso_ts_micros_fast(s) {
+                    us
+                } else {
+                    let s_str = std::str::from_utf8(s)
+                        .map_err(|_| Error::Transfer("log_based: non-UTF8 text cell".into()))?;
+                    let dt = chrono::NaiveDateTime::parse_from_str(s_str, "%Y-%m-%d %H:%M:%S%.f")
+                        .map_err(|_| bad_cell("timestamp"))?;
+                    dt.and_utc().timestamp_micros()
+                };
+                (c.push_i64(unix_us), 8)
+            }
+            ColBuf::Bytes(b) => match d {
+                Delivered::Uuid => {
+                    let u = uuid::Uuid::parse_str(as_str()?).map_err(|_| bad_cell("uuid"))?;
+                    b.push_uuid(u.as_bytes())
+                }
+                Delivered::Bytes => {
+                    if is_mysql {
+                        b.push(t)
+                    } else {
+                        let raw = crate::logbased::rowtext::decode_bytea(t)?;
+                        b.push(&raw)
+                    }
+                }
+                _ => b.push(t),
+            },
+        };
+        self.group_bytes += res_add + 2;
+        self.wire_rg_bytes += wire_add + 2;
+        if !self.defs[i].is_empty() {
+            self.defs[i].push(1);
+        }
+        Ok(())
+    }
+
+    /// Stage one text-mode CDC `Tuple` (MySQL binlog or Postgres text-mode WAL)
+    /// directly into the columnar builders, skipping intermediate `PgCopyBinary`
+    /// serialization and Postgres base-10000 `NUMERIC` encoding.
+    pub(crate) fn push_text_tuple(
+        &mut self,
+        row: &crate::wire::pgoutput::Tuple,
+        is_mysql: bool,
+    ) -> Result<()> {
+        use crate::wire::pgoutput::Cellv;
+        if row.len() != self.cols.len() {
+            return Err(Error::Transfer(format!(
+                "log_based: parquet encoder expected {} columns, got {}",
+                self.cols.len(),
+                row.len()
+            )));
+        }
+        for (i, cell) in row.views().enumerate() {
+            match cell {
+                Cellv::Null => self.push_direct_null(i)?,
+                Cellv::Text(t) => self.push_text_cell_inner(i, t, is_mysql)?,
+                Cellv::UnchangedToast => {
+                    return Err(Error::Transfer(
+                        "log_based: unchanged-TOAST cell reached the parquet encoder — bug".into(),
+                    ));
+                }
+            }
+        }
+        self.finish_direct_row()
+    }
+
+    /// Owned-`Cell` twin of [`Self::push_text_tuple`] for the TOAST residue path.
+    pub(crate) fn push_text_cells(
+        &mut self,
+        row: &[crate::wire::pgoutput::Cell],
+        is_mysql: bool,
+    ) -> Result<()> {
+        use crate::wire::pgoutput::Cell;
+        if row.len() != self.cols.len() {
+            return Err(Error::Transfer(format!(
+                "log_based: parquet encoder expected {} columns, got {}",
+                self.cols.len(),
+                row.len()
+            )));
+        }
+        for (i, cell) in row.iter().enumerate() {
+            match cell {
+                Cell::Null => self.push_direct_null(i)?,
+                Cell::Text(t) => self.push_text_cell_inner(i, t, is_mysql)?,
+                Cell::UnchangedToast => {
+                    return Err(Error::Transfer(
+                        "log_based: unchanged-TOAST cell reached the parquet encoder — bug".into(),
+                    ));
+                }
+            }
+        }
+        self.finish_direct_row()
     }
 
     pub(crate) fn rows_buffered(&self) -> usize {
@@ -3293,8 +3611,10 @@ impl ParquetEncoder {
                 }
             }
             if let Some(k) = &mut self.key_file {
-                if k.skip_snappy == Some(true) {
-                    k.skip_snappy = None;
+                for s in &mut k.skip_snappy {
+                    if *s == Some(true) {
+                        *s = None;
+                    }
                 }
             }
         }
@@ -3316,6 +3636,262 @@ impl ParquetEncoder {
             DictMode::Adaptive { delta, delta_text } => {
                 (!want_dict && delta && self.cols[i].int_like())
                     || (!want_dict && delta_text && matches!(self.cols[i], ColBuf::Bytes(_)))
+            }
+        }
+    }
+
+    /// Accumulate one row group's counts and min/max bounds into `self.file_stats`
+    /// before builders are drained or cleared. Runs once per row group in O(ncols).
+    fn accumulate_rg_file_stats(&mut self, nrows: usize) {
+        if self.file_stats.len() != self.cols.len() {
+            self.file_stats = vec![FileColStats::default(); self.cols.len()];
+        }
+        for i in 0..self.cols.len() {
+            if let ColBuf::Bytes(b) = &mut self.cols[i] {
+                if b.use_dict {
+                    b.dict.prepare_rg_minmax();
+                }
+            }
+            let nulls = (nrows - self.cols[i].non_null_len()) as u64;
+            let st = &mut self.file_stats[i];
+            st.value_count += nrows as u64;
+            st.null_count += nulls;
+            let d = &self.delivered[i];
+            match &self.cols[i] {
+                ColBuf::I64(c) | ColBuf::Ts(c) => {
+                    if let Some((lo, hi)) = c.min_max_i64() {
+                        match &mut st.min_max {
+                            Some(ColMinMax::I64(a, b)) => {
+                                if lo < *a {
+                                    *a = lo;
+                                }
+                                if hi > *b {
+                                    *b = hi;
+                                }
+                            }
+                            None => st.min_max = Some(ColMinMax::I64(lo, hi)),
+                            _ => {}
+                        }
+                    }
+                }
+                ColBuf::Date(c) => {
+                    if let Some((lo, hi)) = c.min_max_i32() {
+                        match &mut st.min_max {
+                            Some(ColMinMax::I32(a, b)) => {
+                                if lo < *a {
+                                    *a = lo;
+                                }
+                                if hi > *b {
+                                    *b = hi;
+                                }
+                            }
+                            None => st.min_max = Some(ColMinMax::I32(lo, hi)),
+                            _ => {}
+                        }
+                    }
+                }
+                ColBuf::Dec32 { col: c, .. } => {
+                    if let Some((lo, hi)) = c.min_max_i32() {
+                        let (precision, scale) = match d {
+                            Delivered::Decimal { p, s } => decimal_ps(*p, *s),
+                            _ => (9, 0),
+                        };
+                        let (lo, hi) = (lo as i128, hi as i128);
+                        match &mut st.min_max {
+                            Some(ColMinMax::Dec128 { min, max, .. }) => {
+                                if lo < *min {
+                                    *min = lo;
+                                }
+                                if hi > *max {
+                                    *max = hi;
+                                }
+                            }
+                            None => {
+                                st.min_max = Some(ColMinMax::Dec128 {
+                                    min: lo,
+                                    max: hi,
+                                    precision,
+                                    scale,
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ColBuf::Dec64 { col: c, .. } => {
+                    if let Some((lo, hi)) = c.min_max_i64() {
+                        let (precision, scale) = match d {
+                            Delivered::Decimal { p, s } => decimal_ps(*p, *s),
+                            _ => (18, 0),
+                        };
+                        let (lo, hi) = (lo as i128, hi as i128);
+                        match &mut st.min_max {
+                            Some(ColMinMax::Dec128 { min, max, .. }) => {
+                                if lo < *min {
+                                    *min = lo;
+                                }
+                                if hi > *max {
+                                    *max = hi;
+                                }
+                            }
+                            None => {
+                                st.min_max = Some(ColMinMax::Dec128 {
+                                    min: lo,
+                                    max: hi,
+                                    precision,
+                                    scale,
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ColBuf::DecFixed { col: c, .. } => {
+                    if let Some((lo_be, hi_be)) = c.min_max_be() {
+                        let (precision, scale) = match d {
+                            Delivered::Decimal { p, s } => decimal_ps(*p, *s),
+                            _ => (38, 0),
+                        };
+                        let (lo, hi) = (i128::from_be_bytes(lo_be), i128::from_be_bytes(hi_be));
+                        match &mut st.min_max {
+                            Some(ColMinMax::Dec128 { min, max, .. }) => {
+                                if lo < *min {
+                                    *min = lo;
+                                }
+                                if hi > *max {
+                                    *max = hi;
+                                }
+                            }
+                            None => {
+                                st.min_max = Some(ColMinMax::Dec128 {
+                                    min: lo,
+                                    max: hi,
+                                    precision,
+                                    scale,
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ColBuf::F32(c) => {
+                    let nans = c.count_nans_f32();
+                    st.nan_count = Some(st.nan_count.unwrap_or(0) + nans);
+                    if let Some((lo, hi)) = c.min_max_f32() {
+                        if !lo.is_nan() && !hi.is_nan() {
+                            let (lo, hi) = (norm_f32(lo), norm_f32(hi));
+                            match &mut st.min_max {
+                                Some(ColMinMax::F32(a, b)) => {
+                                    if lo < *a {
+                                        *a = lo;
+                                    }
+                                    if hi > *b {
+                                        *b = hi;
+                                    }
+                                }
+                                None => st.min_max = Some(ColMinMax::F32(lo, hi)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ColBuf::F64(c) => {
+                    let nans = c.count_nans_f64();
+                    st.nan_count = Some(st.nan_count.unwrap_or(0) + nans);
+                    if let Some((lo, hi)) = c.min_max_f64() {
+                        if !lo.is_nan() && !hi.is_nan() {
+                            let (lo, hi) = (norm_f64(lo), norm_f64(hi));
+                            match &mut st.min_max {
+                                Some(ColMinMax::F64(a, b)) => {
+                                    if lo < *a {
+                                        *a = lo;
+                                    }
+                                    if hi > *b {
+                                        *b = hi;
+                                    }
+                                }
+                                None => st.min_max = Some(ColMinMax::F64(lo, hi)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ColBuf::Bool(c) => {
+                    if let Some((lo, hi)) = c.min_max() {
+                        match &mut st.min_max {
+                            Some(ColMinMax::Bool(a, b)) => {
+                                *a = *a && lo;
+                                *b = *b || hi;
+                            }
+                            None => st.min_max = Some(ColMinMax::Bool(lo, hi)),
+                            _ => {}
+                        }
+                    }
+                }
+                ColBuf::Bytes(b) => {
+                    let mm = if b.use_dict {
+                        b.dict.min_max()
+                    } else {
+                        b.plain.min_max()
+                    };
+                    if let Some((lo, hi)) = mm {
+                        if matches!(d, Delivered::Bytes) {
+                            let lo_t = truncate_binary_lower(lo, BOUND_TRUNC_LEN);
+                            let hi_t = truncate_binary_upper(hi, BOUND_TRUNC_LEN);
+                            match &mut st.min_max {
+                                Some(ColMinMax::Binary { min, max }) => {
+                                    if lo_t < *min {
+                                        *min = lo_t;
+                                    }
+                                    match (max, hi_t) {
+                                        (Some(cur), Some(cand)) => {
+                                            if cand > *cur {
+                                                *cur = cand;
+                                            }
+                                        }
+                                        (slot, None) => *slot = None,
+                                        (None, Some(_)) => {}
+                                    }
+                                }
+                                None => {
+                                    st.min_max = Some(ColMinMax::Binary {
+                                        min: lo_t,
+                                        max: hi_t,
+                                    })
+                                }
+                                _ => {}
+                            }
+                        } else if let (Ok(lo_s), Ok(hi_s)) =
+                            (std::str::from_utf8(lo), std::str::from_utf8(hi))
+                        {
+                            let lo_t = truncate_utf8_lower(lo_s, BOUND_TRUNC_LEN);
+                            let hi_t = truncate_utf8_upper(hi_s, BOUND_TRUNC_LEN);
+                            match &mut st.min_max {
+                                Some(ColMinMax::Utf8 { min, max }) => {
+                                    if lo_t < *min {
+                                        *min = lo_t;
+                                    }
+                                    match (max, hi_t) {
+                                        (Some(cur), Some(cand)) => {
+                                            if cand > *cur {
+                                                *cur = cand;
+                                            }
+                                        }
+                                        (slot, None) => *slot = None,
+                                        (None, Some(_)) => {}
+                                    }
+                                }
+                                None => {
+                                    st.min_max = Some(ColMinMax::Utf8 {
+                                        min: lo_t,
+                                        max: hi_t,
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3362,6 +3938,7 @@ impl ParquetEncoder {
                 }
             }
         }
+        self.accumulate_rg_file_stats(nrows);
 
         if self.direct_mode {
             self.out.with_vec_opt_crc32(|out_vec, mut crc_state| -> Result<()> {
@@ -3632,99 +4209,107 @@ impl ParquetEncoder {
 
             let buffered = nrows as u64;
             if let Some(k) = &mut self.key_file {
-                let kc = k.col;
-                let want_dict = self.cols[kc].is_using_dict();
-                let kmd = k.out.with_vec_crc32(|k_vec, k_crc| -> Result<parquet::file::metadata::ColumnChunkMetaData> {
+                let kmds = k.out.with_vec_crc32(|k_vec, k_crc| -> Result<Vec<parquet::file::metadata::ColumnChunkMetaData>> {
                     if k.direct_off == 0 {
                         k_vec.extend_from_slice(b"PAR1");
                         k_crc.0.update(b"PAR1");
                         k_crc.1 += 4;
                         k.direct_off = 4;
                     }
-                    let kdescr = k.schema_descr.column(0);
-                    let defs = self.defs[kc].as_slice();
-                    let nulls = (nrows - self.cols[kc].non_null_len()) as u64;
-                    match &mut self.cols[kc] {
-                        ColBuf::I64(c) => {
-                            let st = stats_i64(&kdescr, c.min_max_i64(), nulls);
-                            if want_dict {
-                                self.fast_scratch.write_dict_column_direct(
-                                    k_vec,
-                                    &mut k.direct_off,
-                                    kdescr,
-                                    c.dict_plain_bytes(),
-                                    c.dict_len(),
-                                    c.dict_ids(),
-                                    defs,
-                                    nrows,
-                                    nulls,
-                                    st,
-                                    &mut k.skip_snappy,
-                                    Some(k_crc),
-                                )
-                            } else {
-                                self.fast_scratch.write_plain_column_direct(
-                                    k_vec,
-                                    &mut k.direct_off,
-                                    kdescr,
-                                    c.active_plain_mut(),
-                                    &[],
-                                    defs,
-                                    nrows,
-                                    nulls,
-                                    st,
-                                    &mut k.skip_snappy,
-                                    Some(k_crc),
-                                )
+                    let mut mds = Vec::with_capacity(k.cols.len());
+                    for (ki, &kc) in k.cols.iter().enumerate() {
+                        let want_dict = self.cols[kc].is_using_dict();
+                        let kdescr = k.schema_descr.column(ki);
+                        let defs = self.defs[kc].as_slice();
+                        let nulls = (nrows - self.cols[kc].non_null_len()) as u64;
+                        let md = match &mut self.cols[kc] {
+                            ColBuf::I64(c) => {
+                                let st = stats_i64(&kdescr, c.min_max_i64(), nulls);
+                                if want_dict {
+                                    self.fast_scratch.write_dict_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        c.dict_plain_bytes(),
+                                        c.dict_len(),
+                                        c.dict_ids(),
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                } else {
+                                    self.fast_scratch.write_plain_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        c.active_plain_mut(),
+                                        &[],
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                }
                             }
-                        }
-                        ColBuf::Bytes(b) => {
-                            if want_dict {
-                                let st = stats_bytes(&kdescr, b.dict.min_max(), nulls);
-                                self.fast_scratch.write_dict_column_direct(
-                                    k_vec,
-                                    &mut k.direct_off,
-                                    kdescr,
-                                    b.dict.dict_plain_bytes(),
-                                    b.dict.dict_len(),
-                                    b.dict.dict_ids(),
-                                    defs,
-                                    nrows,
-                                    nulls,
-                                    st,
-                                    &mut k.skip_snappy,
-                                    Some(k_crc),
-                                )
-                            } else {
-                                let st = stats_bytes(&kdescr, b.plain.min_max(), nulls);
-                                let (plain_slice, splits) = b.plain.active_slice_and_splits_mut();
-                                self.fast_scratch.write_plain_column_direct(
-                                    k_vec,
-                                    &mut k.direct_off,
-                                    kdescr,
-                                    plain_slice,
-                                    splits,
-                                    defs,
-                                    nrows,
-                                    nulls,
-                                    st,
-                                    &mut k.skip_snappy,
-                                    Some(k_crc),
-                                )
+                            ColBuf::Bytes(b) => {
+                                if want_dict {
+                                    let st = stats_bytes(&kdescr, b.dict.min_max(), nulls);
+                                    self.fast_scratch.write_dict_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        b.dict.dict_plain_bytes(),
+                                        b.dict.dict_len(),
+                                        b.dict.dict_ids(),
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                } else {
+                                    let st = stats_bytes(&kdescr, b.plain.min_max(), nulls);
+                                    let (plain_slice, splits) = b.plain.active_slice_and_splits_mut();
+                                    self.fast_scratch.write_plain_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        plain_slice,
+                                        splits,
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                }
                             }
-                        }
-                        _ => Err(Error::Transfer(
-                            "merge key builder is not I64/Bytes: gate bypassed".into(),
-                        )),
+                            _ => {
+                                return Err(Error::Transfer(
+                                    "merge key builder is not I64/Bytes: gate bypassed".into(),
+                                ))
+                            }
+                        };
+                        mds.push(md);
                     }
+                    Ok(mds)
                 })?;
-                let k_file_off = kmd.dictionary_page_offset().unwrap_or_else(|| kmd.data_page_offset());
-                let k_uncomp = kmd.uncompressed_size();
+                let k_file_off = kmds[0]
+                    .dictionary_page_offset()
+                    .unwrap_or_else(|| kmds[0].data_page_offset());
+                let k_uncomp: i64 = kmds.iter().map(|m| m.uncompressed_size()).sum();
                 let k_ord = k.direct_rgs.len() as i16;
                 let k_rg = RowGroupMetaData::builder(k.schema_descr.clone())
                     .set_num_rows(nrows as i64)
                     .set_total_byte_size(k_uncomp)
-                    .set_column_metadata(vec![kmd])
+                    .set_column_metadata(kmds)
                     .set_file_offset(k_file_off)
                     .set_ordinal(k_ord)
                     .build()
@@ -4029,119 +4614,121 @@ impl ParquetEncoder {
 
         let buffered = nrows as u64;
         if let Some(k) = &mut self.key_file {
-            let kc = k.col;
-            let want_dict = self.cols[kc].is_using_dict();
-            let fallback = fallback_flags[kc];
             let pe = |e| Error::Transfer(format!("parquet key file: {e}"));
             let kw = k.writer.as_mut().expect("key writer open");
-            let kdescr = kw.schema_descr().column(0);
+            let kdescrs = kw.schema_descr().columns().to_vec();
             let mut krg = kw.next_row_group().map_err(pe)?;
-            if fallback {
-                if self.ones.len() < nrows {
-                    self.ones.resize(nrows, 1);
-                }
-                let mut col = krg.next_column().map_err(pe)?.expect("one column");
-                let defs = levels(&self.defs[kc], &self.ones, nrows);
-                match &mut self.cols[kc] {
-                    ColBuf::I64(c) => {
-                        let vals = c.to_i64_vec();
-                        col.typed::<Int64Type>()
-                            .write_batch(&vals, Some(defs), None)
-                            .map_err(pe)?;
-                        col.close().map_err(pe)?;
+            for (ki, &kc) in k.cols.iter().enumerate() {
+                let want_dict = self.cols[kc].is_using_dict();
+                let fallback = fallback_flags[kc];
+                if fallback {
+                    if self.ones.len() < nrows {
+                        self.ones.resize(nrows, 1);
                     }
-                    ColBuf::Bytes(b) => {
-                        b.plain.buf.truncate(b.plain.len);
-                        let frozen = Bytes::from(std::mem::take(&mut b.plain.buf));
-                        let r = write_plain_bytes_fallback(
-                            col.typed::<ByteArrayType>(),
-                            &frozen,
-                            defs,
-                            &mut self.scratch,
-                        )
-                        .map_err(pe);
-                        let cr = col.close().map_err(pe);
-                        match frozen.try_into_mut() {
-                            Ok(m) => b.plain.buf = Vec::from(m),
-                            Err(_) => {
-                                b.plain.buf = Vec::new();
-                                b.plain.len = 0;
+                    let mut col = krg.next_column().map_err(pe)?.expect("key column");
+                    let defs = levels(&self.defs[kc], &self.ones, nrows);
+                    match &mut self.cols[kc] {
+                        ColBuf::I64(c) => {
+                            let vals = c.to_i64_vec();
+                            col.typed::<Int64Type>()
+                                .write_batch(&vals, Some(defs), None)
+                                .map_err(pe)?;
+                            col.close().map_err(pe)?;
+                        }
+                        ColBuf::Bytes(b) => {
+                            b.plain.buf.truncate(b.plain.len);
+                            let frozen = Bytes::from(std::mem::take(&mut b.plain.buf));
+                            let r = write_plain_bytes_fallback(
+                                col.typed::<ByteArrayType>(),
+                                &frozen,
+                                defs,
+                                &mut self.scratch,
+                            )
+                            .map_err(pe);
+                            let cr = col.close().map_err(pe);
+                            match frozen.try_into_mut() {
+                                Ok(m) => b.plain.buf = Vec::from(m),
+                                Err(_) => {
+                                    b.plain.buf = Vec::new();
+                                    b.plain.len = 0;
+                                }
+                            }
+                            r?;
+                            cr?;
+                        }
+                        _ => {
+                            return Err(Error::Transfer(
+                                "merge key builder is not I64/Bytes: gate bypassed".into(),
+                            ))
+                        }
+                    }
+                } else {
+                    let kdescr = kdescrs[ki].clone();
+                    let defs = self.defs[kc].as_slice();
+                    let nulls = (nrows - self.cols[kc].non_null_len()) as u64;
+                    match &mut self.cols[kc] {
+                        ColBuf::I64(c) => {
+                            let st = stats_i64(&kdescr, c.min_max_i64(), nulls);
+                            if want_dict {
+                                self.fast_scratch.append_dict_column(
+                                    &mut krg,
+                                    kdescr,
+                                    c.dict_plain_bytes(),
+                                    c.dict_len(),
+                                    c.dict_ids(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            } else {
+                                self.fast_scratch.append_plain_column(
+                                    &mut krg,
+                                    kdescr,
+                                    c.active_plain_mut(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
                             }
                         }
-                        r?;
-                        cr?;
-                    }
-                    _ => {
-                        return Err(Error::Transfer(
-                            "merge key builder is not I64/Bytes: gate bypassed".into(),
-                        ))
-                    }
-                }
-            } else {
-                let defs = self.defs[kc].as_slice();
-                let nulls = (nrows - self.cols[kc].non_null_len()) as u64;
-                match &mut self.cols[kc] {
-                    ColBuf::I64(c) => {
-                        let st = stats_i64(&kdescr, c.min_max_i64(), nulls);
-                        if want_dict {
-                            self.fast_scratch.append_dict_column(
-                                &mut krg,
-                                kdescr,
-                                c.dict_plain_bytes(),
-                                c.dict_len(),
-                                c.dict_ids(),
-                                defs,
-                                nrows,
-                                nulls,
-                                st,
-                                &mut k.skip_snappy,
-                            )?;
-                        } else {
-                            self.fast_scratch.append_plain_column(
-                                &mut krg,
-                                kdescr,
-                                c.active_plain_mut(),
-                                defs,
-                                nrows,
-                                nulls,
-                                st,
-                                &mut k.skip_snappy,
-                            )?;
+                        ColBuf::Bytes(b) => {
+                            if want_dict {
+                                let st = stats_bytes(&kdescr, b.dict.min_max(), nulls);
+                                self.fast_scratch.append_dict_column(
+                                    &mut krg,
+                                    kdescr,
+                                    b.dict.dict_plain_bytes(),
+                                    b.dict.dict_len(),
+                                    b.dict.dict_ids(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            } else {
+                                let st = stats_bytes(&kdescr, b.plain.min_max(), nulls);
+                                self.fast_scratch.append_plain_column(
+                                    &mut krg,
+                                    kdescr,
+                                    b.plain.active_slice_mut(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            }
                         }
-                    }
-                    ColBuf::Bytes(b) => {
-                        if want_dict {
-                            let st = stats_bytes(&kdescr, b.dict.min_max(), nulls);
-                            self.fast_scratch.append_dict_column(
-                                &mut krg,
-                                kdescr,
-                                b.dict.dict_plain_bytes(),
-                                b.dict.dict_len(),
-                                b.dict.dict_ids(),
-                                defs,
-                                nrows,
-                                nulls,
-                                st,
-                                &mut k.skip_snappy,
-                            )?;
-                        } else {
-                            let st = stats_bytes(&kdescr, b.plain.min_max(), nulls);
-                            self.fast_scratch.append_plain_column(
-                                &mut krg,
-                                kdescr,
-                                b.plain.active_slice_mut(),
-                                defs,
-                                nrows,
-                                nulls,
-                                st,
-                                &mut k.skip_snappy,
-                            )?;
+                        _ => {
+                            return Err(Error::Transfer(
+                                "merge key builder is not I64/Bytes: gate bypassed".into(),
+                            ))
                         }
-                    }
-                    _ => {
-                        return Err(Error::Transfer(
-                            "merge key builder is not I64/Bytes: gate bypassed".into(),
-                        ))
                     }
                 }
             }
@@ -4289,7 +4876,7 @@ impl ParquetEncoder {
     #[cold]
     #[inline(never)]
     fn prepare_nullable_col_defs(&mut self, i: usize, row0: usize) -> Result<()> {
-        if self.key_file.as_ref().map(|k| k.col) == Some(i) {
+        if self.is_key_col(i) {
             return Err(Error::Transfer(
                 "merge key column contains NULL — a merge key must identify its row".into(),
             ));
@@ -4752,7 +5339,6 @@ impl ParquetEncoder {
         let row0 = self.nrows;
         let ncols = self.cols.len();
         let can_seal_cols = self.total_row_groups > 0 && self.direct_mode;
-        let key_col = self.key_file.as_ref().map(|k| k.col);
         let mut tail_runs = [(0u16, 0u16); PG_ST_K];
         let mut n_tail_runs = 0usize;
         let mut k = 0usize;
@@ -4787,6 +5373,7 @@ impl ParquetEncoder {
                 }
             }
             let is_st_i64 = self.pg_plan.col_is_st_i64[i];
+            let is_key = self.is_key_col(i);
             let d = &self.delivered[i];
             match &mut self.cols[i] {
                 ColBuf::I64(c) => {
@@ -4948,7 +5535,7 @@ impl ParquetEncoder {
                                 if can_seal_cols
                                     && self.defs[i].is_empty()
                                     && self.skip_snappy[i] == Some(false)
-                                    && key_col != Some(i)
+                                    && !is_key
                                     && b.plain.len >= HEADROOM + (128 << 10)
                                 {
                                     seal_delta +=
@@ -4970,7 +5557,7 @@ impl ParquetEncoder {
                                 if can_seal_cols
                                     && self.defs[i].is_empty()
                                     && self.skip_snappy[i] == Some(false)
-                                    && key_col != Some(i)
+                                    && !is_key
                                     && b.plain.len >= HEADROOM + (128 << 10)
                                 {
                                     seal_delta +=
@@ -5000,7 +5587,6 @@ impl ParquetEncoder {
         let row0 = self.nrows;
         let ncols = self.cols.len();
         let can_seal_cols = self.total_row_groups > 0 && self.direct_mode;
-        let key_col = self.key_file.as_ref().map(|k| k.col);
         let any_nulls = framer.has_nulls;
         let zero_mask = [0u64; ST_WORDS];
         let mut group_add = 0usize;
@@ -5020,6 +5606,7 @@ impl ParquetEncoder {
                 }
             }
             let is_st_i64 = self.pg_plan.col_is_st_i64[i];
+            let is_key = self.is_key_col(i);
             let d = &self.delivered[i];
             match &mut self.cols[i] {
                 ColBuf::I64(c) => {
@@ -5172,7 +5759,7 @@ impl ParquetEncoder {
                                 if can_seal_cols
                                     && self.defs[i].is_empty()
                                     && self.skip_snappy[i] == Some(false)
-                                    && key_col != Some(i)
+                                    && !is_key
                                     && b.plain.len >= HEADROOM + (128 << 10)
                                 {
                                     seal_delta +=
@@ -5193,7 +5780,7 @@ impl ParquetEncoder {
                                 if can_seal_cols
                                     && self.defs[i].is_empty()
                                     && self.skip_snappy[i] == Some(false)
-                                    && key_col != Some(i)
+                                    && !is_key
                                     && b.plain.len >= HEADROOM + (128 << 10)
                                 {
                                     seal_delta +=
@@ -5453,7 +6040,6 @@ impl ParquetEncoder {
         let row0 = self.nrows;
         let ncols = self.cols.len();
         let can_seal_cols = self.total_row_groups > 0 && self.direct_mode;
-        let key_col = self.key_file.as_ref().map(|k| k.col);
         let any_nulls = stager.has_nulls;
         let any_wide = stager.has_wide;
         let def_charge = ncols * n * 2;
@@ -5472,6 +6058,7 @@ impl ParquetEncoder {
                     continue;
                 }
             }
+            let is_key = self.is_key_col(i);
             match &mut self.cols[i] {
                 ColBuf::I64(c) | ColBuf::Ts(c) => {
                     group_add += c.push_i64_batch(&stager.st_i64[i][..n]);
@@ -5566,7 +6153,7 @@ impl ParquetEncoder {
                         if can_seal_cols
                             && self.defs[i].is_empty()
                             && self.skip_snappy[i] == Some(false)
-                            && key_col != Some(i)
+                            && !is_key
                             && b.plain.len >= HEADROOM + (128 << 10)
                         {
                             seal_delta += b.plain.seal_hot_pages(&mut self.fast_scratch)?;
@@ -5602,7 +6189,7 @@ impl ParquetEncoder {
 
     #[inline]
     pub(crate) fn push_direct_null(&mut self, i: usize) -> Result<()> {
-        if self.key_file.as_ref().is_some_and(|k| k.col == i) {
+        if self.is_key_col(i) {
             return Err(Error::Transfer(
                 "merge key column contains NULL — a merge key must identify its row".into(),
             ));
@@ -5904,6 +6491,152 @@ impl ParquetEncoder {
         self.row_groups = 0;
         Ok(key_rows)
     }
+}
+
+/// Parse a decimal ASCII literal (`"-1234.5678"`) directly into an `i128`
+/// scaled to `scale` decimal places (matching `numeric_field_from_str` +
+/// `numeric_to_scaled_i128` truncation semantics without Postgres base-10000
+/// round-tripping).
+pub(crate) fn parse_decimal_scaled_i128(s: &str, scale: u32) -> Result<i128> {
+    let bad_dec = || Error::Transfer(format!("malformed decimal '{s}'"));
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(bad_dec());
+    }
+    let mut acc: u128 = 0;
+    for &b in int_part.as_bytes() {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(bad_dec());
+        }
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(d as u128))
+            .ok_or_else(|| bad("numeric overflow"))?;
+    }
+    let frac = frac_part.as_bytes();
+    for &b in frac {
+        if !b.is_ascii_digit() {
+            return Err(bad_dec());
+        }
+    }
+    let sc = scale as usize;
+    let take = frac.len().min(sc);
+    for &b in &frac[..take] {
+        let d = (b - b'0') as u128;
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(d))
+            .ok_or_else(|| bad("numeric overflow"))?;
+    }
+    for _ in take..sc {
+        acc = acc
+            .checked_mul(10)
+            .ok_or_else(|| bad("numeric overflow"))?;
+    }
+    if neg {
+        let max_neg = (i128::MAX as u128) + 1;
+        if acc > max_neg {
+            return Err(bad("numeric overflow"));
+        }
+        if acc == max_neg {
+            Ok(i128::MIN)
+        } else {
+            Ok(-(acc as i128))
+        }
+    } else {
+        i128::try_from(acc).map_err(|_| bad("numeric overflow"))
+    }
+}
+
+#[inline]
+fn days_from_civil_fast(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m64 = m as u64;
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+#[inline]
+fn parse_u32_ascii(b: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v * 10 + d as u32;
+    }
+    Some(v)
+}
+
+#[inline]
+fn parse_iso_date_days_fast(b: &[u8]) -> Option<i32> {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y = parse_u32_ascii(&b[0..4])? as i64;
+    let m = parse_u32_ascii(&b[5..7])?;
+    let d = parse_u32_ascii(&b[8..10])?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    i32::try_from(days_from_civil_fast(y, m, d)).ok()
+}
+
+#[inline]
+fn parse_iso_ts_micros_fast(b: &[u8]) -> Option<i64> {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b' ' && b[10] != b'T')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let y = parse_u32_ascii(&b[0..4])? as i64;
+    let m = parse_u32_ascii(&b[5..7])?;
+    let d = parse_u32_ascii(&b[8..10])?;
+    let hh = parse_u32_ascii(&b[11..13])?;
+    let mm = parse_u32_ascii(&b[14..16])?;
+    let ss = parse_u32_ascii(&b[17..19])?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
+    let mut micros = 0i64;
+    let rest = &b[19..];
+    if !rest.is_empty() {
+        let frac = rest.strip_prefix(b".")?;
+        if frac.is_empty() || frac.len() > 6 {
+            return None;
+        }
+        let mut mul = 100_000i64;
+        for &c in frac {
+            let dig = c.wrapping_sub(b'0');
+            if dig > 9 {
+                return None;
+            }
+            micros += dig as i64 * mul;
+            mul /= 10;
+        }
+    }
+    let days = days_from_civil_fast(y, m, d);
+    let secs = hh as i64 * 3600 + mm as i64 * 60 + ss as i64;
+    days.checked_mul(86_400)?
+        .checked_add(secs)?
+        .checked_mul(1_000_000)?
+        .checked_add(micros)
 }
 
 /// Render UNIX-epoch microseconds the way `render_cursor` renders a pgcopy
@@ -6411,7 +7144,7 @@ mod tests {
             }],
             None,
             None,
-            Some(0),
+            Some(vec![0]),
             RowGroup::Test(RG),
             ParquetLane::Iceberg,
         )
@@ -6460,7 +7193,7 @@ mod tests {
             vec![Delivered::Uuid],
             None,
             None,
-            Some(0),
+            Some(vec![0]),
             RowGroup::Test(RG),
             ParquetLane::Iceberg,
         )
@@ -7621,7 +8354,7 @@ mod e2_tests {
                 delivered,
                 None,
                 Some(vec![1, 2, 3, 4]),
-                Some(0),
+                Some(vec![0]),
                 RowGroup::Test(8 << 20),
                 ParquetLane::Iceberg,
             )
@@ -8270,6 +9003,277 @@ mod e2_tests {
         let _ = sb.take_all();
         sb.with_vec(|v| v.resize(SEND_THRESHOLD, 3));
         let _after_all = sb.take_ready().expect("after take_all");
+    }
+
+    #[test]
+    fn composite_key_file_streams_multi_col_and_refuses_null_on_second_key() {
+        use parquet::record::Field;
+        const RG: usize = 32 << 10;
+        let mut enc = ParquetEncoder::new_ext(
+            vec!["tenant_id".into(), "order_id".into(), "amt".into()],
+            vec![
+                Delivered::Text,
+                Delivered::Int {
+                    bytes: 8,
+                    unsigned: false,
+                },
+                Delivered::Float64,
+            ],
+            None,
+            Some(vec![10, 20, 30]),
+            Some(vec![0, 1]),
+            RowGroup::Test(RG),
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let rows: Vec<Vec<Option<Vec<u8>>>> = (0..4000i64)
+            .map(|i| {
+                vec![
+                    Some(format!("t{}", i % 7).into_bytes()),
+                    Some(i.to_be_bytes().to_vec()),
+                    Some((i as f64 * 0.5).to_be_bytes().to_vec()),
+                ]
+            })
+            .collect();
+        let stream = copy_stream(&rows);
+        assert_eq!(enc.push(&stream).unwrap(), 4000);
+        assert_eq!(enc.finish_file().unwrap(), Some(4000));
+
+        let key_bytes = enc.key_file.as_ref().unwrap().out.0.lock().unwrap().clone();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(key_bytes)).unwrap();
+        let sdescr = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(sdescr.num_columns(), 2);
+        assert_eq!(sdescr.column(0).self_type().get_basic_info().id(), 10);
+        assert_eq!(sdescr.column(1).self_type().get_basic_info().id(), 20);
+        assert!(reader.metadata().row_groups().len() > 1);
+        let got: Vec<(String, i64)> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .map(|r| {
+                let r = r.unwrap();
+                let mut it = r.get_column_iter();
+                let t = match it.next().unwrap().1 {
+                    Field::Str(s) => s.clone(),
+                    other => panic!("unexpected col0 {other:?}"),
+                };
+                let id = match it.next().unwrap().1 {
+                    Field::Long(v) => *v,
+                    other => panic!("unexpected col1 {other:?}"),
+                };
+                (t, id)
+            })
+            .collect();
+        assert_eq!(got.len(), 4000);
+        assert_eq!(got[0], ("t0".to_string(), 0));
+        assert_eq!(got[3999], (format!("t{}", 3999 % 7), 3999));
+
+        // NULL in the 2nd key column is refused.
+        let mut enc_null = ParquetEncoder::new_ext(
+            vec!["tenant_id".into(), "order_id".into()],
+            vec![
+                Delivered::Text,
+                Delivered::Int {
+                    bytes: 8,
+                    unsigned: false,
+                },
+            ],
+            None,
+            Some(vec![10, 20]),
+            Some(vec![0, 1]),
+            RowGroup::Mib24,
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let bad = copy_stream(&[vec![Some(b"t1".to_vec()), None]]);
+        let err = enc_null.push(&bad).unwrap_err().to_string();
+        assert!(err.contains("merge key column contains NULL"), "{err}");
+    }
+
+    #[test]
+    fn file_col_stats_truncation_nan_null_and_38_digit_decimal() {
+        // UTF-8 truncation: surrogate skip & all-max-codepoint overflow -> None.
+        let sur_prefix: String = std::iter::repeat_n('a', 15)
+            .chain(std::iter::once('\u{D7FF}'))
+            .chain(std::iter::once('z'))
+            .collect();
+        let expected_sur: String = std::iter::repeat_n('a', 15)
+            .chain(std::iter::once('\u{E000}'))
+            .collect();
+        assert_eq!(truncate_utf8_upper(&sur_prefix, 16), Some(expected_sur));
+        let all_max: String = std::iter::repeat_n('\u{10FFFF}', 17).collect();
+        assert_eq!(truncate_utf8_upper(&all_max, 16), None);
+
+        // Binary truncation: carry & all-0xFF overflow -> None.
+        let mut bin_carry = vec![0x01u8; 15];
+        bin_carry.push(0xFF);
+        bin_carry.push(0x42);
+        let mut exp_bin = vec![0x01u8; 14];
+        exp_bin.push(0x02);
+        assert_eq!(truncate_binary_upper(&bin_carry, 16), Some(exp_bin));
+        assert_eq!(truncate_binary_upper(&[0xFFu8; 17], 16), None);
+
+        // End-to-end FileColStats across multiple row groups: -0.0, NaN, all-NULL, 38-digit decimal, long UTF-8 & binary.
+        let names = vec![
+            "id".into(),
+            "f".into(),
+            "all_null".into(),
+            "dec38".into(),
+            "txt".into(),
+            "bin".into(),
+        ];
+        let delivered = vec![
+            Delivered::Int {
+                bytes: 8,
+                unsigned: false,
+            },
+            Delivered::Float64,
+            Delivered::Text,
+            Delivered::Decimal { p: 38, s: 2 },
+            Delivered::Text,
+            Delivered::Bytes,
+        ];
+        let mut enc = ParquetEncoder::new_ext(
+            names,
+            delivered,
+            None,
+            Some((1..=6).collect()),
+            None,
+            RowGroup::Test(256),
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let rows = [
+            vec![
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"10")),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"-0.0")),
+                crate::wire::pgoutput::Cell::Null,
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(
+                    b"-999999999999999999999999999999999999.99",
+                )),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from(
+                    "alpha-0123456789-suffix".to_string(),
+                )),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from(vec![0x10u8; 20])),
+            ],
+            vec![
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"5")),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"NaN")),
+                crate::wire::pgoutput::Cell::Null,
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(
+                    b"999999999999999999999999999999999999.99",
+                )),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from(
+                    "omega-0123456789-suffix".to_string(),
+                )),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from(vec![0xFFu8; 20])),
+            ],
+            vec![
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"25")),
+                crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"3.5")),
+                crate::wire::pgoutput::Cell::Null,
+                crate::wire::pgoutput::Cell::Null,
+                crate::wire::pgoutput::Cell::Null,
+                crate::wire::pgoutput::Cell::Null,
+            ],
+        ];
+        for r in &rows {
+            enc.push_text_cells(r, true).unwrap();
+        }
+        enc.finish_file().unwrap();
+        let stats = enc.take_file_stats();
+        assert_eq!(stats.len(), 6);
+        assert_eq!(stats[0].value_count, 3);
+        assert_eq!(stats[0].null_count, 0);
+        assert_eq!(stats[0].min_max, Some(ColMinMax::I64(5, 25)));
+        assert_eq!(stats[1].nan_count, Some(1));
+        match stats[1].min_max {
+            Some(ColMinMax::F64(lo, hi)) => {
+                assert_eq!(lo.to_bits(), 0.0f64.to_bits(), "-0.0 must normalize to +0.0");
+                assert_eq!(hi, 3.5);
+            }
+            ref other => panic!("unexpected float stats {other:?}"),
+        }
+        assert_eq!(stats[2].null_count, 3);
+        assert_eq!(stats[2].min_max, None);
+        assert_eq!(
+            stats[3].min_max,
+            Some(ColMinMax::Dec128 {
+                min: -99_999_999_999_999_999_999_999_999_999_999_999_999i128,
+                max: 99_999_999_999_999_999_999_999_999_999_999_999_999i128,
+                precision: 38,
+                scale: 2,
+            })
+        );
+        assert_eq!(
+            stats[4].min_max,
+            Some(ColMinMax::Utf8 {
+                min: "alpha-0123456789".to_string(),
+                max: Some("omega-012345678:".to_string()),
+            })
+        );
+        assert_eq!(
+            stats[5].min_max,
+            Some(ColMinMax::Binary {
+                min: vec![0x10u8; 16],
+                max: None, // 20x 0xFF overflows 16-byte upper bound -> None
+            })
+        );
+    }
+
+    #[test]
+    fn push_text_tuple_matches_pgcopy_across_mysql_and_pg_types() {
+        let names = vec![
+            "id".into(),
+            "flag".into(),
+            "dec".into(),
+            "day".into(),
+            "ts".into(),
+            "bin".into(),
+        ];
+        let delivered = vec![
+            Delivered::Int {
+                bytes: 8,
+                unsigned: false,
+            },
+            Delivered::Bool,
+            Delivered::Decimal { p: 18, s: 4 },
+            Delivered::Date,
+            Delivered::DateTime { utc: true },
+            Delivered::Bytes,
+        ];
+        let mut enc = ParquetEncoder::new_ext(
+            names,
+            delivered,
+            None,
+            Some((1..=6).collect()),
+            None,
+            RowGroup::Mib24,
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+        let tup = crate::wire::pgoutput::Tuple::from_cells(&[
+            crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"-42")),
+            crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"1")),
+            crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"-1234.5678")),
+            crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"2026-06-15")),
+            crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(b"2026-06-15 12:34:56.25")),
+            crate::wire::pgoutput::Cell::Text(bytes::Bytes::from_static(&[0x00, 0xFE, 0xFF])),
+        ]);
+        enc.push_text_tuple(&tup, true).unwrap();
+        enc.finish_file().unwrap();
+        let bytes = enc.out.take_all();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+        let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        let s = row.to_string();
+        assert!(s.contains("id: -42"), "{s}");
+        assert!(s.contains("flag: true"), "{s}");
+        assert!(s.contains("-1234.5678"), "{s}");
+        assert!(s.contains("2026-06-15"), "{s}");
+        use parquet::record::Field;
+        assert_eq!(
+            row.get_column_iter().nth(5).unwrap().1,
+            &Field::Bytes(vec![0x00, 0xFE, 0xFF].into())
+        );
     }
 }
 

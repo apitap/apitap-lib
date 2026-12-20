@@ -206,6 +206,12 @@ fn my_rb(c: &ColumnPlan) -> Result<(MyRb, Delivered)> {
     })
 }
 
+/// Delivery type for one MySQL column (shared with MySQL CDC `Layout` for
+/// automatic Iceberg schema evolution).
+pub(crate) fn my_pg_delivered(c: &ColumnPlan) -> Result<Delivered> {
+    Ok(my_pg(c)?.1)
+}
+
 /// (Postgres binary-COPY encoder, delivery) for one MySQL column — lossless: unsigned
 /// types widen, BIGINT UNSIGNED and any-precision DECIMAL go through exact `numeric`.
 fn my_pg(c: &ColumnPlan) -> Result<(PgEnc, Delivered)> {
@@ -2846,8 +2852,6 @@ async fn raw_transfer_worker<L: Loader>(
                     .await?
                 }
                 MyEnc::PgCopy(_) if use_parquet_direct => {
-                    let mut batch_rows = 0u64;
-                    let mut batch_bytes = 0u64;
                     let more = if let Some(pq_plan) = &my_pq_plan {
                         w.raw_frames_until(|view| match view {
                             mywire::FrameView::Batch {
@@ -2887,14 +2891,16 @@ async fn raw_transfer_worker<L: Loader>(
                                                 ))
                                             })?;
                                         rg_budget = next_budget;
-                                        batch_rows += flushed;
+                                        crate::progress::add_rows(flushed);
                                         my_stager.reset();
                                         if ready {
                                             paused = true;
                                         }
                                     }
                                 }
-                                batch_bytes += at as u64;
+                                if at > 0 {
+                                    crate::progress::add_bytes(at as u64);
+                                }
                                 Ok(mywire::FrameStep {
                                     consumed: at,
                                     seq,
@@ -2908,8 +2914,8 @@ async fn raw_transfer_worker<L: Loader>(
                                     Ok((1, (pq.out.has_ready(), pq.rg_budget_rem())))
                                 })?;
                                 rg_budget = next_budget;
-                                batch_rows += 1;
-                                batch_bytes += giant.len() as u64;
+                                crate::progress::add_rows(1);
+                                crate::progress::add_bytes(giant.len() as u64);
                                 Ok(mywire::FrameStep {
                                     consumed: 0,
                                     seq: 0,
@@ -2975,8 +2981,12 @@ async fn raw_transfer_worker<L: Loader>(
                                             break;
                                         }
                                     }
-                                    batch_rows += added;
-                                    batch_bytes += at as u64;
+                                    if added > 0 {
+                                        crate::progress::add_rows(added);
+                                    }
+                                    if at > 0 {
+                                        crate::progress::add_bytes(at as u64);
+                                    }
                                     Ok((
                                         added,
                                         mywire::FrameStep {
@@ -2989,8 +2999,8 @@ async fn raw_transfer_worker<L: Loader>(
                                 }
                                 mywire::FrameView::Giant(giant) => {
                                     decode_raw_mysql_parquet_row(giant, &wire, pq)?;
-                                    batch_rows += 1;
-                                    batch_bytes += giant.len() as u64;
+                                    crate::progress::add_rows(1);
+                                    crate::progress::add_bytes(giant.len() as u64);
                                     Ok((
                                         1,
                                         mywire::FrameStep {
@@ -3005,12 +3015,6 @@ async fn raw_transfer_worker<L: Loader>(
                         })
                         .await?
                     };
-                    if batch_rows > 0 {
-                        crate::progress::add_rows(batch_rows);
-                    }
-                    if batch_bytes > 0 {
-                        crate::progress::add_bytes(batch_bytes);
-                    }
                     more
                 }
                 _ => {

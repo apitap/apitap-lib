@@ -19,17 +19,62 @@ use crate::error::{Error, Result};
 use crate::logbased::changelog::{ChangeOp, Changes};
 use crate::logbased::collapse::{Collapsed, Collapser, ResidueOp};
 use crate::logbased::replay::WindowId;
+use crate::plan::Delivered;
 use crate::wire::mybinlog::TableSchema;
 use crate::wire::pgoutput::Relation;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// One table's columns as the source ships its rows: names and type OIDs in
-/// row order, and the run's key columns with their positions in that order.
+/// Map a Postgres `pg_type` OID + `atttypmod` from a `pgoutput::Relation`
+/// column to its exact `Delivered` type (for automatic Iceberg schema
+/// evolution on `ADD COLUMN` and type widening).
+fn pg_oid_delivered(oid: u32, type_mod: i32) -> Option<Delivered> {
+    match oid {
+        16 => Some(Delivered::Bool),
+        17 => Some(Delivered::Bytes),
+        21 => Some(Delivered::Int {
+            bytes: 2,
+            unsigned: false,
+        }),
+        23 => Some(Delivered::Int {
+            bytes: 4,
+            unsigned: false,
+        }),
+        20 => Some(Delivered::Int {
+            bytes: 8,
+            unsigned: false,
+        }),
+        700 => Some(Delivered::Float32),
+        701 => Some(Delivered::Float64),
+        1700 => {
+            if type_mod >= 4 {
+                let m = type_mod - 4;
+                let p = ((m >> 16) & 0xFFFF) as u16;
+                let s = (m & 0xFFFF) as i16;
+                if (1..=38).contains(&p) && s >= 0 && (s as u16) <= p {
+                    return Some(Delivered::Decimal { p, s: s as u16 });
+                }
+            }
+            None
+        }
+        1082 => Some(Delivered::Date),
+        1114 => Some(Delivered::DateTime { utc: false }),
+        1184 => Some(Delivered::DateTime { utc: true }),
+        2950 => Some(Delivered::Uuid),
+        114 | 3802 => Some(Delivered::Json),
+        25 | 1042 | 1043 | 19 => Some(Delivered::Text),
+        _ => None,
+    }
+}
+
+/// One table's columns as the source ships its rows: names, type OIDs, and
+/// optional exact `Delivered` types in row order, plus the run's key columns
+/// with their positions in that order.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
     cols: Vec<String>,
     oids: Vec<u32>,
+    delivered: Vec<Option<Delivered>>,
     key_cols: Vec<String>,
     key_idx: Vec<usize>,
 }
@@ -78,6 +123,11 @@ impl Layout {
         }
         Ok(Some(Layout {
             oids: r.cols.iter().map(|c| c.type_oid).collect(),
+            delivered: r
+                .cols
+                .iter()
+                .map(|c| pg_oid_delivered(c.type_oid, c.type_mod))
+                .collect(),
             cols,
             key_cols: want.clone(),
             key_idx,
@@ -89,7 +139,8 @@ impl Layout {
     /// run's key list — the names every apply's SQL spells — not by the
     /// catalog's PRI flags, which only decided the key when the run resolved
     /// it and may say something else after an ALTER. OIDs are all 0: the value
-    /// text carries the type, and the appliers read the destination's DDL.
+    /// text carries the type, and `delivered` preserves catalog types for
+    /// schema-evolving destinations like Iceberg.
     pub(crate) fn from_mysql(table: &str, sc: &TableSchema, key_cols: &[String]) -> Result<Layout> {
         let key_idx = key_positions(&sc.names, key_cols, |k| {
             Error::Transfer(format!(
@@ -99,9 +150,18 @@ impl Layout {
                 sc.names.join(", ")
             ))
         })?;
+        let delivered: Vec<Option<Delivered>> = if sc.cols.len() == sc.names.len() {
+            sc.cols
+                .iter()
+                .map(|c| crate::source::mysql::my_pg_delivered(c).ok())
+                .collect()
+        } else {
+            vec![None; sc.names.len()]
+        };
         Ok(Layout {
             cols: sc.names.clone(),
             oids: vec![0; sc.names.len()],
+            delivered,
             key_cols: key_cols.to_vec(),
             key_idx,
         })
@@ -115,6 +175,11 @@ impl Layout {
     /// Type OIDs, parallel to `cols` (0 on the MySQL lane).
     pub(crate) fn oids(&self) -> &[u32] {
         &self.oids
+    }
+
+    /// Exact source `Delivered` types, parallel to `cols` (`None` when unknown).
+    pub(crate) fn delivered(&self) -> &[Option<Delivered>] {
+        &self.delivered
     }
 
     /// The run's key columns, in key order — the names the applies' SQL uses.
@@ -145,9 +210,11 @@ impl Layout {
         } else {
             oids.to_vec()
         };
+        let delivered = oids.iter().map(|&oid| pg_oid_delivered(oid, -1)).collect();
         Arc::new(Layout {
             cols,
             oids,
+            delivered,
             key_cols: keys,
             key_idx,
         })

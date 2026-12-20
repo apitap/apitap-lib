@@ -26,7 +26,7 @@ use crate::logbased::resolve::{resolve_window, Image, Source};
 use crate::logbased::rowtext::{decode_bytea, strip_utc_offset};
 use crate::logbased::window::TableWindow;
 use crate::plan::Delivered;
-use crate::sink::iceberg::CdcWindow;
+use crate::sink::iceberg::{CdcWindow, DeleteCol};
 use crate::wire::bqparquet::{ParquetEncoder, RowGroup};
 use crate::wire::pgcopy as pgc;
 use crate::wire::pgoutput::{Cell, Cellv, Tuple};
@@ -43,15 +43,13 @@ fn bare(dest_table: &str) -> &str {
     dest_table.rsplit_once('.').map_or(dest_table, |(_, t)| t)
 }
 
-fn single_pk(pk_cols: &[String]) -> Result<&str> {
-    match pk_cols {
-        [one] => Ok(one),
-        _ => Err(Error::InvalidInput(format!(
-            "iceberg log_based needs a single-column primary key — the source \
-             PK is ({})",
-            pk_cols.join(", ")
-        ))),
+fn check_pk_non_empty(pk_cols: &[String]) -> Result<&[String]> {
+    if pk_cols.is_empty() {
+        return Err(Error::InvalidInput(
+            "iceberg log_based needs a primary key on the source table".into(),
+        ));
     }
+    Ok(pk_cols)
 }
 
 /// Whether a primary key column's source type maps to an Iceberg equality-delete
@@ -99,16 +97,11 @@ pub(crate) fn preflight_table_schema<'a>(
     pk_cols: &[String],
     cols: impl IntoIterator<Item = (&'a str, &'a str, Option<i32>, Option<&'a str>)>,
 ) -> Result<()> {
-    let pk = match pk_cols {
-        [one] => one.as_str(),
-        _ => {
-            return Err(Error::InvalidInput(format!(
-                "table {table}: iceberg log_based needs a single-column primary key — the source \
-                 PK is ({})",
-                pk_cols.join(", ")
-            )));
-        }
-    };
+    if pk_cols.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "table {table}: iceberg log_based needs a primary key on the source table"
+        )));
+    }
     for (col_name, udt, precision, native_ddl) in cols {
         if !crate::wire::bqparquet::parquet_col_ok(engine, udt, precision) {
             return Err(Error::InvalidInput(format!(
@@ -116,9 +109,9 @@ pub(crate) fn preflight_table_schema<'a>(
                  cast it in a source view (e.g. {col_name}::text)"
             )));
         }
-        if col_name == pk && !ice_eq_delete_pk_ok(engine, udt, native_ddl) {
+        if pk_cols.iter().any(|p| p == col_name) && !ice_eq_delete_pk_ok(engine, udt, native_ddl) {
             return Err(Error::InvalidInput(format!(
-                "table {table}: log_based: primary key '{pk}' has type {udt} — iceberg \
+                "table {table}: log_based: primary key '{col_name}' has type {udt} — iceberg \
                  equality deletes support integer, text/varchar and uuid keys"
             )));
         }
@@ -136,6 +129,26 @@ impl IceDest {
     /// The store: the one `Unguarded` one — see the module doc.
     pub(crate) fn store(&self) -> &IceStore {
         &self.store
+    }
+
+    /// Enable or disable batched Iceberg REST commits across a multi-window drain.
+    pub(crate) fn set_batch_commits(&self, on: bool) {
+        self.store.set_batch_commits(on);
+    }
+
+    /// Commit all pending pre-uploaded CDC window batches (1 REST POST per table).
+    pub(crate) async fn flush_pending_commits(&self) -> Result<()> {
+        self.store.flush_pending_commits().await
+    }
+
+    /// Whether any table has pre-uploaded windows awaiting batched commit.
+    pub(crate) async fn has_pending_commits(&self) -> bool {
+        self.store.has_pending_commits().await
+    }
+
+    /// Best-effort sweep of pre-uploaded Parquet objects when a drain aborts before flush.
+    pub(crate) async fn abort_pending_commits(&self) {
+        self.store.abort_pending_commits().await
     }
 
     pub(crate) async fn preflight_bootstrap_location(&self, dest_tables: &[&str]) -> Result<()> {
@@ -165,30 +178,28 @@ impl IceDest {
         dest_table: &str,
         pk_cols: &[String],
     ) -> Result<()> {
-        let pk = single_pk(pk_cols)?;
+        let pks = check_pk_non_empty(pk_cols)?;
         // Drop any pre-bootstrap `None` cached before Mode::Replace created
         // the table, then load once (warming the cache for `close_unit`'s
         // watermark commit).
         self.store.invalidate_table(dest_table);
         if let Some(loaded) = self.store.load_table_cached(dest_table).await? {
             use iceberg::spec::{PrimitiveType, Type as IceType};
-            if let Some(f) = loaded
-                .metadata
-                .current_schema()
-                .as_struct()
-                .fields()
-                .iter()
-                .find(|f| f.name == pk)
-            {
-                if !matches!(
-                    f.field_type.as_ref(),
-                    IceType::Primitive(PrimitiveType::Long | PrimitiveType::String)
-                ) {
-                    return Err(Error::InvalidInput(format!(
-                        "log_based: primary key '{pk}' has iceberg type {} — iceberg \
-                         equality deletes support integer, text/varchar and uuid keys",
-                        f.field_type
-                    )));
+            let fields = loaded.metadata.current_schema().as_struct().fields();
+            for pk in pks {
+                if let Some(f) = fields.iter().find(|f| &f.name == pk) {
+                    if !matches!(
+                        f.field_type.as_ref(),
+                        IceType::Primitive(
+                            PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::String
+                        )
+                    ) {
+                        return Err(Error::InvalidInput(format!(
+                            "log_based: primary key '{pk}' has iceberg type {} — iceberg \
+                             equality deletes support integer, text/varchar and uuid keys",
+                            f.field_type
+                        )));
+                    }
                 }
             }
         }
@@ -240,72 +251,84 @@ async fn apply_unit(
         return Ok((0, set(0)));
     };
     let (c, l) = (w.body(), w.layout());
-    let (wal_cols, oids) = (l.cols(), l.oids());
-    let pk = single_pk(l.key_cols())?;
-    let pk_i = l.key_idx()[0];
-    let pk_oid = oids[pk_i];
+    let (wal_cols, oids, wal_delivered) = (l.cols(), l.oids(), l.delivered());
+    let pk_cols = check_pk_non_empty(l.key_cols())?;
+    let pk_indices = l.key_idx();
+    let pk_oids: Vec<u32> = pk_indices.iter().map(|&i| oids[i]).collect();
     let is_mysql = oids.iter().all(|&o| o == 0);
 
-    let bound = u.bind(dest_table, wal_cols, oids).await?;
+    let bound = u.bind(dest_table, wal_cols, oids, wal_delivered).await?;
 
-    let key_int = if pk_oid == 0 {
-        match &bound.delivered()[pk_i] {
-            Delivered::Int { .. } => true,
-            Delivered::Text | Delivered::Uuid => false,
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "log_based: primary key '{pk}' ({other:?}) cannot be an iceberg \
-                     equality-delete key — integer, text/varchar and uuid keys are supported"
-                )))
+    let mut key_is_int = Vec::with_capacity(pk_indices.len());
+    for ((&pk_i, pk), &pk_oid) in pk_indices.iter().zip(pk_cols.iter()).zip(pk_oids.iter()) {
+        let is_int = if pk_oid == 0 {
+            match &bound.delivered()[pk_i] {
+                Delivered::Int { .. } => true,
+                Delivered::Text | Delivered::Uuid => false,
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: primary key '{pk}' ({other:?}) cannot be an iceberg \
+                         equality-delete key — integer, text/varchar and uuid keys are supported"
+                    )))
+                }
             }
-        }
-    } else {
-        match pk_oid {
-            20 | 21 | 23 => true,
-            25 | 1043 | 2950 => false,
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "log_based: primary key '{pk}' has type oid {other} — iceberg \
-                     equality deletes support integer, text/varchar and uuid keys"
-                )))
+        } else {
+            match pk_oid {
+                20 | 21 | 23 => true,
+                25 | 1042 | 1043 | 19 | 2950 => false,
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: primary key '{pk}' has type oid {other} — iceberg \
+                         equality deletes support integer, text/varchar and uuid keys"
+                    )))
+                }
             }
-        }
+        };
+        key_is_int.push(is_int);
+    }
+
+    let make_del_cols = |cap: usize| -> Vec<DeleteCol> {
+        key_is_int
+            .iter()
+            .map(|&is_int| {
+                if is_int {
+                    DeleteCol::Int(Vec::with_capacity(cap))
+                } else {
+                    DeleteCol::Text(Vec::with_capacity(cap))
+                }
+            })
+            .collect()
     };
 
     // Fast path (`c.residue.is_empty()` — 99.99% of windows): `Collapser::finish`
     // already resolved every surviving row into `c.upserts` (each key once) and
     // every delete-only key into `c.deletes.without_live_upserts()` (disjoint,
     // each once). Skip `resolve_window` (`HashMap` + `Tuple::to_cells` clones)
-    // and, when `binary == true`, stage send-format `Tuple`s directly into
-    // `ParquetEncoder::push_pg_tuple` without building an intermediate PGCOPY
-    // byte buffer.
-    let (del_ints, del_texts, data) = if c.residue.is_empty() {
-        let mut del_ints = Vec::new();
-        let mut del_texts = Vec::new();
-        if !c.truncate {
+    // and push both binary PG tuples (`push_pg_tuple`) and text/MySQL tuples
+    // (`push_text_tuple`) straight into `ParquetEncoder` with zero intermediate
+    // `PgCopyBinary` buffer.
+    let (delete_cols, data) = if c.residue.is_empty() {
+        let mut del_cols = if !c.truncate {
             let cap = c.upserts.len() + c.deletes.without_live_upserts().len();
-            if key_int {
-                del_ints.reserve(cap);
-            } else {
-                del_texts.reserve(cap);
-            }
+            make_del_cols(cap)
+        } else {
+            Vec::new()
+        };
+        if !c.truncate {
             for row in &c.upserts {
-                let Some(Cellv::Text(k)) = row.get(pk_i) else {
-                    return Err(Error::Transfer(
-                        "log_based: missing/NULL primary key in collapsed upsert".into(),
-                    ));
-                };
-                push_delete_key(k, pk_oid, binary, key_int, &mut del_ints, &mut del_texts)?;
+                for (ki, (&pk_i, &pk_oid)) in pk_indices.iter().zip(pk_oids.iter()).enumerate() {
+                    let Some(Cellv::Text(k)) = row.get(pk_i) else {
+                        return Err(Error::Transfer(
+                            "log_based: missing/NULL primary key in collapsed upsert".into(),
+                        ));
+                    };
+                    push_delete_key_col(k, pk_oid, binary, &mut del_cols[ki])?;
+                }
             }
             for key in c.deletes.without_live_upserts() {
-                push_delete_key(
-                    key[0].as_slice(),
-                    pk_oid,
-                    binary,
-                    key_int,
-                    &mut del_ints,
-                    &mut del_texts,
-                )?;
+                for (ki, &pk_oid) in pk_oids.iter().enumerate() {
+                    push_delete_key_col(key[ki].as_slice(), pk_oid, binary, &mut del_cols[ki])?;
+                }
             }
         }
 
@@ -326,50 +349,23 @@ async fn apply_unit(
                 for row in &c.upserts {
                     enc.push_pg_tuple(row)?;
                 }
-                enc.finish_file()?;
             } else {
-                let mut chunk = Vec::with_capacity(256 << 10);
-                pgc::header(&mut chunk);
-                let mut sent = 0u64;
                 for row in &c.upserts {
-                    pgc::tuple_start(row.len(), &mut chunk);
-                    for (cell, d) in row.views().zip(bound.delivered().iter()) {
-                        match cell {
-                            Cellv::Null => pgc::null_field(&mut chunk),
-                            Cellv::Text(t) => encode_cell(t, d, is_mysql, &mut chunk)?,
-                            Cellv::UnchangedToast => {
-                                return Err(Error::Transfer(
-                                    "log_based: unchanged-TOAST cell reached the encode \
-                                     path — bug"
-                                        .into(),
-                                ))
-                            }
-                        }
-                    }
-                    if chunk.len() >= (1 << 20) {
-                        sent += enc.push(&chunk)?;
-                        chunk.clear();
-                    }
-                }
-                pgc::trailer(&mut chunk);
-                sent += enc.push(&chunk)?;
-                enc.finish_file()?;
-                if sent != n_rows {
-                    return Err(Error::Transfer(format!(
-                        "log_based: parquet encoder consumed {sent} of {n_rows} rows — bug"
-                    )));
+                    enc.push_text_tuple(row, is_mysql)?;
                 }
             }
+            enc.finish_file()?;
+            let stats = enc.take_file_stats();
             let mut bytes = enc.out.take_all();
             drop(enc);
             if bytes.capacity() > bytes.len() + (256 << 10) {
                 bytes.shrink_to_fit();
             }
-            Some((bytes, n_rows))
+            Some((bytes, n_rows, stats))
         } else {
             None
         };
-        (del_ints, del_texts, data)
+        (del_cols, data)
     } else {
         // Residue path (unchanged-TOAST updates): when the stream arrived in
         // binary send format, render it into PG text first so `resolve_window`
@@ -388,14 +384,19 @@ async fn apply_unit(
             )
         })?;
         let mut r = resolve_window(w_text);
-        src.refetch_masked(&mut r, qualified_src, pk, wal_cols, oids)
+        src.refetch_masked(&mut r, qualified_src, pk_cols, wal_cols, oids)
             .await?;
 
-        let (mut del_ints, mut del_texts) = (Vec::new(), Vec::new());
+        let mut del_cols = if !c.truncate {
+            make_del_cols(0)
+        } else {
+            Vec::new()
+        };
         if !c.truncate {
             for (key, _) in r.rows() {
-                let k = key[0].as_slice();
-                push_delete_key(k, pk_oid, false, key_int, &mut del_ints, &mut del_texts)?;
+                for (ki, &pk_oid) in pk_oids.iter().enumerate() {
+                    push_delete_key_col(key[ki].as_slice(), pk_oid, false, &mut del_cols[ki])?;
+                }
             }
         }
 
@@ -415,9 +416,6 @@ async fn apply_unit(
             )?;
             enc.require(bound.field_required());
             enc.int_delta(u.int_delta());
-            let mut chunk = Vec::with_capacity(256 << 10);
-            pgc::header(&mut chunk);
-            let mut sent = 0u64;
             for (_, image) in r.rows() {
                 let row: &[Cell] = match image {
                     Image::Row(row) => row,
@@ -428,46 +426,24 @@ async fn apply_unit(
                         ))
                     }
                 };
-                pgc::tuple_start(row.len(), &mut chunk);
-                for (cell, d) in row.iter().zip(bound.delivered().iter()) {
-                    match cell {
-                        Cell::Null => pgc::null_field(&mut chunk),
-                        Cell::Text(t) => encode_cell(t, d, is_mysql, &mut chunk)?,
-                        Cell::UnchangedToast => {
-                            return Err(Error::Transfer(
-                                "log_based: unchanged-TOAST cell reached the encode \
-                                 path — bug"
-                                    .into(),
-                            ))
-                        }
-                    }
-                }
-                if chunk.len() >= (1 << 20) {
-                    sent += enc.push(&chunk)?;
-                    chunk.clear();
-                }
+                enc.push_text_cells(row, is_mysql)?;
             }
-            pgc::trailer(&mut chunk);
-            sent += enc.push(&chunk)?;
             enc.finish_file()?;
-            if sent != n_rows {
-                return Err(Error::Transfer(format!(
-                    "log_based: parquet encoder consumed {sent} of {n_rows} rows — bug"
-                )));
-            }
+            let stats = enc.take_file_stats();
             let mut bytes = enc.out.take_all();
             drop(enc);
             if bytes.capacity() > bytes.len() + (256 << 10) {
                 bytes.shrink_to_fit();
             }
-            Some((bytes, n_rows))
+            Some((bytes, n_rows, stats))
         } else {
             None
         };
-        (del_ints, del_texts, data)
+        (del_cols, data)
     };
 
-    if data.is_none() && del_ints.is_empty() && del_texts.is_empty() && !c.truncate {
+    let any_deletes = delete_cols.first().is_some_and(|col| col.len() > 0);
+    if data.is_none() && !any_deletes && !c.truncate {
         // Nothing materialized (aborted transactions only): the close
         // advances the watermark alone.
         return Ok((c.events, set(c.events)));
@@ -475,11 +451,10 @@ async fn apply_unit(
     u.stage(
         dest_table,
         bound,
-        pk_i,
+        pk_indices.to_vec(),
         CdcWindow {
             data,
-            delete_ints: del_ints,
-            delete_texts: del_texts,
+            delete_cols,
             truncate: c.truncate,
             end_lsn: id.end(),
         },
@@ -498,6 +473,7 @@ async fn apply_unit(
 /// type instead of the extractor. When `is_mysql` is true, `Delivered::Bytes`
 /// arrives as raw bytes (not Postgres `\x`-hex), `Delivered::DateTime { utc: true }`
 /// arrives as naive UTC text without `+00`, and `Delivered::Bool` accepts `"1"`/`"0"`.
+#[cfg(test)]
 fn encode_cell(t: &[u8], d: &Delivered, is_mysql: bool, out: &mut Vec<u8>) -> Result<()> {
     match d {
         Delivered::Int { .. } => {
@@ -580,6 +556,7 @@ fn encode_cell(t: &[u8], d: &Delivered, is_mysql: bool, out: &mut Vec<u8>) -> Re
     Ok(())
 }
 
+#[cfg(test)]
 #[inline]
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -591,6 +568,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+#[cfg(test)]
 #[inline]
 fn parse_u32_digits(b: &[u8]) -> Option<u32> {
     let mut v = 0u32;
@@ -604,6 +582,7 @@ fn parse_u32_digits(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 
+#[cfg(test)]
 #[inline]
 fn parse_iso_date_days(b: &[u8]) -> Option<i32> {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -618,6 +597,7 @@ fn parse_iso_date_days(b: &[u8]) -> Option<i32> {
     i32::try_from(days_from_civil(y, m, d)).ok()
 }
 
+#[cfg(test)]
 #[inline]
 fn parse_iso_ts_micros(b: &[u8]) -> Option<i64> {
     if b.len() < 19
@@ -664,30 +644,33 @@ fn parse_iso_ts_micros(b: &[u8]) -> Option<i64> {
 }
 
 #[inline]
-fn push_delete_key(
+fn push_delete_key_col(
     k: &[u8],
     pk_oid: u32,
     binary: bool,
-    key_int: bool,
-    del_ints: &mut Vec<i64>,
-    del_texts: &mut Vec<String>,
+    out: &mut DeleteCol,
 ) -> Result<()> {
-    if key_int {
-        let v = if binary {
-            parse_binary_int_key(k, pk_oid)?
-        } else {
-            parse_int_key(k)?
-        };
-        del_ints.push(v);
-    } else if binary && pk_oid == 2950 {
-        let u = uuid::Uuid::from_slice(k)
-            .map_err(|_| Error::Transfer("log_based: invalid binary uuid key".into()))?;
-        del_texts.push(u.hyphenated().to_string());
-    } else {
-        del_texts.push(
-            String::from_utf8(k.to_vec())
-                .map_err(|_| Error::Transfer("log_based: non-UTF8 key value".into()))?,
-        );
+    match out {
+        DeleteCol::Int(del_ints) => {
+            let v = if binary {
+                parse_binary_int_key(k, pk_oid)?
+            } else {
+                parse_int_key(k)?
+            };
+            del_ints.push(v);
+        }
+        DeleteCol::Text(del_texts) => {
+            if binary && pk_oid == 2950 {
+                let u = uuid::Uuid::from_slice(k)
+                    .map_err(|_| Error::Transfer("log_based: invalid binary uuid key".into()))?;
+                del_texts.push(u.hyphenated().to_string());
+            } else {
+                del_texts.push(
+                    String::from_utf8(k.to_vec())
+                        .map_err(|_| Error::Transfer("log_based: non-UTF8 key value".into()))?,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -804,10 +787,12 @@ fn window_binary_to_text(
     )
 }
 
+#[cfg(test)]
 fn text(t: &[u8]) -> Result<&str> {
     std::str::from_utf8(t).map_err(|_| Error::Transfer("log_based: non-UTF8 text cell".into()))
 }
 
+#[cfg(test)]
 fn bad_cell(t: &[u8], what: &str) -> Error {
     Error::Transfer(format!(
         "log_based: {what} value '{}' didn't parse for the iceberg lane",
@@ -835,11 +820,17 @@ mod store {
     use crate::lease::{Fence, LeaseStore, Watermark};
     use crate::plan::Delivered;
     use crate::sink::iceberg::{
-        cdc_bind_delivered_from_meta, cdc_bind_from_meta, cdc_clear_watermark, cdc_load_table,
-        cdc_set_watermarks, cdc_state_from_meta, cdc_watermark_and_rows_from_meta, CdcBound,
-        CdcWindow, IcebergConn, LoadedTable,
+        cdc_bind_delivered_from_meta, cdc_bind_or_evolve, cdc_clear_watermark, cdc_load_table,
+        cdc_needs_schema_evolution, cdc_set_watermarks, cdc_state_from_meta,
+        cdc_watermark_and_rows_from_meta, CdcBound, CdcWindow, IcebergConn, LoadedTable,
+        UploadedCdcWindow,
     };
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Maximum windows buffered per table before auto-flushing a batched commit
+    /// checkpoint (caps manifest-list size and bounded drain latency).
+    const MAX_BATCH_WINDOWS: usize = 64;
 
     /// The one `Unguarded` store. Its lease side is bookkeeping with no I/O:
     /// nothing is written, nothing can be claimed, and every key a run opened
@@ -858,6 +849,12 @@ mod store {
         /// AWS STS / GCP OAuth2 vended-cred expiry) so consecutive CDC windows
         /// reuse freshly committed `TableMetadata` with zero extra catalog GETs.
         meta_cache: std::sync::Mutex<HashMap<String, (Option<LoadedTable>, std::time::Instant)>>,
+        /// When enabled during a `log_based` drain, `close_unit` uploads each
+        /// window's Parquet files immediately (dropping byte buffers right away)
+        /// and queues lightweight `UploadedCdcWindow` metadata for a single
+        /// batched Iceberg REST `AddSnapshot` commit on drain completion.
+        batch_commits: AtomicBool,
+        pending_batches: tokio::sync::Mutex<HashMap<String, (CdcBound, Vec<UploadedCdcWindow>)>>,
     }
 
     /// Vended credential cache TTL: 20 min is well under AWS STS / GCP OAuth2
@@ -893,7 +890,7 @@ mod store {
     struct Staged {
         table: String,
         bound: CdcBound,
-        pk_idx: usize,
+        pk_indices: Vec<usize>,
         window: CdcWindow,
     }
 
@@ -910,16 +907,20 @@ mod store {
             self.s.conn.int_delta
         }
 
-        /// Load the table and conform it to the window's columns (reusing the
-        /// store's per-table `TableMetadata` cache when warm).
+        /// Load the table and conform (or automatically evolve) it to the
+        /// window's columns (reusing the store's per-table `TableMetadata`
+        /// cache when warm). Flushes any pending batched windows for this table
+        /// BEFORE committing a mid-drain schema evolution so old-schema files
+        /// land under the old `schema_id`.
         pub(crate) async fn bind(
             &self,
             dest_table: &str,
             wal_cols: &[String],
             oids: &[u32],
+            wal_delivered: &[Option<Delivered>],
         ) -> Result<Bound> {
             let t = bare(dest_table);
-            let meta = self
+            let mut meta = self
                 .s
                 .load_table_cached(dest_table)
                 .await?
@@ -929,7 +930,24 @@ mod store {
                          dropped? The state went with it; the next run re-bootstraps"
                     ))
                 })?;
-            cdc_bind_from_meta(&self.s.conn, t, meta, wal_cols, oids).map(Bound)
+            if cdc_needs_schema_evolution(&meta, wal_cols, oids, wal_delivered)? {
+                self.s.flush_table_pending(dest_table).await?;
+                meta = self
+                    .s
+                    .load_table_cached(dest_table)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::Transfer(format!(
+                            "log_based: iceberg table '{t}' vanished before schema evolution"
+                        ))
+                    })?;
+            }
+            let (bound, evolved_meta) =
+                cdc_bind_or_evolve(&self.s.conn, t, meta, wal_cols, oids, wal_delivered).await?;
+            if evolved_meta.is_some() {
+                self.s.update_cached_meta(dest_table, evolved_meta);
+            }
+            Ok(Bound(bound))
         }
 
         /// Bind the cached `TableMetadata` against explicit `(cols, delivered)`
@@ -955,12 +973,12 @@ mod store {
         }
 
         /// Hold a rendered window for the close, which commits it and its
-        /// watermark as one snapshot.
+        /// watermark as one snapshot (or uploads & queues it in batched mode).
         pub(crate) fn stage(
             &mut self,
             dest_table: &str,
             b: Bound,
-            pk_idx: usize,
+            pk_indices: Vec<usize>,
             window: CdcWindow,
         ) -> Result<()> {
             if let Some(s) = &self.staged {
@@ -972,7 +990,7 @@ mod store {
             self.staged = Some(Staged {
                 table: dest_table.to_string(),
                 bound: b.0,
-                pk_idx,
+                pk_indices,
                 window,
             });
             Ok(())
@@ -1031,7 +1049,88 @@ mod store {
                 opened: Default::default(),
                 idle_stamped: Default::default(),
                 meta_cache: Default::default(),
+                batch_commits: AtomicBool::new(false),
+                pending_batches: tokio::sync::Mutex::new(HashMap::new()),
             })
+        }
+
+        pub(crate) fn set_batch_commits(&self, on: bool) {
+            self.batch_commits.store(on, Ordering::Release);
+        }
+
+        pub(crate) async fn has_pending_commits(&self) -> bool {
+            !self.pending_batches.lock().await.is_empty()
+        }
+
+        /// Commit any queued pre-uploaded windows for `dest_table` in ONE REST POST.
+        pub(crate) async fn flush_table_pending(&self, dest_table: &str) -> Result<()> {
+            let bt = bare(dest_table).to_string();
+            let entry = self.pending_batches.lock().await.remove(&bt);
+            let Some((bound, windows)) = entry else {
+                return Ok(());
+            };
+            if windows.is_empty() {
+                return Ok(());
+            }
+            match bound.cdc_commit_batch(windows).await {
+                Ok(new_meta) => {
+                    self.update_cached_meta(&bt, new_meta);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.invalidate_table(&bt);
+                    Err(e)
+                }
+            }
+        }
+
+        /// Commit all queued pre-uploaded window batches across all tables (concurrently,
+        /// up to 6 tables at once, 1 REST POST per table).
+        pub(crate) async fn flush_pending_commits(&self) -> Result<()> {
+            let drained: Vec<(String, CdcBound, Vec<UploadedCdcWindow>)> = {
+                let mut map = self.pending_batches.lock().await;
+                map.drain().map(|(k, (b, ws))| (k, b, ws)).collect()
+            };
+            if drained.is_empty() {
+                return Ok(());
+            }
+            use futures::stream::{self, StreamExt};
+            let results: Vec<(String, Result<Option<iceberg::spec::TableMetadata>>)> =
+                stream::iter(drained)
+                    .map(|(bt, bound, windows)| async move {
+                        let r = bound.cdc_commit_batch(windows).await;
+                        (bt, r)
+                    })
+                    .buffer_unordered(6)
+                    .collect()
+                    .await;
+            let mut first_err = None;
+            for (bt, r) in results {
+                match r {
+                    Ok(new_meta) => self.update_cached_meta(&bt, new_meta),
+                    Err(e) => {
+                        self.invalidate_table(&bt);
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+
+        /// Sweep all uncommitted pre-uploaded Parquet objects on drain error.
+        pub(crate) async fn abort_pending_commits(&self) {
+            let drained: Vec<(CdcBound, Vec<UploadedCdcWindow>)> = {
+                let mut map = self.pending_batches.lock().await;
+                map.drain().map(|(_, v)| v).collect()
+            };
+            for (bound, windows) in drained {
+                bound.sweep_uploaded_windows(&windows).await;
+            }
         }
 
         pub(crate) async fn load_table_cached(
@@ -1257,29 +1356,72 @@ mod store {
                         }
                         let Staged {
                             bound,
-                            pk_idx,
+                            pk_indices,
                             window,
                             ..
                         } = staged.take().expect("the carried window");
-                        // The watermark is the mark's, like every other
-                        // destination's: the body only rendered the window.
-                        match bound
-                            .cdc_commit(
-                                &source_id,
-                                pk_idx,
-                                CdcWindow {
-                                    end_lsn: lsn,
-                                    ..window
-                                },
-                                rows,
-                                &staged_extras,
-                            )
-                            .await
-                        {
-                            Ok(new_meta) => self.update_cached_meta(&table, new_meta),
-                            Err(e) => {
-                                self.invalidate_table(&table);
-                                return Err(e);
+                        if self.batch_commits.load(Ordering::Acquire) {
+                            let bt = bare(&table).to_string();
+                            // Upload data/deletes Parquet immediately and drop RAM buffers right
+                            // away; keep only lightweight (~500 B) metadata until drain end or
+                            // 64-window checkpoint.
+                            let uploaded = bound
+                                .upload_cdc_window(
+                                    &source_id,
+                                    &pk_indices,
+                                    CdcWindow {
+                                        end_lsn: lsn,
+                                        ..window
+                                    },
+                                    rows,
+                                    std::mem::take(&mut staged_extras),
+                                )
+                                .await?;
+                            let need_flush = {
+                                let mut map = self.pending_batches.lock().await;
+                                let flush_old_schema = map
+                                    .get(&bt)
+                                    .is_some_and(|(b, _)| b.schema_id() != bound.schema_id());
+                                if flush_old_schema {
+                                    drop(map);
+                                    self.flush_table_pending(&bt).await?;
+                                    let mut map = self.pending_batches.lock().await;
+                                    let entry = map
+                                        .entry(bt.clone())
+                                        .or_insert_with(|| (bound, Vec::new()));
+                                    entry.1.push(uploaded);
+                                    entry.1.len() >= MAX_BATCH_WINDOWS
+                                } else {
+                                    let entry = map
+                                        .entry(bt.clone())
+                                        .or_insert_with(|| (bound, Vec::new()));
+                                    entry.1.push(uploaded);
+                                    entry.1.len() >= MAX_BATCH_WINDOWS
+                                }
+                            };
+                            if need_flush {
+                                self.flush_table_pending(&bt).await?;
+                            }
+                        } else {
+                            // Immediate 1-window commit mode (unit tests / non-batched callers).
+                            match bound
+                                .cdc_commit(
+                                    &source_id,
+                                    &pk_indices,
+                                    CdcWindow {
+                                        end_lsn: lsn,
+                                        ..window
+                                    },
+                                    rows,
+                                    &staged_extras,
+                                )
+                                .await
+                            {
+                                Ok(new_meta) => self.update_cached_meta(&table, new_meta),
+                                Err(e) => {
+                                    self.invalidate_table(&table);
+                                    return Err(e);
+                                }
                             }
                         }
                     }
@@ -1289,6 +1431,16 @@ mod store {
                         lsn,
                         rows,
                     } => {
+                        let bt = bare(&table).to_string();
+                        if self.batch_commits.load(Ordering::Acquire) {
+                            let mut map = self.pending_batches.lock().await;
+                            if let Some((_, ws)) = map.get_mut(&bt) {
+                                if let Some(last) = ws.last_mut() {
+                                    last.extra_marks.push((source_id, lsn, rows));
+                                    continue;
+                                }
+                            }
+                        }
                         let key = (table.clone(), source_id.clone());
                         let due = rows > 0
                             || self
@@ -1298,7 +1450,6 @@ mod store {
                                 .get(&key)
                                 .is_none_or(|at| at.elapsed() >= IDLE_STAMP_EVERY);
                         if due {
-                            let bt = bare(&table).to_string();
                             if let Some((_, batch)) =
                                 pending_sets.iter_mut().find(|(t, _)| *t == bt)
                             {
@@ -1312,6 +1463,7 @@ mod store {
                         for (bt, batch) in flush_sets(&mut pending_sets) {
                             self.commit_set_batch(&bt, batch).await?;
                         }
+                        self.flush_table_pending(&table).await?;
                         self.invalidate_table(&table);
                         cdc_clear_watermark(&self.conn, bare(&table), &source_id).await?;
                     }
@@ -1545,14 +1697,16 @@ mod tests {
 
     #[test]
     fn binary_pk_and_push_pg_tuple_match_pgcopy() {
-        let mut del_i = Vec::new();
-        let mut del_s = Vec::new();
-        push_delete_key(&(-5i16).to_be_bytes(), 21, true, true, &mut del_i, &mut del_s).unwrap();
-        push_delete_key(&42i32.to_be_bytes(), 23, true, true, &mut del_i, &mut del_s).unwrap();
-        push_delete_key(&9_000_000_000i64.to_be_bytes(), 20, true, true, &mut del_i, &mut del_s).unwrap();
+        let mut del_i = DeleteCol::Int(Vec::new());
+        let mut del_s = DeleteCol::Text(Vec::new());
+        push_delete_key_col(&(-5i16).to_be_bytes(), 21, true, &mut del_i).unwrap();
+        push_delete_key_col(&42i32.to_be_bytes(), 23, true, &mut del_i).unwrap();
+        push_delete_key_col(&9_000_000_000i64.to_be_bytes(), 20, true, &mut del_i).unwrap();
         let u = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        push_delete_key(u.as_bytes(), 2950, true, false, &mut del_i, &mut del_s).unwrap();
-        push_delete_key(b"hello", 25, true, false, &mut del_i, &mut del_s).unwrap();
+        push_delete_key_col(u.as_bytes(), 2950, true, &mut del_s).unwrap();
+        push_delete_key_col(b"hello", 25, true, &mut del_s).unwrap();
+        let DeleteCol::Int(del_i) = del_i else { panic!() };
+        let DeleteCol::Text(del_s) = del_s else { panic!() };
         assert_eq!(del_i, vec![-5, 42, 9_000_000_000]);
         assert_eq!(
             del_s,
@@ -1679,19 +1833,52 @@ mod tests {
 
     #[test]
     fn preflight_table_refuses_bad_pk_and_bad_column_before_upload() {
-        // 1. Composite PK (my_partition_ddl shape) refused naming table + PK.
-        let err = super::preflight_table_schema(
+        // 1. Composite PKs with valid equality-delete member types now pass!
+        super::preflight_table_schema(
             "mysql",
             "bench.my_partition_ddl",
             &["id".into(), "m".into()],
             [("id", "int", None, None), ("m", "int", None, None)],
         )
+        .unwrap();
+        super::preflight_table_schema(
+            "postgres",
+            "public.ice_cpk",
+            &["tenant_id".into(), "order_id".into()],
+            [
+                ("tenant_id", "varchar", None, None),
+                ("order_id", "int8", None, None),
+                ("amt", "numeric", Some(10), None),
+            ],
+        )
+        .unwrap();
+        // Empty PK is refused.
+        let empty_err = super::preflight_table_schema(
+            "postgres",
+            "public.no_pk",
+            &[],
+            [("id", "int8", None, None)],
+        )
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("my_partition_ddl")
-                && err.contains("iceberg log_based needs a single-column primary key — the source PK is (id, m)"),
-            "unexpected composite PK error: {err}"
+            empty_err.contains("no_pk") && empty_err.contains("primary key"),
+            "unexpected empty PK error: {empty_err}"
+        );
+        // Composite PK with an unsupported member type (date/bytea/bigint unsigned) is refused.
+        let bad_cpk_err = super::preflight_table_schema(
+            "postgres",
+            "public.bad_cpk",
+            &["id".into(), "d".into()],
+            [("id", "int8", None, None), ("d", "date", None, None)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            bad_cpk_err.contains("bad_cpk")
+                && bad_cpk_err.contains("primary key 'd'")
+                && bad_cpk_err.contains("iceberg equality deletes support"),
+            "unexpected bad composite PK error: {bad_cpk_err}"
         );
 
         // 2. Non-equality-delete PK types refused (PG bytea PK, MySQL bigint unsigned PK, PG date PK).

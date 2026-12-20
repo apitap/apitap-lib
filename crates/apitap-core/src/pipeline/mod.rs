@@ -130,6 +130,13 @@ pub(crate) fn mem_limit_bytes() -> Option<u64> {
             }
         }
     }
+    if let Ok(s) = std::env::var("APITAP_MEM_LIMIT_MB") {
+        if let Ok(mb) = s.trim().parse::<u64>() {
+            if mb > 0 {
+                return Some(mb.saturating_mul(1 << 20));
+            }
+        }
+    }
     // The root of the cgroup filesystem is the right answer only when this
     // process is in its own cgroup NAMESPACE — Docker's default, and k8s. It
     // is the WRONG answer for `--cgroupns=host`, for

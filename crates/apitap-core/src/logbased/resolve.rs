@@ -266,12 +266,17 @@ impl Source<'_> {
         &self,
         r: &mut Resolved<'_>,
         qualified_src: &str,
-        pk: &str,
+        pk_cols: &[String],
         wal_cols: &[String],
         oids: &[u32],
     ) -> Result<()> {
         if r.masked_mut().next().is_none() {
             return Ok(());
+        }
+        if pk_cols.is_empty() {
+            return Err(Error::Transfer(
+                "log_based: source refetch requires at least one primary key column".into(),
+            ));
         }
         let dbg = std::env::var("APITAP_DEBUG").is_ok();
         let sel = wal_cols
@@ -300,36 +305,51 @@ impl Source<'_> {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        // The key compares in its OWN type: `"pk"::text = $1` cannot use the
-        // primary-key index, so every masked key was a sequential scan of the
-        // source table — hours for a large table under Iceberg CDC (MASTER
-        // M-59). The WAL's key text casts back exactly (numeric, timestamptz
-        // with its +00, bool, bytea's \x-hex).
-        let ty: String = sqlx::query_scalar(
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
-             WHERE a.attrelid = $1::regclass AND a.attname = $2 AND NOT a.attisdropped",
-        )
-        .bind(quote_table(qualified_src))
-        .bind(pk)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        // Every key column compares in its OWN type: `"pk"::text = $1` cannot
+        // use the primary-key index, so every masked key was a sequential scan
+        // of the source table — hours for a large table under Iceberg CDC
+        // (MASTER M-59). Works identically for single and composite PKs.
+        let mut where_parts = Vec::with_capacity(pk_cols.len());
+        for (idx, pk) in pk_cols.iter().enumerate() {
+            let ty: String = sqlx::query_scalar(
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
+                 WHERE a.attrelid = $1::regclass AND a.attname = $2 AND NOT a.attisdropped",
+            )
+            .bind(quote_table(qualified_src))
+            .bind(pk)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            where_parts.push(format!("{} = ${}::{ty}", quote_ident(pk), idx + 1));
+        }
         let sql = format!(
-            "SELECT {sel} FROM {} WHERE {} = $1::{ty}",
+            "SELECT {sel} FROM {} WHERE {}",
             quote_table(qualified_src),
-            quote_ident(pk)
+            where_parts.join(" AND ")
         );
         for (key, fin) in r.masked_mut() {
             let Fin::Masked { row: cells, .. } = fin else {
                 continue;
             };
-            let ktext = String::from_utf8(key[0].clone())
-                .map_err(|_| Error::Transfer("log_based: non-UTF8 key value".into()))?;
-            let row = sqlx::query(&sql)
-                .bind(&ktext)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            if key.len() != pk_cols.len() {
+                return Err(Error::Transfer(format!(
+                    "log_based: refetch key has {} columns, expected {}",
+                    key.len(),
+                    pk_cols.len()
+                )));
+            }
+            let ktexts: Vec<String> = key
+                .iter()
+                .map(|part| {
+                    String::from_utf8(part.clone())
+                        .map_err(|_| Error::Transfer("log_based: non-UTF8 key value".into()))
+                })
+                .collect::<Result<_>>()?;
+            let mut q = sqlx::query(&sql);
+            for kt in &ktexts {
+                q = q.bind(kt);
+            }
+            let row = q.fetch_optional(&mut *tx).await.map_err(db_err)?;
             match row {
                 Some(r) => {
                     for (i, cell) in cells.iter_mut().enumerate() {
@@ -346,8 +366,9 @@ impl Source<'_> {
                 None => {
                     if dbg {
                         eprintln!(
-                            "[log_based] TOAST refetch: {qualified_src} key '{ktext}' is \
-                             gone on the source — dropping the row image"
+                            "[log_based] TOAST refetch: {qualified_src} key ({}) is \
+                             gone on the source — dropping the row image",
+                            ktexts.join(", ")
                         );
                     }
                     *fin = Fin::Gone;

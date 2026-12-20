@@ -9,7 +9,7 @@
 
 /// What actually crosses the wire for one column, after the lane's encoder ran.
 /// Sinks map this — and only this — to their column DDL.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Delivered {
     /// Fixed-width integer of `bytes` ∈ {1,2,4,8}.
     Int {

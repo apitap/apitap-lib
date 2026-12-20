@@ -411,18 +411,19 @@ impl DstScheme for IceTo {
     type Shared = IcebergConn;
     const BARE_DEST: bool = true;
     async fn connect(url: &str, dest_table: &str, cfg: &SinkCfg) -> Result<IcebergSink> {
-        IcebergSink::bind(
+        IcebergSink::bind_with_cap(
             IcebergConn::parse(url).await?,
             dest_table,
             cfg.shape,
             &cfg.run,
+            cfg.explicit_parallel,
         )
     }
     async fn shared(url: &str, _cfg: &SinkCfg) -> Result<IcebergConn> {
         IcebergConn::parse(url).await
     }
     fn bind(shared: IcebergConn, table: &str, cfg: &SinkCfg) -> Result<IcebergSink> {
-        IcebergSink::bind(shared, table, cfg.shape, &cfg.run)
+        IcebergSink::bind_with_cap(shared, table, cfg.shape, &cfg.run, cfg.explicit_parallel)
     }
 }
 struct BqTo;
@@ -541,6 +542,12 @@ async fn many<S: SrcScheme, D: DstScheme>(
         <D::Sink as crate::sink::Sink>::pipe_residency(opts.mode),
     )?;
     let budget = shape.pipes;
+    let fan_in_budget = <D::Sink as crate::sink::Sink>::reader_fan_in(
+        budget,
+        opts.parallel.is_some(),
+        profile.table_pipe_cap,
+        super::mem_limit_bytes(),
+    );
     let cfg = SinkCfg {
         pg_overlap,
         ch_ddl,
@@ -550,15 +557,30 @@ async fn many<S: SrcScheme, D: DstScheme>(
         bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
     };
-    let src = S::connect(src_url, budget + 8).await?;
+    let src = S::connect(src_url, budget.max(fan_in_budget) + 8).await?;
     let jobs = jobs_for(&src, &sel, D::BARE_DEST).await?;
+    let effective_budget = if jobs.len() == 1 {
+        fan_in_budget
+    } else {
+        budget
+    };
     let shared = D::shared(dst_url, &cfg).await?;
     let mk = |t: String| {
         let (shared, cfg) = (shared.clone(), cfg.clone());
         async move { D::bind(shared, &t, &cfg) }
     };
-    let r = super::run_many(&src, jobs, opts, &profile, shape.chunk, budget, src_url, mk).await?;
-    Ok((budget, r))
+    let r = super::run_many(
+        &src,
+        jobs,
+        opts,
+        &profile,
+        shape.chunk,
+        effective_budget,
+        src_url,
+        mk,
+    )
+    .await?;
+    Ok((effective_budget, r))
 }
 
 /// THE route table. One line per supported pair: source adapter, destination

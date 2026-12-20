@@ -348,6 +348,33 @@ apitap.transfer('$MY?ssl-mode=disabled', '$ICET', table='pgo_my_ice_wide', dest_
 curl -s -X DELETE 'http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/pgo_my_ice_wide?purgeRequested=true' >/dev/null 2>&1 || true
 docker exec apitap-bench-my mysql -uroot -pbench -N -e "DROP TABLE IF EXISTS bench.pgo_my_ice_wide;" >/dev/null 2>&1 || true
 
+# 0.72.0: train Iceberg composite-PK multi-column equality deletes, batched
+# multi-window REST commits, push_text_cells/tuple, and manifest bounds.
+curl -s -X DELETE 'http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/pgo_cpk_ice?purgeRequested=true' >/dev/null 2>&1 || true
+docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
+    "DROP TABLE IF EXISTS pgo_cpk_ice; \
+     CREATE TABLE pgo_cpk_ice (tenant_id TEXT NOT NULL, id BIGINT NOT NULL, v INT, payload TEXT, PRIMARY KEY (tenant_id, id)); \
+     INSERT INTO pgo_cpk_ice SELECT 't' || (g % 8), g, g % 100, repeat('x', 120) FROM generate_series(1, 20000) g;" >/dev/null
+docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$PS', '$ICET', table='public.pgo_cpk_ice', mode='log_based')"
+docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
+    "UPDATE pgo_cpk_ice SET v = v + 1, payload = repeat('y', 160) WHERE id <= 12000; \
+     DELETE FROM pgo_cpk_ice WHERE id > 18000;" >/dev/null
+docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m \
+    -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw \
+    -e APITAP_CDC_WINDOW_BYTES=1048576 \
+    apitap-pgo:inst python -c "
+import apitap
+apitap.transfer('$PS', '$ICET', table='public.pgo_cpk_ice', mode='log_based')"
+curl -s -X DELETE 'http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/pgo_cpk_ice?purgeRequested=true' >/dev/null 2>&1 || true
+docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc \
+    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name LIKE 'apitap_%'; \
+     DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT pubname FROM pg_publication WHERE pubname IN (SELECT pubname FROM pg_publication_tables WHERE tablename = 'pgo_cpk_ice') LOOP EXECUTE format('DROP PUBLICATION IF EXISTS %I', r.pubname); END LOOP; END \$\$; \
+     DROP TABLE IF EXISTS pgo_cpk_ice;" >/dev/null 2>&1 || true
+
 # 0.67: apitap.sql() — star joins, semi-joins, staged plans (mem:// stages,
 # decorrelated subqueries, LEFT JOIN, COUNT DISTINCT) and the incremental
 # view's bootstrap + window are hot branches no transfer() runs. All 22 TPC-H
