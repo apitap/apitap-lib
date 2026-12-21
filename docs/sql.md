@@ -170,19 +170,19 @@ usage guide, "Incremental semantics you must know").
 
 Five real Amazon S3 Tables in `ap-southeast-2` (`151,101,000` total rows seeded in-region in `274.35 s` at peak `3.26M rows/s`): `orders_100m` (`100,000,000` rows across `10 × 10M` sorted Parquet files), `orders_50m` (`50,000,000` rows across `5 × 10M` sorted Parquet files), `users_1m` (`1,000,000`), `products_100k` (`100,000`), and `regions_dim` (`1,000`). All 11 queries ran consecutively inside a single **AWS ECS Fargate** container (`cpu="512"` = `0.5 vCPU`, hard container limit `256 MiB` = `268,435,456` B verified in `/sys/fs/cgroup`, `APITAP_MEM_LIMIT_MB=256`, `APITAP_DEBUG` unset, Zero-Key ECS IAM Task Role, live PyPI `apitap==0.73.3`). Every count and decimal sum matched closed-form exact values (`0` OOM, total SQL wall `634.62 s` = `10.58 min`, `$0` Athena scan fees):
 
-| Query | Workload on Real Amazon S3 Tables | AWS Fargate `ap-southeast-2` (`v0.73.3`) | Peak RSS | vs WAN `v0.73.2` | Status |
+| Query | Workload on Real Amazon S3 Tables | AWS Fargate ap-southeast-2 (v0.73.3) | Peak RSS | vs WAN v0.73.2 | Status |
 |---|---|---:|---:|---:|---|
-| **`S1`** | 100M Global Agg (`COUNT`, `SUM(amount)`, `SUM(fee)`, `MIN`, `MAX`) | `43.62 s` (`0.73 min`) | `62.4 MiB` | `2.80×` | Bit-exact (`100M` rows, `$50.05B`) |
-| **`S2`** | 100M Multi-Col `GROUP BY region_id, status + ORDER BY LIMIT 30` | `71.30 s` (`1.19 min`) | `66.5 MiB` | `2.42×` | Bit-exact (`100K`/group) |
-| **`S3`** | 100M Filtered Slice `WHERE id BETWEEN 45000001 AND 55000000` | `10.08 s` (`0.17 min`) | `74.9 MiB` | **`26.08×`** | Bit-exact (`10M` rows, 8/10 files pruned) |
-| **`S4`** | 100M Non-Indexed Top-K `ORDER BY amount DESC, id ASC LIMIT 100` | `141.91 s` (`2.37 min`) | `94.4 MiB` | `1.88×` | Bit-exact (`100` rows) |
-| **`S5`** | 2-Way JOIN: `100M orders_100m × 1M users_1m` | `33.55 s` (`0.56 min`) | `87.4 MiB` | `3.87×` | Bit-exact (`100M` matched) |
-| **`S6`** | 3-Way Multi-JOIN: `100M × 1M × 100K` | `57.80 s` (`0.96 min`) | `127.7 MiB` | `3.18×` | Bit-exact (`100M` matched) |
-| **`S7`** | 4-Way Star Multi-JOIN: `100M × 1M × 100K × 1K + HAVING` | `58.01 s` (`0.97 min`) | `125.2 MiB` | `3.49×` | Bit-exact (`100M` matched) |
-| **`S8a`** | Fact-to-Fact `100M × 50M` (`<255` groups, `Direct8` 1-Pass + Prune) | `45.31 s` (`0.76 min`) | `134.0 MiB` | Unlocked | Bit-exact (`50M` matched, `$25.025B`) |
-| **`S8b`** | Fact-to-Fact `100M × 50M` (`1,000` groups, Multi-Pass Key-Range Split) | `120.52 s` (`2.01 min`) | `190.7 MiB` | Unlocked | Bit-exact (`50K`/group exact) |
-| **`S9`** | 4-Way Monster Multi-JOIN: `100M × 50M × 1M × 100K` | `52.06 s` (`0.87 min`) | `153.7 MiB` | Unlocked | Bit-exact (`50M` matched) |
-| **`Q7`** | 100M Auto-`LIMIT 101` Preview Guard (`agent:0.75.4`) | `0.46 s` (`0.01 min`) | `76.9 MiB` | Instant | Exact (`101` rows) |
+| **`S1`** | 100M Global Agg (`COUNT`, `SUM(amount)`, `SUM(fee)`, `MIN`, `MAX`) | **43.62 s** (0.73 min) | 62.4 MiB | 2.80× | Bit-exact (100M rows, $50.05B) |
+| **`S2`** | 100M Multi-Col `GROUP BY region_id, status + ORDER BY LIMIT 30` | **71.30 s** (1.19 min) | 66.5 MiB | 2.42× | Bit-exact (100K/group) |
+| **`S3`** | 100M Filtered Slice `WHERE id BETWEEN 45000001 AND 55000000` | **10.08 s** (0.17 min) | 74.9 MiB | **26.08×** | Bit-exact (10M rows, 8/10 files pruned) |
+| **`S4`** | 100M Non-Indexed Top-K `ORDER BY amount DESC, id ASC LIMIT 100` | **141.91 s** (2.37 min) | 94.4 MiB | 1.88× | Bit-exact (100 rows) |
+| **`S5`** | 2-Way JOIN: 100M `orders_100m` × 1M `users_1m` | **33.55 s** (0.56 min) | 87.4 MiB | 3.87× | Bit-exact (100M matched) |
+| **`S6`** | 3-Way Multi-JOIN: 100M × 1M × 100K | **57.80 s** (0.96 min) | 127.7 MiB | 3.18× | Bit-exact (100M matched) |
+| **`S7`** | 4-Way Star Multi-JOIN: 100M × 1M × 100K × 1K + `HAVING` | **58.01 s** (0.97 min) | 125.2 MiB | 3.49× | Bit-exact (100M matched) |
+| **`S8a`** | Fact-to-Fact 100M × 50M (<255 groups, `Direct8` 1-Pass + Prune) | **45.31 s** (0.76 min) | 134.0 MiB | Unlocked | Bit-exact (50M matched, $25.025B) |
+| **`S8b`** | Fact-to-Fact 100M × 50M (1,000 groups, Multi-Pass Key-Range Split) | **120.52 s** (2.01 min) | 190.7 MiB | Unlocked | Bit-exact (50K/group exact) |
+| **`S9`** | 4-Way Monster Multi-JOIN: 100M × 50M × 1M × 100K | **52.06 s** (0.87 min) | 153.7 MiB | Unlocked | Bit-exact (50M matched) |
+| **`Q7`** | 100M Auto-`LIMIT 101` Preview Guard (`agent:0.75.4`) | **0.46 s** (0.01 min) | 76.9 MiB | Instant | Exact (101 rows) |
 
 *Disclosures:* synthetic deterministic columns (`generate_series` with modulo cardinalities) compress heavily under Parquet dictionary encoding; wide 15-column production tables with high-entropy strings/JSONB read proportionally more compressed Parquet bytes per full scan. Inside a `0.5 vCPU` quota, wall time and CPU-seconds are one measurement; `62.4–190.7 MiB` peak RSS is sized to the `256 MiB` container budget.
 
