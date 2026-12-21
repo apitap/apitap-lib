@@ -41,7 +41,7 @@
 
 <p align="center">
   <a href="https://apitap.dev">
-    <img width="1440" alt="apitap architecture: PostgreSQL, MySQL, ClickHouse, Sheets and GitHub through apitap-core (Rust, 0.5 vCPU / 256 MB) into Apache Iceberg, ClickHouse, BigQuery, S3, GCS and Polars" src=".github/assets/apitap-architecture.svg" />
+    <img width="1440" alt="apitap v0.73.3 architecture: 7 live sources including PostgreSQL, MySQL, Amazon S3 Tables & Iceberg, ClickHouse, Sheets and GitHub through apitap-core (Rust, 0.5 vCPU / 256 MB) running natively on AWS Fargate, Google Cloud Run, Cloudflare Containers and Docker" src=".github/assets/apitap-architecture.svg" />
   </a>
 </p>
 

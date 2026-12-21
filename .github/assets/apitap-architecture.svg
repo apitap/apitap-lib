@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 720" width="1440" height="720" role="img" aria-label="apitap architecture: PostgreSQL, MySQL, ClickHouse, Sheets and GitHub streaming through apitap-core Rust engine inside 0.5 vCPU / 256 MB into Apache Iceberg, ClickHouse, BigQuery, S3, GCS and Polars">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 840" width="1440" height="840" role="img" aria-label="apitap v0.73.3 cloud architecture: 256 MB Rust worker for real-time CDC and cross-table SQL running natively on AWS ECS Fargate, Google Cloud Run, Cloudflare Containers, and Docker">
   <defs>
     <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#FDFBF8"/>
       <stop offset="100%" stop-color="#F7F3EC"/>
     </linearGradient>
-    <radialGradient id="centerGlow" cx="50%" cy="46%" r="44%">
+    <radialGradient id="centerGlow" cx="50%" cy="40%" r="44%">
       <stop offset="0%" stop-color="#FB7A1E" stop-opacity="0.10"/>
       <stop offset="100%" stop-color="#FB7A1E" stop-opacity="0"/>
     </radialGradient>
@@ -14,24 +14,24 @@
       <stop offset="100%" stop-color="#FFB330"/>
     </linearGradient>
     <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
-      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#1A1614" stroke-opacity="0.035" stroke-width="1"/>
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#1A1614" stroke-opacity="0.034" stroke-width="1"/>
     </pattern>
     <filter id="cardShadow" x="-8%" y="-10%" width="116%" height="126%">
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1A1614" flood-opacity="0.05"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1A1614" flood-opacity="0.048"/>
     </filter>
     <filter id="engineShadow" x="-8%" y="-8%" width="116%" height="122%">
-      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#E2490B" flood-opacity="0.09"/>
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1A1614" flood-opacity="0.05"/>
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#E2490B" flood-opacity="0.085"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#1A1614" flood-opacity="0.048"/>
     </filter>
     <filter id="dotGlow" x="-80%" y="-80%" width="260%" height="260%">
-      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feGaussianBlur stdDeviation="2.4" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
     <marker id="arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 9 5 L 0 9 z" fill="#E2490B" fill-opacity="0.85"/>
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#E2490B" fill-opacity="0.82"/>
     </marker>
   </defs>
 
@@ -40,334 +40,428 @@
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
     .flow-pipe {
       stroke-dasharray: 6 7;
-      animation: dashFlow 1.6s linear infinite;
+      animation: dashFlow 2.0s linear infinite;
     }
     .flow-pipe-slow {
       stroke-dasharray: 6 8;
-      animation: dashFlow 2.2s linear infinite;
+      animation: dashFlowSlow 4.0s linear infinite;
     }
     @keyframes dashFlow {
       from { stroke-dashoffset: 26; }
       to   { stroke-dashoffset: 0; }
     }
+    @keyframes dashFlowSlow {
+      from { stroke-dashoffset: 28; }
+      to   { stroke-dashoffset: 0; }
+    }
     .pulse-ring {
       transform-box: fill-box;
       transform-origin: center;
-      animation: pulseRing 2.2s ease-out infinite;
+      animation: pulseRing 2.0s ease-out infinite;
     }
     @keyframes pulseRing {
-      0%   { transform: scale(1);   opacity: 0.75; }
+      0%   { transform: scale(1);   opacity: 0.72; }
       75%  { transform: scale(2.3); opacity: 0; }
       100% { transform: scale(2.3); opacity: 0; }
     }
     .engine-border {
-      animation: borderBreath 3.6s ease-in-out infinite;
+      animation: borderBreath 4.0s ease-in-out infinite;
     }
     @keyframes borderBreath {
       0%, 100% { stroke-opacity: 0.34; }
-      50%      { stroke-opacity: 0.62; }
+      50%      { stroke-opacity: 0.64; }
     }
   </style>
 
   <!-- Canvas background -->
-  <rect width="1440" height="720" rx="18" fill="url(#bgGrad)"/>
-  <rect width="1440" height="720" rx="18" fill="url(#grid)"/>
-  <rect width="1440" height="720" rx="18" fill="url(#centerGlow)"/>
+  <rect width="1440" height="840" rx="18" fill="url(#bgGrad)"/>
+  <rect width="1440" height="840" rx="18" fill="url(#grid)"/>
+  <rect width="1440" height="840" rx="18" fill="url(#centerGlow)"/>
 
-  <!-- Header -->
-  <g transform="translate(44, 34)">
-    <!-- apitap mark -->
-    <g transform="translate(0, 6) scale(0.42)">
+  <!-- HEADER -->
+  <g transform="translate(44, 24)">
+    <!-- apitap flame mark -->
+    <g transform="translate(0, 3) scale(0.42)">
       <circle cx="28" cy="70" r="5" fill="#E2490B" opacity="0.92"/>
       <circle cx="17" cy="70" r="3.3" fill="#E2490B" opacity="0.62"/>
       <circle cx="8" cy="70" r="2" fill="#E2490B" opacity="0.36"/>
       <path d="M40 70 C80 56 104 38 120 46 C128 50 132 58 132 70 C132 82 128 90 120 94 C104 102 80 84 40 70 Z" fill="url(#ember)"/>
     </g>
-    <text x="66" y="42" class="sans" font-size="24" font-weight="800" fill="#171311" letter-spacing="-0.5">apitap</text>
-    <line x1="152" y1="24" x2="152" y2="46" stroke="#1A1614" stroke-opacity="0.15" stroke-width="1"/>
-    <text x="166" y="40" class="sans" font-size="13.5" font-weight="500" fill="#6B615A">Direct Wire-Speed Data Movement, Log-Based CDC &amp; Cross-DB SQL</text>
+    <text x="64" y="38" class="sans" font-size="24" font-weight="800" fill="#171311" letter-spacing="-0.5">apitap</text>
+    <rect x="148" y="19" width="66" height="24" rx="12" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.30"/>
+    <text x="181" y="35" text-anchor="middle" class="mono" font-size="11.2" font-weight="700" fill="#C93D06">v0.73.3</text>
+    <line x1="226" y1="20" x2="226" y2="42" stroke="#1A1614" stroke-opacity="0.15" stroke-width="1"/>
+    <text x="240" y="36" class="sans" font-size="13.2" font-weight="500" fill="#6B615A">256 MB Rust Worker for Real-Time CDC &amp; Cross-Table SQL — Inside Your Cloud</text>
 
-    <!-- Header pills -->
-    <g transform="translate(790, 20)">
-      <rect x="0" y="0" width="166" height="28" rx="14" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.11"/>
-      <text x="83" y="18" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#3B332E">Safe Rust · Zero JVM</text>
+    <!-- Friendly positive value pills -->
+    <g transform="translate(762, 16)">
+      <rect x="0" y="0" width="186" height="28" rx="14" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.11"/>
+      <text x="93" y="18" text-anchor="middle" class="mono" font-size="11.2" font-weight="600" fill="#3B332E">Zero Data Custody (BYOC)</text>
 
-      <rect x="176" y="0" width="236" height="28" rx="14" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.11"/>
-      <text x="294" y="18" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#3B332E">No Kafka · No Debezium · No Spark</text>
+      <rect x="196" y="0" width="188" height="28" rx="14" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.11"/>
+      <text x="290" y="18" text-anchor="middle" class="mono" font-size="11.2" font-weight="600" fill="#3B332E">0.5 vCPU · 256 MB RAM</text>
 
-      <rect x="422" y="0" width="140" height="28" rx="14" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.30"/>
-      <text x="492" y="18" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#C93D06">100% BIT-EXACT</text>
+      <rect x="394" y="0" width="196" height="28" rx="14" fill="#EDFBF3" stroke="#127B46" stroke-opacity="0.30"/>
+      <text x="492" y="18" text-anchor="middle" class="mono" font-size="11.2" font-weight="700" fill="#127B46">Predictable ~$5–$11/mo</text>
     </g>
-    <line x1="0" y1="62" x2="1352" y2="62" stroke="#1A1614" stroke-opacity="0.08" stroke-width="1"/>
+    <line x1="0" y1="58" x2="1352" y2="58" stroke="#1A1614" stroke-opacity="0.08" stroke-width="1"/>
   </g>
 
-  <!-- LEFT COLUMN: SOURCES -->
-  <g transform="translate(44, 152)">
-    <text x="4" y="0" class="mono" font-size="11" font-weight="700" fill="#8A7E76" letter-spacing="1.4">SOURCES (OLTP &amp; STREAMS)</text>
+  <!-- LEFT COLUMN: 7 LIVE SOURCES -->
+  <g transform="translate(44, 110)">
+    <text x="4" y="0" class="mono" font-size="10.8" font-weight="700" fill="#8A7E76" letter-spacing="1.3">7 LIVE SOURCES (DATABASES &amp; TABLES)</text>
 
-    <!-- PG -->
-    <g transform="translate(0, 16)" filter="url(#cardShadow)">
-      <rect width="310" height="72" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="15" y="17" width="38" height="38" rx="10" fill="#EEF4FF" stroke="#D4E3FF"/>
-      <text x="34" y="41" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#2457C5">PG</text>
-      <text x="66" y="33" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">PostgreSQL</text>
-      <text x="66" y="51" class="sans" font-size="12" fill="#6B615A">Binary COPY · Logical WAL CDC · TLS</text>
+    <!-- PostgreSQL -->
+    <g transform="translate(0, 14)" filter="url(#cardShadow)">
+      <rect width="304" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#EEF4FF" stroke="#D4E3FF"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#2457C5">PG</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">PostgreSQL</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">RDS, Aurora, Cloud SQL · WAL CDC</text>
     </g>
 
-    <!-- MySQL -->
-    <g transform="translate(0, 102)" filter="url(#cardShadow)">
-      <rect width="310" height="72" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="15" y="17" width="38" height="38" rx="10" fill="#FFF5E8" stroke="#FFE1B8"/>
-      <text x="34" y="41" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#C25E00">MY</text>
-      <text x="66" y="33" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">MySQL &amp; MariaDB</text>
-      <text x="66" y="51" class="sans" font-size="12" fill="#6B615A">Native Binary Wire · Binlog CDC · GTID</text>
+    <!-- MySQL & MariaDB -->
+    <g transform="translate(0, 96)" filter="url(#cardShadow)">
+      <rect width="304" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#FFF5E8" stroke="#FFE1B8"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#C25E00">MY</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">MySQL &amp; MariaDB</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">RDS, Cloud SQL · Binlog CDC · GTID</text>
+    </g>
+
+    <!-- Amazon S3 Tables & Iceberg (NEW SOURCE!) -->
+    <g transform="translate(0, 178)" filter="url(#cardShadow)">
+      <rect width="304" height="70" rx="13" fill="#FFFFFF" stroke="#0B7499" stroke-opacity="0.28"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#ECFAFF" stroke="#C5EEFC"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#0B7499">S3T</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">S3 Tables &amp; Iceberg</text>
+      <rect x="246" y="14" width="44" height="19" rx="9.5" fill="#ECFAFF" stroke="#0B7499" stroke-opacity="0.30"/>
+      <text x="268" y="27" text-anchor="middle" class="mono" font-size="9.5" font-weight="800" fill="#0B7499">NEW</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">Direct SQL · v2 Manifest Pruning</text>
     </g>
 
     <!-- ClickHouse -->
-    <g transform="translate(0, 188)" filter="url(#cardShadow)">
-      <rect width="310" height="72" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="15" y="17" width="38" height="38" rx="10" fill="#FFFBE6" stroke="#F6E6A2"/>
-      <text x="34" y="41" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#A67900">CH</text>
-      <text x="66" y="33" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">ClickHouse</text>
-      <text x="66" y="51" class="sans" font-size="12" fill="#6B615A">Native RowBinary Streaming</text>
+    <g transform="translate(0, 260)" filter="url(#cardShadow)">
+      <rect width="304" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#FFFBE6" stroke="#F6E6A2"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#A67900">CH</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">ClickHouse</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">Native RowBinary Analytical Stream</text>
     </g>
 
-    <!-- Sheets & GitHub -->
-    <g transform="translate(0, 274)" filter="url(#cardShadow)">
-      <rect width="310" height="72" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="15" y="17" width="38" height="38" rx="10" fill="#F3F0FF" stroke="#DFD5FF"/>
-      <text x="34" y="41" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#6339C6">API</text>
-      <text x="66" y="33" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">Google Sheets &amp; GitHub</text>
-      <text x="66" y="51" class="sans" font-size="12" fill="#6B615A">Repo CSVs · Typed GitHub API Tables</text>
+    <!-- Google Sheets & GitHub -->
+    <g transform="translate(0, 342)" filter="url(#cardShadow)">
+      <rect width="304" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#F3F0FF" stroke="#DFD5FF"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#6339C6">API</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">Google Sheets &amp; GitHub</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">Repo CSVs · Typed GitHub API Tables</text>
     </g>
   </g>
 
-  <!-- LEFT ANIMATED PIPES & PACKETS (x: 354 -> 426) -->
+  <!-- LEFT ANIMATED PIPES & PACKETS (x: 348 -> 418) -->
   <g fill="none">
-    <!-- Base faint rails -->
-    <path id="lp1" d="M 355 204 C 388 204, 392 288, 424 288" stroke="#E2490B" stroke-opacity="0.18" stroke-width="2.5"/>
-    <path id="lp2" d="M 355 290 C 384 290, 394 328, 424 328" stroke="#E2490B" stroke-opacity="0.22" stroke-width="2.8"/>
-    <path id="lp3" d="M 355 376 C 384 376, 394 368, 424 368" stroke="#E2490B" stroke-opacity="0.20" stroke-width="2.4"/>
-    <path id="lp4" d="M 355 462 C 388 462, 392 408, 424 408" stroke="#E2490B" stroke-opacity="0.16" stroke-width="2.0"/>
+    <path d="M 349 159 C 382 159, 386 248, 416 248" stroke="#E2490B" stroke-opacity="0.18" stroke-width="2.4"/>
+    <path d="M 349 241 C 380 241, 388 286, 416 286" stroke="#E2490B" stroke-opacity="0.22" stroke-width="2.6"/>
+    <path d="M 349 323 C 380 323, 388 324, 416 324" stroke="#0B7499" stroke-opacity="0.26" stroke-width="2.6"/>
+    <path d="M 349 405 C 380 405, 388 362, 416 362" stroke="#E2490B" stroke-opacity="0.18" stroke-width="2.2"/>
+    <path d="M 349 487 C 382 487, 386 400, 416 400" stroke="#E2490B" stroke-opacity="0.16" stroke-width="2.0"/>
 
-    <!-- Animated flowing dashes -->
-    <path d="M 355 204 C 388 204, 392 288, 424 288" stroke="#E2490B" stroke-opacity="0.72" stroke-width="2.2" class="flow-pipe" marker-end="url(#arrow)"/>
-    <path d="M 355 290 C 384 290, 394 328, 424 328" stroke="#E2490B" stroke-opacity="0.88" stroke-width="2.5" class="flow-pipe" marker-end="url(#arrow)"/>
-    <path d="M 355 376 C 384 376, 394 368, 424 368" stroke="#E2490B" stroke-opacity="0.72" stroke-width="2.2" class="flow-pipe-slow" marker-end="url(#arrow)"/>
-    <path d="M 355 462 C 388 462, 392 408, 424 408" stroke="#E2490B" stroke-opacity="0.55" stroke-width="1.9" class="flow-pipe-slow" marker-end="url(#arrow)"/>
+    <path d="M 349 159 C 382 159, 386 248, 416 248" stroke="#E2490B" stroke-opacity="0.72" stroke-width="2.2" class="flow-pipe" marker-end="url(#arrow)"/>
+    <path d="M 349 241 C 380 241, 388 286, 416 286" stroke="#E2490B" stroke-opacity="0.84" stroke-width="2.4" class="flow-pipe" marker-end="url(#arrow)"/>
+    <path d="M 349 323 C 380 323, 388 324, 416 324" stroke="#0B7499" stroke-opacity="0.82" stroke-width="2.4" class="flow-pipe" marker-end="url(#arrow)"/>
+    <path d="M 349 405 C 380 405, 388 362, 416 362" stroke="#E2490B" stroke-opacity="0.65" stroke-width="2.1" class="flow-pipe-slow" marker-end="url(#arrow)"/>
+    <path d="M 349 487 C 382 487, 386 400, 416 400" stroke="#E2490B" stroke-opacity="0.52" stroke-width="1.9" class="flow-pipe-slow" marker-end="url(#arrow)"/>
 
-    <!-- Moving glowing packets -->
-    <circle r="4" fill="#FB7A1E" filter="url(#dotGlow)">
-      <animateMotion dur="2.1s" repeatCount="indefinite" path="M 355 204 C 388 204, 392 288, 422 288"/>
+    <!-- Seamless 2.0s / 4.0s packets -->
+    <circle r="3.8" fill="#2457C5" filter="url(#dotGlow)">
+      <animateMotion dur="2.0s" begin="0.0s" repeatCount="indefinite" path="M 349 159 C 382 159, 386 248, 414 248"/>
     </circle>
-    <circle r="4.2" fill="#E2490B" filter="url(#dotGlow)">
-      <animateMotion dur="1.7s" begin="0.4s" repeatCount="indefinite" path="M 355 290 C 384 290, 394 328, 422 328"/>
+    <circle r="4.0" fill="#FB7A1E" filter="url(#dotGlow)">
+      <animateMotion dur="2.0s" begin="0.6s" repeatCount="indefinite" path="M 349 241 C 380 241, 388 286, 414 286"/>
     </circle>
-    <circle r="3.6" fill="#FB7A1E" filter="url(#dotGlow)">
-      <animateMotion dur="2.4s" begin="0.9s" repeatCount="indefinite" path="M 355 376 C 384 376, 394 368, 422 368"/>
+    <circle r="4.0" fill="#0B7499" filter="url(#dotGlow)">
+      <animateMotion dur="2.0s" begin="1.1s" repeatCount="indefinite" path="M 349 323 C 380 323, 388 324, 414 324"/>
     </circle>
-    <circle r="3.2" fill="#FFB330" filter="url(#dotGlow)">
-      <animateMotion dur="2.8s" begin="1.3s" repeatCount="indefinite" path="M 355 462 C 388 462, 392 408, 422 408"/>
+    <circle r="3.5" fill="#FFB330" filter="url(#dotGlow)">
+      <animateMotion dur="4.0s" begin="0.4s" repeatCount="indefinite" path="M 349 405 C 380 405, 388 362, 414 362"/>
+    </circle>
+    <circle r="3.2" fill="#6339C6" filter="url(#dotGlow)">
+      <animateMotion dur="4.0s" begin="2.0s" repeatCount="indefinite" path="M 349 487 C 382 487, 386 400, 414 400"/>
     </circle>
   </g>
 
-  <!-- CENTER ENGINE BOX (x: 426, width: 548) -->
-  <g transform="translate(426, 134)" filter="url(#engineShadow)">
-    <rect width="548" height="444" rx="20" fill="#FFFFFF" stroke="#E2490B" stroke-width="2" class="engine-border"/>
+  <!-- CENTER ENGINE BOX (x: 418, y: 110, w: 584, h: 426) -->
+  <g transform="translate(418, 110)" filter="url(#engineShadow)">
+    <rect width="584" height="426" rx="20" fill="#FFFFFF" stroke="#E2490B" stroke-width="2" class="engine-border"/>
 
     <!-- Engine Header -->
-    <g transform="translate(24, 24)">
+    <g transform="translate(24, 20)">
       <g transform="translate(0, 2) scale(0.35)">
         <circle cx="28" cy="70" r="5" fill="#E2490B" opacity="0.92"/>
         <circle cx="17" cy="70" r="3.3" fill="#E2490B" opacity="0.62"/>
         <circle cx="8" cy="70" r="2" fill="#E2490B" opacity="0.36"/>
         <path d="M40 70 C80 56 104 38 120 46 C128 50 132 58 132 70 C132 82 128 90 120 94 C104 102 80 84 40 70 Z" fill="url(#ember)"/>
       </g>
-      <text x="56" y="23" class="sans" font-size="20" font-weight="800" fill="#171311" letter-spacing="-0.4">apitap-core (Rust)</text>
-      <text x="56" y="42" class="sans" font-size="12.5" fill="#6B615A">Cgroup-planned · Atomic swaps · Flat RAM</text>
+      <text x="54" y="23" class="sans" font-size="19.5" font-weight="800" fill="#171311" letter-spacing="-0.4">apitap-core v0.73.3 (Rust)</text>
+      <text x="54" y="42" class="sans" font-size="12.2" fill="#6B615A">Streams &amp; splits 100M+ row workloads in flat RAM</text>
 
-      <!-- Cage badge with live pulse dot -->
-      <g transform="translate(342, 7)">
-        <rect width="158" height="30" rx="8" fill="url(#ember)"/>
-        <circle cx="16" cy="15" r="3.5" fill="#FFFFFF" class="pulse-ring"/>
+      <!-- Live pulse badge -->
+      <g transform="translate(372, 6)">
+        <rect width="164" height="30" rx="8" fill="url(#ember)"/>
+        <circle cx="16" cy="15" r="3.4" fill="#FFFFFF" class="pulse-ring"/>
         <circle cx="16" cy="15" r="3.2" fill="#FFFFFF"/>
         <text x="27" y="19" class="mono" font-size="11.8" font-weight="700" fill="#FFFFFF">0.5 vCPU · 256 MB</text>
       </g>
     </g>
 
-    <!-- 2x2 Internal Lanes -->
-    <!-- Lane 1 -->
-    <g transform="translate(24, 86)">
-      <rect width="244" height="118" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="14" y="24" class="mono" font-size="10.2" font-weight="700" fill="#D4470C" letter-spacing="0.8">01 · WIRE-TO-WIRE BULK</text>
-      <text x="14" y="45" class="sans" font-size="14" font-weight="700" fill="#1A1614">Parallel Range Pipes</text>
-      <text x="14" y="65" class="sans" font-size="11.6" fill="#6B615A">Binary COPY &amp; MySQL wire</text>
-      <text x="14" y="81" class="sans" font-size="11.6" fill="#6B615A">transcoded straight into</text>
-      <text x="14" y="97" class="sans" font-size="11.6" fill="#6B615A">RowBinary or Parquet ZSTD.</text>
+    <!-- 2x2 Capability Cards -->
+    <!-- Card 1 -->
+    <g transform="translate(24, 78)">
+      <rect width="262" height="108" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
+      <text x="14" y="23" class="mono" font-size="10" font-weight="700" fill="#D4470C" letter-spacing="0.8">01 · REAL-TIME CDC &amp; SYNC</text>
+      <text x="14" y="44" class="sans" font-size="13.8" font-weight="700" fill="#1A1614">WAL &amp; Binlog Streaming</text>
+      <text x="14" y="63" class="sans" font-size="11.3" fill="#6B615A">Continuous changes &amp; Iceberg schema</text>
+      <text x="14" y="79" class="sans" font-size="11.3" fill="#6B615A">evolution into S3 Tables, ClickHouse</text>
+      <text x="14" y="95" class="sans" font-size="11.3" fill="#6B615A">&amp; BigQuery with atomic swaps.</text>
     </g>
 
-    <!-- Lane 2 -->
-    <g transform="translate(280, 86)">
-      <rect width="244" height="118" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="14" y="24" class="mono" font-size="10.2" font-weight="700" fill="#D4470C" letter-spacing="0.8">02 · LOG-BASED CDC</text>
-      <text x="14" y="45" class="sans" font-size="14" font-weight="700" fill="#1A1614">WAL &amp; Binlog Streaming</text>
-      <text x="14" y="65" class="sans" font-size="11.6" fill="#6B615A">O(1)-RAM streaming anti-diff,</text>
-      <text x="14" y="81" class="sans" font-size="11.6" fill="#6B615A">zero-DELETE ReplacingMergeTree</text>
-      <text x="14" y="97" class="sans" font-size="11.6" fill="#6B615A">&amp; MoR Apache Iceberg.</text>
+    <!-- Card 2 -->
+    <g transform="translate(298, 78)">
+      <rect width="262" height="108" rx="12" fill="#FCF9F5" stroke="#0B7499" stroke-opacity="0.22"/>
+      <text x="14" y="23" class="mono" font-size="10" font-weight="700" fill="#0B7499" letter-spacing="0.8">02 · IN-VPC CROSS-TABLE SQL</text>
+      <text x="14" y="44" class="sans" font-size="13.8" font-weight="700" fill="#1A1614">100M × 50M Split Joins</text>
+      <text x="14" y="63" class="sans" font-size="11.3" fill="#6B615A">Iceberg v2 manifest pruning skips</text>
+      <text x="14" y="79" class="sans" font-size="11.3" fill="#6B615A">8/10 Parquet files (26× faster) +</text>
+      <text x="14" y="95" class="sans" font-size="11.3" fill="#6B615A">key-range split joins under 256 MB.</text>
     </g>
 
-    <!-- Lane 3 -->
-    <g transform="translate(24, 216)">
-      <rect width="244" height="118" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="14" y="24" class="mono" font-size="10.2" font-weight="700" fill="#D4470C" letter-spacing="0.8">03 · CROSS-DB SQL</text>
-      <text x="14" y="45" class="sans" font-size="14" font-weight="700" fill="#1A1614">apitap.sql() Engine</text>
-      <text x="14" y="65" class="sans" font-size="11.6" fill="#6B615A">Join Postgres × MySQL in Rust</text>
-      <text x="14" y="81" class="sans" font-size="11.6" fill="#6B615A">without staging; live incremental</text>
-      <text x="14" y="97" class="sans" font-size="11.6" fill="#6B615A">CDC materialized views.</text>
+    <!-- Card 3 -->
+    <g transform="translate(24, 198)">
+      <rect width="262" height="108" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
+      <text x="14" y="23" class="mono" font-size="10" font-weight="700" fill="#127B46" letter-spacing="0.8">03 · ZERO DATA CUSTODY</text>
+      <text x="14" y="44" class="sans" font-size="13.8" font-weight="700" fill="#1A1614">Private Inside Your Cloud</text>
+      <text x="14" y="63" class="sans" font-size="11.3" fill="#6B615A">Credentials &amp; rows stay inside your</text>
+      <text x="14" y="79" class="sans" font-size="11.3" fill="#6B615A">own VPC. Native AWS IAM Task Roles</text>
+      <text x="14" y="95" class="sans" font-size="11.3" fill="#6B615A">&amp; GCP Service Accounts (zero keys).</text>
     </g>
 
-    <!-- Lane 4 -->
-    <g transform="translate(280, 216)">
-      <rect width="244" height="118" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="14" y="24" class="mono" font-size="10.2" font-weight="700" fill="#D4470C" letter-spacing="0.8">04 · ZERO-COPY ARROW</text>
-      <text x="14" y="45" class="sans" font-size="14" font-weight="700" fill="#1A1614">Arrow C Stream</text>
-      <text x="14" y="65" class="sans" font-size="11.6" fill="#6B615A">Stream 100 GB tables into</text>
-      <text x="14" y="81" class="sans" font-size="11.6" fill="#6B615A">Polars, PyArrow, DuckDB &amp;</text>
-      <text x="14" y="97" class="sans" font-size="11.6" fill="#6B615A">Parquet in constant RAM.</text>
+    <!-- Card 4 -->
+    <g transform="translate(298, 198)">
+      <rect width="262" height="108" rx="12" fill="#FCF9F5" stroke="#1A1614" stroke-opacity="0.09"/>
+      <text x="14" y="23" class="mono" font-size="10" font-weight="700" fill="#2457C5" letter-spacing="0.8">04 · PYTHON, CLOUD &amp; MCP</text>
+      <text x="14" y="44" class="sans" font-size="13.8" font-weight="700" fill="#1A1614">1-Line API + SQL Workspace</text>
+      <text x="14" y="63" class="sans" font-size="11.3" fill="#6B615A">Open-source Python wheel (MIT),</text>
+      <text x="14" y="79" class="sans" font-size="11.3" fill="#6B615A">browser SQL UI with auto-LIMIT 101,</text>
+      <text x="14" y="95" class="sans" font-size="11.3" fill="#6B615A">&amp; built-in MCP tools for AI agents.</text>
     </g>
 
-    <!-- Divider -->
-    <line x1="24" y1="350" x2="524" y2="350" stroke="#1A1614" stroke-opacity="0.11" stroke-dasharray="4 4"/>
+    <!-- Dashed Divider -->
+    <line x1="24" y1="322" x2="560" y2="322" stroke="#1A1614" stroke-opacity="0.11" stroke-dasharray="4 4"/>
 
-    <!-- Bottom 3 Metrics -->
-    <g transform="translate(24, 364)">
-      <rect x="0" y="0" width="160" height="58" rx="10" fill="#FAF6F0"/>
-      <text x="80" y="25" text-anchor="middle" class="mono" font-size="16" font-weight="800" fill="#E2490B">3.73M<tspan fill="#171311">/s</tspan></text>
-      <text x="80" y="44" text-anchor="middle" class="sans" font-size="11" fill="#6B615A">Live Soak · 732M / 5m</text>
+    <!-- Live Verified AWS Fargate 256 MiB Proof Strip (Positive, Friendly, Zero Rival Bashing) -->
+    <g transform="translate(24, 336)">
+      <rect x="0" y="0" width="170" height="72" rx="10" fill="#FAF6F0"/>
+      <text x="85" y="26" text-anchor="middle" class="mono" font-size="17" font-weight="800" fill="#E2490B">2.13M<tspan fill="#171311">/s</tspan></text>
+      <text x="85" y="45" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#3B332E">100M RDS → S3 Tables</text>
+      <text x="85" y="60" text-anchor="middle" class="sans" font-size="10.2" fill="#6B615A">46.9 s load · 1.54M/s CDC</text>
 
-      <rect x="170" y="0" width="160" height="58" rx="10" fill="#FAF6F0"/>
-      <text x="250" y="25" text-anchor="middle" class="mono" font-size="16" font-weight="800" fill="#E2490B">2.12M<tspan fill="#171311">/s</tspan></text>
-      <text x="250" y="44" text-anchor="middle" class="sans" font-size="11" fill="#6B615A">MySQL → Iceberg CDC</text>
+      <rect x="183" y="0" width="170" height="72" rx="10" fill="#FAF6F0"/>
+      <text x="268" y="26" text-anchor="middle" class="mono" font-size="17" font-weight="800" fill="#E2490B">45.3 <tspan fill="#171311">sec</tspan></text>
+      <text x="268" y="45" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#3B332E">100M × 50M Table Join</text>
+      <text x="268" y="60" text-anchor="middle" class="sans" font-size="10.2" fill="#6B615A">134 MiB peak · 0 OOM</text>
 
-      <rect x="340" y="0" width="160" height="58" rx="10" fill="#FAF6F0"/>
-      <text x="420" y="25" text-anchor="middle" class="mono" font-size="16" font-weight="800" fill="#E2490B">6.7–15.7×</text>
-      <text x="420" y="44" text-anchor="middle" class="sans" font-size="11" fill="#6B615A">Iceberg vs DuckDB 2.0</text>
+      <rect x="366" y="0" width="170" height="72" rx="10" fill="#EDFBF3"/>
+      <text x="451" y="26" text-anchor="middle" class="mono" font-size="17" font-weight="800" fill="#127B46">$0.0055</text>
+      <text x="451" y="45" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#171311">11 Queries / 151M Rows</text>
+      <text x="451" y="60" text-anchor="middle" class="sans" font-size="10.2" fill="#127B46">10.1 s 100M filter slice</text>
     </g>
   </g>
 
-  <!-- RIGHT ANIMATED PIPES & PACKETS (x: 974 -> 1046) -->
+  <!-- RIGHT ANIMATED PIPES & PACKETS (x: 1002 -> 1072) -->
   <g fill="none">
-    <!-- Base faint rails -->
-    <path d="M 975 292 C 1008 292, 1012 204, 1044 204" stroke="#E2490B" stroke-opacity="0.20" stroke-width="2.4"/>
-    <path d="M 975 324 C 1006 324, 1014 278, 1044 278" stroke="#E2490B" stroke-opacity="0.24" stroke-width="2.6"/>
-    <path d="M 975 356 C 1006 356, 1014 352, 1044 352" stroke="#E2490B" stroke-opacity="0.20" stroke-width="2.4"/>
-    <path d="M 975 388 C 1006 388, 1014 426, 1044 426" stroke="#E2490B" stroke-opacity="0.18" stroke-width="2.2"/>
-    <path d="M 975 420 C 1008 420, 1012 500, 1044 500" stroke="#E2490B" stroke-opacity="0.16" stroke-width="2.0"/>
+    <path d="M 1003 248 C 1034 248, 1038 159, 1070 159" stroke="#E2490B" stroke-opacity="0.22" stroke-width="2.4"/>
+    <path d="M 1003 286 C 1032 286, 1040 241, 1070 241" stroke="#0B7499" stroke-opacity="0.22" stroke-width="2.4"/>
+    <path d="M 1003 324 C 1032 324, 1040 323, 1070 323" stroke="#E2490B" stroke-opacity="0.24" stroke-width="2.6"/>
+    <path d="M 1003 362 C 1032 362, 1040 405, 1070 405" stroke="#1A62C4" stroke-opacity="0.20" stroke-width="2.2"/>
+    <path d="M 1003 400 C 1034 400, 1038 487, 1070 487" stroke="#127B46" stroke-opacity="0.20" stroke-width="2.2"/>
 
-    <!-- Animated flowing dashes -->
-    <path d="M 975 292 C 1008 292, 1012 204, 1044 204" stroke="#E2490B" stroke-opacity="0.80" stroke-width="2.3" class="flow-pipe" marker-end="url(#arrow)"/>
-    <path d="M 975 324 C 1006 324, 1014 278, 1044 278" stroke="#E2490B" stroke-opacity="0.90" stroke-width="2.5" class="flow-pipe" marker-end="url(#arrow)"/>
-    <path d="M 975 356 C 1006 356, 1014 352, 1044 352" stroke="#E2490B" stroke-opacity="0.80" stroke-width="2.3" class="flow-pipe" marker-end="url(#arrow)"/>
-    <path d="M 975 388 C 1006 388, 1014 426, 1044 426" stroke="#E2490B" stroke-opacity="0.70" stroke-width="2.1" class="flow-pipe-slow" marker-end="url(#arrow)"/>
-    <path d="M 975 420 C 1008 420, 1012 500, 1044 500" stroke="#E2490B" stroke-opacity="0.58" stroke-width="1.9" class="flow-pipe-slow" marker-end="url(#arrow)"/>
+    <path d="M 1003 248 C 1034 248, 1038 159, 1070 159" stroke="#E2490B" stroke-opacity="0.82" stroke-width="2.3" class="flow-pipe" marker-end="url(#arrow)"/>
+    <path d="M 1003 286 C 1032 286, 1040 241, 1070 241" stroke="#0B7499" stroke-opacity="0.78" stroke-width="2.3" class="flow-pipe" marker-end="url(#arrow)"/>
+    <path d="M 1003 324 C 1032 324, 1040 323, 1070 323" stroke="#E2490B" stroke-opacity="0.86" stroke-width="2.4" class="flow-pipe" marker-end="url(#arrow)"/>
+    <path d="M 1003 362 C 1032 362, 1040 405, 1070 405" stroke="#1A62C4" stroke-opacity="0.72" stroke-width="2.1" class="flow-pipe-slow" marker-end="url(#arrow)"/>
+    <path d="M 1003 400 C 1034 400, 1038 487, 1070 487" stroke="#127B46" stroke-opacity="0.72" stroke-width="2.1" class="flow-pipe-slow" marker-end="url(#arrow)"/>
 
-    <!-- Moving glowing packets -->
-    <circle r="4" fill="#0B7499" filter="url(#dotGlow)">
-      <animateMotion dur="2.0s" begin="0.2s" repeatCount="indefinite" path="M 975 292 C 1008 292, 1012 204, 1042 204"/>
+    <!-- Seamless 2.0s / 4.0s packets -->
+    <circle r="4.0" fill="#D97706" filter="url(#dotGlow)">
+      <animateMotion dur="2.0s" begin="0.2s" repeatCount="indefinite" path="M 1003 248 C 1034 248, 1038 159, 1068 159"/>
     </circle>
-    <circle r="4.2" fill="#E2490B" filter="url(#dotGlow)">
-      <animateMotion dur="1.6s" begin="0.6s" repeatCount="indefinite" path="M 975 324 C 1006 324, 1014 278, 1042 278"/>
+    <circle r="3.8" fill="#0B7499" filter="url(#dotGlow)">
+      <animateMotion dur="2.0s" begin="0.8s" repeatCount="indefinite" path="M 1003 286 C 1032 286, 1040 241, 1068 241"/>
     </circle>
-    <circle r="3.8" fill="#1A62C4" filter="url(#dotGlow)">
-      <animateMotion dur="2.1s" begin="1.0s" repeatCount="indefinite" path="M 975 356 C 1006 356, 1014 352, 1042 352"/>
+    <circle r="4.0" fill="#E2490B" filter="url(#dotGlow)">
+      <animateMotion dur="2.0s" begin="1.4s" repeatCount="indefinite" path="M 1003 324 C 1032 324, 1040 323, 1068 323"/>
     </circle>
-    <circle r="3.5" fill="#FB7A1E" filter="url(#dotGlow)">
-      <animateMotion dur="2.4s" begin="0.4s" repeatCount="indefinite" path="M 975 388 C 1006 388, 1014 426, 1042 426"/>
+    <circle r="3.6" fill="#1A62C4" filter="url(#dotGlow)">
+      <animateMotion dur="4.0s" begin="0.5s" repeatCount="indefinite" path="M 1003 362 C 1032 362, 1040 405, 1068 405"/>
     </circle>
-    <circle r="3.4" fill="#127B46" filter="url(#dotGlow)">
-      <animateMotion dur="2.6s" begin="1.4s" repeatCount="indefinite" path="M 975 420 C 1008 420, 1012 500, 1042 500"/>
+    <circle r="3.6" fill="#127B46" filter="url(#dotGlow)">
+      <animateMotion dur="4.0s" begin="2.2s" repeatCount="indefinite" path="M 1003 400 C 1034 400, 1038 487, 1068 487"/>
     </circle>
   </g>
 
-  <!-- RIGHT COLUMN: DESTINATIONS (x: 1046, width: 350) -->
-  <g transform="translate(1046, 152)">
-    <text x="4" y="0" class="mono" font-size="11" font-weight="700" fill="#8A7E76" letter-spacing="1.4">DESTINATIONS (LAKEHOUSE, OLAP &amp; LOCAL)</text>
+  <!-- RIGHT COLUMN: DESTINATIONS & SQL OUTPUTS -->
+  <g transform="translate(1072, 110)">
+    <text x="4" y="0" class="mono" font-size="10.8" font-weight="700" fill="#8A7E76" letter-spacing="1.3">DESTINATIONS &amp; SQL WORKSPACE</text>
 
-    <!-- Iceberg -->
-    <g transform="translate(0, 16)" filter="url(#cardShadow)">
-      <rect width="350" height="64" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="14" y="13" width="38" height="38" rx="10" fill="#ECFAFF" stroke="#C5EEFC"/>
-      <text x="33" y="37" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#0B7499">ICE</text>
-      <text x="64" y="29" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">Apache Iceberg</text>
-      <text x="64" y="47" class="sans" font-size="11.8" fill="#6B615A">REST Catalog (Lakekeeper, Polaris, Nessie, R2)</text>
+    <!-- Amazon S3 Tables -->
+    <g transform="translate(0, 14)" filter="url(#cardShadow)">
+      <rect width="324" height="70" rx="13" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.26"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#FFF6E8" stroke="#F8D89E"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#C26A00">S3T</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">Amazon S3 Tables</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">AWS SigV4 · Managed Iceberg v2</text>
+    </g>
+
+    <!-- Apache Iceberg -->
+    <g transform="translate(0, 96)" filter="url(#cardShadow)">
+      <rect width="324" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#ECFAFF" stroke="#C5EEFC"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#0B7499">ICE</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">Apache Iceberg</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">REST Catalog · R2, GCS, S3, Polaris</text>
     </g>
 
     <!-- ClickHouse -->
-    <g transform="translate(0, 90)" filter="url(#cardShadow)">
-      <rect width="350" height="64" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="14" y="13" width="38" height="38" rx="10" fill="#FFFBE6" stroke="#F6E6A2"/>
-      <text x="33" y="37" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#A67900">CH</text>
-      <text x="64" y="29" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">ClickHouse</text>
-      <text x="64" y="47" class="sans" font-size="11.8" fill="#6B615A">RowBinary · ReplacingMergeTree · __current</text>
+    <g transform="translate(0, 178)" filter="url(#cardShadow)">
+      <rect width="324" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#FFFBE6" stroke="#F6E6A2"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#A67900">CH</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">ClickHouse</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">RowBinary · Auto __current views</text>
     </g>
 
-    <!-- BigQuery -->
-    <g transform="translate(0, 164)" filter="url(#cardShadow)">
-      <rect width="350" height="64" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="14" y="13" width="38" height="38" rx="10" fill="#EEF6FF" stroke="#CEE3FF"/>
-      <text x="33" y="37" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#1A62C4">BQ</text>
-      <text x="64" y="29" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">Google BigQuery</text>
-      <text x="64" y="47" class="sans" font-size="11.8" fill="#6B615A">Free Load Jobs · Native PK Clustering (0 CTAS)</text>
+    <!-- Google BigQuery -->
+    <g transform="translate(0, 260)" filter="url(#cardShadow)">
+      <rect width="324" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#EEF6FF" stroke="#CEE3FF"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#1A62C4">BQ</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">Google BigQuery</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">Free Load Jobs · Native PK Clustering</text>
     </g>
 
-    <!-- S3 / GCS / DBs -->
-    <g transform="translate(0, 238)" filter="url(#cardShadow)">
-      <rect width="350" height="64" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="14" y="13" width="38" height="38" rx="10" fill="#FFF2EC" stroke="#FFD8C7"/>
-      <text x="33" y="37" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#C9460E">S3</text>
-      <text x="64" y="29" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">S3 / GCS / Postgres / MySQL</text>
-      <text x="64" y="47" class="sans" font-size="11.8" fill="#6B615A">ZSTD Parquet · MinIO · R2 · Atomic Swaps</text>
+    <!-- SQL UI, Polars & AI Agents -->
+    <g transform="translate(0, 342)" filter="url(#cardShadow)">
+      <rect width="324" height="70" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
+      <rect x="14" y="16" width="38" height="38" rx="10" fill="#EDFBF3" stroke="#C4F0D7"/>
+      <text x="33" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#127B46">SQL</text>
+      <text x="64" y="32" class="sans" font-size="14" font-weight="700" fill="#1A1614">SQL UI · Polars · AI MCP</text>
+      <text x="64" y="50" class="sans" font-size="11.5" fill="#6B615A">Cloud SQL Editor · Arrow · AI Agents</text>
+    </g>
+  </g>
+
+  <!-- LOWER SECTION: WHERE YOUR 256 MB WORKER RUNS (AWS FARGATE, CLOUD RUN, CLOUDFLARE, DOCKER) -->
+  <line x1="44" y1="556" x2="1396" y2="556" stroke="#1A1614" stroke-opacity="0.08" stroke-width="1"/>
+  <text x="48" y="578" class="mono" font-size="11" font-weight="700" fill="#D4470C" letter-spacing="1.2">WHERE YOUR 256 MB WORKER RUNS · DEPLOY NATIVELY INSIDE YOUR OWN CLOUD</text>
+  <text x="1396" y="578" text-anchor="end" class="sans" font-size="12" font-weight="600" fill="#6B615A">Orchestrated from apitap.dev/cloud · Free Docker · Starter $29 · Pro $99/mo</text>
+
+  <!-- 4 Equal Runtime Cards: w=326, h=148, gap=16 -> 44 + 4*326 + 3*16 = 1396 -->
+  <g transform="translate(44, 592)">
+    <!-- 1. AWS ECS Fargate -->
+    <g transform="translate(0, 0)" filter="url(#cardShadow)">
+      <rect width="326" height="148" rx="15" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.30"/>
+      <rect x="18" y="0" width="290" height="3.5" rx="1.75" fill="#F59E0B"/>
+      <rect x="16" y="16" width="38" height="38" rx="10" fill="#FFF6E8" stroke="#F8D89E"/>
+      <text x="35" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#C26A00">AWS</text>
+      <text x="64" y="32" class="sans" font-size="15" font-weight="800" fill="#171311">AWS ECS Fargate</text>
+      <text x="64" y="49" class="mono" font-size="10.2" font-weight="600" fill="#B45309">SERVERLESS VPC</text>
+      <!-- Live pulse dot -->
+      <circle cx="304" cy="28" r="3.5" fill="#127B46" class="pulse-ring"/>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46"/>
+      <text x="18" y="77" class="sans" font-size="12" fill="#3B332E">✓ Zero-Key IAM Task Role (no static keys)</text>
+      <text x="18" y="96" class="sans" font-size="12" fill="#3B332E">✓ Sits next to RDS, Aurora &amp; S3 Tables</text>
+      <rect x="16" y="112" width="294" height="24" rx="7" fill="#FFF8EE" stroke="#F8D89E" stroke-opacity="0.7"/>
+      <text x="163" y="128" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#B45309">0.5 vCPU / 256 MiB · ~$6/mo Spot</text>
     </g>
 
-    <!-- DataFrames -->
-    <g transform="translate(0, 312)" filter="url(#cardShadow)">
-      <rect width="350" height="64" rx="13" fill="#FFFFFF" stroke="#1A1614" stroke-opacity="0.10"/>
-      <rect x="14" y="13" width="38" height="38" rx="10" fill="#EDFBF3" stroke="#C4F0D7"/>
-      <text x="33" y="37" text-anchor="middle" class="mono" font-size="13" font-weight="800" fill="#127B46">DF</text>
-      <text x="64" y="29" class="sans" font-size="14.5" font-weight="700" fill="#1A1614">Polars · DuckDB · PyArrow</text>
-      <text x="64" y="47" class="sans" font-size="11.8" fill="#6B615A">Zero-Copy Arrow C Stream &amp; Local Parquet</text>
+    <!-- 2. Google Cloud Run -->
+    <g transform="translate(342, 0)" filter="url(#cardShadow)">
+      <rect width="326" height="148" rx="15" fill="#FFFFFF" stroke="#2457C5" stroke-opacity="0.28"/>
+      <rect x="18" y="0" width="290" height="3.5" rx="1.75" fill="#2563EB"/>
+      <rect x="16" y="16" width="38" height="38" rx="10" fill="#EEF5FF" stroke="#C7DFFE"/>
+      <text x="35" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#2457C5">GCP</text>
+      <text x="64" y="32" class="sans" font-size="15" font-weight="800" fill="#171311">Google Cloud Run</text>
+      <text x="64" y="49" class="mono" font-size="10.2" font-weight="600" fill="#2457C5">SERVERLESS GCP</text>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46" class="pulse-ring"/>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46"/>
+      <text x="18" y="77" class="sans" font-size="12" fill="#3B332E">✓ Native GCP Service Account (ADC)</text>
+      <text x="18" y="96" class="sans" font-size="12" fill="#3B332E">✓ Sits next to Cloud SQL, GCS &amp; BigQuery</text>
+      <rect x="16" y="112" width="294" height="24" rx="7" fill="#F0F6FF" stroke="#C7DFFE" stroke-opacity="0.8"/>
+      <text x="163" y="128" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#1D4ED8">Zero JSON keys · Free BigQuery loads</text>
+    </g>
+
+    <!-- 3. Cloudflare Containers -->
+    <g transform="translate(684, 0)" filter="url(#cardShadow)">
+      <rect width="326" height="148" rx="15" fill="#FFFFFF" stroke="#E05D0F" stroke-opacity="0.28"/>
+      <rect x="18" y="0" width="290" height="3.5" rx="1.75" fill="#F97316"/>
+      <rect x="16" y="16" width="38" height="38" rx="10" fill="#FFF2E8" stroke="#FDD2B2"/>
+      <text x="35" y="40" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#D9530A">CF</text>
+      <text x="64" y="32" class="sans" font-size="15" font-weight="800" fill="#171311">Cloudflare Containers</text>
+      <text x="64" y="49" class="mono" font-size="10.2" font-weight="600" fill="#D9530A">WORKERS + EDGE</text>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46" class="pulse-ring"/>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46"/>
+      <text x="18" y="77" class="sans" font-size="12" fill="#3B332E">✓ Cloudflare Worker + isolated Container</text>
+      <text x="18" y="96" class="sans" font-size="12" fill="#3B332E">✓ Global deploy in seconds · zero VPC ops</text>
+      <rect x="16" y="112" width="294" height="24" rx="7" fill="#FFF5EE" stroke="#FDD2B2" stroke-opacity="0.8"/>
+      <text x="163" y="128" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#C9460E">Great for R2, Iceberg &amp; cloud DBs</text>
+    </g>
+
+    <!-- 4. Plain Docker & Python (Free Tier) -->
+    <g transform="translate(1026, 0)" filter="url(#cardShadow)">
+      <rect width="326" height="148" rx="15" fill="#FFFFFF" stroke="#127B46" stroke-opacity="0.28"/>
+      <rect x="18" y="0" width="290" height="3.5" rx="1.75" fill="#10B981"/>
+      <rect x="16" y="16" width="38" height="38" rx="10" fill="#EDFBF3" stroke="#BBEAD1"/>
+      <text x="35" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="800" fill="#127B46">OSS</text>
+      <text x="64" y="32" class="sans" font-size="15" font-weight="800" fill="#171311">Docker &amp; Python</text>
+      <text x="64" y="49" class="mono" font-size="10.2" font-weight="600" fill="#127B46">FREE TIER · MIT</text>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46" class="pulse-ring"/>
+      <circle cx="304" cy="28" r="3.5" fill="#127B46"/>
+      <text x="18" y="77" class="sans" font-size="12" fill="#3B332E">✓ Free 2-table Cloud Docker tier included</text>
+      <text x="18" y="96" class="sans" font-size="12" fill="#3B332E">✓ Self-host on any VM, VPS, or laptop</text>
+      <rect x="16" y="112" width="294" height="24" rx="7" fill="#EDFBF3" stroke="#BBEAD1" stroke-opacity="0.9"/>
+      <text x="163" y="128" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#127B46">pip install apitap · ghcr.io/apitap</text>
     </g>
   </g>
 
   <!-- FOOTER STRIP -->
-  <g transform="translate(44, 622)">
+  <g transform="translate(44, 760)">
     <line x1="0" y1="0" x2="1352" y2="0" stroke="#1A1614" stroke-opacity="0.08"/>
 
     <!-- Box 1 -->
-    <g transform="translate(0, 14)">
-      <rect width="440" height="54" rx="11" fill="#FFFFFF" fill-opacity="0.88" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="16" y="24" class="sans" font-size="12.5" font-weight="700" fill="#1A1614">Python Library (OSS · MIT)</text>
-      <text x="16" y="41" class="sans" font-size="11.2" fill="#6B615A">One call, no daemon, GIL released</text>
-      <rect x="282" y="13" width="144" height="28" rx="7" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.22"/>
-      <text x="354" y="31" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#C93D06">pip install apitap</text>
+    <g transform="translate(0, 12)">
+      <rect width="440" height="50" rx="11" fill="#FFFFFF" fill-opacity="0.90" stroke="#1A1614" stroke-opacity="0.09"/>
+      <text x="16" y="22" class="sans" font-size="12.5" font-weight="700" fill="#1A1614">Open-Source Library (MIT)</text>
+      <text x="16" y="39" class="sans" font-size="11.2" fill="#6B615A">1 line of Python · Pure Rust core</text>
+      <rect x="282" y="11" width="144" height="28" rx="7" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.22"/>
+      <text x="354" y="29" text-anchor="middle" class="mono" font-size="11.4" font-weight="600" fill="#C93D06">pip install apitap</text>
     </g>
 
     <!-- Box 2 -->
-    <g transform="translate(456, 14)">
-      <rect width="440" height="54" rx="11" fill="#FFFFFF" fill-opacity="0.88" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="16" y="24" class="sans" font-size="12.5" font-weight="700" fill="#1A1614">BYOC VPC Agent (Zero Data Custody)</text>
-      <text x="16" y="41" class="sans" font-size="11.2" fill="#6B615A">Managed UI at apitap.dev/cloud</text>
-      <rect x="266" y="13" width="160" height="28" rx="7" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.22"/>
-      <text x="346" y="31" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#C93D06">ghcr.io/apitap/agent</text>
+    <g transform="translate(456, 12)">
+      <rect width="440" height="50" rx="11" fill="#FFFFFF" fill-opacity="0.90" stroke="#1A1614" stroke-opacity="0.09"/>
+      <text x="16" y="22" class="sans" font-size="12.5" font-weight="700" fill="#1A1614">BYOC Cloud Control Plane</text>
+      <text x="16" y="39" class="sans" font-size="11.2" fill="#6B615A">Fargate · Cloud Run · Cloudflare · Docker</text>
+      <rect x="284" y="11" width="142" height="28" rx="7" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.22"/>
+      <text x="355" y="29" text-anchor="middle" class="mono" font-size="11.4" font-weight="600" fill="#C93D06">apitap.dev/cloud</text>
     </g>
 
     <!-- Box 3 -->
-    <g transform="translate(912, 14)">
-      <rect width="440" height="54" rx="11" fill="#FFFFFF" fill-opacity="0.88" stroke="#1A1614" stroke-opacity="0.09"/>
-      <text x="16" y="24" class="sans" font-size="12.5" font-weight="700" fill="#1A1614">AI Agents &amp; MCP Native</text>
-      <text x="16" y="41" class="sans" font-size="11.2" fill="#6B615A">Claude Code · Cursor · Antigravity</text>
-      <rect x="296" y="13" width="130" height="28" rx="7" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.22"/>
-      <text x="361" y="31" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#C93D06">uvx apitap-mcp</text>
+    <g transform="translate(912, 12)">
+      <rect width="440" height="50" rx="11" fill="#FFFFFF" fill-opacity="0.90" stroke="#1A1614" stroke-opacity="0.09"/>
+      <text x="16" y="22" class="sans" font-size="12.5" font-weight="700" fill="#1A1614">AI Agents &amp; LLM Tooling</text>
+      <text x="16" y="39" class="sans" font-size="11.2" fill="#6B615A">Claude Code · Cursor · apitap.dev/llms.txt</text>
+      <rect x="296" y="11" width="130" height="28" rx="7" fill="#FFF4EC" stroke="#E2490B" stroke-opacity="0.22"/>
+      <text x="361" y="29" text-anchor="middle" class="mono" font-size="11.4" font-weight="600" fill="#C93D06">uvx apitap-mcp</text>
     </g>
   </g>
 </svg>
