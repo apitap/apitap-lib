@@ -306,6 +306,7 @@ impl GcsConn {
                         .post(&url)
                         .bearer_auth(&tok)
                         .header("content-type", "application/octet-stream")
+                        .header("content-length", body.len().to_string())
                         .body(body.clone())
                 },
                 "upload",
@@ -334,6 +335,7 @@ impl GcsConn {
                         .post(&url)
                         .bearer_auth(&tok)
                         .header("content-type", "application/octet-stream")
+                        .header("content-length", body.len().to_string())
                         .body(body.clone())
                 },
                 "upload",
@@ -438,7 +440,8 @@ impl GcsConn {
                     let r = self
                         .client
                         .put(session)
-                        .header("content-range", range.clone());
+                        .header("content-range", range.clone())
+                        .header("content-length", bytes.len().to_string());
                     let r = match crc32c {
                         Some(c) => r.header("x-goog-hash", format!("crc32c={c}")),
                         None => r,
@@ -1260,5 +1263,58 @@ mod tests {
             format!("{root}{}/", a.token()),
             format!("{root}{}/", b.token())
         );
+    }
+
+    /// Real Google Cloud Storage (GFE) rejects any POST/PUT lacking an explicit
+    /// `Content-Length` header with `411 Length Required` — including 0-byte
+    /// lock markers from `GcsGuard::create_marker` and 0-byte final chunks.
+    #[tokio::test]
+    async fn uploads_and_empty_markers_always_send_explicit_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let has_cl = req
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("content-length:"));
+                let resp = if has_cl {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                } else {
+                    "HTTP/1.1 411 Length Required\r\nContent-Length: 15\r\nConnection: close\r\n\r\nLength Required"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let conn = GcsConn::from_static_token(
+            reqwest::Client::new(),
+            "e2e-bkt".into(),
+            "tok".into(),
+            Some(format!("http://{addr}")),
+        );
+        conn.simple_upload("staging/lock", Vec::new()).await.unwrap();
+        let _ = conn
+            .simple_upload_recycle("staging/part", Vec::new())
+            .await
+            .unwrap();
+        conn.put_chunk(
+            &format!("http://{addr}/upload/session"),
+            0,
+            Vec::new(),
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+        srv.await.unwrap();
     }
 }
