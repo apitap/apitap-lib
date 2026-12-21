@@ -1,4 +1,4 @@
-# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.73.2`)
+# Connection URLs, Route Matrix & Batch CDC Reference (`apitap 0.73.3`)
 
 ## 1. All Supported Connection URLs
 

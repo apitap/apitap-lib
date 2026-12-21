@@ -136,6 +136,276 @@ pub(crate) async fn schema(src_url: &str, table: &str) -> Result<Vec<ArrowField>
         .collect())
 }
 
+/// Check whether a list of `[lo, hi]` key intervals is clustered enough that per-range
+/// join passes will prune at least half of files/row-groups on average (avoiding disk spill).
+pub(crate) fn spans_prune_passes(bounds: &[(i64, i64)]) -> bool {
+    if bounds.len() < 2 {
+        return false;
+    }
+    let g_min = bounds.iter().map(|b| b.0).min().unwrap_or(0);
+    let g_max = bounds.iter().map(|b| b.1).max().unwrap_or(0);
+    let global_span = g_max as i128 - g_min as i128 + 1;
+    if global_span <= 1 {
+        return false;
+    }
+    let total_span: i128 = bounds
+        .iter()
+        .map(|&(a, b)| (b as i128 - a as i128 + 1).max(1))
+        .sum();
+    total_span <= (global_span * bounds.len() as i128) / 2
+}
+
+/// Extract integer min/max bounds from Parquet row-group statistics for `pq_idx`.
+/// Returns `None` if any non-empty, non-all-NULL row group lacks integer statistics.
+fn parquet_file_int_bounds(md: &ParquetMetaData, pq_idx: usize) -> Option<(Option<i64>, Option<i64>)> {
+    let mut lo: Option<i64> = None;
+    let mut hi: Option<i64> = None;
+    for rg in md.row_groups() {
+        if rg.num_rows() == 0 {
+            continue;
+        }
+        let stats = rg.column(pq_idx).statistics()?;
+        if let Some(nc) = stats.null_count_opt() {
+            if nc as i64 >= rg.num_rows() {
+                continue;
+            }
+        }
+        let (mn, mx) = match stats {
+            Statistics::Int32(s) => (i64::from(*s.min_opt()?), i64::from(*s.max_opt()?)),
+            Statistics::Int64(s) => (*s.min_opt()?, *s.max_opt()?),
+            _ => return None,
+        };
+        lo = Some(lo.map_or(mn, |cur| cur.min(mn)));
+        hi = Some(hi.map_or(mx, |cur| cur.max(mx)));
+    }
+    Some((lo, hi))
+}
+
+/// Fetch and parse all alive `DataContentType::Data` manifest entries for the current snapshot.
+async fn load_alive_data_files(
+    meta: &iceberg::spec::TableMetadata,
+    storage: &IceStorage,
+    bucket: &str,
+) -> Result<Option<Vec<DataFile>>> {
+    let Some(snap) = meta.current_snapshot() else {
+        return Ok(None);
+    };
+    let list_key = object_key_for_uri(bucket, snap.manifest_list())?;
+    let list_bytes = storage.get_object(&list_key).await?;
+    let list = ManifestList::parse_with_version(&list_bytes, meta.format_version())
+        .map_err(|e| Error::Transfer(format!("iceberg read: manifest list: {e}")))?;
+
+    let manifest_paths: Vec<String> = list
+        .entries()
+        .iter()
+        .map(|mf| mf.manifest_path.clone())
+        .collect();
+    let parsed_manifests: Vec<Manifest> = stream::iter(manifest_paths)
+        .map(|mf_path| {
+            let st = storage.clone();
+            let bkt = bucket.to_string();
+            async move {
+                let key = object_key_for_uri(&bkt, &mf_path)?;
+                let bytes = st.get_object(&key).await?;
+                Manifest::parse_avro(&bytes).map_err(|e| {
+                    Error::Transfer(format!("iceberg read: manifest '{mf_path}': {e}"))
+                })
+            }
+        })
+        .buffered(4)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut out = Vec::new();
+    for manifest in parsed_manifests {
+        for entry in manifest.entries() {
+            if !entry.is_alive() {
+                continue;
+            }
+            let df = entry.data_file();
+            if df.content_type() == DataContentType::Data && df.record_count() > 0 {
+                out.push(df.clone());
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Resolve an integer column's `ColSpec` from an Iceberg table's current schema.
+fn resolve_int_col_spec(meta: &iceberg::spec::TableMetadata, col: &str) -> Option<ColSpec> {
+    let clean = col.trim().trim_matches(|c| c == '"' || c == '`');
+    let f = meta
+        .current_schema()
+        .as_struct()
+        .fields()
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(clean))?;
+    let af = iceberg_field_to_arrow(f);
+    if !matches!(
+        af.kind,
+        ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64
+    ) {
+        return None;
+    }
+    Some(ColSpec {
+        field_id: f.id,
+        name: f.name.clone(),
+        kind: af.kind,
+        is_uuid: false,
+    })
+}
+
+/// Metadata-only integer `[min, max]` key range from Iceberg v2 manifest bounds
+/// (0 Parquet data files fetched when manifests carry `lower_bounds`/`upper_bounds`;
+/// falls back to 64 KiB Parquet footer statistics if a file lacks manifest bounds).
+/// Returns:
+/// - `Ok(Some((Some(lo), Some(hi))))` when bounds are known,
+/// - `Ok(Some((None, None)))` when the table has 0 alive non-NULL rows,
+/// - `Ok(None)` when column is non-integer or any non-empty row group lacks stats.
+pub(crate) async fn key_range(
+    src_url: &str,
+    table: &str,
+    col: &str,
+) -> Result<Option<(Option<i64>, Option<i64>)>> {
+    let (_conn, loaded, storage, bucket) = open_for_read(src_url, table).await?;
+    let Some(col_spec) = resolve_int_col_spec(&loaded.metadata, col) else {
+        return Ok(None);
+    };
+    let Some(data_files) = load_alive_data_files(&loaded.metadata, &storage, &bucket).await? else {
+        return Ok(Some((None, None)));
+    };
+    let fid = col_spec.field_id;
+    let mut global_min: Option<i64> = None;
+    let mut global_max: Option<i64> = None;
+
+    for df in &data_files {
+        if let (Some(&vc), Some(&nc)) = (
+            df.value_counts().get(&fid),
+            df.null_value_counts().get(&fid),
+        ) {
+            if vc > 0 && nc >= vc {
+                continue;
+            }
+        }
+        if let (Some(lo_v), Some(hi_v)) = (
+            df.lower_bounds().get(&fid).and_then(datum_as_i64),
+            df.upper_bounds().get(&fid).and_then(datum_as_i64),
+        ) {
+            if lo_v <= hi_v {
+                global_min = Some(global_min.map_or(lo_v, |cur| cur.min(lo_v)));
+                global_max = Some(global_max.map_or(hi_v, |cur| cur.max(hi_v)));
+                continue;
+            }
+        }
+        // Fallback: fetch only the Parquet footer to inspect row-group min/max stats.
+        let uri = df.file_path();
+        let key = object_key_for_uri(&bucket, uri)?;
+        let (md, _, _) =
+            fetch_parquet_footer(&storage, &key, uri, df.file_size_in_bytes()).await?;
+        let resolved = resolve_parquet_columns(&md, std::slice::from_ref(&col_spec));
+        let Some(pq_idx) = resolved[0] else {
+            // Pre-evolution file missing this column -> all NULL for this file.
+            continue;
+        };
+        let Some((lo_opt, hi_opt)) = parquet_file_int_bounds(&md, pq_idx) else {
+            return Ok(None);
+        };
+        if let (Some(lo_v), Some(hi_v)) = (lo_opt, hi_opt) {
+            if lo_v <= hi_v {
+                global_min = Some(global_min.map_or(lo_v, |cur| cur.min(lo_v)));
+                global_max = Some(global_max.map_or(hi_v, |cur| cur.max(hi_v)));
+            }
+        }
+    }
+
+    Ok(Some((global_min, global_max)))
+}
+
+/// Returns `true` if multi-pass join key ranges over `col` will prune >= 50% of this
+/// Iceberg probe table's files (or row groups in a single-file table), avoiding disk spill.
+pub(crate) async fn probe_prunes_passes(src_url: &str, table: &str, col: &str) -> bool {
+    let Ok((_conn, loaded, storage, bucket)) = open_for_read(src_url, table).await else {
+        return false;
+    };
+    let Some(col_spec) = resolve_int_col_spec(&loaded.metadata, col) else {
+        return false;
+    };
+    let Ok(Some(data_files)) = load_alive_data_files(&loaded.metadata, &storage, &bucket).await
+    else {
+        return false;
+    };
+    let fid = col_spec.field_id;
+    let non_null_files: Vec<&DataFile> = data_files
+        .iter()
+        .filter(|df| {
+            !matches!(
+                (df.value_counts().get(&fid), df.null_value_counts().get(&fid)),
+                (Some(&vc), Some(&nc)) if vc > 0 && nc >= vc
+            )
+        })
+        .collect();
+
+    if non_null_files.len() >= 2 {
+        let mut bounds = Vec::with_capacity(non_null_files.len());
+        for df in &non_null_files {
+            match (
+                df.lower_bounds().get(&fid).and_then(datum_as_i64),
+                df.upper_bounds().get(&fid).and_then(datum_as_i64),
+            ) {
+                (Some(lo), Some(hi)) if lo <= hi => bounds.push((lo, hi)),
+                _ => return false,
+            }
+        }
+        return spans_prune_passes(&bounds);
+    }
+
+    if let [df] = non_null_files.as_slice() {
+        let Ok(key) = object_key_for_uri(&bucket, df.file_path()) else {
+            return false;
+        };
+        let Ok((md, _, _)) =
+            fetch_parquet_footer(&storage, &key, df.file_path(), df.file_size_in_bytes()).await
+        else {
+            return false;
+        };
+        let Some(pq_idx) = resolve_parquet_columns(&md, std::slice::from_ref(&col_spec))[0] else {
+            return false;
+        };
+        let mut rg_bounds = Vec::new();
+        for rg in md.row_groups() {
+            if rg.num_rows() == 0 {
+                continue;
+            }
+            let Some(stats) = rg.column(pq_idx).statistics() else {
+                return false;
+            };
+            if let Some(nc) = stats.null_count_opt() {
+                if nc as i64 >= rg.num_rows() {
+                    continue;
+                }
+            }
+            match stats {
+                Statistics::Int32(s) => match (s.min_opt(), s.max_opt()) {
+                    (Some(&mn), Some(&mx)) if mn <= mx => {
+                        rg_bounds.push((i64::from(mn), i64::from(mx)))
+                    }
+                    _ => return false,
+                },
+                Statistics::Int64(s) => match (s.min_opt(), s.max_opt()) {
+                    (Some(&mn), Some(&mx)) if mn <= mx => rg_bounds.push((mn, mx)),
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        return spans_prune_passes(&rg_bounds);
+    }
+
+    false
+}
+
 /// Fast row-count estimate from Iceberg snapshot summary (`total-records`) — 0 data/manifest I/O.
 pub(crate) async fn row_estimate(src_url: &str, table: &str) -> Option<f64> {
     let (_conn, loaded, _storage, _bucket) = open_for_read(src_url, table).await.ok()?;
@@ -1259,7 +1529,12 @@ where
                 bi.has_id() && bi.id() == fid
             })
         } else {
-            None
+            cols.iter()
+                .find(|c| c.field_id == fid)
+                .and_then(|spec| {
+                    (0..descr.num_columns())
+                        .find(|&i| descr.column(i).name().eq_ignore_ascii_case(&spec.name))
+                })
         }
     });
 
@@ -1494,8 +1769,9 @@ async fn load_position_deletes(
 }
 
 /// Filter one decoded batch against `PositionDeletes` (`data_seq <= del_seq`),
-/// `EqualityDeletes` (`data_seq < del_seq`), and `KeyGate`s, returning ONLY the first
-/// `num_projected` columns compacted to the surviving rows.
+/// `EqualityDeletes` (`data_seq < del_seq`), `KeyGate`s, and optional exact `[lo, hi]`
+/// `key_range_col`, returning ONLY the first `num_projected` columns compacted to the
+/// surviving rows.
 #[allow(clippy::too_many_arguments)]
 fn filter_and_project_batch(
     file_row_offset: i64,
@@ -1506,6 +1782,7 @@ fn filter_and_project_batch(
     pos_del_map: Option<&FoldMap<i64, i64>>,
     eq_indices: &[(&EqDeleteIndex, Vec<usize>)],
     gates: &[Arc<KeyGate>],
+    key_range_col: Option<(usize, i64, i64)>,
     kbuf: &mut Vec<u8>,
 ) -> Option<ArrowBatch> {
     if nrows == 0 {
@@ -1516,16 +1793,29 @@ fn filter_and_project_batch(
     let has_gates = !gates.is_empty();
 
     if !has_pos && !has_eq && !has_gates {
-        let mut proj = all_cols;
-        proj.truncate(num_projected);
-        return Some(ArrowBatch {
-            rows: nrows,
-            cols: proj,
-        });
+        let all_in_range = match key_range_col {
+            None => true,
+            Some((kpos, lo, hi)) => (0..nrows)
+                .all(|r| matches!(col_i64_at(&all_cols[kpos], r), Some(k) if k >= lo && k <= hi)),
+        };
+        if all_in_range {
+            let mut proj = all_cols;
+            proj.truncate(num_projected);
+            return Some(ArrowBatch {
+                rows: nrows,
+                cols: proj,
+            });
+        }
     }
 
     let mut kept = Vec::with_capacity(nrows);
     'row: for r in 0..nrows {
+        if let Some((kpos, lo, hi)) = key_range_col {
+            match col_i64_at(&all_cols[kpos], r) {
+                Some(k) if k >= lo && k <= hi => {}
+                _ => continue 'row,
+            }
+        }
         if let Some(pm) = pos_del_map {
             let pos = file_row_offset + r as i64;
             if pm.get(&pos).is_some_and(|&del_seq| data_seq <= del_seq) {
@@ -1657,12 +1947,18 @@ pub(crate) async fn start(
         None => ordered_all.into_iter().unzip(),
     };
 
-    // Resolve optional integer range hint for manifest + row-group pruning.
+    // Resolve optional integer range hint for manifest, row-group, and exact row-level pruning.
     let key_range_fid: Option<(i32, i64, i64)> = opts.key_range_hint.as_ref().and_then(|(col, lo, hi)| {
         let clean = col.trim().trim_matches(|c| c == '"' || c == '`');
         all_fields
             .iter()
-            .find(|f| f.name.eq_ignore_ascii_case(clean))
+            .find(|f| {
+                f.name.eq_ignore_ascii_case(clean)
+                    && matches!(
+                        iceberg_field_to_arrow(f).kind,
+                        ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64
+                    )
+            })
             .map(|f| (f.id, *lo, *hi))
     });
 
@@ -1834,6 +2130,17 @@ pub(crate) async fn start(
                             applicable_eq.push((eq, positions));
                         }
 
+                        let mut key_range_col: Option<(usize, i64, i64)> = None;
+                        if let Some((fid, lo, hi)) = key_range_fid {
+                            if let Some(pos) = file_cols.iter().position(|c| c.field_id == fid) {
+                                key_range_col = Some((pos, lo, hi));
+                            } else if let Some(spec) = specs_map.get(&fid) {
+                                let pos = file_cols.len();
+                                file_cols.push(spec.clone());
+                                key_range_col = Some((pos, lo, hi));
+                            }
+                        }
+
                         let pos_del_for_file = pds.get(&df.uri);
                         let mut kbuf = Vec::with_capacity(32);
                         let mut batches_to_send: Vec<ArrowBatch> = Vec::new();
@@ -1844,19 +2151,7 @@ pub(crate) async fn start(
                         // by streaming row group by row group below.
                         let resolved = resolve_parquet_columns(&md, &file_cols);
                         let descr = md.file_metadata().schema_descr();
-                        let rg_filter_pq_idx = key_range_fid.and_then(|(fid, _, _)| {
-                            let any_has_id = (0..descr.num_columns())
-                                .any(|i| descr.column(i).self_type().get_basic_info().has_id());
-                            if any_has_id {
-                                (0..descr.num_columns()).find(|&i| {
-                                    let col = descr.column(i);
-                                    let bi = col.self_type().get_basic_info();
-                                    bi.has_id() && bi.id() == fid
-                                })
-                            } else {
-                                None
-                            }
-                        });
+                        let rg_filter_pq_idx = key_range_col.and_then(|(pos, _, _)| resolved[pos]);
 
                         let mut file_row_offset: i64 = 0;
                         for (rg_idx, rg) in md.row_groups().iter().enumerate() {
@@ -1944,6 +2239,7 @@ pub(crate) async fn start(
                                     pos_del_for_file,
                                     &applicable_eq,
                                     &gs,
+                                    key_range_col,
                                     &mut kbuf,
                                 ) {
                                     batches_to_send.push(batch);
@@ -2281,6 +2577,7 @@ mod tests {
             Some(&pos_map),
             &[(&eq_idx, vec![0])],
             &[],
+            None,
             &mut kbuf,
         )
         .unwrap();
@@ -2305,6 +2602,7 @@ mod tests {
             Some(&pos_map),
             &[(&eq_idx, vec![0])],
             &[],
+            None,
             &mut kbuf,
         )
         .unwrap();
@@ -2352,5 +2650,527 @@ mod tests {
             .null_value_counts(HashMap::from([(1, 50)]));
         let df_null = b_null.build().unwrap();
         assert!(!data_file_matches_key_range(&df_null, 1, 0, 1_000_000));
+    }
+
+    #[test]
+    fn ice_read_filter_and_project_batch_exact_key_range_and_spans() {
+        assert!(spans_prune_passes(&[(1, 100), (101, 200), (201, 300)]));
+        assert!(!spans_prune_passes(&[(1, 300), (1, 300)]));
+        assert!(!spans_prune_passes(&[(1, 300)]));
+
+        let mut kbuf = Vec::new();
+        // Projected col 0 = val, hidden key col 1 = id (with a NULL at row 2).
+        let make_cols = || {
+            vec![
+                FinishedCol::I64 {
+                    validity: None,
+                    data: vec![100, 200, 300, 400, 500],
+                },
+                FinishedCol::I64 {
+                    validity: Some(vec![0b11011]), // row 2 is NULL
+                    data: vec![10, 20, 30, 40, 50],
+                },
+            ]
+        };
+
+        // Boundary filter [15, 45] keeps id=20 (row 1) and id=40 (row 3); skips NULL row 2.
+        let b = filter_and_project_batch(
+            0,
+            5,
+            make_cols(),
+            1, // only project col 0 (val), truncate hidden key col 1
+            1,
+            None,
+            &[],
+            &[],
+            Some((1, 15, 45)),
+            &mut kbuf,
+        )
+        .unwrap();
+        assert_eq!(b.rows, 2);
+        assert_eq!(b.cols.len(), 1);
+        assert_eq!(
+            b.cols[0],
+            FinishedCol::I64 {
+                validity: None,
+                data: vec![200, 400],
+            }
+        );
+
+        // Interior fast path: all rows valid & in [1, 100] -> zero-copy truncation.
+        let interior_cols = vec![
+            FinishedCol::I64 {
+                validity: None,
+                data: vec![100, 200],
+            },
+            FinishedCol::I64 {
+                validity: None,
+                data: vec![10, 20],
+            },
+        ];
+        let bi = filter_and_project_batch(
+            0,
+            2,
+            interior_cols,
+            1,
+            1,
+            None,
+            &[],
+            &[],
+            Some((1, 1, 100)),
+            &mut kbuf,
+        )
+        .unwrap();
+        assert_eq!(bi.rows, 2);
+        assert_eq!(bi.cols.len(), 1);
+    }
+
+    fn build_id_grp_val_parquet(ids: &[i64], grp_mod: i64, val_mult: i64) -> Vec<u8> {
+        let fields: Vec<Arc<PqType>> = vec![
+            Arc::new(
+                PqType::primitive_type_builder("id", PhysicalType::INT64)
+                    .with_id(Some(1))
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            ),
+            Arc::new(
+                PqType::primitive_type_builder("grp", PhysicalType::INT64)
+                    .with_id(Some(2))
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            ),
+            Arc::new(
+                PqType::primitive_type_builder("val", PhysicalType::INT64)
+                    .with_id(Some(3))
+                    .with_repetition(parquet::basic::Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            ),
+        ];
+        let schema = Arc::new(
+            PqType::group_type_builder("schema")
+                .with_fields(fields)
+                .build()
+                .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .set_dictionary_enabled(false)
+                .build(),
+        );
+        let mut buf = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let defs = vec![1i16; ids.len()];
+        {
+            let mut cw = rg.next_column().unwrap().unwrap();
+            cw.typed::<parquet::data_type::Int64Type>()
+                .write_batch(ids, Some(&defs), None)
+                .unwrap();
+            cw.close().unwrap();
+        }
+        {
+            let grps: Vec<i64> = ids.iter().map(|&id| id % grp_mod).collect();
+            let mut cw = rg.next_column().unwrap().unwrap();
+            cw.typed::<parquet::data_type::Int64Type>()
+                .write_batch(&grps, Some(&defs), None)
+                .unwrap();
+            cw.close().unwrap();
+        }
+        {
+            let vals: Vec<i64> = ids.iter().map(|&id| id * val_mult).collect();
+            let mut cw = rg.next_column().unwrap().unwrap();
+            cw.typed::<parquet::data_type::Int64Type>()
+                .write_batch(&vals, Some(&defs), None)
+                .unwrap();
+            cw.close().unwrap();
+        }
+        rg.close().unwrap();
+        writer.close().unwrap();
+        buf
+    }
+
+    async fn build_mock_iceberg_table(
+        bucket: &str,
+        table: &str,
+        parts: &[(String, i64, i64, Vec<u8>)],
+    ) -> (String, Vec<(String, Vec<u8>)>) {
+        use iceberg::io::FileIO;
+        use iceberg::spec::{
+            ManifestListWriter, ManifestWriterBuilder, NestedField, PartitionSpec, PrimitiveType,
+            Schema, Type,
+        };
+        let ice_schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(2, "grp", Type::Primitive(PrimitiveType::Long)).into(),
+                    NestedField::optional(3, "val", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let pspec = PartitionSpec::builder(ice_schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let mem_io = FileIO::new_with_memory();
+        let mf_mem = format!("memory:/{table}-mf.avro");
+        let mf_out = mem_io.new_output(&mf_mem).unwrap();
+        let mut mw = ManifestWriterBuilder::new(mf_out, Some(1), ice_schema.clone(), pspec)
+            .build_v2_data();
+        let mut objects: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total_records = 0u64;
+        for (fname, lo, hi, bytes) in parts {
+            let key = format!("{table}/data/{fname}");
+            let uri = format!("s3://{bucket}/{key}");
+            let n = (*hi - *lo + 1) as u64;
+            total_records += n;
+            let mut b = DataFileBuilder::default();
+            b.content(DataContentType::Data)
+                .file_path(uri)
+                .file_format(DataFileFormat::Parquet)
+                .partition(Struct::empty())
+                .record_count(n)
+                .file_size_in_bytes(bytes.len() as u64)
+                .value_counts(HashMap::from([(1, n), (2, n), (3, n)]))
+                .null_value_counts(HashMap::from([(1, 0), (2, 0), (3, 0)]))
+                .lower_bounds(HashMap::from([(1, Datum::long(*lo))]))
+                .upper_bounds(HashMap::from([(1, Datum::long(*hi))]));
+            mw.add_file(b.build().unwrap(), 1).unwrap();
+            objects.push((key, bytes.clone()));
+        }
+        let mut mf = mw.write_manifest_file().await.unwrap();
+        let mf_key = format!("{table}/metadata/mf-1.avro");
+        mf.manifest_path = format!("s3://{bucket}/{mf_key}");
+        mf.sequence_number = 1;
+        mf.min_sequence_number = 1;
+        let mf_bytes = mem_io.new_input(&mf_mem).unwrap().read().await.unwrap().to_vec();
+        objects.push((mf_key, mf_bytes));
+
+        let ml_mem = format!("memory:/{table}-ml.avro");
+        let ml_out = mem_io.new_output(&ml_mem).unwrap().writer().await.unwrap();
+        let mut mlw = ManifestListWriter::v2(ml_out, 1, None, 1);
+        mlw.add_manifests(vec![mf].into_iter()).unwrap();
+        mlw.close().await.unwrap();
+        let ml_key = format!("{table}/metadata/snap-1.avro");
+        let ml_uri = format!("s3://{bucket}/{ml_key}");
+        let ml_bytes = mem_io.new_input(&ml_mem).unwrap().read().await.unwrap().to_vec();
+        objects.push((ml_key, ml_bytes));
+
+        let meta_json = serde_json::json!({
+            "metadata": {
+                "format-version": 2,
+                "table-uuid": format!("00000000-0000-0000-0000-{:012}", table.len()),
+                "location": format!("s3://{bucket}/{table}"),
+                "last-sequence-number": 1,
+                "last-updated-ms": 1700000000000i64,
+                "last-column-id": 3,
+                "current-schema-id": 0,
+                "schemas": [{
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [
+                        {"id": 1, "name": "id", "required": false, "type": "long"},
+                        {"id": 2, "name": "grp", "required": false, "type": "long"},
+                        {"id": 3, "name": "val", "required": false, "type": "long"}
+                    ]
+                }],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999,
+                "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}],
+                "current-snapshot-id": 1,
+                "snapshots": [{
+                    "snapshot-id": 1,
+                    "sequence-number": 1,
+                    "timestamp-ms": 1700000000000i64,
+                    "manifest-list": ml_uri,
+                    "summary": {
+                        "operation": "append",
+                        "total-records": total_records.to_string()
+                    },
+                    "schema-id": 0
+                }],
+                "snapshot-log": [{"timestamp-ms": 1700000000000i64, "snapshot-id": 1}]
+            }
+        })
+        .to_string();
+        (meta_json, objects)
+    }
+
+    async fn start_mock_iceberg_env(
+        tables: HashMap<String, String>,
+        objects: HashMap<String, Vec<u8>>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let cat_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cat_port = cat_ln.local_addr().unwrap().port();
+        let s3_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_port = s3_ln.local_addr().unwrap().port();
+
+        let tables_arc = Arc::new(tables);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cat_ln.accept().await else {
+                    break;
+                };
+                let tbls = Arc::clone(&tables_arc);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let _method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                    let (status, body) = if path == "/v1/config" {
+                        ("200 OK", r#"{"defaults":{},"overrides":{}}"#.to_string())
+                    } else if let Some(tname) = path.strip_prefix("/v1/namespaces/ns/tables/") {
+                        if let Some(m) = tbls.get(tname) {
+                            ("200 OK", m.clone())
+                        } else {
+                            ("404 Not Found", "{}".to_string())
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let objs_arc = Arc::new(objects);
+        let gets_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let gets_srv = Arc::clone(&gets_log);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = s3_ln.accept().await else {
+                    break;
+                };
+                let objs = Arc::clone(&objs_arc);
+                let glog = Arc::clone(&gets_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let _method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                    let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| k).unwrap_or("");
+                    let mut range_hdr: Option<(usize, usize)> = None;
+                    for ln in lines {
+                        if let Some(v) = ln.strip_prefix("range:").or_else(|| ln.strip_prefix("Range:")) {
+                            if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                if let Some((a, b)) = spec.split_once('-') {
+                                    if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                                        range_hdr = Some((s, e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    glog.lock().unwrap().push(key.to_string());
+                    if let Some(data) = objs.get(key) {
+                        let (status, slice): (&str, &[u8]) = match range_hdr {
+                            Some((s, e)) if s < data.len() => {
+                                ("206 Partial Content", &data[s..=(e.min(data.len() - 1))])
+                            }
+                            _ => ("200 OK", data.as_slice()),
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let url = format!(
+            "iceberg://127.0.0.1:{cat_port}/ns?tls=false&endpoint=http://127.0.0.1:{s3_port}&access_key_id=AK&secret_access_key=SK"
+        );
+        (url, gets_log)
+    }
+
+    fn run_big_stack<F>(fut_fn: impl FnOnce() -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(fut_fn());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn ice_read_sql_where_prunes_non_overlapping_manifests_zero_gets() {
+        run_big_stack(|| async {
+        let p1 = build_id_grp_val_parquet(&(1..=100).collect::<Vec<_>>(), 10, 10);
+        let p2 = build_id_grp_val_parquet(&(101..=200).collect::<Vec<_>>(), 10, 10);
+        let p3 = build_id_grp_val_parquet(&(201..=300).collect::<Vec<_>>(), 10, 10);
+        let (meta, objs) = build_mock_iceberg_table(
+            "bkt",
+            "events",
+            &[
+                ("part1.parquet".into(), 1, 100, p1),
+                ("part2.parquet".into(), 101, 200, p2),
+                ("part3.parquet".into(), 201, 300, p3),
+            ],
+        )
+        .await;
+        let (url, gets) = start_mock_iceberg_env(
+            HashMap::from([("events".into(), meta)]),
+            objs.into_iter().collect(),
+        )
+        .await;
+
+        // 1. Metadata-only key_range: 0 Parquet GETs!
+        let kr = key_range(&url, "events", "id").await.unwrap();
+        assert_eq!(kr, Some((Some(1), Some(300))));
+        assert!(
+            gets.lock().unwrap().iter().all(|k| !k.ends_with(".parquet")),
+            "key_range must not download Parquet files when manifest bounds exist"
+        );
+        assert!(probe_prunes_passes(&url, "events", "id").await);
+
+        // 2. Single-table SQL WHERE pushdown: must prune part1 & part3 completely (0 GETs)!
+        gets.lock().unwrap().clear();
+        let sources = HashMap::from([("ice".to_string(), url.clone())]);
+        let res = Box::pin(crate::sql::run(
+            "SELECT COUNT(*) AS n, SUM(val) AS s FROM ice.events WHERE id BETWEEN 125 AND 175",
+            &sources,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(res.batch.rows, 1);
+        let got_n = col_i64_at(&res.batch.cols[0], 0).unwrap();
+        let got_s = col_i64_at(&res.batch.cols[1], 0).unwrap();
+        assert_eq!(got_n, 51);
+        assert_eq!(got_s, (125..=175i64).sum::<i64>() * 10);
+        let pq_gets: Vec<String> = gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.ends_with(".parquet"))
+            .cloned()
+            .collect();
+        assert!(
+            !pq_gets.is_empty() && pq_gets.iter().all(|k| k.ends_with("part2.parquet")),
+            "expected ONLY part2.parquet to be fetched, got: {pq_gets:?}"
+        );
+        });
+    }
+
+    #[test]
+    fn ice_read_sql_multipass_fact_to_fact_join_bit_exact() {
+        run_big_stack(|| async {
+        let mut parts_a = Vec::new();
+        let mut parts_b = Vec::new();
+        for chunk in 0..3i64 {
+            let lo = chunk * 1000 + 1;
+            let hi = (chunk + 1) * 1000;
+            let ids: Vec<i64> = (lo..=hi).collect();
+            parts_a.push((
+                format!("a{chunk}.parquet"),
+                lo,
+                hi,
+                build_id_grp_val_parquet(&ids, 2, 1),
+            ));
+            parts_b.push((
+                format!("b{chunk}.parquet"),
+                lo,
+                hi,
+                build_id_grp_val_parquet(&ids, 2, 2),
+            ));
+        }
+        let (meta_a, objs_a) = build_mock_iceberg_table("bkt", "fact_a", &parts_a).await;
+        let (meta_b, objs_b) = build_mock_iceberg_table("bkt", "fact_b", &parts_b).await;
+        let mut all_objs: HashMap<String, Vec<u8>> = objs_a.into_iter().collect();
+        all_objs.extend(objs_b);
+        let (url, _gets) = start_mock_iceberg_env(
+            HashMap::from([("fact_a".into(), meta_a), ("fact_b".into(), meta_b)]),
+            all_objs,
+        )
+        .await;
+
+        let sources = HashMap::from([("ice".to_string(), url)]);
+        // 1. Non-key low-cardinality GROUP BY (grp_mod=2 -> 1,500 rows/group, so modulo
+        // partitioning cannot shrink below budget) under 1 KiB build budget forces multi-pass
+        // key-range splitting across Iceberg build & probe sides!
+        let res = crate::sql::TEST_BUILD_BYTES
+            .scope(
+                1024,
+                Box::pin(crate::sql::run(
+                    "SELECT a.grp, COUNT(*) AS c, SUM(b.val) AS s \
+                     FROM ice.fact_a a JOIN ice.fact_b b ON a.id = b.id \
+                     GROUP BY a.grp ORDER BY a.grp",
+                    &sources,
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.batch.rows, 2);
+        let mut total_c = 0i64;
+        let mut total_s = 0i64;
+        for r in 0..res.batch.rows {
+            total_c += col_i64_at(&res.batch.cols[1], r).unwrap();
+            total_s += col_i64_at(&res.batch.cols[2], r).unwrap();
+        }
+        assert_eq!(total_c, 3000);
+        assert_eq!(total_s, (1..=3000i64).sum::<i64>() * 2);
+
+        // 2. High-cardinality GROUP BY a.id (key_groups=true, 3000 groups) under 16 KiB
+        // forces multi-pass key-range splitting on pairs + key_groups retention!
+        let res_id = crate::sql::TEST_BUILD_BYTES
+            .scope(
+                16 * 1024,
+                Box::pin(crate::sql::run(
+                    "SELECT a.id, SUM(b.val) AS s \
+                     FROM ice.fact_a a JOIN ice.fact_b b ON a.id = b.id \
+                     GROUP BY a.id ORDER BY a.id",
+                    &sources,
+                )),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_id.batch.rows, 3000);
+        let mut sum_s = 0i64;
+        for r in 0..res_id.batch.rows {
+            sum_s += col_i64_at(&res_id.batch.cols[1], r).unwrap();
+        }
+        assert_eq!(sum_s, (1..=3000i64).sum::<i64>() * 2);
+        });
     }
 }

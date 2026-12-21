@@ -3907,6 +3907,9 @@ fn plan_with(
                     if inner[0].dialect == Dialect::Other {
                         let pe = pexpr(&mut inner, 0, &x)?;
                         inner[0].local.push(pe);
+                        if crate::ice_read::is_iceberg_url(&inner[0].url) {
+                            inner[0].conj_src.push(x.clone());
+                        }
                     } else {
                         let r = render_for(&inner, 0, &x)?;
                         inner[0].conj.push(r);
@@ -3986,6 +3989,9 @@ fn plan_with(
                 [s] if sides[*s].dialect == Dialect::Other => {
                     let pe = pexpr(&mut sides, *s, &c)?;
                     sides[*s].local.push(pe);
+                    if crate::ice_read::is_iceberg_url(&sides[*s].url) {
+                        sides[*s].conj_src.push(c.clone());
+                    }
                 }
                 [s] => {
                     let r = render_for(&sides, *s, &c)?;
@@ -4229,6 +4235,9 @@ fn plan_with(
                 if sides[s0].dialect == Dialect::Other {
                     let pe = pexpr(&mut sides, s0, &e)?;
                     sides[s0].local.push(pe);
+                    if crate::ice_read::is_iceberg_url(&sides[s0].url) {
+                        sides[s0].conj_src.push(e);
+                    }
                 } else {
                     let r = render_for(&sides, s0, &e)?;
                     sides[s0].conj.push(r);
@@ -4982,6 +4991,13 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
             if let Some(kr) = mem::key_range(side.url, side.table, col) {
                 return Ok((kr, Vec::new()));
             }
+        }
+        if crate::ice_read::is_iceberg_url(side.url) {
+            return Ok(match crate::ice_read::key_range(side.url, side.table, col).await? {
+                Some((Some(a), Some(b))) if a <= b => (Kr::Known(a, b), Vec::new()),
+                Some((None, None)) => (Kr::Empty, Vec::new()),
+                _ => (Kr::Unknown, Vec::new()),
+            });
         }
         return Ok((Kr::Unknown, Vec::new()));
     }
@@ -8155,10 +8171,19 @@ async fn row_estimate(url: &str, table: &str) -> Option<f64> {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_BUILD_BYTES: u64;
+}
+
 /// The bytes the build structure may hold: `APITAP_SQL_BUILD_BYTES` (a test
 /// lever), else 40% of the memory limit, else 4 GiB. The probe's pipes get
 /// what the structure leaves.
 fn build_budget() -> u64 {
+    #[cfg(test)]
+    if let Ok(b) = TEST_BUILD_BYTES.try_with(|v| *v) {
+        return b;
+    }
     if let Some(b) = std::env::var("APITAP_SQL_BUILD_BYTES")
         .ok()
         .and_then(|v| crate::logbased::run::parse_size(&v))
@@ -8243,7 +8268,16 @@ async fn grace_wanted(p: &Plan, names: &[String]) -> bool {
     let side = &p.sides[ps];
     let (on, why) = match side.dialect {
         Dialect::Pg => (false, "Postgres, each range read again as parallel page spans"),
-        Dialect::Other => (true, "no server, read once and spilled by range (grace)"),
+        Dialect::Other => {
+            let col_name = &side.schema[side.read[p.keys.expect("keyed")[i].1]].name;
+            if crate::ice_read::is_iceberg_url(&side.url)
+                && crate::ice_read::probe_prunes_passes(&side.url, &side.table, col_name).await
+            {
+                (false, "Iceberg manifest/row-group bounds prune each key range, no disk spill")
+            } else {
+                (true, "no server, read once and spilled by range (grace)")
+            }
+        }
         Dialect::My => {
             if key_indexed(side, &side.schema[side.read[p.keys.expect("keyed")[i].1]].name).await {
                 (false, "an index leads it, each range read from its server")
@@ -10998,7 +11032,7 @@ async fn join_pass(
                     continue;
                 }
                 let Some(key) = bkey_col.get(r)? else {
-                    if preserve_build {
+                    if preserve_build && (c.first_unsplit || c.scan_null_key) {
                         kb.clear();
                         for &g in &p.groups {
                             encode_group(&b.cols[g], r, kb);
@@ -11007,6 +11041,9 @@ async fn join_pass(
                     }
                     continue;
                 };
+                if key < cur || key > chunk_hi {
+                    continue;
+                }
                 let g = if let Some(gc) = fast_gcol {
                     match &b.cols[gc] {
                         FinishedCol::I16 { validity, data } => {
@@ -12126,7 +12163,10 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
             match done {
                 true => passes += 1,
                 false if a > b => passes += 1,
-                false if a < b && p.sides[p.group_side].dialect == Dialect::Other => {
+                false if a < b
+                    && p.sides[p.group_side].dialect == Dialect::Other
+                    && !crate::ice_read::is_iceberg_url(&p.sides[p.group_side].url) =>
+                {
                     // A build side with no server reads every row each pass
                     // (no BETWEEN to push): a narrower range would read and
                     // overflow again, about log2(span) times. Its groups
@@ -12351,6 +12391,25 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
                             s_hint = Some((cname.clone(), a, b));
                         }
                     }
+                    Some(Kr::Known(a, b)) if crate::ice_read::is_iceberg_url(&p.sides[s].url) => {
+                        let cname = &p.sides[s].schema[p.sides[s].read[cpos]].name;
+                        match &mut s_hint {
+                            Some((cur_c, cur_a, cur_b)) if cur_c.eq_ignore_ascii_case(cname) => {
+                                *cur_a = (*cur_a).max(a);
+                                *cur_b = (*cur_b).min(b);
+                                if *cur_a > *cur_b {
+                                    skip_empty = true;
+                                    break;
+                                }
+                            }
+                            Some((_, cur_a, cur_b)) => {
+                                if (b as i128 - a as i128) < (*cur_b as i128 - *cur_a as i128) {
+                                    s_hint = Some((cname.clone(), a, b));
+                                }
+                            }
+                            None => s_hint = Some((cname.clone(), a, b)),
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -12377,6 +12436,43 @@ async fn execute_pinned(p: Plan, t0: std::time::Instant) -> Result<SqlResult> {
                     np = np.map(|n| n.max(PROBE_MIN_PIPES));
                 }
                 parallel = np.map(|n| n.clamp(1, SERVER_SCAN_PIPES));
+            }
+        }
+        if !skip_empty
+            && crate::ice_read::is_iceberg_url(&p.sides[s].url)
+            && !p.sides[s].conj_src.is_empty()
+        {
+            for f in &p.sides[s].schema {
+                if !matches!(f.kind, ArrowKind::Int16 | ArrowKind::Int32 | ArrowKind::Int64) {
+                    continue;
+                }
+                match key_bounds_from_conj(&p.sides[s].conj_src, &f.name) {
+                    None => {
+                        skip_empty = true;
+                        break;
+                    }
+                    Some((lo_opt, hi_opt)) if lo_opt.is_some() || hi_opt.is_some() => {
+                        let a = lo_opt.unwrap_or(i64::MIN);
+                        let b = hi_opt.unwrap_or(i64::MAX);
+                        match &mut s_hint {
+                            Some((cur_c, cur_a, cur_b)) if cur_c.eq_ignore_ascii_case(&f.name) => {
+                                *cur_a = (*cur_a).max(a);
+                                *cur_b = (*cur_b).min(b);
+                                if *cur_a > *cur_b {
+                                    skip_empty = true;
+                                    break;
+                                }
+                            }
+                            Some((_, cur_a, cur_b)) => {
+                                if (b as i128 - a as i128) < (*cur_b as i128 - *cur_a as i128) {
+                                    s_hint = Some((f.name.clone(), a, b));
+                                }
+                            }
+                            None => s_hint = Some((f.name.clone(), a, b)),
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let mut h = if skip_empty {
