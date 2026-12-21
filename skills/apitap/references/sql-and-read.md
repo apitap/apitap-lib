@@ -13,7 +13,7 @@ apitap.sql(
 ) -> apitap.SqlResult | apitap.TransferReport
 ```
 
-Each server only filters and streams its own table's columns; apitap executes the join, staged CTEs/subqueries, and exact `i128` decimal aggregations in Rust inside cgroup-bounded memory (all 22 TPC-H queries pass in `0.5 vCPU / 256 MB`).
+Each server only filters and streams its own table's columns, and `iceberg://` tables stream directly from Parquet object storage over sparse HTTP Range reads; apitap executes the join, staged CTEs/subqueries, and exact `i128` decimal aggregations in Rust inside cgroup-bounded memory (all 22 TPC-H queries pass in `0.5 vCPU / 256 MB`, and on `v0.73.3` all 11 Amazon S3 Tables queries up to `100M × 50M × 1M × 100K` pass bit-exact on `0.5 vCPU / 256 MiB` AWS ECS Fargate: `10.08 s` manifest-pruned `100M` slice, `45.31 s` `100M × 50M` join, `52.06 s` 4-way monster join).
 
 ### Supported Constructs
 - **Tables & Joins**: Single table, 2 tables joined on an integer key, or star schema of 3+ tables joined on 1- or 2-column integer keys (`INNER JOIN ... ON a.k = b.k`, or `LEFT JOIN ... GROUP BY <preserved_table_key>`). CSV/Sheets/GitHub text keys are parsed as integers; DB text join keys are refused.
@@ -43,7 +43,7 @@ Each server only filters and streams its own table's columns; apitap executes th
 
 ## 2. `apitap.read()` — Zero-Copy Streaming & Pushdown Rules
 
-- Supported sources: `postgres://` (`postgresql://`) and `mysql://`.
+- Supported sources: `postgres://` (`postgresql://`), `mysql://`, and `iceberg://` (AWS S3 Tables, AWS Glue, GCP BigLake, Cloudflare R2, Snowflake Open Catalog, Databricks Unity, Lakekeeper, Polaris).
 - `.to_polars()` / `.to_arrow()` / `.to_pandas()` materialize into RAM using one large Rust batch per pipe (fastest when result fits in RAM).
 - `.lazy()` registers a Polars IO plugin (`pip install polars pyarrow`):
   - **Column projection pushdown**: Always pushed — referencing 2 of 30 columns only serializes and decodes those 2 columns.

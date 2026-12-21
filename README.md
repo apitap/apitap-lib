@@ -99,17 +99,18 @@ apitap.transfer(PG, "iceberg://catalog:8181/lake?warehouse=s3://lake/wh&endpoint
                 table="public.orders", mode="log_based")
 ```
 
-### 3. Cross-database SQL without staging
+### 3. Cross-database & Apache Iceberg SQL without staging
 
-Join Postgres and MySQL directly in Rust inside `256 MB` — into a DataFrame, a destination table, or a live incremental CDC view.
+Join Postgres, MySQL, ClickHouse, and **Amazon S3 Tables / Apache Iceberg** directly in Rust inside `256 MB` (`$0` Athena scan fees) — into a DataFrame, a destination table, or a live incremental CDC view.
 
 ```python
 df = apitap.sql("""
     SELECT c.tier, SUM(e.amount) AS revenue
-    FROM pg.events e
-    JOIN my.customers c ON e.customer_id = c.id
+    FROM s3t.orders_100m e
+    JOIN pg.customers c ON e.customer_id = c.id
+    WHERE e.id BETWEEN 45000001 AND 55000000
     GROUP BY c.tier
-""", sources={"pg": PG, "my": "mysql://user:pass@my-host:3306/shop"}).to_polars()
+""", sources={"s3t": S3_TABLES_ICEBERG_URL, "pg": PG}).to_polars()
 ```
 
 ### 4. Stream large tables into Polars, DuckDB, or Parquet
@@ -164,6 +165,8 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 
 | Workload (`0.5 vCPU / 256 MB`) | apitap | Peak RAM | Notes |
 |---|---:|---:|---|
+| **Amazon S3 Tables SQL (`100M × 50M` & 4-Way Multi-JOIN)** *(AWS Fargate `ap-southeast-2`, `v0.73.3`)* | **`45.31 s`** (`10.08 s` pruned) | `62–191 MiB` | `11/11` queries (`S1`–`S9`, up to `100M × 50M × 1M × 100K` in `52.06 s`) bit-exact, `0 OOM`, `26.1×` manifest pruning, `$0` Athena · [Read report](https://apitap.dev/articles/100-million-rows-amazon-s3-tables-sql-and-cdc-in-256mb-fargate) |
+| **AWS Fargate 100M Dual-Engine Bootstrap + CDC → S3 Tables** *(1 Agent, `0.5c / 256m`)* | **`46.9 s`** (`2.13M/s`) / **`1.54M/s`** peak | `6.2` / `243 MiB` | `50M PG + 50M MySQL` bootstrap + `145.1M` CDC rows verified `10/10` bit-exact, Zero-Key IAM Task Role + `21.1 s` In-VPC SQL join |
 | **Postgres TLS + MySQL → ClickHouse CDC** *(5-min soak)* | **`3.73M rows/s` peak** | `14–73 MiB` | `731.9M` rows across 20 tables (`20/20` bit-exact, `0 OOM`) · [Read report](https://apitap.dev/articles/weekend-to-3-73m-cdc-and-732m-rows-on-half-a-core) |
 | **MySQL → Apache Iceberg CDC** *(1M × 15 wide)* | **`0.47 s`** (`2.12M/s`) | `55.5 MB` | `10/10` memory gate (`0 OOM`), `1.62M/s` over TLS; DuckDB, PyIceberg & `dlt` OOM or lack CDC |
 | **MySQL → ClickHouse CDC** *(1M × 15 wide)* | **`0.82 s`** (`1.22M/s`) | `61.6 MB` | `107×` faster than `ape-dts`; `ingestr` & Debezium OOM/fail |
@@ -203,14 +206,14 @@ Every result below was measured on the published PyPI wheel inside strict **`--c
 | **PostgreSQL** (`postgres://`) | ✅ | ✅ | ✅ | ✅ / ✅ | ✅ | ✅ |
 | **MySQL / MariaDB** (`mysql://`) | ✅ | ✅ | ✅ | ✅ / — | ✅ | ✅ |
 | **ClickHouse** (`clickhouse://`) | ✅ | ✅ | ✅ | ✅ / — | ✅ *(dest)* | ✅ |
-| **Apache Iceberg** (`iceberg://`) | — | ✅ | ✅ | ✅ / ✅ | ✅ *(PG, MySQL & MariaDB)* | — |
+| **Apache Iceberg** (`iceberg://`) | ✅ *(`read()` & `sql()`)* | ✅ | ✅ | ✅ / ✅ | ✅ *(PG, MySQL & MariaDB)* | ✅ |
 | **Google BigQuery** (`bigquery://`) | — | ✅ | ✅ | ✅ / — | ✅ *(dest, 0 CTAS)* | — |
 | **S3 / MinIO / R2** (`s3://`) | — | ✅ | ✅ | — | — | — |
 | **Google Cloud Storage** (`gcs://`) | — | ✅ | ✅ | — | — | — |
 | **Polars / Arrow / DuckDB / Parquet** | — | ✅ (`read()`) | ✅ | — | — | ✅ |
 | **Google Sheets & GitHub** | ✅ | — | ✅ | ✅ *(GitHub API)* | — | — |
 
-> **Iceberg catalogs today:** Lakekeeper, Apache Polaris, Nessie, and Cloudflare R2 Data Catalog (standard REST catalog with Bearer auth). Native **AWS S3 Tables / Glue REST (`SigV4`)** and **GCP BigLake Iceberg REST (`gs://`)** are next on the roadmap.
+> **Cloud & self-hosted Iceberg catalogs supported natively (`v0.73.3`):** **AWS S3 Tables** (`SigV4` + vended credentials + Zero-Key ECS/Fargate Task Role), **AWS Glue Iceberg REST**, **GCP BigLake (`gs://` + ADC)**, **Snowflake Open Catalog** (`OAuth2 client_credentials`), **Databricks Unity Catalog**, **Cloudflare R2 Data Catalog**, **Lakekeeper**, **Apache Polaris**, and **Nessie**.
 
 ---
 
@@ -287,15 +290,20 @@ apitap.read(
 
 apitap.sql(
     query, *, sources: dict[str, str],
-    dest=None, dest_table=None, mode="replace",
-) -> Reader | TransferReport
+    dest=None, table=None, mode=None,
+) -> SqlResult | TransferReport
 ```
 
 </details>
 
 <details>
-<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.69.10</code>)</strong></summary>
+<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.73.3</code>)</strong></summary>
 
+- **`v0.73.3`** — Iceberg v2 SQL manifest `WHERE` pushdown (`26.1×` faster filtered scan on 100M Amazon S3 Tables: `10.08 s`), metadata-only `ice_read::key_range`, and out-of-core multi-pass key-range joins unlocking `100M × 50M` (`45.31 s` / `120.52 s`) & `100M × 50M × 1M × 100K` (`52.06 s`) inside `0.5 vCPU / 256 MiB` AWS ECS Fargate (`0` OOM); paired with `ghcr.io/apitap/agent:0.75.4` auto-`LIMIT` preview guard and `apitap-mcp==0.73.3`.
+- **`v0.73.0` – `v0.73.2`** — Native streaming `iceberg://` source for `apitap.read()` & `apitap.sql()` (sparse HTTP Range Parquet projection, v2 equality/position deletes, OAuth2 `client_credentials` auto-refresh), multi-table Iceberg CDC idle watermark & PG slot LSN clamp fixes, and explicit `Content-Length` GCS uploads.
+- **`v0.72.0`** — Production-grade Iceberg v2 CDC inside `0.5 vCPU / 256 MB`: automatic schema evolution (`ADD`/`DROP`/re-add/safe-widen), composite PKs + TOAST refetch, 1-commit batched multi-window drains, and O(ncols)-RAM v2 manifest min/max bounds & counts.
+- **`v0.70.0` – `v0.71.0`** — Cloud Iceberg REST catalogs (AWS S3 Tables, AWS Glue, GCP BigLake, Snowflake Open Catalog, Databricks Unity, Cloudflare R2) + native zero-key AWS ECS/Fargate Task Role, EKS Pod Identity & GCP Metadata Server ADC.
+- **`v0.69.11`** — Direct wire-to-Parquet Iceberg showdown (`FastSnappy` 4K, L2-hot page sealing, cross-RG `ByteDict`): `6.5–15.7×` faster than DuckDB 2.0.1, `ingestr`, and `PyIceberg` while running inside `256 MB`.
 - **`v0.69.10`** — MySQL & MariaDB → Apache Iceberg `log_based` CDC: **2.11M–2.12M changes/s** (`0.472–0.474 s` median, best `2.23M/s`, `55.5–58.1 MB` peak, `1.62M/s` over TLS) on `1M × 15` wide mutations inside `0.5 vCPU / 256 MB` (`10/10` memory gate, `0 OOM`).
 - **`v0.69.9`** — Bounded-memory BigQuery multi-table CDC (`184.5 MiB` peak), native load-time PK clustering (`0` CTAS rewrites), and zero-byte-billed `__TABLES__` parity polling.
 - **`v0.69.8`** — O(1)-RAM (`~530 KiB`) Two-Pointer Streaming PK Anti-Diff (`pgsnap` up to 1B rows): **3.73M CDC rows/s peak** and **731.9M rows in 5 min** (`20/20` bit-exact, `0 OOM`).
@@ -314,9 +322,8 @@ apitap.sql(
 
 ## Roadmap
 
-- **In progress:** Pushing bulk **Postgres & MySQL → Apache Iceberg** past `1.5M rows/s` on 15-column wide tables inside `0.5 vCPU / 256 MB`, plus accelerated **Postgres → Iceberg CDC** on 100M+ row tables.
-- **Next:** Native **AWS S3 Tables & AWS Glue Iceberg REST (`SigV4` + vended credentials)** and **GCP BigLake Iceberg REST (`gs://` + OAuth2)**.
-- **Upcoming:** Managed SQL transformation studio and automated compaction telemetry in [apitap.dev/cloud](https://apitap.dev/cloud).
+- **In progress:** Pushing bulk **Postgres & MySQL → Apache Iceberg** past `1.5M rows/s` on 15-column wide tables inside `0.5 vCPU / 256 MB`, and expanding out-of-core embedded query capabilities.
+- **Upcoming:** Snowflake destination connector, Apache Iceberg v3 deletion vectors, and automated Iceberg compaction telemetry in [apitap.dev/cloud](https://apitap.dev/cloud).
 
 ---
 
