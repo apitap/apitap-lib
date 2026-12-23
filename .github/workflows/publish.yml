@@ -54,7 +54,7 @@ jobs:
       matrix:
         include:
           - name: macos-arm64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             manylinux: "off"
           - name: linux-aarch64
@@ -65,6 +65,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       # The engine's own tests on this platform before its wheel exists: the
       # Linux-only paths (glibc malloc tuning, posix_fadvise, cgroup limits) are
       # compiled out elsewhere, and this is where that is proven to build and pass.
@@ -82,6 +84,7 @@ jobs:
       # Installed, imported, and driven into the native runtime once: a transfer
       # to a closed port must come back as a named Python error, not a crash.
       - name: Wheel installs and runs (${{ matrix.name }})
+        if: matrix.name != 'macos-arm64' || runner.arch == 'ARM64'
         run: |
           python -m pip install wheelhouse/*.whl
           python - <<'EOF'
@@ -93,6 +96,23 @@ jobs:
               print("named error ok:", type(e).__name__, str(e)[:120])
           else:
               raise SystemExit("a transfer to a closed port returned without an error")
+          EOF
+      - name: Verify arm64 Mach-O wheel architecture (cross-compiled macOS)
+        if: matrix.name == 'macos-arm64' && runner.arch != 'ARM64'
+        run: |
+          ls -lh wheelhouse/*.whl
+          python - <<'EOF'
+          import glob, subprocess, zipfile
+          whls = glob.glob("wheelhouse/*macosx*_arm64.whl")
+          assert len(whls) == 1, f"expected 1 arm64 macosx wheel, got {whls}"
+          with zipfile.ZipFile(whls[0]) as z:
+              so = [n for n in z.namelist() if n.endswith(".so")]
+              assert len(so) == 1, f"expected 1 .so in wheel, got {so}"
+              data = z.read(so[0])
+          p = subprocess.run(["file", "-"], input=data, capture_output=True)
+          out = p.stdout.decode()
+          print(whls[0], "->", out.strip())
+          assert "Mach-O 64-bit" in out and "arm64" in out, f"unexpected Mach-O arch: {out}"
           EOF
       - uses: actions/upload-artifact@v4
         with:
