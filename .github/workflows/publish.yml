@@ -11,6 +11,16 @@ on:
   push:
     tags: ["v*"]
     branches: ["ci-wheels"]
+  workflow_dispatch:
+    inputs:
+      proven_run_id:
+        description: "ci-wheels run ID whose verified artifacts to publish when macOS runners are saturated"
+        required: true
+        type: string
+      version:
+        description: "Release version without leading v (e.g. 0.73.4)"
+        required: true
+        type: string
 
 jobs:
   # The x86_64 wheel is abi3 built once on a NEW Python — nothing else ever imports
@@ -47,6 +57,7 @@ jobs:
           echo "PyPI README covers every route scheme:"; echo "$schemes" | tr '\n' ' '; echo
 
   wheels:
+    if: github.event_name != 'workflow_dispatch'
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     strategy:
@@ -101,6 +112,7 @@ jobs:
           if-no-files-found: error
 
   sdist:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,16 +129,31 @@ jobs:
 
   pypi:
     needs: [smoke-py39, wheels, sdist]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      needs.smoke-py39.result == 'success' &&
+      (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.wheels.result == 'success' && needs.sdist.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.proven_run_id != '')
+      )
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
+        if: github.event_name != 'workflow_dispatch'
         with:
+          path: dist/
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          run-id: ${{ inputs.proven_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           path: dist/
           merge-multiple: true
       # Every file must carry the tag's version: a stale wheel left in dist/
@@ -135,7 +162,11 @@ jobs:
         run: |
           # The version is the tag up to its first "-": a publish that has to be
           # run again gets a fresh tag name (v0.68.0-pypi), never a re-pushed one.
-          v="${GITHUB_REF_NAME#v}"; v="${v%%-*}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+          else
+            v="${GITHUB_REF_NAME#v}"; v="${v%%-*}"
+          fi
           ls -la dist/
           bad=$(ls dist/ | grep -v -- "apitap-${v}[-.]" || true)
           if [ -n "$bad" ]; then echo "not version $v: $bad"; exit 1; fi
