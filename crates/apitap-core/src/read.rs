@@ -67,6 +67,10 @@ pub struct ReadOptions {
     /// splits `[lo..hi]` directly without re-running an unfiltered `MIN/MAX`
     /// or creating empty spans outside `[lo..hi]`.
     pub key_range_hint: Option<(String, i64, i64)>,
+    /// When `true` (plain unaggregated/unordered `LIMIT N` previews), Iceberg scans
+    /// finish file 0 before launching `buffer_unordered(pipes)` on the remaining files.
+    /// Defaults to `false` so joins, aggregations, and top-K scans launch all pipes at `t = 0`.
+    pub slow_start_first_file: bool,
 }
 
 /// One column of the result schema.
@@ -265,6 +269,10 @@ impl BatchTx {
         self.gate.clone()
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub(crate) async fn send(&self, item: Result<ArrowBatch>) -> std::result::Result<(), ()> {
         if let (Ok(b), Some((g, cap))) = (&item, &self.gate) {
             g.acquire_many(gate_units(b, *cap)).await.map_err(|_| ())?.forget();
@@ -306,9 +314,16 @@ impl ReadHandle {
     /// warm recycle pool (bounded to `max_keep` batches so peak RSS stays flat).
     pub(crate) fn recycle(&self, batch: ArrowBatch) {
         if let Some((pool, max_keep)) = &self.recycle {
-            if let Ok(mut g) = pool.lock() {
-                if g.len() < *max_keep {
-                    g.push(batch);
+            let max_bytes = if crate::pipeline::mem_limit_bytes().is_some_and(|m| m <= (384 << 20)) {
+                2 << 20
+            } else {
+                8 << 20
+            };
+            if batch.bytes() <= max_bytes {
+                if let Ok(mut g) = pool.lock() {
+                    if g.len() < *max_keep {
+                        g.push(batch);
+                    }
                 }
             }
         }
@@ -486,7 +501,7 @@ mod gate_tests {
     use std::sync::Arc;
 
     fn batch(kib: usize) -> ArrowBatch {
-        ArrowBatch { rows: kib * 128, cols: vec![FinishedCol::I64 { validity: None, data: vec![0; kib * 128] }] }
+        ArrowBatch { rows: kib * 128, cols: vec![FinishedCol::I64 { validity: None, data: vec![0; kib * 128] }], pre_gids: None }
     }
 
     /// The gate holds sealed, queued and in-hand batches to its bytes, not to

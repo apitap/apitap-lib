@@ -1587,7 +1587,7 @@ impl Stager {
                     Fill::Null => mem::nulls_like(&like[k], x.rows),
                 });
             }
-            w.push(ArrowBatch { rows: x.rows, cols })
+            w.push(ArrowBatch { rows: x.rows, cols, pre_gids: None })
         })?;
         let mut r = Answer::Table(w.finish()?);
         if order_by.is_some() || limit.is_some() {
@@ -1849,7 +1849,7 @@ fn repeat_out(a: Answer, post: Post) -> Result<Answer> {
         let counts = if once { vec![1; counts.len()] } else { counts };
         b.cols.remove(i);
         if shape.is_none() {
-            shape = Some(ArrowBatch { rows: 0, cols: b.cols.iter().map(|c| mem::zeros_like(c, 0)).collect() });
+            shape = Some(ArrowBatch { rows: 0, cols: b.cols.iter().map(|c| mem::zeros_like(c, 0)).collect(), pre_gids: None });
         }
         mem::repeat_chunks(&b, &counts, &mut left, &mut |x| w.push(x))
     })?;
@@ -1908,7 +1908,7 @@ mod tests {
                 FinishedCol::I64 { validity: Some(vec![0b101]), data: vec![1, 0, 3] },
                 FinishedCol::Utf8 { validity: None, offsets: vec![0, 1, 3, 6], data: b"abbccc".to_vec() },
             ],
-        };
+         pre_gids: None };
         let r = mem::repeat(&b, &[2, 1, 0], None);
         assert_eq!(r.rows, 3);
         match &r.cols[0] {
@@ -1935,7 +1935,7 @@ mod tests {
         let f = |n: &str| ArrowField { name: n.into(), kind: crate::wire::arrowcol::ArrowKind::Int64, nullable: false, rewritten: false, padded: false, ci: false, ai: false, locale: None, nulls_low: false, origin: None, tord: Default::default() };
         let mut w = mem::Writer::new(vec![f("a"), f("b"), f("__n")]);
         let col = |v: Vec<i64>| FinishedCol::I64 { validity: None, data: v };
-        w.push(ArrowBatch { rows: 3, cols: vec![col(vec![1, 2, 3]), col(vec![4, 5, 6]), col(vec![1, 2, 1])] }).unwrap();
+        w.push(ArrowBatch { rows: 3, cols: vec![col(vec![1, 2, 3]), col(vec![4, 5, 6]), col(vec![1, 2, 1])], pre_gids: None }).unwrap();
         let a = Answer::Table(w.finish().unwrap());
         let r = repeat_out(a, Post { repeat: Some(("__n".into(), Some(0))), once: false }).unwrap();
         assert_eq!(r.schema().len(), 2);

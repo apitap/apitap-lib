@@ -54,6 +54,16 @@ pub(crate) fn client() -> reqwest::Client {
     // AWS S3 Tables, ALB, API Gateway, and cloud load balancers close idle
     // keep-alive connections at 60 s; evicting idle pooled sockets at 25 s
     // prevents reusing a server-closed socket after >60 s of Parquet uploads.
+    // Share one warm TLS 1.3 connection pool across all tables/passes when
+    // timeout env overrides are unset (preserves env-override unit tests).
+    if std::env::var("APITAP_HTTP_CONNECT_TIMEOUT").is_err()
+        && std::env::var("APITAP_HTTP_READ_TIMEOUT").is_err()
+    {
+        static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        return SHARED
+            .get_or_init(|| client_idle(Duration::from_secs(25)))
+            .clone();
+    }
     client_idle(Duration::from_secs(25))
 }
 
@@ -112,6 +122,7 @@ fn builder(idle: Duration) -> reqwest::ClientBuilder {
     let mut b = reqwest::Client::builder()
         .connect_timeout(env_secs("APITAP_HTTP_CONNECT_TIMEOUT", CONNECT_SECS))
         .pool_idle_timeout(idle)
+        .pool_max_idle_per_host(if crate::pipeline::mem_limit_bytes().is_some_and(|m| m <= (384 << 20)) { 32 } else { 64 })
         .tcp_nodelay(true)
         // The one deadline that asks the right question. Probes start after
         // 30 s of silence, and the socket errors when nobody answers them —

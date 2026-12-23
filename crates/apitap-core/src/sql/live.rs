@@ -740,7 +740,7 @@ impl Cb {
                 }
             })
             .collect();
-        ArrowBatch { rows, cols }
+        ArrowBatch { rows, cols, pre_gids: None }
     }
 }
 

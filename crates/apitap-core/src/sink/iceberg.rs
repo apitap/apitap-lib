@@ -2037,6 +2037,59 @@ impl IceStorage {
         }
     }
 
+    pub(crate) async fn get_range_into_vec(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+        mut buf: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.get_range_into_vec(key, start, len, buf).await,
+            IceStorage::Gcs(gcs) => {
+                let b = gcs.get_range_bytes(key, start, len).await?;
+                buf.clear();
+                buf.extend_from_slice(&b);
+                Ok(buf)
+            }
+        }
+    }
+
+    pub(crate) async fn get_ranges_into_vecs(
+        &self,
+        reqs: &[(&str, u64, u64)],
+        bufs: Vec<Vec<u8>>,
+    ) -> Result<Vec<(Vec<u8>, usize)>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.get_ranges_into_vecs(reqs, bufs).await,
+            IceStorage::Gcs(gcs) => {
+                let mut out = Vec::with_capacity(reqs.len());
+                for ((key, start, len), mut buf) in reqs.iter().zip(bufs.into_iter()) {
+                    let b = gcs.get_range_bytes(key, *start, *len).await?;
+                    let n = b.len();
+                    if buf.len() < n {
+                        buf.resize(n, 0);
+                    }
+                    buf[..n].copy_from_slice(&b);
+                    out.push((buf, n));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub(crate) async fn get_range_bytes(
+        &self,
+        key: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<bytes::Bytes> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.get_range_bytes(key, start, len).await,
+            IceStorage::Gcs(gcs) => gcs.get_range_bytes(key, start, len).await,
+        }
+    }
+
     pub(crate) async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         match self {
             IceStorage::S3 { conn: s3, .. } => s3.list(prefix).await,

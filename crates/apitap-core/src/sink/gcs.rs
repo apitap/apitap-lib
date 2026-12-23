@@ -364,6 +364,15 @@ impl GcsConn {
     }
 
     pub(crate) async fn get_range(&self, object: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+        Ok(self.get_range_bytes(object, start, len).await?.to_vec())
+    }
+
+    pub(crate) async fn get_range_bytes(
+        &self,
+        object: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<bytes::Bytes> {
         let url = format!(
             "{}/b/{}/o/{}?alt=media",
             self.api_url(),
@@ -386,7 +395,6 @@ impl GcsConn {
         let resp = Self::check(resp, "range get").await?;
         resp.bytes()
             .await
-            .map(|b| b.to_vec())
             .map_err(|e| Error::Transfer(format!("gcs range get {object}: {}", crate::http::why(e))))
     }
 

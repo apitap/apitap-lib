@@ -6,6 +6,7 @@
 // function that is already unsafe to call — an unsafe fn's signature says
 // what the CALLER must guarantee, not that its body may do anything.
 #![deny(unsafe_op_in_unsafe_fn)]
+#![recursion_limit = "256"]
 
 mod capsule;
 
@@ -575,6 +576,7 @@ fn read(
         // What the Python consumer holds beside the read (to_parquet's
         // writer); the pipe count leaves it room.
         consumer_reserve,
+        slow_start_first_file: false,
     };
     let handle = py
         .detach(|| rt().block_on(apitap_core::read_start(&src, &table, &opts)))

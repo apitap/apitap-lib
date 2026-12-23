@@ -132,7 +132,7 @@ impl MemTable {
     /// An empty table's columns, no rows (`None` past zero rows).
     pub(crate) fn empty_batch(&self) -> Option<ArrowBatch> {
         match &self.chunks {
-            Chunks::Mem(b) if b.rows == 0 => Some(ArrowBatch { rows: 0, cols: b.cols.clone() }),
+            Chunks::Mem(b) if b.rows == 0 => Some(ArrowBatch { rows: 0, cols: b.cols.clone(), pre_gids: None }),
             _ => None,
         }
     }
@@ -141,7 +141,7 @@ impl MemTable {
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(ArrowBatch) -> Result<()>) -> Result<()> {
         match &self.chunks {
             Chunks::Mem(b) if b.rows == 0 => Ok(()),
-            Chunks::Mem(b) => f(ArrowBatch { rows: b.rows, cols: b.cols.clone() }),
+            Chunks::Mem(b) => f(ArrowBatch { rows: b.rows, cols: b.cols.clone(), pre_gids: None }),
             Chunks::Disk(path, at) => {
                 use std::io::{Read as _, Seek as _};
                 let io = |e: std::io::Error| Error::Transfer(format!("sql: stage file {}: {e}", path.display()));
@@ -166,7 +166,7 @@ impl MemTable {
     /// The whole stage as one batch (a final answer the caller asked for).
     pub(crate) fn into_batch(mut self) -> Result<ArrowBatch> {
         if let Chunks::Mem(b) = &mut self.chunks {
-            return Ok(std::mem::replace(b, ArrowBatch { rows: 0, cols: Vec::new() }));
+            return Ok(std::mem::replace(b, ArrowBatch { rows: 0, cols: Vec::new(), pre_gids: None }));
         }
         let mut parts = Vec::new();
         self.for_each(&mut |b| {
@@ -485,7 +485,7 @@ impl Writer {
         }
         let parts = std::mem::take(&mut self.mem);
         let batch = match parts.len() {
-            0 => ArrowBatch { rows: 0, cols: self.like.take().unwrap_or_default() },
+            0 => ArrowBatch { rows: 0, cols: self.like.take().unwrap_or_default(), pre_gids: None },
             1 => parts.into_iter().next().expect("one part"),
             _ => concat_all(&parts.iter().collect::<Vec<_>>())?,
         };
@@ -608,7 +608,7 @@ fn decode(r: &[u8], want: &[usize]) -> Result<ArrowBatch> {
             cols[c] = Some(col);
         }
     }
-    Ok(ArrowBatch { rows, cols: want.iter().map(|&c| cols[c].take().ok_or_else(short)).collect::<Result<_>>()? })
+    Ok(ArrowBatch { rows, cols: want.iter().map(|&c| cols[c].take().ok_or_else(short)).collect::<Result<_>>()?, pre_gids: None })
 }
 
 type Tables = HashMap<String, HashMap<String, Arc<MemTable>>>;
@@ -743,7 +743,7 @@ pub(crate) fn start(url: &str, table: &str, opts: &ReadOptions) -> Result<ReadHa
                     let n = CHUNK.min(b.rows - r);
                     let rows: Vec<usize> = (r..r + n).collect();
                     let cols: Vec<FinishedCol> = idx.iter().map(|&i| slice_col(&b.cols[i], &rows)).collect();
-                    if tx.send(Ok(ArrowBatch { rows: n, cols })).await.is_err() {
+                    if tx.send(Ok(ArrowBatch { rows: n, cols, pre_gids: None })).await.is_err() {
                         return;
                     }
                     r += n;
@@ -904,7 +904,7 @@ pub(crate) fn repeat_chunks(b: &ArrowBatch, counts: &[usize], left: &mut Option<
             if rows == CHUNK || held >= CHUNK_BYTES {
                 let mut full = std::mem::replace(&mut cols, fresh());
                 tidy(&mut full, rows);
-                f(ArrowBatch { rows, cols: full })?;
+                f(ArrowBatch { rows, cols: full, pre_gids: None })?;
                 rows = 0;
                 held = 0;
             }
@@ -915,7 +915,7 @@ pub(crate) fn repeat_chunks(b: &ArrowBatch, counts: &[usize], left: &mut Option<
     }
     if rows > 0 {
         tidy(&mut cols, rows);
-        f(ArrowBatch { rows, cols })?;
+        f(ArrowBatch { rows, cols, pre_gids: None })?;
     }
     Ok(())
 }
@@ -938,7 +938,7 @@ pub(crate) fn repeat(b: &ArrowBatch, counts: &[usize], limit: Option<usize>) -> 
         rows += n;
     }
     tidy(&mut cols, rows);
-    ArrowBatch { rows, cols }
+    ArrowBatch { rows, cols, pre_gids: None }
 }
 
 /// Bitmaps sized to `rows` (validity `None` when every row is valid).
@@ -1007,7 +1007,7 @@ pub(crate) fn take_rows(b: &ArrowBatch, idx: &[usize]) -> ArrowBatch {
             push_rep(o, c, r, 1, &mut at);
         }
     }
-    ArrowBatch { rows: idx.len(), cols }
+    ArrowBatch { rows: idx.len(), cols, pre_gids: None }
 }
 
 /// The batches' rows one after another (the same column variants).
@@ -1044,7 +1044,7 @@ pub(crate) fn concat_all(bs: &[&ArrowBatch]) -> Result<ArrowBatch> {
         rows += b.rows;
     }
     tidy(&mut cols, rows);
-    Ok(ArrowBatch { rows, cols })
+    Ok(ArrowBatch { rows, cols, pre_gids: None })
 }
 
 #[cfg(test)]
@@ -1082,7 +1082,7 @@ mod tests {
                 FinishedCol::Utf8 { validity: Some(vec![0b111]), offsets: vec![0, 1, 1, 4], data: "aéb".as_bytes().to_vec() },
                 FinishedCol::Bin { validity: None, offsets: vec![0, 0, 2, 3], data: vec![0, 255, 7] },
             ],
-        };
+         pre_gids: None };
         let mut w = Vec::new();
         encode(&b, &mut w);
         let all: Vec<usize> = (0..b.cols.len()).collect();
@@ -1103,7 +1103,7 @@ mod tests {
             data.extend_from_slice(format!("k{k}").as_bytes());
             off.push(data.len() as i32);
         }
-        ArrowBatch { rows: n, cols: vec![FinishedCol::I64 { validity: None, data: keys }, FinishedCol::Utf8 { validity: None, offsets: off, data }] }
+        ArrowBatch { rows: n, cols: vec![FinishedCol::I64 { validity: None, data: keys }, FinishedCol::Utf8 { validity: None, offsets: off, data }], pre_gids: None }
     }
 
     fn kt_schema() -> Vec<ArrowField> {
@@ -1146,7 +1146,7 @@ mod tests {
             data.extend_from_slice(wide.as_bytes());
             off.push(data.len() as i32);
         }
-        let b = ArrowBatch { rows: n, cols: vec![FinishedCol::I64 { validity: None, data: (0..n as i64).collect() }, FinishedCol::Utf8 { validity: None, offsets: off, data }] };
+        let b = ArrowBatch { rows: n, cols: vec![FinishedCol::I64 { validity: None, data: (0..n as i64).collect() }, FinishedCol::Utf8 { validity: None, offsets: off, data }], pre_gids: None };
         let mut w = Writer::on_disk(kt_schema());
         w.push(b).unwrap();
         let t = w.finish().unwrap();
@@ -1281,7 +1281,7 @@ mod tests {
                 FinishedCol::I64 { validity: Some(vec![0b10]), data: vec![0, 7] },
                 FinishedCol::Utf8 { validity: Some(vec![0b01]), offsets: vec![0, 1, 1], data: b"a".to_vec() },
             ],
-        };
+         pre_gids: None };
         let mut pieces = Vec::new();
         let mut left = None;
         repeat_chunks(&nb, &[70_000, 2], &mut left, &mut |x| {
@@ -1332,7 +1332,7 @@ mod tests {
     }
 
     fn kt_empty() -> ArrowBatch {
-        ArrowBatch { rows: 0, cols: vec![FinishedCol::I64 { validity: None, data: vec![] }, FinishedCol::Utf8 { validity: None, offsets: vec![0], data: vec![] }] }
+        ArrowBatch { rows: 0, cols: vec![FinishedCol::I64 { validity: None, data: vec![] }, FinishedCol::Utf8 { validity: None, offsets: vec![0], data: vec![] }], pre_gids: None }
     }
 
     /// C7: a stage of no rows keeps its columns even when the stages held
@@ -1352,7 +1352,7 @@ mod tests {
     /// panic.
     #[test]
     fn a_chunk_asked_for_a_column_past_its_own_is_an_error() {
-        let b = ArrowBatch { rows: 1, cols: vec![FinishedCol::I64 { validity: None, data: vec![7] }] };
+        let b = ArrowBatch { rows: 1, cols: vec![FinishedCol::I64 { validity: None, data: vec![7] }], pre_gids: None };
         let mut w = Vec::new();
         encode(&b, &mut w);
         let r = std::panic::catch_unwind(|| decode(&w, &[3]));
@@ -1373,7 +1373,7 @@ mod tests {
         let b = ArrowBatch {
             rows: 2,
             cols: vec![FinishedCol::I64 { validity: None, data: vec![1, 2] }, FinishedCol::Utf8 { validity: None, offsets: vec![0, wide.len() as i32, (wide.len() + narrow.len()) as i32], data }],
-        };
+         pre_gids: None };
         let mut left = None;
         let mut sizes = Vec::new();
         // The bytes the piece's rows hold (lengths; `bytes()` counts the
@@ -1404,8 +1404,8 @@ mod tests {
     #[test]
     fn a_batch_of_other_column_kinds_is_refused() {
         let mut w = Writer::new(kt_schema());
-        w.push(ArrowBatch { rows: 1, cols: vec![FinishedCol::I64 { validity: None, data: vec![1] }, FinishedCol::Utf8 { validity: None, offsets: vec![0, 1], data: b"a".to_vec() }] }).unwrap();
-        let r = w.push(ArrowBatch { rows: 1, cols: vec![FinishedCol::Utf8 { validity: None, offsets: vec![0, 1], data: b"b".to_vec() }, FinishedCol::Utf8 { validity: None, offsets: vec![0, 1], data: b"a".to_vec() }] });
+        w.push(ArrowBatch { rows: 1, cols: vec![FinishedCol::I64 { validity: None, data: vec![1] }, FinishedCol::Utf8 { validity: None, offsets: vec![0, 1], data: b"a".to_vec() }], pre_gids: None }).unwrap();
+        let r = w.push(ArrowBatch { rows: 1, cols: vec![FinishedCol::Utf8 { validity: None, offsets: vec![0, 1], data: b"b".to_vec() }, FinishedCol::Utf8 { validity: None, offsets: vec![0, 1], data: b"a".to_vec() }], pre_gids: None });
         assert!(r.is_err(), "column kinds checked per push");
     }
 }

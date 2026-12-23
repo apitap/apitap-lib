@@ -297,8 +297,9 @@ apitap.sql(
 </details>
 
 <details>
-<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.73.3</code>)</strong></summary>
+<summary><strong>Recent releases (<code>v0.69.0</code> – <code>v0.73.4</code>)</strong></summary>
 
+- **`v0.73.4`** — Zero-ArrowBatch fused Iceberg/S3 Tables SQL engine (`try_probe_direct_agg_from_iceberg`, L2-resident 2-bit/4-bit `StarDimLookup`, slice-batch dictionary `try_build_direct_from_iceberg`, `Direct4` nibble build maps, pooled `RangeBufPools`, and 64-bit fast Snappy decode): up to `10×` faster across 1.1B-row / 145 GB 15-column Amazon S3 Tables analytical & 4-way star-join workloads inside `0.5 vCPU / 256 MiB` AWS ECS Fargate (`0` OOM, 100% bit-exact); paired with `ghcr.io/apitap/agent:0.75.5`.
 - **`v0.73.3`** — Iceberg v2 SQL manifest `WHERE` pushdown (`26.1×` faster filtered scan on 100M Amazon S3 Tables: `10.08 s`), metadata-only `ice_read::key_range`, and out-of-core multi-pass key-range joins unlocking `100M × 50M` (`45.31 s` / `120.52 s`) & `100M × 50M × 1M × 100K` (`52.06 s`) inside `0.5 vCPU / 256 MiB` AWS ECS Fargate (`0` OOM); paired with `ghcr.io/apitap/agent:0.75.4` auto-`LIMIT` preview guard and `apitap-mcp==0.73.3`.
 - **`v0.73.0` – `v0.73.2`** — Native streaming `iceberg://` source for `apitap.read()` & `apitap.sql()` (sparse HTTP Range Parquet projection, v2 equality/position deletes, OAuth2 `client_credentials` auto-refresh), multi-table Iceberg CDC idle watermark & PG slot LSN clamp fixes, and explicit `Content-Length` GCS uploads.
 - **`v0.72.0`** — Production-grade Iceberg v2 CDC inside `0.5 vCPU / 256 MB`: automatic schema evolution (`ADD`/`DROP`/re-add/safe-widen), composite PKs + TOAST refetch, 1-commit batched multi-window drains, and O(ncols)-RAM v2 manifest min/max bounds & counts.

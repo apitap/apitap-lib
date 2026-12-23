@@ -32,7 +32,7 @@ pub(crate) enum ContainerAuthToken {
 }
 
 struct CachedAwsCreds {
-    creds: AwsCreds,
+    creds: std::sync::Arc<AwsCreds>,
     refresh_at: std::time::Instant,
 }
 
@@ -40,18 +40,19 @@ struct CachedAwsCreds {
 /// env) OR AWS ECS/Fargate Task Role / EKS Pod Identity container credentials.
 #[derive(Clone)]
 pub(crate) enum AwsCredProvider {
-    Static(AwsCreds),
+    Static(std::sync::Arc<AwsCreds>),
     Container {
         client: reqwest::Client,
         uri: String,
         auth_token: Option<ContainerAuthToken>,
-        cached: std::sync::Arc<tokio::sync::Mutex<CachedAwsCreds>>,
+        fast: std::sync::Arc<std::sync::RwLock<CachedAwsCreds>>,
+        refresh_mu: std::sync::Arc<tokio::sync::Mutex<()>>,
     },
 }
 
 impl From<AwsCreds> for AwsCredProvider {
     fn from(c: AwsCreds) -> Self {
-        Self::Static(c)
+        Self::Static(std::sync::Arc::new(c))
     }
 }
 
@@ -196,7 +197,7 @@ async fn fetch_container_credentials(
 
 impl AwsCredProvider {
     pub(crate) fn from_static(c: AwsCreds) -> Self {
-        Self::Static(c)
+        Self::Static(std::sync::Arc::new(c))
     }
 
     pub(crate) async fn from_container(
@@ -210,35 +211,54 @@ impl AwsCredProvider {
             client,
             uri,
             auth_token,
-            cached: std::sync::Arc::new(tokio::sync::Mutex::new(CachedAwsCreds {
-                creds,
+            fast: std::sync::Arc::new(std::sync::RwLock::new(CachedAwsCreds {
+                creds: std::sync::Arc::new(creds),
                 refresh_at,
             })),
+            refresh_mu: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// Lock-free (RwLock read) Arc<AwsCreds> fast path — avoids deep-cloning 1.1 KiB
+    /// Fargate STS session tokens and async mutex contention across concurrent Range GETs.
+    pub(crate) async fn get_arc(&self) -> Result<std::sync::Arc<AwsCreds>> {
+        match self {
+            Self::Static(c) => Ok(std::sync::Arc::clone(c)),
+            Self::Container {
+                client,
+                uri,
+                auth_token,
+                fast,
+                refresh_mu,
+            } => {
+                {
+                    let rd = fast.read().unwrap_or_else(|e| e.into_inner());
+                    if std::time::Instant::now() < rd.refresh_at {
+                        return Ok(std::sync::Arc::clone(&rd.creds));
+                    }
+                }
+                let _refresh_guard = refresh_mu.lock().await;
+                {
+                    let rd = fast.read().unwrap_or_else(|e| e.into_inner());
+                    if std::time::Instant::now() < rd.refresh_at {
+                        return Ok(std::sync::Arc::clone(&rd.creds));
+                    }
+                }
+                let (creds, refresh_at) =
+                    fetch_container_credentials(client, uri, auth_token.as_ref()).await?;
+                let arc = std::sync::Arc::new(creds);
+                let mut wr = fast.write().unwrap_or_else(|e| e.into_inner());
+                wr.creds = std::sync::Arc::clone(&arc);
+                wr.refresh_at = refresh_at;
+                Ok(arc)
+            }
+        }
     }
 
     /// Return current valid credentials, automatically refreshing ECS/Fargate
     /// container STS credentials when within 5 minutes of `Expiration`.
     pub(crate) async fn get(&self) -> Result<AwsCreds> {
-        match self {
-            Self::Static(c) => Ok(c.clone()),
-            Self::Container {
-                client,
-                uri,
-                auth_token,
-                cached,
-            } => {
-                let mut guard = cached.lock().await;
-                if std::time::Instant::now() < guard.refresh_at {
-                    return Ok(guard.creds.clone());
-                }
-                let (creds, refresh_at) =
-                    fetch_container_credentials(client, uri, auth_token.as_ref()).await?;
-                guard.creds = creds.clone();
-                guard.refresh_at = refresh_at;
-                Ok(creds)
-            }
-        }
+        Ok((*self.get_arc().await?).clone())
     }
 }
 
@@ -409,6 +429,111 @@ pub(crate) fn sigv4_canonical_uri(encoded_path: &str, service: &str) -> String {
 /// and sorted here. `amz_date` is `YYYYMMDDTHHMMSSZ`. Returns the headers to
 /// attach: (authorization, x-amz-date, x-amz-content-sha256[, x-amz-security-token]).
 #[allow(clippy::too_many_arguments)]
+/// Cached ISO-8601 `YYYYMMDDTHHMMSSZ` UTC timestamp updated at most once per
+/// second, avoiding 25,000+ `chrono::Utc::now().format(...)` calls per scan.
+pub(crate) fn amz_date_now_cached() -> String {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(i64, String)>> =
+        std::sync::OnceLock::new();
+    let now = chrono::Utc::now();
+    let sec = now.timestamp();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new((i64::MIN, String::new())));
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != sec {
+        g.0 = sec;
+        g.1 = now.format("%Y%m%dT%H%M%SZ").to_string();
+    }
+    g.1.clone()
+}
+
+/// Fast zero-sort, zero-token-clone SigV4 `Authorization` builder specifically for
+/// S3 ranged `GET` requests with empty payload (`EMPTY_SHA256`), `host`, `range`,
+/// `x-amz-content-sha256`, `x-amz-date`, and optional `x-amz-security-token`.
+pub(crate) fn sigv4_s3_range_get_auth(
+    creds: &AwsCreds,
+    host: &str,
+    canonical_uri: &str,
+    region: &str,
+    amz_date: &str,
+    range_val: &str,
+) -> String {
+    const EMPTY_SHA256: &str =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let date = &amz_date[..8];
+    let has_tok = creds.session_token.is_some();
+    let signed_headers = if has_tok {
+        "host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+    } else {
+        "host;range;x-amz-content-sha256;x-amz-date"
+    };
+    // Incremental SHA-256 over canonical request — zero intermediate String allocs!
+    let mut h = Sha256::new();
+    h.update(b"GET\n");
+    h.update(canonical_uri.as_bytes());
+    h.update(b"\n\nhost:");
+    h.update(host.trim().as_bytes());
+    h.update(b"\nrange:");
+    h.update(range_val.trim().as_bytes());
+    h.update(b"\nx-amz-content-sha256:");
+    h.update(EMPTY_SHA256.as_bytes());
+    h.update(b"\nx-amz-date:");
+    h.update(amz_date.trim().as_bytes());
+    if let Some(tok) = &creds.session_token {
+        h.update(b"\nx-amz-security-token:");
+        h.update(tok.trim().as_bytes());
+    }
+    h.update(b"\n\n");
+    h.update(signed_headers.as_bytes());
+    h.update(b"\n");
+    h.update(EMPTY_SHA256.as_bytes());
+    let cr_hash = hex::encode(h.finalize());
+
+    thread_local! {
+        static S3_SIG_KEY_CACHE: std::cell::RefCell<Option<(String, String, String, Vec<u8>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let sig_hex = S3_SIG_KEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|(sk, d, r, _)| {
+            sk == &creds.secret_access_key && d == date && r == region
+        });
+        if !hit {
+            let mut key_buf = Vec::with_capacity(4 + creds.secret_access_key.len());
+            key_buf.extend_from_slice(b"AWS4");
+            key_buf.extend_from_slice(creds.secret_access_key.as_bytes());
+            let k_date = hmac(&key_buf, date.as_bytes());
+            let k_region = hmac(&k_date, region.as_bytes());
+            let k_service = hmac(&k_region, b"s3");
+            let k_signing = hmac(&k_service, b"aws4_request");
+            *cache = Some((
+                creds.secret_access_key.clone(),
+                date.to_string(),
+                region.to_string(),
+                k_signing,
+            ));
+        }
+        let k_signing = &cache.as_ref().unwrap().3;
+        let mut mac = HmacSha256::new_from_slice(k_signing).expect("hmac key");
+        mac.update(b"AWS4-HMAC-SHA256\n");
+        mac.update(amz_date.as_bytes());
+        mac.update(b"\n");
+        mac.update(date.as_bytes());
+        mac.update(b"/");
+        mac.update(region.as_bytes());
+        mac.update(b"/s3/aws4_request\n");
+        mac.update(cr_hash.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    });
+
+    let mut out = String::with_capacity(140 + creds.access_key_id.len() + region.len() + signed_headers.len());
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        "AWS4-HMAC-SHA256 Credential={}/{date}/{region}/s3/aws4_request, SignedHeaders={signed_headers}, Signature={sig_hex}",
+        creds.access_key_id
+    );
+    out
+}
+
 pub(crate) fn sigv4_headers(
     creds: &AwsCreds,
     method: &str,
@@ -496,14 +621,34 @@ pub(crate) fn sigv4_headers_for_service(
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let k_date = hmac(
-        format!("AWS4{}", creds.secret_access_key).as_bytes(),
-        date.as_bytes(),
-    );
-    let k_region = hmac(&k_date, region.as_bytes());
-    let k_service = hmac(&k_region, service.as_bytes());
-    let k_signing = hmac(&k_service, b"aws4_request");
-    let signature = hex::encode(hmac(&k_signing, string_to_sign.as_bytes()));
+    thread_local! {
+        static SIGV4_KEY_CACHE: std::cell::RefCell<Option<(String, String, String, String, Vec<u8>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let signature = SIGV4_KEY_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|(sk, d, r, sv, _)| {
+            sk == &creds.secret_access_key && d == date && r == region && sv == service
+        });
+        if !hit {
+            let k_date = hmac(
+                format!("AWS4{}", creds.secret_access_key).as_bytes(),
+                date.as_bytes(),
+            );
+            let k_region = hmac(&k_date, region.as_bytes());
+            let k_service = hmac(&k_region, service.as_bytes());
+            let k_signing = hmac(&k_service, b"aws4_request");
+            *cache = Some((
+                creds.secret_access_key.clone(),
+                date.to_string(),
+                region.to_string(),
+                service.to_string(),
+                k_signing,
+            ));
+        }
+        let k_signing = &cache.as_ref().unwrap().4;
+        hex::encode(hmac(k_signing, string_to_sign.as_bytes()))
+    });
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",

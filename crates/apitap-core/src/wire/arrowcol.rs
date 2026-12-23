@@ -119,6 +119,7 @@ pub enum FinishedCol {
 pub struct ArrowBatch {
     pub rows: usize,
     pub cols: Vec<FinishedCol>,
+    pub pre_gids: Option<Vec<u16>>,
 }
 
 impl ArrowBatch {
@@ -143,7 +144,8 @@ impl ArrowBatch {
                 #[allow(unreachable_patterns)]
                 _ => 0,
             })
-            .sum()
+            .sum::<usize>()
+            + self.pre_gids.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<u16>())
     }
 }
 
@@ -608,12 +610,32 @@ impl ColB {
 /// dropped while it is still bytes, so its other columns (the NUMERIC ones
 /// the probe would decode for nothing) are never decoded. The consumer
 /// checks every row it gets again: a gate moves work, never the answer.
+#[derive(Debug, Clone)]
+enum GateStore {
+    Bitmap(Vec<u64>),
+    Direct4 { bytes: std::sync::Arc<Vec<u8>>, nkeys: usize },
+    Direct8 { bytes: std::sync::Arc<Vec<u8>> },
+    Direct16 { words: std::sync::Arc<Vec<u16>> },
+}
+
+pub(crate) enum GateView<'a> {
+    Bitmap(&'a [u64]),
+    Direct4(&'a [u8], usize),
+    Direct8(&'a [u8]),
+    Direct16(&'a [u16]),
+}
+
 #[derive(Debug)]
 pub struct KeyGate {
     /// The column, by its place in the read (the builder's column).
     pub col: usize,
+    /// True when this gate directly wraps the join build-side unique `Direct4/8/16` map
+    /// so surviving rows can emit pre-resolved group IDs into `ArrowBatch::pre_gids`.
+    pub is_build_map: bool,
     lo: i64,
-    bits: Vec<u64>,
+    hi: i64,
+    nset: u64,
+    store: GateStore,
 }
 
 impl KeyGate {
@@ -621,46 +643,201 @@ impl KeyGate {
     pub fn new(col: usize, lo: i64, hi: i64) -> Option<KeyGate> {
         let span = u64::try_from(hi as i128 - lo as i128 + 1).ok().filter(|&n| n > 0)?;
         let words = usize::try_from(span.div_ceil(64)).ok()?;
-        Some(KeyGate { col, lo, bits: vec![0; words] })
+        Some(KeyGate { col, is_build_map: false, lo, hi, nset: 0, store: GateStore::Bitmap(vec![0; words]) })
+    }
+
+    /// Zero-allocation gate sharing a `Direct4` build array (`0x0F` = empty nibble).
+    pub fn from_direct4(col: usize, lo: i64, nkeys: usize, bytes: std::sync::Arc<Vec<u8>>, nset: u64) -> Option<KeyGate> {
+        if nkeys == 0 || bytes.len() < nkeys.div_ceil(2) {
+            return None;
+        }
+        let hi = i64::try_from(lo as i128 + nkeys as i128 - 1).ok()?;
+        Some(KeyGate { col, is_build_map: false, lo, hi, nset, store: GateStore::Direct4 { bytes, nkeys } })
+    }
+
+    /// Zero-allocation gate sharing a `Direct8` build array (`u8::MAX` = empty).
+    pub fn from_direct8(col: usize, lo: i64, bytes: std::sync::Arc<Vec<u8>>, nset: u64) -> Option<KeyGate> {
+        let nkeys = bytes.len();
+        if nkeys == 0 {
+            return None;
+        }
+        let hi = i64::try_from(lo as i128 + nkeys as i128 - 1).ok()?;
+        Some(KeyGate { col, is_build_map: false, lo, hi, nset, store: GateStore::Direct8 { bytes } })
+    }
+
+    /// Zero-allocation gate sharing a `Direct16` build array (`u16::MAX` = empty).
+    pub fn from_direct16(col: usize, lo: i64, words: std::sync::Arc<Vec<u16>>, nset: u64) -> Option<KeyGate> {
+        let nkeys = words.len();
+        if nkeys == 0 {
+            return None;
+        }
+        let hi = i64::try_from(lo as i128 + nkeys as i128 - 1).ok()?;
+        Some(KeyGate { col, is_build_map: false, lo, hi, nset, store: GateStore::Direct16 { words } })
+    }
+
+    /// Mark this gate as wrapping the join build map directly (enables `pre_gids` carry).
+    pub fn mark_build_map(mut self) -> Self {
+        self.is_build_map = true;
+        self
+    }
+
+    /// Inclusive `[lo, hi]` key bounds covered by this gate.
+    #[inline]
+    pub fn key_bounds(&self) -> (i64, i64) {
+        (self.lo, self.hi)
+    }
+
+    /// Direct `(lo, hi, GateView)` view for tight branchless gate loops.
+    #[inline]
+    pub(crate) fn view(&self) -> (i64, i64, GateView<'_>) {
+        let v = match &self.store {
+            GateStore::Bitmap(b) => GateView::Bitmap(b),
+            GateStore::Direct4 { bytes, nkeys } => GateView::Direct4(bytes, *nkeys),
+            GateStore::Direct8 { bytes } => GateView::Direct8(bytes),
+            GateStore::Direct16 { words } => GateView::Direct16(words),
+        };
+        (self.lo, self.hi, v)
     }
 
     /// Clone this gate pointing at a remapped wire column index.
     pub fn with_col(&self, col: usize) -> KeyGate {
-        KeyGate { col, lo: self.lo, bits: self.bits.clone() }
+        KeyGate { col, is_build_map: self.is_build_map, lo: self.lo, hi: self.hi, nset: self.nset, store: self.store.clone() }
     }
 
-    /// Bytes a gate over this many keys holds.
+    /// Bytes a bitmap gate over this many keys holds.
     pub fn bytes_for(span: u64) -> u64 {
         span.div_ceil(64) * 8
     }
 
-    #[inline]
-    fn slot(&self, k: i64) -> Option<usize> {
-        let i = u64::try_from(k as i128 - self.lo as i128).ok()?;
-        let i = usize::try_from(i).ok()?;
-        (i >> 6 < self.bits.len()).then_some(i)
-    }
-
     /// Let key `k` through (a key outside the range is ignored).
     pub fn set(&mut self, k: i64) {
-        if let Some(i) = self.slot(k) {
-            self.bits[i >> 6] |= 1 << (i & 63);
+        if let GateStore::Bitmap(bits) = &mut self.store {
+            let Ok(i) = u64::try_from(k as i128 - self.lo as i128) else { return };
+            let Ok(i) = usize::try_from(i) else { return };
+            if i >> 6 < bits.len() {
+                let mask = 1u64 << (i & 63);
+                if (bits[i >> 6] & mask) == 0 {
+                    bits[i >> 6] |= mask;
+                    self.nset += 1;
+                }
+            }
         }
     }
 
     #[inline]
     pub fn has(&self, k: i64) -> bool {
-        self.slot(k).is_some_and(|i| self.bits[i >> 6] >> (i & 63) & 1 == 1)
+        if k < self.lo || k > self.hi {
+            return false;
+        }
+        let i = (k as u64).wrapping_sub(self.lo as u64) as usize;
+        match &self.store {
+            GateStore::Bitmap(bits) => (i >> 6) < bits.len() && ((bits[i >> 6] >> (i & 63)) & 1) == 1,
+            GateStore::Direct4 { bytes, nkeys } => i < *nkeys && ((bytes[i >> 1] >> ((i & 1) << 2)) & 0x0F) != 0x0F,
+            GateStore::Direct8 { bytes } => i < bytes.len() && bytes[i] != u8::MAX,
+            GateStore::Direct16 { words } => i < words.len() && words[i] != u16::MAX,
+        }
     }
 
+    /// Additional bytes owned solely by this gate (`0` for Arc-shared direct arrays already priced in `BuildMap`).
     pub fn bytes(&self) -> u64 {
-        8 * self.bits.len() as u64
+        match &self.store {
+            GateStore::Bitmap(bits) => 8 * bits.len() as u64,
+            GateStore::Direct4 { .. } | GateStore::Direct8 { .. } | GateStore::Direct16 { .. } => 0,
+        }
     }
 
-    /// The share of the range it lets through.
+    /// The share of the range it lets through (O(1)).
     pub fn density(&self) -> f64 {
-        let ones: u64 = self.bits.iter().map(|w| u64::from(w.count_ones())).sum();
-        ones as f64 / (64 * self.bits.len()).max(1) as f64
+        let denom = match &self.store {
+            GateStore::Bitmap(bits) => (64 * bits.len()).max(1) as f64,
+            GateStore::Direct4 { nkeys, .. } => (*nkeys).max(1) as f64,
+            GateStore::Direct8 { bytes } => bytes.len().max(1) as f64,
+            GateStore::Direct16 { words } => words.len().max(1) as f64,
+        };
+        self.nset as f64 / denom
+    }
+
+    /// Returns `true` iff at least one key in `[q_lo, q_hi]` is set in this gate.
+    /// Used by `ice_read` to skip entire Parquet files and row groups with zero HTTP I/O.
+    #[inline]
+    pub fn any_in_range(&self, q_lo: i64, q_hi: i64) -> bool {
+        if q_lo > q_hi || self.nset == 0 {
+            return false;
+        }
+        let gate_lo = self.lo as i128;
+        let gate_hi = self.hi as i128;
+        let lo = (q_lo as i128).max(gate_lo);
+        let hi = (q_hi as i128).min(gate_hi);
+        if lo > hi {
+            return false;
+        }
+        let start_idx = (lo - gate_lo) as usize;
+        let end_idx = (hi - gate_lo) as usize;
+        match &self.store {
+            GateStore::Bitmap(bits) => {
+                if bits.is_empty() {
+                    return false;
+                }
+                let start_word = start_idx >> 6;
+                let end_word = end_idx >> 6;
+                let first_mask = !0u64 << (start_idx & 63);
+                let last_mask = !0u64 >> (63 - (end_idx & 63));
+                if start_word == end_word {
+                    return (bits[start_word] & first_mask & last_mask) != 0;
+                }
+                if (bits[start_word] & first_mask) != 0 {
+                    return true;
+                }
+                for &w in &bits[start_word + 1..end_word] {
+                    if w != 0 {
+                        return true;
+                    }
+                }
+                (bits[end_word] & last_mask) != 0
+            }
+            GateStore::Direct4 { bytes, .. } => {
+                let mut i = start_idx;
+                if (i & 1) == 1 {
+                    if (bytes[i >> 1] >> 4) != 0x0F {
+                        return true;
+                    }
+                    i += 1;
+                    if i > end_idx {
+                        return false;
+                    }
+                }
+                let b_start = i >> 1;
+                let b_end = (end_idx + 1) >> 1;
+                let slice = &bytes[b_start..b_end];
+                let mut chunks = slice.chunks_exact(8);
+                for ch in &mut chunks {
+                    if u64::from_ne_bytes(ch.try_into().unwrap()) != u64::MAX {
+                        return true;
+                    }
+                }
+                if chunks.remainder().iter().any(|&b| b != 0xFF) {
+                    return true;
+                }
+                if (end_idx & 1) == 0 {
+                    (bytes[end_idx >> 1] & 0x0F) != 0x0F
+                } else {
+                    false
+                }
+            }
+            GateStore::Direct8 { bytes } => {
+                let slice = &bytes[start_idx..=end_idx];
+                let mut chunks = slice.chunks_exact(8);
+                for ch in &mut chunks {
+                    if u64::from_ne_bytes(ch.try_into().unwrap()) != u64::MAX {
+                        return true;
+                    }
+                }
+                chunks.remainder().iter().any(|&b| b != u8::MAX)
+            }
+            GateStore::Direct16 { words } => {
+                words[start_idx..=end_idx].iter().any(|&w| w != u16::MAX)
+            }
+        }
     }
 }
 
@@ -1963,7 +2140,7 @@ impl BatchBuilder {
                 .collect(),
             _ => self.cols.iter_mut().map(ColB::seal).collect(),
         };
-        Ok(ArrowBatch { rows, cols })
+        Ok(ArrowBatch { rows, cols, pre_gids: None })
     }
 
     /// The largest varlen data buffer in the current batch.

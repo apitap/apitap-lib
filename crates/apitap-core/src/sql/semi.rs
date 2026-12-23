@@ -665,7 +665,7 @@ fn having_ok(h: &Having, a: Acc) -> Result<bool> {
     };
     let v = acc_num(a, h.agg.ty);
     let lt = type_of(&h.lit)?;
-    let lv = eval(&h.lit, &ArrowBatch { rows: 1, cols: Vec::new() }, 0)?;
+    let lv = eval(&h.lit, &ArrowBatch { rows: 1, cols: Vec::new(), pre_gids: None }, 0)?;
     let o = match (v, lv) {
         (Num::Null, _) | (_, Num::Null) => return Ok(false),
         (Num::Float(_), _) | (_, Num::Float(_)) => as_f64(v, ty).unwrap_or(0.0).partial_cmp(&as_f64(lv, lt).unwrap_or(0.0)),

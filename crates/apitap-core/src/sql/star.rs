@@ -729,21 +729,43 @@ impl DimMap {
     }
 
     #[inline]
-    pub(super) fn get(&self, k: i64) -> Option<&[u8]> {
-        let id = match &self.store {
+    pub(super) fn get_id(&self, k: i64) -> Option<u32> {
+        match &self.store {
             Store::D8(lo, a) => {
                 let i = usize::try_from(k.checked_sub(*lo)?).ok()?;
                 let x = *a.get(i)?;
-                (x != u8::MAX).then_some(u32::from(x))?
+                (x != u8::MAX).then_some(u32::from(x))
             }
             Store::D32(lo, a) => {
                 let i = usize::try_from(k.checked_sub(*lo)?).ok()?;
                 let x = *a.get(i)?;
-                (x != u32::MAX).then_some(x)?
+                (x != u32::MAX).then_some(x)
             }
-            Store::Sorted(v) => v[find_sorted(v, k)?].1,
-        };
-        Some(&self.payloads[id as usize])
+            Store::Sorted(v) => Some(v[find_sorted(v, k)?].1),
+        }
+    }
+
+    #[inline]
+    pub(super) fn payload_count(&self) -> usize {
+        self.payloads.len()
+    }
+
+    #[inline]
+    pub(super) fn payload(&self, id: u32) -> &[u8] {
+        &self.payloads[id as usize]
+    }
+
+    #[inline]
+    pub(super) fn direct_u8(&self) -> Option<(i64, &[u8])> {
+        match &self.store {
+            Store::D8(lo, a) => Some((*lo, a.as_slice())),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, k: i64) -> Option<&[u8]> {
+        self.get_id(k).map(|id| self.payloads[id as usize].as_ref())
     }
 
     fn pid(&mut self, pay: &[u8]) -> Result<u32> {
@@ -1073,7 +1095,6 @@ async fn load_dim(st: &Star, d: usize, maps: &[Option<Arc<DimMap>>], pipes: Opti
             pipes = Some(1);
         }
     }
-    let mut h = open_gated_hint(&dim.side, extra, pipes, None, gates, hint).await?;
     let mut rows = 0u64;
     // The dimensions loaded before this one stay held beside it; this one is
     // still refused only past the whole budget alone (0.67.2's rule), so the
@@ -1081,6 +1102,100 @@ async fn load_dim(st: &Star, d: usize, maps: &[Option<Arc<DimMap>>], pipes: Opti
     let others: u64 = maps.iter().flatten().map(|m| m.held()).sum();
     let dim_cap = super::build_budget();
     let mut past_sum = false;
+
+    // Direct 2-column Iceberg dictionary dimension loader (`users_1m`, `products_100k` in B5/B8):
+    // maps each RG's dictionary ONCE per RG into `DimMap` payloads instead of materializing
+    // millions of UTF-8 strings + per-row HashMap lookups over `pipes=1`.
+    if crate::ice_read::is_iceberg_url(&dim.side.url)
+        && dim.side.conj.is_empty()
+        && dim.side.local.is_empty()
+        && dim.side.semis.is_empty()
+        && sp_clauses.is_empty()
+        && gates.is_empty()
+        && dim.key2.is_none()
+        && dim.filters.is_empty()
+        && !dim.flag
+        && dim.kids.is_empty()
+        && dim.fields.len() == 1
+        && matches!(m.store, Store::D8(..))
+    {
+        if let Kr::Known(klo, khi) = kr {
+            let f_af = &dim.side.schema[dim.side.read[dim.fields[0]]];
+            if !f_af.ci && !f_af.ai && f_af.locale.is_none() && !f_af.padded {
+                let (eff_lo, eff_hi) = match bound {
+                    Some((a, b)) => (klo.max(a), khi.min(b)),
+                    None => (klo, khi),
+                };
+                let m_cell = std::cell::RefCell::new(&mut m);
+                let ok_fast = crate::ice_read::try_build_direct_from_iceberg(
+                    &dim.side.url,
+                    &dim.side.table,
+                    &kname,
+                    &f_af.name,
+                    eff_lo,
+                    eff_hi,
+                    others,
+                    |entry| {
+                        pay.clear();
+                        match entry {
+                            crate::ice_read::BuildDictEntry::Utf8(b) => put_field(&mut pay, 5, b),
+                            crate::ice_read::BuildDictEntry::I64(v) => put_field(&mut pay, 1, &v.to_le_bytes()),
+                            crate::ice_read::BuildDictEntry::I32(v) => put_field(&mut pay, 1, &i64::from(v).to_le_bytes()),
+                        }
+                        m_cell.borrow_mut().pid(&pay)
+                    },
+                    |keys, ids, dict_to_gid, in_range| {
+                        let mut mb = m_cell.borrow_mut();
+                        for (&k, &did) in keys.iter().zip(ids.iter()) {
+                            if !in_range && (k < eff_lo || k > eff_hi) {
+                                continue;
+                            }
+                            let id = dict_to_gid[did as usize];
+                            mb.set(k, id)?;
+                            rows += 1;
+                            if (rows & 0x3FFF) == 0 && mb.held() > dim_cap {
+                                return Err(unsupported(format!(
+                                    "the dimension {} ({} MiB held at {rows} rows) is larger than the build budget ({} MiB); raise the memory limit",
+                                    dim.side.name,
+                                    mb.held() >> 20,
+                                    dim_cap >> 20
+                                )));
+                            }
+                        }
+                        Ok(true)
+                    },
+                )
+                .await?;
+                if ok_fast {
+                    let held = m.held();
+                    if held > dim_cap {
+                        return Err(unsupported(format!(
+                            "the dimension {} ({} MiB held at {rows} rows) is larger than the build budget ({} MiB); raise the memory limit",
+                            dim.side.name,
+                            held >> 20,
+                            dim_cap >> 20
+                        )));
+                    }
+                    if held + others > dim_cap && dbg() {
+                        eprintln!(
+                            "[sql] dimension {}: {} MiB beside {} MiB of the dimensions loaded before it, past the build budget ({} MiB): held to the budget alone, as 0.67.2 did",
+                            dim.side.name,
+                            held >> 20,
+                            others >> 20,
+                            dim_cap >> 20
+                        );
+                    }
+                    m.seal()?;
+                    if dbg() {
+                        eprintln!("[sql] dimension {}: {rows} rows, {} payload(s), {} KiB", dim.side.name, m.payloads.len(), m.bytes() >> 10);
+                    }
+                    return Ok(m);
+                }
+            }
+        }
+    }
+
+    let mut h = open_gated_hint(&dim.side, extra, pipes, None, gates, hint).await?;
     while let Some(b) = h.recv().await? {
         'row: for r in 0..b.rows {
             if !local_ok(&dim.side, &tys, &b, r) {

@@ -257,5 +257,5 @@ fn main() {
     let _ = ArrowBatch {
         rows: 0,
         cols: Vec::<FinishedCol>::new(),
-    };
+     pre_gids: None };
 }

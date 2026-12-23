@@ -145,25 +145,28 @@ pub(crate) fn mem_limit_bytes() -> Option<u64> {
     // "max"), the real limit sits further down the tree, and auto-sizing then
     // plans for a machine it does not have. Which is why the walk below
     // happens first, and the root files stay as the fallback.
-    if let Some(n) = cgroup_limit_from_proc() {
-        return Some(n);
-    }
-    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        let s = s.trim();
-        if s != "max" {
-            if let Ok(n) = s.parse::<u64>() {
-                return Some(n);
+    static CACHED_CGROUP_MEM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CACHED_CGROUP_MEM.get_or_init(|| {
+        if let Some(n) = cgroup_limit_from_proc() {
+            return Some(n);
+        }
+        if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+            let s = s.trim();
+            if s != "max" {
+                if let Ok(n) = s.parse::<u64>() {
+                    return Some(n);
+                }
             }
         }
-    }
-    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
-        if let Ok(n) = s.trim().parse::<u64>() {
-            if n < (1 << 60) {
-                return Some(n);
+        if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+            if let Ok(n) = s.trim().parse::<u64>() {
+                if n < (1 << 60) {
+                    return Some(n);
+                }
             }
         }
-    }
-    None
+        None
+    })
 }
 
 /// The container/cgroup CPU quota, in cores, if one is set.
@@ -181,33 +184,36 @@ pub(crate) fn mem_limit_bytes() -> Option<u64> {
 /// `None` = nothing on the path caps the process, which lane-sizing treats as
 /// "spend the memory headroom", not as a limit of zero.
 pub(crate) fn cpu_limit_cores() -> Option<f64> {
-    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    // v2 unified hierarchy: one "0::<path>" line, one cgroup2 mount.
-    if let Some(rel) = own
-        .lines()
-        .find_map(|l| l.strip_prefix("0::").map(str::trim))
-    {
-        if let Some((point, root)) = cgroup_mount(&mounts, "cgroup2", None) {
-            let rel = rel.strip_prefix(root.as_str()).unwrap_or(rel);
-            if let Some(cores) = smallest_cpu_limit_up(&point, rel, true) {
-                return Some(cores);
+    static CACHED_CPU_CORES: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *CACHED_CPU_CORES.get_or_init(|| {
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        // v2 unified hierarchy: one "0::<path>" line, one cgroup2 mount.
+        if let Some(rel) = own
+            .lines()
+            .find_map(|l| l.strip_prefix("0::").map(str::trim))
+        {
+            if let Some((point, root)) = cgroup_mount(&mounts, "cgroup2", None) {
+                let rel = rel.strip_prefix(root.as_str()).unwrap_or(rel);
+                if let Some(cores) = smallest_cpu_limit_up(&point, rel, true) {
+                    return Some(cores);
+                }
             }
         }
-    }
-    // v1 (or the hybrid host's real hierarchy): the process's line for the cpu
-    // controller, then the mount whose super-options carry it.
-    let rel = own.lines().find_map(|l| {
-        let mut f = l.splitn(3, ':');
-        f.next()?;
-        if !f.next()?.split(',').any(|c| c == "cpu") {
-            return None;
-        }
-        Some(f.next()?.trim().to_string())
-    })?;
-    let (point, root) = cgroup_mount(&mounts, "cgroup", Some("cpu"))?;
-    let rel = rel.strip_prefix(root.as_str()).unwrap_or(&rel);
-    smallest_cpu_limit_up(&point, rel, false)
+        // v1 (or the hybrid host's real hierarchy): the process's line for the cpu
+        // controller, then the mount whose super-options carry it.
+        let rel = own.lines().find_map(|l| {
+            let mut f = l.splitn(3, ':');
+            f.next()?;
+            if !f.next()?.split(',').any(|c| c == "cpu") {
+                return None;
+            }
+            Some(f.next()?.trim().to_string())
+        })?;
+        let (point, root) = cgroup_mount(&mounts, "cgroup", Some("cpu"))?;
+        let rel = rel.strip_prefix(root.as_str()).unwrap_or(&rel);
+        smallest_cpu_limit_up(&point, rel, false)
+    })
 }
 
 /// The `(mount point, root)` of a cgroup hierarchy from `/proc/self/mountinfo`:

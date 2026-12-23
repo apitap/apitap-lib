@@ -1036,7 +1036,7 @@ impl View {
             }
             b.row_done();
         }
-        Ok(b.finish()?.unwrap_or(ArrowBatch { rows: 0, cols: Vec::new() }))
+        Ok(b.finish()?.unwrap_or(ArrowBatch { rows: 0, cols: Vec::new(), pre_gids: None }))
     }
 
     /// Move the answer by signed images of side `s` (+1 insert, −1 delete;
@@ -3741,7 +3741,7 @@ mod tests {
                     if narrow {
                         // As a bulk read ships it: the key and the
                         // arguments' columns only.
-                        let nb = ArrowBatch { rows: b.rows, cols: v.bulk_s_read().iter().map(|&c| b.cols[c].clone()).collect() };
+                        let nb = ArrowBatch { rows: b.rows, cols: v.bulk_s_read().iter().map(|&c| b.cols[c].clone()).collect(), pre_gids: None };
                         v.bulk_s_rows(&mut bk, &nb, true).unwrap();
                     } else {
                         v.bulk_s_rows(&mut bk, &b, false).unwrap();

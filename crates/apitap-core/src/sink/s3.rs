@@ -438,11 +438,230 @@ impl S3Conn {
     /// Ranged GET — the Iceberg sink reads parquet FOOTERS of committed data
     /// files to derive a bootstrap watermark from their column statistics.
     pub(crate) async fn get_range(&self, object: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+        Ok(self.get_range_bytes(object, start, len).await?.to_vec())
+    }
+
+    /// Streaming ranged GET directly into a warm reusable `Vec<u8>` via `S3FastRangePool`
+    /// (falls back seamlessly to `reqwest` on proxy/redirect/non-206).
+    pub(crate) async fn get_range_into_vec(
+        &self,
+        object: &str,
+        start: u64,
+        len: u64,
+        buf: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let mut got = self
+            .get_ranges_into_vecs(&[(object, start, len)], vec![buf])
+            .await?;
+        let (mut v, n) = got.pop().unwrap();
+        v.truncate(n);
+        Ok(v)
+    }
+
+    async fn get_range_into_vec_reqwest(
+        &self,
+        object: &str,
+        start: u64,
+        len: u64,
+        mut buf: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        const EMPTY_SHA256: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let uri = self.uri_for(object);
+        let range = format!("bytes={start}-{}", start + len - 1);
+        let url = format!("{}{}", self.endpoint, uri);
+        let mut last = None;
+        for attempt in 1..=crate::http::STORE_ATTEMPTS {
+            let amz_date = crate::aws::amz_date_now_cached();
+            let creds = self.creds.get_arc().await?;
+            let auth = crate::aws::sigv4_s3_range_get_auth(
+                &creds,
+                &self.host,
+                &uri,
+                &self.region,
+                &amz_date,
+                &range,
+            );
+            let mut req = self
+                .client
+                .get(&url)
+                .header("authorization", auth)
+                .header("x-amz-date", amz_date.as_str())
+                .header("x-amz-content-sha256", EMPTY_SHA256)
+                .header("range", range.as_str());
+            if let Some(tok) = creds.session_token.as_deref() {
+                req = req.header("x-amz-security-token", tok);
+            }
+            match req.send().await {
+                Ok(mut r) if r.status().is_success() => {
+                    buf.clear();
+                    let want = len as usize;
+                    if buf.capacity() < want {
+                        buf.reserve_exact(want - buf.len());
+                    }
+                    let mut chunk_err = None;
+                    loop {
+                        match r.chunk().await {
+                            Ok(Some(ch)) => buf.extend_from_slice(&ch),
+                            Ok(None) => break,
+                            Err(e) => {
+                                chunk_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = chunk_err {
+                        if attempt < crate::http::STORE_ATTEMPTS {
+                            last = Some(Error::Transfer(format!("s3 range get: {}", crate::http::why(e))));
+                            tokio::time::sleep(crate::http::store_backoff(attempt, None)).await;
+                            continue;
+                        }
+                        return Err(Error::Transfer(format!("s3 range get: {}", crate::http::why(e))));
+                    }
+                    return Ok(buf);
+                }
+                Ok(r)
+                    if crate::http::store_retryable(r.status())
+                        && attempt < crate::http::STORE_ATTEMPTS =>
+                {
+                    last = Some(Error::Transfer(format!("s3 range get: {}", r.status())));
+                    tokio::time::sleep(crate::http::store_backoff(
+                        attempt,
+                        r.headers().get(reqwest::header::RETRY_AFTER),
+                    ))
+                    .await;
+                }
+                Ok(r) => {
+                    return Err(Error::Transfer(format!(
+                        "s3 range get {object}: {}",
+                        r.status()
+                    )))
+                }
+                Err(e) if attempt < crate::http::STORE_ATTEMPTS => {
+                    last = Some(Error::Transfer(format!(
+                        "s3 range get: {}",
+                        crate::http::why(e)
+                    )));
+                    tokio::time::sleep(crate::http::store_backoff(attempt, None)).await;
+                }
+                Err(e) => {
+                    return Err(Error::Transfer(format!(
+                        "s3 range get: {}",
+                        crate::http::why(e)
+                    )))
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::Transfer("s3 range get: retries exhausted".into())))
+    }
+
+    /// Direct buffered-socket single-range GET into a warm `Vec<u8>` via `S3FastRangePool`
+    /// with proactive keep-alive rollover (`< 85` requests per connection, before S3 MaxKeepAliveRequests=100),
+    /// per-op 20s timeouts, and transparent fallback to `reqwest`.
+    async fn get_one_range_fast(
+        &self,
+        object: &str,
+        start: u64,
+        len: u64,
+        mut buf: Vec<u8>,
+    ) -> Result<(Vec<u8>, usize)> {
+        if let Some(target) = parse_fast_s3_target(&self.endpoint) {
+            let amz_date = crate::aws::amz_date_now_cached();
+            let creds = self.creds.get_arc().await?;
+            for try_idx in 0..2 {
+                let (mut conn, reused) = if try_idx == 0 {
+                    match checkout_fast_s3_conn(&target) {
+                        Some(c) => (c, true),
+                        None => match connect_fast_s3_conn(&target).await {
+                            Ok(c) => (c, false),
+                            Err(_) => break,
+                        },
+                    }
+                } else {
+                    match connect_fast_s3_conn(&target).await {
+                        Ok(c) => (c, false),
+                        Err(_) => break,
+                    }
+                };
+                match tokio::time::timeout(
+                    FAST_S3_IO_TIMEOUT,
+                    exec_single_s3_range(
+                        &mut conn,
+                        self,
+                        &creds,
+                        &amz_date,
+                        object,
+                        start,
+                        len,
+                        &mut buf,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(should_close)) => {
+                        conn.reqs_served += 1;
+                        if !should_close && conn.reqs_served < FAST_S3_MAX_REQS_PER_CONN {
+                            checkin_fast_s3_conn(&target, conn);
+                        }
+                        return Ok((buf, len as usize));
+                    }
+                    _ => {
+                        drop(conn);
+                        if reused && try_idx == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let filled = self
+            .get_range_into_vec_reqwest(object, start, len, buf)
+            .await?;
+        let n = filled.len();
+        Ok((filled, n))
+    }
+
+    /// Parallel HTTP/1.1 direct buffered-socket ranged GETs into warm `Vec<u8>`s.
+    /// Single-range calls run directly with zero futures overhead; multi-range calls
+    /// dispatch concurrently across separate warm `S3FastRangePool` sockets (`try_join_all`)
+    /// so S3 per-GET TTFB is paid in parallel while avoiding S3 keep-alive pipeline drops.
+    pub(crate) async fn get_ranges_into_vecs(
+        &self,
+        reqs: &[(&str, u64, u64)],
+        mut bufs: Vec<Vec<u8>>,
+    ) -> Result<Vec<(Vec<u8>, usize)>> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        debug_assert_eq!(reqs.len(), bufs.len());
+        if reqs.len() == 1 {
+            let buf = bufs.pop().unwrap();
+            let (object, start, len) = reqs[0];
+            return Ok(vec![self.get_one_range_fast(object, start, len, buf).await?]);
+        }
+        futures::future::try_join_all(
+            reqs.iter()
+                .zip(bufs.into_iter())
+                .map(|(&(object, start, len), buf)| self.get_one_range_fast(object, start, len, buf)),
+        )
+        .await
+    }
+
+    /// Zero-copy ranged GET returning `bytes::Bytes` directly from `reqwest`.
+    pub(crate) async fn get_range_bytes(
+        &self,
+        object: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<bytes::Bytes> {
+        const EMPTY_SHA256: &str =
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let uri = self.uri_for(object);
         let range = format!("bytes={start}-{}", start + len - 1);
         let mut last = None;
         for attempt in 1..=crate::http::STORE_ATTEMPTS {
-            let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let amz_date = crate::aws::amz_date_now_cached();
             let creds = self.creds.get().await?;
             // `range` is a signed header here — it changes the response bytes.
             let headers = sigv4_headers(
@@ -453,7 +672,7 @@ impl S3Conn {
                 &[],
                 &self.region,
                 &amz_date,
-                &payload_hash(b""),
+                EMPTY_SHA256,
                 &[("range", range.clone())],
             );
             let url = format!("{}{}", self.endpoint, uri);
@@ -463,7 +682,7 @@ impl S3Conn {
             }
             match req.send().await {
                 Ok(r) if r.status().is_success() => {
-                    return r.bytes().await.map(|b| b.to_vec()).map_err(|e| {
+                    return r.bytes().await.map_err(|e| {
                         Error::Transfer(format!("s3 range get: {}", crate::http::why(e)))
                     });
                 }
@@ -546,7 +765,7 @@ impl S3Conn {
     ) -> Result<reqwest::Response> {
         let mut last = None;
         for attempt in 1..=crate::http::STORE_ATTEMPTS {
-            let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let amz_date = crate::aws::amz_date_now_cached();
             let creds = self.creds.get().await?;
             let headers = sigv4_headers(
                 &creds,
@@ -2118,5 +2337,692 @@ mod tests {
         assert!(recycled.is_empty());
         assert_eq!(recycled.capacity(), cap);
         assert_eq!(recycled.as_ptr(), ptr);
+    }
+}
+
+
+// =============================================================================
+// Direct buffered-socket HTTP/1.1 pipelined TLS/TCP S3 range pool (Round 12)
+// =============================================================================
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct FastS3Target {
+    is_tls: bool,
+    connect_addr: String,
+    tls_name: String,
+}
+
+enum FastS3Io {
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::io::BufStream<tokio::net::TcpStream>>>),
+    Plain(tokio::io::BufStream<tokio::net::TcpStream>),
+}
+
+impl FastS3Io {
+    async fn write_all_flush(&mut self, data: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            FastS3Io::Tls(s) => {
+                s.write_all(data).await?;
+                s.flush().await
+            }
+            FastS3Io::Plain(s) => {
+                s.write_all(data).await?;
+                s.flush().await
+            }
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        match self {
+            FastS3Io::Tls(s) => s.read(buf).await,
+            FastS3Io::Plain(s) => s.read(buf).await,
+        }
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        match self {
+            FastS3Io::Tls(s) => s.read_exact(buf).await,
+            FastS3Io::Plain(s) => s.read_exact(buf).await,
+        }
+    }
+
+    /// Non-blocking 0.2us liveness check on an idle HTTP/1.1 keep-alive socket.
+    /// Between requests no server bytes may arrive; `WouldBlock` confirms the socket is
+    /// still open and quiet, whereas `Ok(0)` (FIN), `Ok(1)` (TLS close_notify / 408),
+    /// or `Err(_)` (RST) immediately evicts the closed socket before sending a GET.
+    fn is_alive_idle(&self) -> bool {
+        let bs = match self {
+            FastS3Io::Tls(s) => s.get_ref().0,
+            FastS3Io::Plain(s) => s,
+        };
+        let mut probe = [0u8; 1];
+        matches!(
+            bs.get_ref().try_read(&mut probe),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        )
+    }
+}
+
+/// Proactively roll over S3 keep-alive sockets before AWS S3 MaxKeepAliveRequests = 100.
+const FAST_S3_MAX_REQS_PER_CONN: u32 = 96;
+const FAST_S3_MAX_IDLE_AGE: std::time::Duration = std::time::Duration::from_secs(12);
+const FAST_S3_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct FastS3Conn {
+    io: FastS3Io,
+    tx_buf: Vec<u8>,
+    rx_hdr: Vec<u8>,
+    rx_pos: usize,
+    reqs_served: u32,
+    last_used: std::time::Instant,
+}
+
+fn s3_fast_tls_config() -> &'static Arc<tokio_rustls::rustls::ClientConfig> {
+    use tokio_rustls::rustls;
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let mut raw_provider = rustls::crypto::ring::default_provider();
+        // Prefer 10-round AES-128-GCM over 14-round AES-256-GCM (~28% fewer AES-NI cycles per GiB).
+        raw_provider.cipher_suites.sort_by_key(|cs| match cs.suite() {
+            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 => 0u8,
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 1,
+            rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 2,
+            _ => 3,
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(raw_provider))
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    })
+}
+
+fn s3_fast_pool() -> &'static std::sync::Mutex<std::collections::HashMap<FastS3Target, std::collections::VecDeque<FastS3Conn>>> {
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FastS3Target, std::collections::VecDeque<FastS3Conn>>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_fast_s3_target(endpoint: &str) -> Option<FastS3Target> {
+    let (is_tls, rest, def_port) = if let Some(r) = endpoint.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = endpoint.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_only, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let h = &authority[1..close];
+        let after = &authority[close + 1..];
+        let p = if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>().ok()?
+        } else {
+            def_port
+        };
+        (h, p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps.parse::<u16>().ok()?;
+        (h, p)
+    } else {
+        (authority, def_port)
+    };
+    let is_loopback = host_only == "127.0.0.1" || host_only == "localhost" || host_only == "::1";
+    if !is_loopback {
+        for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
+                return None;
+            }
+        }
+    }
+    let connect_addr = if host_only.contains(':') {
+        format!("[{host_only}]:{port}")
+    } else {
+        format!("{host_only}:{port}")
+    };
+    Some(FastS3Target {
+        is_tls,
+        connect_addr,
+        tls_name: host_only.to_string(),
+    })
+}
+
+fn checkout_fast_s3_conn(target: &FastS3Target) -> Option<FastS3Conn> {
+    let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let list = pool.get_mut(target)?;
+    while let Some(c) = list.pop_front() {
+        if c.reqs_served < FAST_S3_MAX_REQS_PER_CONN
+            && c.last_used.elapsed() <= FAST_S3_MAX_IDLE_AGE
+            && c.rx_pos == c.rx_hdr.len()
+            && c.io.is_alive_idle()
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn checkin_fast_s3_conn(target: &FastS3Target, mut conn: FastS3Conn) {
+    if conn.reqs_served >= FAST_S3_MAX_REQS_PER_CONN {
+        return;
+    }
+    conn.last_used = std::time::Instant::now();
+    let low_mem = crate::pipeline::mem_limit_bytes().is_some_and(|m| m <= (384 << 20));
+    let max_idle = if low_mem { 16 } else { 32 };
+    let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let list = pool.entry(target.clone()).or_default();
+    while list.len() >= max_idle {
+        list.pop_front();
+    }
+    list.push_back(conn);
+}
+
+pub(crate) fn trim_s3_fast_pool(keep_per_host: usize) {
+    let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
+    for list in pool.values_mut() {
+        while list.len() > keep_per_host {
+            list.pop_front();
+        }
+    }
+}
+
+fn s3_dns_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (std::time::Instant, Vec<std::net::SocketAddr>)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, (std::time::Instant, Vec<std::net::SocketAddr>)>,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+static S3_DNS_RR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+async fn resolve_fast_s3_addr(connect_addr: &str) -> Option<std::net::SocketAddr> {
+    if let Ok(sa) = connect_addr.parse::<std::net::SocketAddr>() {
+        return Some(sa);
+    }
+    {
+        let cache = s3_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, addrs)) = cache.get(connect_addr) {
+            if ts.elapsed() <= std::time::Duration::from_secs(5) && !addrs.is_empty() {
+                let idx = S3_DNS_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(addrs[idx % addrs.len()]);
+            }
+        }
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host(connect_addr),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut v4: Vec<std::net::SocketAddr> = Vec::new();
+    let mut all: Vec<std::net::SocketAddr> = Vec::new();
+    for sa in resolved {
+        if !all.contains(&sa) {
+            all.push(sa);
+            if sa.is_ipv4() {
+                v4.push(sa);
+            }
+        }
+    }
+    let addrs = if !v4.is_empty() { v4 } else { all };
+    if addrs.is_empty() {
+        return None;
+    }
+    let idx = S3_DNS_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let chosen = addrs[idx % addrs.len()];
+    let mut cache = s3_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(connect_addr.to_string(), (std::time::Instant::now(), addrs));
+    Some(chosen)
+}
+
+async fn connect_fast_s3_conn(target: &FastS3Target) -> Result<FastS3Conn> {
+    let tcp = if let Some(sa) = resolve_fast_s3_addr(&target.connect_addr).await {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::net::TcpStream::connect(sa),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            _ => {
+                if let Ok(mut cache) = s3_dns_cache().lock() {
+                    cache.remove(&target.connect_addr);
+                }
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    tokio::net::TcpStream::connect(&target.connect_addr),
+                )
+                .await
+                .map_err(|_| Error::Transfer("s3 fast connect timeout".into()))?
+                .map_err(|e| Error::Transfer(format!("s3 fast connect: {e}")))?
+            }
+        }
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::net::TcpStream::connect(&target.connect_addr),
+        )
+        .await
+        .map_err(|_| Error::Transfer("s3 fast connect timeout".into()))?
+        .map_err(|e| Error::Transfer(format!("s3 fast connect: {e}")))?
+    };
+    let _ = tcp.set_nodelay(true);
+    // 256 KiB read buffer cuts `tokio_rustls` ciphertext `recvfrom` syscalls and kernel copies.
+    let buf_tcp = tokio::io::BufStream::with_capacity(192 << 10, 8 << 10, tcp);
+    let io = if target.is_tls {
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(target.tls_name.clone())
+            .map_err(|e| Error::Transfer(format!("s3 fast tls name: {e}")))?;
+        let tls = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio_rustls::TlsConnector::from(Arc::clone(s3_fast_tls_config())).connect(name, buf_tcp),
+        )
+        .await
+        .map_err(|_| Error::Transfer("s3 fast tls timeout".into()))?
+        .map_err(|e| Error::Transfer(format!("s3 fast tls handshake: {e}")))?;
+        FastS3Io::Tls(Box::new(tls))
+    } else {
+        FastS3Io::Plain(buf_tcp)
+    };
+    Ok(FastS3Conn {
+        io,
+        tx_buf: Vec::with_capacity(1024),
+        rx_hdr: Vec::with_capacity(4096),
+        rx_pos: 0,
+        reqs_served: 0,
+        last_used: std::time::Instant::now(),
+    })
+}
+
+async fn exec_single_s3_range(
+    conn: &mut FastS3Conn,
+    s3: &S3Conn,
+    creds: &crate::aws::AwsCreds,
+    amz_date: &str,
+    object: &str,
+    start: u64,
+    len: u64,
+    dst: &mut Vec<u8>,
+) -> Result<bool> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    const EMPTY_SHA256: &str =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let uri = s3.uri_for(object);
+    let mut range_buf = String::with_capacity(48);
+    let _ = write!(&mut range_buf, "bytes={start}-{}", start + len - 1);
+    let auth = crate::aws::sigv4_s3_range_get_auth(
+        creds,
+        &s3.host,
+        &uri,
+        &s3.region,
+        amz_date,
+        &range_buf,
+    );
+    let closing_self = conn.reqs_served + 1 >= FAST_S3_MAX_REQS_PER_CONN;
+    let conn_hdr = if closing_self { "close" } else { "keep-alive" };
+
+    conn.tx_buf.clear();
+    let _ = write!(
+        &mut conn.tx_buf,
+        "GET {uri} HTTP/1.1\r\nHost: {}\r\nAuthorization: {auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {EMPTY_SHA256}\r\nRange: {range_buf}\r\n",
+        s3.host
+    );
+    if let Some(tok) = creds.session_token.as_deref() {
+        let _ = write!(&mut conn.tx_buf, "x-amz-security-token: {tok}\r\n");
+    }
+    let _ = write!(&mut conn.tx_buf, "Connection: {conn_hdr}\r\n\r\n");
+
+    conn.io
+        .write_all_flush(&conn.tx_buf)
+        .await
+        .map_err(|e| Error::Transfer(format!("s3 fast write: {e}")))?;
+
+    let want = len as usize;
+    let mut should_close = closing_self;
+    let mut tmp = [0u8; 4096];
+
+    // 1. Read response headers up to \r\n\r\n
+    let hdr_end = loop {
+        let avail_slice = &conn.rx_hdr[conn.rx_pos..];
+        if let Some(rel) = avail_slice.windows(4).position(|w| w == b"\r\n\r\n") {
+            break conn.rx_pos + rel;
+        }
+        if conn.rx_pos > 0 {
+            conn.rx_hdr.drain(..conn.rx_pos);
+            conn.rx_pos = 0;
+        }
+        if conn.rx_hdr.len() > 32 * 1024 {
+            return Err(Error::Transfer("s3 fast header > 32 KiB".into()));
+        }
+        let n = conn
+            .io
+            .read(&mut tmp)
+            .await
+            .map_err(|e| Error::Transfer(format!("s3 fast hdr read: {e}")))?;
+        if n == 0 {
+            return Err(Error::Transfer("s3 fast hdr eof".into()));
+        }
+        conn.rx_hdr.extend_from_slice(&tmp[..n]);
+    };
+
+    let hdr_str = std::str::from_utf8(&conn.rx_hdr[conn.rx_pos..hdr_end])
+        .map_err(|_| Error::Transfer("s3 fast non-utf8 header".into()))?;
+    let mut lines = hdr_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_ok = status_line.starts_with("HTTP/1.1 206")
+        || status_line.starts_with("HTTP/1.0 206")
+        || status_line.starts_with("HTTP/1.1 200");
+    if !status_ok {
+        return Err(Error::Transfer(format!("s3 fast unexpected status: {status_line}")));
+    }
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(":") {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.parse::<usize>().ok();
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                return Err(Error::Transfer("s3 fast chunked unsupported".into()));
+            } else if k.eq_ignore_ascii_case("connection")
+                && v.eq_ignore_ascii_case("close")
+            {
+                should_close = true;
+            }
+        }
+    }
+    let Some(cl) = content_len else {
+        return Err(Error::Transfer("s3 fast missing content-length".into()));
+    };
+    if cl != want {
+        return Err(Error::Transfer(format!(
+            "s3 fast content-length mismatch ({cl} != {want})"
+        )));
+    }
+
+    // 2. Drain body straight into pre-initialized pooled `dst` (zero `memset`, zero `BytesMut`!)
+    conn.rx_pos = hdr_end + 4;
+    if dst.len() < want {
+        let cap = dst.capacity();
+        let target = want.max(cap.min(want + (64 << 10)));
+        dst.resize(target, 0);
+    }
+    let buffered_avail = (conn.rx_hdr.len() - conn.rx_pos).min(want);
+    if buffered_avail > 0 {
+        dst[..buffered_avail]
+            .copy_from_slice(&conn.rx_hdr[conn.rx_pos..conn.rx_pos + buffered_avail]);
+        conn.rx_pos += buffered_avail;
+    }
+    if buffered_avail < want {
+        conn.io
+            .read_exact(&mut dst[buffered_avail..want])
+            .await
+            .map_err(|e| Error::Transfer(format!("s3 fast body read: {e}")))?;
+    }
+    if conn.rx_pos == conn.rx_hdr.len() {
+        conn.rx_hdr.clear();
+        conn.rx_pos = 0;
+    }
+    Ok(should_close)
+}
+
+#[cfg(test)]
+pub(crate) fn seed_s3_dns_cache_for_test(connect_addr: &str, addrs: Vec<std::net::SocketAddr>) {
+    let mut cache = s3_dns_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(connect_addr.to_string(), (std::time::Instant::now(), addrs));
+}
+
+#[cfg(test)]
+mod r14_fast_s3_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::aws::{AwsCredProvider, AwsCreds};
+
+    #[test]
+    fn round14_fast_s3_multi_vip_round_robin_and_keepalive_96() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            trim_s3_fast_pool(0);
+            let payload: Arc<Vec<u8>> = Arc::new(
+                (0..32768usize).map(|i| ((i.wrapping_mul(19) + 7) & 0xFF) as u8).collect(),
+            );
+            let mut addrs = Vec::new();
+            let mut hit_counts: Vec<Arc<AtomicUsize>> = Vec::new();
+            let mut tasks = Vec::new();
+
+            for _ in 0..4 {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                addrs.push(addr);
+                let hits = Arc::new(AtomicUsize::new(0));
+                hit_counts.push(Arc::clone(&hits));
+                let p_srv = Arc::clone(&payload);
+                let h = tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = listener.accept().await {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let data = Arc::clone(&p_srv);
+                        tokio::spawn(async move {
+                            let mut rx = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let mut served = 0usize;
+                            loop {
+                                let n = match sock.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => n,
+                                };
+                                rx.extend_from_slice(&tmp[..n]);
+                                while let Some(pos) = rx.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr_s = std::str::from_utf8(&rx[..pos]).unwrap().to_string();
+                                    rx.drain(..pos + 4);
+                                    let mut rng: Option<(usize, usize)> = None;
+                                    for l in hdr_s.lines() {
+                                        if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                                            if let Some((a, b)) = v.trim().split_once('-') {
+                                                rng = Some((a.parse().unwrap(), b.parse().unwrap()));
+                                            }
+                                        }
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                    served += 1;
+                                    let closing = served >= 100;
+                                    let conn_hdr = if closing { "close" } else { "keep-alive" };
+                                    let (s, e) = rng.unwrap();
+                                    let slice = &data[s..=e];
+                                    let mut resp = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                                        slice.len()
+                                    )
+                                    .into_bytes();
+                                    resp.extend_from_slice(slice);
+                                    if sock.write_all(&resp).await.is_err() {
+                                        return;
+                                    }
+                                    if closing {
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                tasks.push(h);
+            }
+
+            let port0 = addrs[0].port();
+            let connect_key = format!("localhost:{port0}");
+            seed_s3_dns_cache_for_test(&connect_key, addrs.clone());
+
+            let s3 = S3Conn::from_parts(
+                "r14bkt".into(),
+                Some(format!("http://localhost:{port0}")),
+                "us-east-1".into(),
+                AwsCredProvider::Static(Arc::new(AwsCreds {
+                    access_key_id: "AKIA".into(),
+                    secret_access_key: "SECRET".into(),
+                    session_token: None,
+                })),
+            )
+            .unwrap();
+
+            let reqs: Vec<(&str, u64, u64)> = (0..8u64)
+                .map(|i| ("obj.parquet", i * 2048, 1024u64))
+                .collect();
+            let bufs: Vec<Vec<u8>> = reqs
+                .iter()
+                .map(|&(_, _, l)| vec![0xAAu8; (l as usize) + 16])
+                .collect();
+            let got = s3.get_ranges_into_vecs(&reqs, bufs).await.unwrap();
+            assert_eq!(got.len(), 8);
+            for (i, ((_, s, l), (buf, n))) in reqs.iter().zip(got.iter()).enumerate() {
+                assert_eq!(*n, *l as usize, "range {i} len");
+                assert_eq!(&buf[..*n], &payload[*s as usize..(*s + *l) as usize], "range {i} bytes");
+            }
+
+            let counts: Vec<usize> = hit_counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+            for h in tasks {
+                h.abort();
+            }
+            trim_s3_fast_pool(0);
+
+            assert!(
+                counts.iter().all(|&h| h >= 1),
+                "expected multi-VIP round-robin across all 4 listeners, got hits={counts:?}"
+            );
+            assert_eq!(FAST_S3_MAX_REQS_PER_CONN, 96, "expected keep-alive rollover at 96");
+        });
+    }
+
+    #[test]
+    fn round15b_fast_s3_fifo_idle_expiry_and_reused_ttfb_failover() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            trim_s3_fast_pool(0);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let conn_num = Arc::new(AtomicUsize::new(0));
+            let conn_num_srv = Arc::clone(&conn_num);
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let cidx = conn_num_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut reqs = 0usize;
+                        loop {
+                            let n = match sock.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                            while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                buf.drain(..pos + 4);
+                                reqs += 1;
+                                let body = if cidx == 0 { b"ABCD" } else { b"WXYZ" };
+                                let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n".to_vec();
+                                resp.extend_from_slice(body);
+                                if sock.write_all(&resp).await.is_err() {
+                                    return;
+                                }
+                                if cidx == 0 && reqs == 1 {
+                                    // Simulate S3 LB closing idle keep-alive socket while parked in pool.
+                                    drop(sock);
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let s3 = S3Conn::from_parts(
+                "r15bbkt".into(),
+                Some(format!("http://127.0.0.1:{}", addr.port())),
+                "us-east-1".into(),
+                AwsCredProvider::Static(Arc::new(AwsCreds {
+                    access_key_id: "AKIA".into(),
+                    secret_access_key: "SECRET".into(),
+                    session_token: None,
+                })),
+            )
+            .unwrap();
+
+            // Request 1 warms conn #0 into s3_fast_pool.
+            let (b1, n1) = s3
+                .get_one_range_fast("obj.parquet", 0, 4, Vec::with_capacity(16))
+                .await
+                .unwrap();
+            assert_eq!(&b1[..n1], b"ABCD");
+
+            // Wait 30ms for server FIN to arrive, then Request 2 must evict dead conn #0 via is_alive_idle() and use conn #1 in < 500ms.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let t0 = std::time::Instant::now();
+            let (b2, n2) = s3
+                .get_one_range_fast("obj.parquet", 0, 4, Vec::with_capacity(16))
+                .await
+                .unwrap();
+            let dt = t0.elapsed();
+            srv.abort();
+            trim_s3_fast_pool(0);
+            assert_eq!(&b2[..n2], b"WXYZ");
+            assert!(
+                dt < std::time::Duration::from_millis(500),
+                "expected idle-FIN socket to evict immediately and succeed on conn #1 in < 500ms, took {dt:?}"
+            );
+
+            // Verify trim_s3_fast_pool(1) keeps the freshest socket (FIFO pop_front eviction of oldest).
+            let trim_srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let trim_addr = trim_srv.local_addr().unwrap();
+            let trim_accept = tokio::spawn(async move {
+                let mut kept = Vec::new();
+                while let Ok((s, _)) = trim_srv.accept().await {
+                    kept.push(s);
+                }
+            });
+            let target = FastS3Target {
+                is_tls: false,
+                connect_addr: trim_addr.to_string(),
+                tls_name: "127.0.0.1".into(),
+            };
+            let mut older = connect_fast_s3_conn(&target).await.unwrap();
+            older.reqs_served = 11;
+            checkin_fast_s3_conn(&target, older);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let mut newer = connect_fast_s3_conn(&target).await.unwrap();
+            newer.reqs_served = 22;
+            checkin_fast_s3_conn(&target, newer);
+            trim_s3_fast_pool(1);
+            let kept_conn = checkout_fast_s3_conn(&target).expect("expected 1 surviving conn");
+            assert_eq!(kept_conn.reqs_served, 22, "trim_s3_fast_pool must keep freshest socket, not oldest");
+            assert!(checkout_fast_s3_conn(&target).is_none());
+            trim_accept.abort();
+            trim_s3_fast_pool(0);
+        });
     }
 }

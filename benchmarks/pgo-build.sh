@@ -395,8 +395,29 @@ q = 'SELECT b.small_str, COUNT(*), SUM(a.decimal_val) FROM pg.bench_data_1m a JO
 for my_u in ('$MY', '$MY?ssl-mode=disabled'):
     apitap.sql(q, sources={'pg': '$PS', 'my': my_u}).to_polars()"
 
+# 0.73.4: train Iceberg read() + fused zero-ArrowBatch star-join & multi-pass probe
+# (try_build_direct_from_iceberg, try_probe_direct_agg_from_iceberg, StarDimLookup, RangeBufPools).
+docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc     "DROP TABLE IF EXISTS pgo_dim_u, pgo_dim_p;      CREATE TABLE pgo_dim_u AS SELECT g::int AS id, ('t' || (g % 4))::text AS tier FROM generate_series(1, 2000) g;      CREATE TABLE pgo_dim_p AS SELECT g::int AS id, ('c' || (g % 10))::text AS cat FROM generate_series(1, 200) g;" >/dev/null
+for dtbl in pgo_dim_u pgo_dim_p; do
+    curl -s -X DELETE "http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/${dtbl}?purgeRequested=true" >/dev/null 2>&1 || true
+    docker run --rm --network=host --cpus=2 --memory=512m         -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw         apitap-pgo:inst python -c "import apitap; apitap.transfer('$PS', '$ICET', table='public.$dtbl', dest_table='$dtbl')"
+done
+docker run --rm --network=host --cpus=0.5 --memory=256m --memory-swap=256m     -v "$REPO/pgo-data":/pgodata -e LLVM_PROFILE_FILE=/pgodata/apitap-%m-%p.profraw     apitap-pgo:inst python -c "
+import apitap, pyarrow as pa
+rdr = pa.RecordBatchReader.from_stream(apitap.read('$ICET', table='bench_data_1m', columns=['id', 'regular_int', 'decimal_val']))
+assert sum(b.num_rows for b in rdr) == 1_000_000
+for q in (
+    'SELECT COUNT(*), SUM(decimal_val) FROM ice.bench_data_1m',
+    'SELECT b.small_str, COUNT(*), SUM(a.decimal_val) FROM ice.bench_data_1m a JOIN ice.bench_my_1m b ON a.id = b.id GROUP BY b.small_str LIMIT 10',
+    'SELECT u.tier, p.cat, COUNT(*), SUM(a.decimal_val) FROM ice.bench_data_1m a JOIN ice.pgo_dim_u u ON a.tiny_int = u.id JOIN ice.pgo_dim_p p ON a.tiny_int = p.id GROUP BY u.tier, p.cat LIMIT 10',
+    'SELECT u.tier, p.cat, b.small_str, COUNT(*), SUM(a.decimal_val) FROM ice.bench_data_1m a JOIN ice.bench_my_1m b ON a.id = b.id JOIN ice.pgo_dim_u u ON a.tiny_int = u.id JOIN ice.pgo_dim_p p ON a.tiny_int = p.id GROUP BY u.tier, p.cat, b.small_str LIMIT 10',
+):
+    pa.RecordBatchReader.from_stream(apitap.sql(q, sources={'ice': '$ICET'})).read_all()
+"
+docker exec apitap-bench-pg-src psql -U postgres -d apitap_bench_src -Atc "DROP TABLE IF EXISTS pgo_dim_u, pgo_dim_p;" >/dev/null 2>&1 || true
+
 # Purge temporary Iceberg/S3 training objects and MySQL binlogs before Phase 3.
-for tbl in bench_data_1m bench_my_1m; do
+for tbl in bench_data_1m bench_my_1m pgo_dim_u pgo_dim_p; do
     curl -s -X DELETE "http://127.0.0.1:8181/v1/namespaces/pgotrain/tables/${tbl}?purgeRequested=true" >/dev/null 2>&1 || true
 done
 docker exec apitap-bench-minio sh -c "rm -rf /data/apitap-bench/pgowh/pgotrain /data/apitap-bench/pgotrain" >/dev/null 2>&1 || true
