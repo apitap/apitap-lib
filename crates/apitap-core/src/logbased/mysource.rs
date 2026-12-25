@@ -654,6 +654,341 @@ pub(crate) struct TrackedTableMap {
     raw_plan: Option<Arc<bl::BinlogRawPlan>>,
 }
 
+/// Reserved `source_id` prefix for per-table MySQL column-list metadata stored
+/// alongside the binlog watermark in `_apitap_state` (and Iceberg table properties).
+/// Starting with `server-identity:` keeps older agent releases from reading it as
+/// a primary binlog watermark on rollback.
+pub(crate) const MYSQL_COLS_PREFIX: &str = "server-identity:mysql-cols:";
+
+pub(crate) fn mysql_cols_source_id(source_id: &str) -> String {
+    format!("{MYSQL_COLS_PREFIX}{source_id}")
+}
+
+/// Persisted ordered source column list and DDL state for one MySQL CDC table.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MyColState {
+    pub cols: Vec<String>,
+    #[serde(default)]
+    pub ddl_pending: bool,
+    #[serde(default)]
+    pub refused: bool,
+}
+
+/// Error message when a table is already latched as refused after an unsafe
+/// concurrent schema change.
+pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize) -> String {
+    format!(
+        "log_based: {q} has {catalog_len} columns in the source catalog and the binlog \
+         events in this window cannot be applied because this table was previously refused \
+         after a schema change while rows were being written — changing columns again will \
+         not recover it. Recovery: clear this table's apitap state (or run Resync / Resync \
+         all) to re-bootstrap from its current schema."
+    )
+}
+
+/// Validate a MySQL `TABLE_MAP` column count against the live source catalog and
+/// our persisted ordered column state (`MyColState`), refusing before a single
+/// row is decoded whenever positional matching could shift columns or leak PII.
+pub(crate) fn check_mysql_table_map_cols(
+    q: &str,
+    map_ncols: usize,
+    sc_names: &[String],
+    stored: Option<&MyColState>,
+    dest_user_cols: Option<&[String]>,
+    ddl_seen_in_stream: bool,
+) -> std::result::Result<(), String> {
+    if stored.is_some_and(|st| st.refused) {
+        return Err(mysql_refused_error(q, sc_names.len()));
+    }
+    if map_ncols > sc_names.len() {
+        return Err(format!(
+            "log_based: {q} has {} columns in the source catalog \
+             but the binlog events in this window describe {} — \
+             the table's definition changed while these changes \
+             were being written, and column positions are the only \
+             way the two are matched. apitap will not guess which \
+             column is which; changing columns again will not recover it. \
+             Recovery: clear this table's apitap state on the destination \
+             and re-run (or run Resync), which bootstraps it from the \
+             schema it has now.",
+            sc_names.len(),
+            map_ncols
+        ));
+    }
+    if map_ncols < sc_names.len() {
+        if let Some(st) = stored {
+            if st.ddl_pending {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} while a \
+                     prior DDL on this table is still pending — matching by \
+                     position across concurrent column changes is unsafe, and \
+                     changing columns again will not recover it. Recovery: clear \
+                     this table's apitap state (or run Resync) to re-bootstrap \
+                     from its current schema.",
+                    sc_names.len(),
+                    map_ncols
+                ));
+            }
+            if !sc_names.starts_with(&st.cols) || map_ncols < st.cols.len() {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} and the \
+                     catalog no longer starts with the previously tracked columns \
+                     ({:?}) — a column was added or moved before the end of the \
+                     table while rows were being written, so matching by position \
+                     would shift values into the wrong columns. Changing columns \
+                     again will not recover it. Recovery: clear this table's \
+                     apitap state (or run Resync) to re-bootstrap from its current \
+                     schema.",
+                    sc_names.len(),
+                    map_ncols,
+                    st.cols
+                ));
+            }
+        } else {
+            // First run after upgrading a table bootstrapped by an older version
+            // without a stored column list: compare the destination's surviving
+            // user columns (filtered to columns still present in the source
+            // catalog) as a set against the source catalog's first `map_ncols`
+            // columns. Fail closed if destination columns cannot be read.
+            let Some(dcols) = dest_user_cols else {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} and no \
+                     saved source column order or destination column list is \
+                     available to verify that new columns were added at the end — \
+                     changing columns again will not recover it. Recovery: clear \
+                     this table's apitap state (or run Resync) to re-bootstrap \
+                     from its current schema.",
+                    sc_names.len(),
+                    map_ncols
+                ));
+            };
+            let filtered: Vec<&str> = dcols
+                .iter()
+                .map(String::as_str)
+                .filter(|c| sc_names.iter().any(|s| s == c))
+                .collect();
+            let prefix_ok = filtered.len() >= map_ncols && {
+                let dset: std::collections::HashSet<&str> =
+                    filtered[..map_ncols].iter().copied().collect();
+                let sset: std::collections::HashSet<&str> =
+                    sc_names[..map_ncols].iter().map(String::as_str).collect();
+                dset == sset
+            };
+            if !prefix_ok {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} and the \
+                     leading catalog columns do not match the destination table's \
+                     columns — a column was added or moved before the end of the \
+                     table while rows were being written. Changing columns again \
+                     will not recover it. Recovery: clear this table's apitap \
+                     state (or run Resync) to re-bootstrap from its current schema.",
+                    sc_names.len(),
+                    map_ncols
+                ));
+            }
+        }
+    } else if let Some(st) = stored {
+        // map_ncols == sc_names.len(): if the catalog order differs from our
+        // stored column list and is NOT a pure end-append, accept ONLY after
+        // the table's DDL has actually passed in the stream (or ddl_pending was
+        // persisted across a window boundary).
+        if st.cols != sc_names
+            && !sc_names.starts_with(&st.cols)
+            && !st.ddl_pending
+            && !ddl_seen_in_stream
+        {
+            return Err(format!(
+                "log_based: {q} has {} columns in the source catalog whose order \
+                 changed from the previously tracked layout ({:?}) before the DDL \
+                 reached the binlog events in this window — matching pre-DDL rows \
+                 against the reordered catalog would shift values into the wrong \
+                 columns. Changing columns again will not recover it. Recovery: \
+                 clear this table's apitap state (or run Resync) to re-bootstrap \
+                 from its current schema.",
+                sc_names.len(),
+                st.cols
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compute the next persisted `MyColState` for one table at the end of a drained
+/// window. Returns `Some(next)` only when the state changes (zero extra writes
+/// during steady-state CDC).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_mysql_col_state(
+    prev: Option<&MyColState>,
+    sc_names: Option<&[String]>,
+    dest_user_cols: Option<&[String]>,
+    applied_ncols: Option<usize>,
+    ddl_passed_in_window: bool,
+    ddl_seen_in_stream: bool,
+    schema_read_before_stop: bool,
+    reached_stop: bool,
+) -> Option<MyColState> {
+    if prev.is_some_and(|st| st.refused) {
+        return None;
+    }
+    let next = match prev {
+        Some(st) => match sc_names {
+            Some(sc) => {
+                if sc.starts_with(&st.cols) {
+                    let new_len = applied_ncols
+                        .unwrap_or(st.cols.len())
+                        .max(st.cols.len())
+                        .min(sc.len());
+                    let pending = st.ddl_pending && !reached_stop;
+                    MyColState {
+                        cols: sc[..new_len].to_vec(),
+                        ddl_pending: pending,
+                        refused: false,
+                    }
+                } else if reached_stop {
+                    if schema_read_before_stop || ddl_seen_in_stream {
+                        MyColState {
+                            cols: sc.to_vec(),
+                            ddl_pending: false,
+                            refused: false,
+                        }
+                    } else {
+                        return None;
+                    }
+                } else if ddl_passed_in_window || st.ddl_pending {
+                    MyColState {
+                        cols: st.cols.clone(),
+                        ddl_pending: true,
+                        refused: false,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                if !reached_stop && ddl_passed_in_window {
+                    MyColState {
+                        cols: st.cols.clone(),
+                        ddl_pending: true,
+                        refused: false,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        },
+        None => match sc_names {
+            Some(sc) => {
+                if reached_stop {
+                    if let Some(n) = applied_ncols {
+                        MyColState {
+                            cols: sc[..n.min(sc.len())].to_vec(),
+                            ddl_pending: false,
+                            refused: false,
+                        }
+                    } else if schema_read_before_stop || ddl_seen_in_stream {
+                        MyColState {
+                            cols: sc.to_vec(),
+                            ddl_pending: false,
+                            refused: false,
+                        }
+                    } else {
+                        return None;
+                    }
+                } else if ddl_passed_in_window {
+                    let base = if let Some(n) = applied_ncols {
+                        sc[..n.min(sc.len())].to_vec()
+                    } else if let Some(dc) = dest_user_cols {
+                        dc.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    MyColState {
+                        cols: base,
+                        ddl_pending: true,
+                        refused: false,
+                    }
+                } else if let Some(n) = applied_ncols {
+                    MyColState {
+                        cols: sc[..n.min(sc.len())].to_vec(),
+                        ddl_pending: false,
+                        refused: false,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                if !reached_stop && ddl_passed_in_window {
+                    MyColState {
+                        cols: dest_user_cols.map(|d| d.to_vec()).unwrap_or_default(),
+                        ddl_pending: true,
+                        refused: false,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        },
+    };
+    if prev == Some(&next) {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Extract the target `db.table` of an `ALTER TABLE` statement, if any.
+fn alter_target(sql: &str, db: &str) -> Option<String> {
+    let owned = strip_comments(sql);
+    let mut s = strip_leading_noise(&owned);
+    let word = |s: &mut &str, w: &str| -> bool {
+        if starts_with_word(s, w) {
+            *s = s[w.len()..].trim_start();
+            true
+        } else {
+            false
+        }
+    };
+    if !word(&mut s, "alter") {
+        return None;
+    }
+    loop {
+        if word(&mut s, "ignore")
+            || word(&mut s, "online")
+            || word(&mut s, "offline")
+            || word(&mut s, "local")
+        {
+            continue;
+        }
+        break;
+    }
+    if !word(&mut s, "table") {
+        return None;
+    }
+    if word(&mut s, "if") {
+        word(&mut s, "exists");
+    }
+    let end = s
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '('))
+        .unwrap_or(s.len());
+    let name: String = s[..end]
+        .chars()
+        .filter(|c| *c != '`' && *c != '"')
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    Some(if name.contains('.') {
+        name
+    } else {
+        format!("{db}.{name}")
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct MySession {
     pub st: BinlogState,
@@ -686,6 +1021,23 @@ pub(crate) struct MySession {
     /// `APITAP_TX_BUF_BYTES` (A2), replayed in window-sized chunks by the next
     /// drains before the binlog is read again.
     pub replay: Option<MyReplay>,
+    /// Persisted / current per-table source column-order state (`db.table` -> state).
+    pub col_states: HashMap<String, MyColState>,
+    /// Destination user columns (excluding `_apitap_*`) for tables bootstrapped
+    /// before `server-identity:mysql-cols:` existed.
+    pub dest_user_cols: HashMap<String, Vec<String>>,
+    /// Per-member stored watermark floor (`db.table` -> floor). Events at or
+    /// below a member's own floor are already applied and skipped before schema
+    /// validation so single-table Resync recovers multi-table CDC groups.
+    pub member_floors: HashMap<String, u64>,
+    /// Whether `st.schemas[q]` was fetched strictly before the current
+    /// `stop_line` was captured.
+    pub schema_read_before_stop: HashMap<String, bool>,
+    /// Tracked tables whose DDL event has passed in this binlog stream.
+    pub ddl_seen_in_stream: std::collections::HashSet<String>,
+    /// Shared sink recording any table refused for a positional schema mismatch
+    /// so the caller can persist `"refused": true` without advancing watermarks.
+    pub refused_tables: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl MySession {
@@ -701,6 +1053,16 @@ impl MySession {
         self.slot_names.push(qname.clone());
         idx
     }
+
+    fn note_refused(&self, q: &str) {
+        if let Some(ref sink) = self.refused_tables {
+            if let Ok(mut guard) = sink.lock() {
+                if !guard.iter().any(|t| t == q) {
+                    guard.push(q.to_string());
+                }
+            }
+        }
+    }
 }
 
 /// A spilled MySQL transaction being replayed: the file front to back, then
@@ -712,6 +1074,7 @@ pub(crate) struct MyReplay {
     names: Vec<Arc<str>>,
     commit: u64,
     k: u64,
+    ncols: HashMap<String, usize>,
 }
 
 impl MyReplay {
@@ -891,6 +1254,10 @@ pub(crate) async fn drain_binlog(
     let mut hit_budget = false;
     // The open transaction's ops past `tx_limit`, on disk (A2).
     let mut tx_spill: Option<TxSpill> = None;
+    let mut tx_ncols: HashMap<String, usize> = HashMap::new();
+    let mut window_last_applied_ncols: HashMap<String, usize> = HashMap::new();
+    let mut window_ddl_passed: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     // A spilled transaction committed: hand out its next chunk and read
     // nothing from the binlog until the last one is out (A2).
@@ -938,15 +1305,42 @@ pub(crate) async fn drain_binlog(
                 if done { " (last)" } else { "" }
             );
         }
+        let mut mysql_col_updates = HashMap::new();
         if !done {
             rp.k += 1;
             sess.replay = Some(rp);
+        } else {
+            for (q, n) in rp.ncols {
+                if sess.member_floors.get(&q).is_some_and(|&fl| rp.commit <= fl) {
+                    continue;
+                }
+                let sc_names = sess.st.schemas.get(&q).map(|s| s.names.as_slice());
+                let prev = sess.col_states.get(&q);
+                let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
+                if let Some(next) = next_mysql_col_state(
+                    prev,
+                    sc_names,
+                    dcols,
+                    Some(n),
+                    false,
+                    sess.ddl_seen_in_stream.contains(&q),
+                    sess.schema_read_before_stop.get(&q).copied().unwrap_or(false),
+                    false,
+                ) {
+                    let json = serde_json::to_string(&next).map_err(|e| {
+                        Error::Transfer(format!("log_based: serialize mysql-cols for {q}: {e}"))
+                    })?;
+                    sess.col_states.insert(q.clone(), next);
+                    mysql_col_updates.insert(q, json);
+                }
+            }
         }
         return Ok(DrainOutcome {
             binary: false,
             bodies: Bodies::seal(changelog, collapsers, changelogs)?,
             id,
             hit_budget: true,
+            mysql_col_updates,
         });
     }
 
@@ -1008,6 +1402,7 @@ pub(crate) async fn drain_binlog(
             }
             bl::TYPE_TABLE_MAP => {
                 let table_id = rows_table_id(body)?;
+                let ev_pos = pack_pos(&sess.file, h.log_pos);
                 if sess
                     .map_cache
                     .get(&table_id)
@@ -1018,9 +1413,22 @@ pub(crate) async fn drain_binlog(
                 let map = bl::parse_table_map(body)?;
                 let q = format!("{}.{}", map.db, map.table);
                 if sess.tracked.contains_key(&q) {
+                    // Events at or below this table's own stored watermark
+                    // (e.g. a sibling catching up after single-table Resync)
+                    // will be discarded by apply_member anyway; skip them
+                    // before schema checks so an old pre-Resync layout does not
+                    // block recovery. Do not insert into `map_cache` so any
+                    // later event with the same table_id past the floor is
+                    // parsed and validated normally.
+                    if sess.member_floors.get(&q).is_some_and(|&fl| ev_pos <= fl) {
+                        sess.st.maps.remove(&map.table_id);
+                        sess.map_cache.remove(&table_id);
+                        continue;
+                    }
                     if !sess.st.schemas.contains_key(&q) {
                         let sc = fetch_schema(pool, &map.db, &map.table).await?;
                         sess.st.schemas.insert(q.clone(), sc);
+                        sess.schema_read_before_stop.insert(q.clone(), false);
                     }
                     // Signedness and ENUM/SET members come from
                     // information_schema (binlog metadata omits both) — stamp
@@ -1028,27 +1436,23 @@ pub(crate) async fn drain_binlog(
                     let mut map = map;
                     let mut prefix_layout: Option<Arc<Layout>> = None;
                     if let Some(sc) = sess.st.schemas.get(&q) {
-                        if map.cols.len() > sc.names.len() {
-                            return Err(Error::InvalidInput(format!(
-                                "log_based: {q} has {} columns in the source catalog \
-                                 but the binlog events in this window describe {} — \
-                                 the table's definition changed while these changes \
-                                 were being written, and column positions are the only \
-                                 way the two are matched. apitap will not guess which \
-                                 column is which. Recovery: clear this table's apitap \
-                                 state on the destination and re-run, which bootstraps \
-                                 it from the schema it has now. Re-running as-is \
-                                 replays the same events against the same catalog and \
-                                 stops here again.",
-                                sc.names.len(),
-                                map.cols.len()
-                            )));
+                        if let Err(msg) = check_mysql_table_map_cols(
+                            &q,
+                            map.cols.len(),
+                            &sc.names,
+                            sess.col_states.get(&q),
+                            sess.dest_user_cols.get(&q).map(Vec::as_slice),
+                            sess.ddl_seen_in_stream.contains(&q),
+                        ) {
+                            sess.note_refused(&q);
+                            return Err(Error::InvalidInput(msg));
                         }
                         for (i, c) in map.cols.iter().enumerate() {
                             if let Some((expected, real)) = sc.kinds.get(i).copied().flatten() {
                                 let got = crate::wire::mybinlog::event_real_type(c);
                                 let real_ok = real.is_none_or(|r| got == r);
                                 if expected != c.kind || !real_ok {
+                                    sess.note_refused(&q);
                                     return Err(Error::InvalidInput(format!(
                                         "log_based: {q} column {i} ({}) is type 0x{expected:02x} \
                                          in the source catalog, but the binlog events in this \
@@ -1056,10 +1460,11 @@ pub(crate) async fn drain_binlog(
                                          while these changes were being written, so the event \
                                          and the catalog describe different shapes of it. \
                                          Matching them by position across that gap is silent, \
-                                         wrong corruption; apitap refuses instead of guessing. \
+                                         wrong corruption; apitap refuses instead of guessing, \
+                                         and changing columns again will not recover it. \
                                          Recovery: clear this table's apitap state on the \
-                                         destination and re-run, which bootstraps it from the \
-                                         schema it has now.",
+                                         destination and re-run (or run Resync), which bootstraps \
+                                         it from the schema it has now.",
                                         sc.names.get(i).map(String::as_str).unwrap_or("?"),
                                         c.kind
                                     )));
@@ -1073,19 +1478,22 @@ pub(crate) async fn drain_binlog(
                         }
                         if map.cols.len() < sc.names.len() {
                             // Pre-ALTER ADD COLUMN events in the backlog: prefix 0..map.cols.len()
-                            // matched every catalog type above. Require all PK columns to sit
-                            // inside this prefix and build a matching prefix layout; the subsequent
-                            // DDL QUERY event will cut the window and refresh the full layout.
+                            // matched our persisted column order and every catalog type above.
+                            // Require all PK columns to sit inside this prefix and build a
+                            // matching prefix layout; the subsequent DDL QUERY event will cut
+                            // the window and refresh the full layout.
                             let keys = sess.tracked.get(&q).ok_or_else(|| {
                                 Error::Transfer(format!("log_based: {q} is not tracked"))
                             })?;
                             let psc = sc.prefix(map.cols.len());
                             let pl = Arc::new(Layout::from_mysql(&q, &psc, keys).map_err(|_| {
+                                sess.note_refused(&q);
                                 Error::InvalidInput(format!(
                                     "log_based: {q} has {} columns in the source catalog \
                                      but the binlog events in this window describe {} and do not \
-                                     cover the primary key ({}) — clear this table's apitap state \
-                                     and re-run to bootstrap from its current schema.",
+                                     cover the primary key ({}) — changing columns again will not \
+                                     recover it. Clear this table's apitap state (or run Resync) \
+                                     to bootstrap from its current schema.",
                                     sc.names.len(),
                                     map.cols.len(),
                                     keys.join(", ")
@@ -1161,6 +1569,7 @@ pub(crate) async fn drain_binlog(
                 else {
                     continue;
                 };
+                tx_ncols.insert(tm.qname.to_string(), tm.layout.cols().len());
                 let op_kind = bl::row_op(t)?;
                 // Event-level zero-copy fast path for ClickHouse replica mode:
                 // buffer raw `ROWS` event Bytes (~150 rows per entry!) until
@@ -1354,6 +1763,7 @@ pub(crate) async fn drain_binlog(
                     raw_tx_body_bytes = 0;
                     raw_tx_bpr = 0;
                     tx_spill = None;
+                    tx_ncols.clear();
                     in_tx = true;
                     continue;
                 }
@@ -1370,6 +1780,7 @@ pub(crate) async fn drain_binlog(
                     raw_tx_body_bytes = 0;
                     raw_tx_bpr = 0;
                     tx_spill = None;
+                    tx_ncols.clear();
                     in_tx = true;
                 } else if verb == QueryVerb::Rollback {
                     // The transaction never happened. Left in the buffer, its
@@ -1382,6 +1793,7 @@ pub(crate) async fn drain_binlog(
                     raw_tx_body_bytes = 0;
                     raw_tx_bpr = 0;
                     tx_spill = None;
+                    tx_ncols.clear();
                     in_tx = false;
                 } else if verb == QueryVerb::RollbackTo {
                     // Which of the buffered rows the savepoint undid is not in
@@ -1439,6 +1851,7 @@ pub(crate) async fn drain_binlog(
                             names,
                             commit: pack_pos(&sess.file, h.log_pos),
                             k: 0,
+                            ncols: std::mem::take(&mut tx_ncols),
                         });
                         hit_budget = true;
                         break;
@@ -1469,6 +1882,9 @@ pub(crate) async fn drain_binlog(
                         &mut collapsers,
                         commit_pos,
                     )?;
+                    for (t, n) in tx_ncols.drain() {
+                        window_last_applied_ncols.insert(t, n);
+                    }
                     in_tx = false;
                     end_mark = commit_pos;
                     if end_mark >= stop_line {
@@ -1500,6 +1916,7 @@ pub(crate) async fn drain_binlog(
                         break;
                     }
                 } else if verb == QueryVerb::Ddl {
+                    let ddl_pos = pack_pos(&sess.file, h.log_pos);
                     // A DDL that removes rows without row events (D13): the
                     // destination cannot follow it, so the run stops before
                     // anything of it is applied, naming the fix.
@@ -1514,6 +1931,9 @@ pub(crate) async fn drain_binlog(
                         let Some(q) = sess.tracked.keys().find(hit) else {
                             continue;
                         };
+                        if sess.member_floors.get(q).is_some_and(|&fl| ddl_pos <= fl) {
+                            continue;
+                        }
                         return Err(Error::Transfer(format!(
                             "binlog: {what} on the tracked table {q} ({}) at {}:{} \
                              removes or swaps rows without row events, so the \
@@ -1550,7 +1970,6 @@ pub(crate) async fn drain_binlog(
                             h.log_pos
                         )));
                     }
-                    let ddl_pos = pack_pos(&sess.file, h.log_pos);
                     if !raw_tx.is_empty() {
                         drain_raw_tx(
                             &mut raw_tx,
@@ -1576,8 +1995,32 @@ pub(crate) async fn drain_binlog(
                         &mut collapsers,
                         ddl_pos,
                     )?;
+                    for (t, n) in tx_ncols.drain() {
+                        window_last_applied_ncols.insert(t, n);
+                    }
                     // The implicit commit is a transaction boundary too.
                     in_tx = false;
+                    // Record which tracked table(s) this ALTER TABLE targeted so
+                    // only that table marks DDL-seen / ddl_pending (never an
+                    // unrelated sibling whose own pre-DDL rows are still pending).
+                    if let Some(target) = alter_target(head, &db) {
+                        let matched = sess
+                            .tracked
+                            .keys()
+                            .find(|k| *k == &target)
+                            .or_else(|| {
+                                sess.tracked
+                                    .keys()
+                                    .find(|k| k.eq_ignore_ascii_case(&target))
+                            })
+                            .cloned();
+                        if let Some(q) = matched {
+                            if !sess.member_floors.get(&q).is_some_and(|&fl| ddl_pos <= fl) {
+                                sess.ddl_seen_in_stream.insert(q.clone());
+                                window_ddl_passed.insert(q);
+                            }
+                        }
+                    }
                     // A DDL may change any table's columns, and the QUERY
                     // event's `db` is the session's default database, not
                     // necessarily the altered table's (`ALTER TABLE other.t`),
@@ -1585,6 +2028,7 @@ pub(crate) async fn drain_binlog(
                     // built from, in the same statement, so no layout can
                     // outlive the catalog read it came from.
                     sess.st.schemas.clear();
+                    sess.schema_read_before_stop.clear();
                     sess.layouts.clear();
                     sess.st.maps.clear();
                     sess.map_cache.clear();
@@ -1637,25 +2081,27 @@ pub(crate) async fn drain_binlog(
                             // truncate was skipped exactly as before the fix. The
                             // unit test passed; the e2e leg caught it.
                             Some(t) if sess.tracked.contains_key(&t) => {
-                                // The truncate needs the table's layout like any
-                                // op: often it is the table's only event in the
-                                // window, and it carries no columns. 0.56.0 had
-                                // none to give it, and every apply of such a
-                                // window failed for want of a column list.
-                                layout_for(sess, pool, &t).await?;
-                                let qname: Arc<str> = Arc::from(t.as_str());
-                                let slot = sess.slot_for(&qname);
-                                tx_buf.push((slot, TxOp::Truncate));
-                                drain_tx(
-                                    &mut tx_buf,
-                                    &sess.slot_names,
-                                    changelog,
-                                    sess.keep_old,
-                                    &sess.layouts,
-                                    &mut changelogs,
-                                    &mut collapsers,
-                                    pack_pos(&sess.file, h.log_pos),
-                                )?;
+                                if !sess.member_floors.get(&t).is_some_and(|&fl| ddl_pos <= fl) {
+                                    // The truncate needs the table's layout like any
+                                    // op: often it is the table's only event in the
+                                    // window, and it carries no columns. 0.56.0 had
+                                    // none to give it, and every apply of such a
+                                    // window failed for want of a column list.
+                                    layout_for(sess, pool, &t).await?;
+                                    let qname: Arc<str> = Arc::from(t.as_str());
+                                    let slot = sess.slot_for(&qname);
+                                    tx_buf.push((slot, TxOp::Truncate));
+                                    drain_tx(
+                                        &mut tx_buf,
+                                        &sess.slot_names,
+                                        changelog,
+                                        sess.keep_old,
+                                        &sess.layouts,
+                                        &mut changelogs,
+                                        &mut collapsers,
+                                        ddl_pos,
+                                    )?;
+                                }
                             }
                             // A truncate of a table this run does not track is
                             // none of our business.
@@ -1681,8 +2127,10 @@ pub(crate) async fn drain_binlog(
                     // and one window never spans a layout change. The next
                     // window starts at the next event, under fresh layouts. At
                     // the stop-line there is no next window to ask for.
-                    if !collapsers.is_empty() || !changelogs.is_empty() {
-                        end_mark = pack_pos(&sess.file, h.log_pos);
+                    if ddl_pos > end_mark {
+                        end_mark = ddl_pos;
+                    }
+                    if !collapsers.is_empty() || !changelogs.is_empty() || end_mark >= stop_line {
                         hit_budget = end_mark < stop_line;
                         break;
                     }
@@ -1704,6 +2152,7 @@ pub(crate) async fn drain_binlog(
                         names,
                         commit: pack_pos(&sess.file, h.log_pos),
                         k: 0,
+                        ncols: std::mem::take(&mut tx_ncols),
                     });
                     hit_budget = true;
                     break;
@@ -1734,6 +2183,9 @@ pub(crate) async fn drain_binlog(
                     &mut collapsers,
                     commit_pos,
                 )?;
+                for (t, n) in tx_ncols.drain() {
+                    window_last_applied_ncols.insert(t, n);
+                }
                 in_tx = false;
                 end_mark = commit_pos;
                 if end_mark >= stop_line {
@@ -1774,6 +2226,7 @@ pub(crate) async fn drain_binlog(
                 raw_tx_body_bytes = 0;
                 raw_tx_bpr = 0;
                 tx_spill = None;
+                tx_ncols.clear();
                 in_tx = true;
             }
             t if bl::skippable(t) => {
@@ -1796,6 +2249,52 @@ pub(crate) async fn drain_binlog(
     }
 
     w.set_binlog_catching_up(false);
+    let reached_stop = !hit_budget && end_mark >= stop_line;
+    let mut mysql_col_updates = HashMap::new();
+    let tracked_keys: Vec<String> = sess.tracked.keys().cloned().collect();
+    for q in tracked_keys {
+        if sess.member_floors.get(&q).is_some_and(|&fl| end_mark <= fl) {
+            continue;
+        }
+        let ddl_passed = window_ddl_passed.contains(&q);
+        let ddl_ever = sess.ddl_seen_in_stream.contains(&q);
+        let need_schema = !sess.st.schemas.contains_key(&q)
+            && (ddl_passed
+                || (reached_stop
+                    && (sess.col_states.get(&q).is_none_or(|s| s.ddl_pending) || ddl_ever)));
+        if need_schema {
+            if let Some((db, bare)) = q.split_once('.') {
+                let sc = fetch_schema(pool, db, bare).await?;
+                sess.st.schemas.insert(q.clone(), sc);
+                sess.schema_read_before_stop.insert(q.clone(), false);
+            }
+        }
+        let prev = sess.col_states.get(&q);
+        let sc_names = sess.st.schemas.get(&q).map(|s| s.names.as_slice());
+        let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
+        let applied_ncols = window_last_applied_ncols.get(&q).copied();
+        let schema_before_stop = sess
+            .schema_read_before_stop
+            .get(&q)
+            .copied()
+            .unwrap_or(false);
+        if let Some(next) = next_mysql_col_state(
+            prev,
+            sc_names,
+            dcols,
+            applied_ncols,
+            ddl_passed,
+            ddl_ever,
+            schema_before_stop,
+            reached_stop,
+        ) {
+            let json = serde_json::to_string(&next).map_err(|e| {
+                Error::Transfer(format!("log_based: serialize mysql-cols for {q}: {e}"))
+            })?;
+            sess.col_states.insert(q.clone(), next);
+            mysql_col_updates.insert(q, json);
+        }
+    }
     Ok(DrainOutcome {
         // The MySQL lane is text-native end to end; RowBinary bodies are a
         // Postgres-source feature (P4).
@@ -1803,6 +2302,7 @@ pub(crate) async fn drain_binlog(
         bodies: Bodies::seal(changelog, collapsers, changelogs)?,
         id: WindowId::new(start, end_mark),
         hit_budget,
+        mysql_col_updates,
     })
 }
 
@@ -3573,6 +4073,7 @@ mod tests {
             names,
             commit: 99,
             k: 0,
+            ncols: HashMap::new(),
         };
         let mut seen = Vec::new();
         while let Some((tname, op)) = replay.next_op().expect("next_op") {
@@ -3607,5 +4108,321 @@ mod tests {
                 ("6".to_string(), "61".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn mysql_col_state_refuses_first_and_after_while_writing() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let st = MyColState {
+            cols: s(&["id", "email", "note"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        // ADD s0 FIRST: catalog [s0, id, email, note], pre-DDL event N=3 -> REFUSED.
+        let err = check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["s0", "id", "email", "note"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("in the source catalog"), "{err}");
+        assert!(err.contains("the binlog events in this window"), "{err}");
+        assert!(err.to_ascii_lowercase().contains("changing columns again will not recover it"), "{err}");
+
+        // ADD s0 AFTER id: catalog [id, s0, email, note], pre-DDL event N=3 -> REFUSED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["id", "s0", "email", "note"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_err());
+
+        // ADD extra at end: catalog [id, email, note, extra], pre-DDL event N=3 -> ACCEPTED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["id", "email", "note", "extra"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // Multiple ADD at end: catalog [id, email, note, a, b], events N=3 and N=4 -> ACCEPTED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["id", "email", "note", "a", "b"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_ok());
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            4,
+            &s(&["id", "email", "note", "a", "b"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // ADD a at end, then ADD b AFTER id: catalog [id, b, email, note, a], event N=4 -> REFUSED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            4,
+            &s(&["id", "b", "email", "note", "a"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mysql_col_state_refusal_latch_blocks_self_fix_modify_after() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // After ADD s0 FIRST was refused and latched, customer runs MODIFY s0 AFTER v:
+        // catalog [id, v, s0] now starts with [id, v] and N=3 matches len, yet latch MUST refuse!
+        let latched = MyColState {
+            cols: s(&["id", "v"]),
+            ddl_pending: false,
+            refused: true,
+        };
+        let err = check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "v", "s0"]),
+            Some(&latched),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("changing columns again will not recover it"), "{err}");
+        // next_mysql_col_state never clears a refused latch.
+        assert!(next_mysql_col_state(
+            Some(&latched),
+            Some(&s(&["id", "v", "s0"])),
+            None,
+            Some(3),
+            true,
+            true,
+            true,
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mysql_col_state_reorder_idle_vs_writing_and_small_window_ddl_pending() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let st = MyColState {
+            cols: s(&["id", "a", "b"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        let reordered = s(&["id", "b", "a"]);
+
+        // Pre-DDL row (N=3) arriving BEFORE DDL passes -> REFUSED.
+        assert!(
+            check_mysql_table_map_cols("app.t", 3, &reordered, Some(&st), None, false).is_err()
+        );
+        // Idle table: DDL passed first -> post-DDL row (N=3) ACCEPTED.
+        assert!(
+            check_mysql_table_map_cols("app.t", 3, &reordered, Some(&st), None, true).is_ok()
+        );
+
+        // Small window cut AFTER DDL on idle table, BEFORE stop_line -> sets ddl_pending=true.
+        let cut = next_mysql_col_state(
+            Some(&st),
+            Some(&reordered),
+            None,
+            None,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("ddl_pending update");
+        assert_eq!(
+            cut,
+            MyColState {
+                cols: s(&["id", "a", "b"]),
+                ddl_pending: true,
+                refused: false,
+            }
+        );
+
+        // Next window (even after restart, ddl_seen_in_stream=false):
+        // N == catalog len accepted, N < catalog len refused!
+        assert!(
+            check_mysql_table_map_cols("app.t", 3, &reordered, Some(&cut), None, false).is_ok()
+        );
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "b", "a", "extra"]),
+            Some(&cut),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Reaching stop_line with schema_read_before_stop=true clears ddl_pending and stores reordered.
+        let done = next_mysql_col_state(
+            Some(&cut),
+            Some(&reordered),
+            None,
+            Some(3),
+            false,
+            false,
+            true,
+            true,
+        )
+        .expect("clear ddl_pending");
+        assert_eq!(
+            done,
+            MyColState {
+                cols: reordered,
+                ddl_pending: false,
+                refused: false,
+            }
+        );
+    }
+
+    #[test]
+    fn mysql_col_state_add_between_stop_line_and_fetch_schema_does_not_grow_early() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let st = MyColState {
+            cols: s(&["id", "v"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        // ADD a at end occurred AFTER stop_line was captured, BEFORE fetch_schema ran.
+        // Window only applied 2-col events (or 0 events) up to stop_line -> cols MUST stay [id, v]!
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                Some(&s(&["id", "v", "a"])),
+                None,
+                Some(2),
+                false,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                Some(&s(&["id", "v", "a"])),
+                None,
+                None,
+                false,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Once a 3-col event actually applies, cols grows to [id, v, a].
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                Some(&s(&["id", "v", "a"])),
+                None,
+                Some(3),
+                false,
+                false,
+                false,
+                true,
+            ),
+            Some(MyColState {
+                cols: s(&["id", "v", "a"]),
+                ddl_pending: false,
+                refused: false,
+            })
+        );
+        // Non-prefix catalog change AFTER stop_line (schema_read_before_stop=false, ddl_seen=false):
+        // must NOT overwrite stored cols!
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                Some(&s(&["s0", "id", "v"])),
+                None,
+                None,
+                false,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mysql_col_state_upgrade_fallback_handles_dropped_col_and_refuses_first() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Destination has leftover dropped column `old`: [id, old, v].
+        // Source dropped `old` earlier, now ran ADD extra at end -> [id, v, extra], event N=2.
+        // Filtered dest cols = [id, v], set matches [id, v] -> ACCEPTED (no false refusal!).
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["id", "v", "extra"]),
+            None,
+            Some(&s(&["id", "old", "v"])),
+            false,
+        )
+        .is_ok());
+
+        // Same upgraded table, but ADD s0 FIRST -> [s0, id, v], event N=2.
+        // Filtered dest [id, v] != {s0, id} -> REFUSED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["s0", "id", "v"]),
+            None,
+            Some(&s(&["id", "old", "v"])),
+            false,
+        )
+        .is_err());
+
+        // Destination columns unreadable -> fail closed (REFUSED)!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["id", "v", "extra"]),
+            None,
+            None,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn alter_target_parses_mysql_and_mariadb_forms() {
+        assert_eq!(
+            alter_target("ALTER TABLE orders ADD COLUMN x INT FIRST", "app").as_deref(),
+            Some("app.orders")
+        );
+        assert_eq!(
+            alter_target("/* app */ ALTER IGNORE TABLE `shop`.`items` MODIFY v INT AFTER id", "app")
+                .as_deref(),
+            Some("shop.items")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE IF EXISTS `users` ADD COLUMN a INT", "app").as_deref(),
+            Some("app.users")
+        );
+        assert_eq!(alter_target("CREATE TABLE t (id INT)", "app"), None);
     }
 }

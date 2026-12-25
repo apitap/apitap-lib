@@ -276,6 +276,11 @@ pub(crate) enum Watermark {
         lsn: u64,
         rows: u64,
     },
+    SetText {
+        table: String,
+        source_id: String,
+        value: String,
+    },
     Clear {
         table: String,
         source_id: String,
@@ -285,7 +290,9 @@ pub(crate) enum Watermark {
 impl Watermark {
     pub(crate) fn table(&self) -> &str {
         match self {
-            Watermark::Set { table, .. } | Watermark::Clear { table, .. } => table,
+            Watermark::Set { table, .. }
+            | Watermark::SetText { table, .. }
+            | Watermark::Clear { table, .. } => table,
         }
     }
 }

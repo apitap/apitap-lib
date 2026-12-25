@@ -310,6 +310,30 @@ impl Dest {
         }
     }
 
+    async fn read_state_text(&self, dest_table: &str, source_id: &str) -> Result<Option<String>> {
+        let row = match self {
+            Dest::Pg(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::Ch(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::My(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::Ice(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::Bq(d) => {
+                let bare = dest_table.rsplit_once('.').map_or(dest_table, |(_, b)| b);
+                d.store().read_state(bare, source_id).await?
+            }
+        };
+        Ok(row.and_then(|r| r.watermark().map(str::to_string)))
+    }
+
+    async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        match self {
+            Dest::Pg(d) => d.user_columns(dest_table).await,
+            Dest::Ch(d) => d.user_columns(dest_table).await,
+            Dest::My(d) => d.user_columns(dest_table).await,
+            Dest::Ice(d) => d.user_columns(dest_table).await,
+            Dest::Bq(d) => d.user_columns(dest_table).await,
+        }
+    }
+
     /// The source relation oid this member was bootstrapped from, if the
     /// destination recorded one (N7). BigQuery records none yet: there the
     /// drain's in-stream check is the only one.
@@ -1604,7 +1628,7 @@ async fn run_group_mysql(
             let su = src_url.to_string();
             let du = dst_url.to_string();
             let run_c = tenure.run().clone();
-            let (mark, out) = myrun::bootstrap(&pool, &ctxs, opts, |table_arg, mut o2| {
+            let (mark, bootstrap_cols, out) = myrun::bootstrap(&pool, &ctxs, opts, |table_arg, mut o2| {
                 // The Postgres bootstrap defaults a ClickHouse ORDER BY to the
                 // key; this one never did, so a composite or text key landed
                 // ORDER BY tuple(): every window's delete scanned the table, and
@@ -1651,9 +1675,25 @@ async fn run_group_mysql(
                 } else {
                     None
                 };
-            for (c, (rows, _)) in ctxs.iter().zip(&out) {
+            for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
                 let extra = mysnap_mark.clone();
+                let col_state_json = serde_json::to_string(&mysource::MyColState {
+                    cols: bcols,
+                    ddl_pending: false,
+                    refused: false,
+                })
+                .map_err(|e| {
+                    Error::Transfer(format!(
+                        "log_based: serialize mysql-cols for {}: {e}",
+                        c.qualified
+                    ))
+                })?;
+                let cols_mark = Watermark::SetText {
+                    table: c.dest_table.clone(),
+                    source_id: mysource::mysql_cols_source_id(&c.source_id),
+                    value: col_state_json,
+                };
                 let finished = async {
                     let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
                     let m = dest
@@ -1669,8 +1709,9 @@ async fn run_group_mysql(
                             ob,
                         )
                         .await?;
-                    let mut wmarks = Vec::with_capacity(2);
+                    let mut wmarks = Vec::with_capacity(3);
                     wmarks.push(m);
+                    wmarks.push(cols_mark);
                     if let Some(ex) = extra {
                         wmarks.push(ex);
                     }
@@ -1693,6 +1734,33 @@ async fn run_group_mysql(
             return Ok(out);
         }
 
+        // Load per-member ordered MySQL column state (and destination user
+        // columns ONLY for tables upgraded from older releases that do not yet
+        // have a stored `server-identity:mysql-cols:` row).
+        let mut col_states: HashMap<String, mysource::MyColState> = HashMap::new();
+        let mut dest_user_cols: HashMap<String, Vec<String>> = HashMap::new();
+        for c in &ctxs {
+            let sid = mysource::mysql_cols_source_id(&c.source_id);
+            if let Some(raw) = dest.read_state_text(&c.dest_table, &sid).await? {
+                let st: mysource::MyColState = serde_json::from_str(raw.trim()).map_err(|e| {
+                    Error::Transfer(format!(
+                        "log_based: invalid mysql-cols metadata for {}: {e} — \
+                         clear this table's apitap state (or run Resync) to re-bootstrap",
+                        c.qualified
+                    ))
+                })?;
+                if st.refused {
+                    return Err(Error::InvalidInput(mysource::mysql_refused_error(
+                        &c.qualified,
+                        c.schema.names.len(),
+                    )));
+                }
+                col_states.insert(c.qualified.clone(), st);
+            } else if let Some(dcols) = dest.user_columns(&c.dest_table).await? {
+                dest_user_cols.insert(c.qualified.clone(), dcols);
+            }
+        }
+
         // Drain from the group minimum — members ahead converge idempotently.
         let wm = marks
             .iter()
@@ -1704,6 +1772,11 @@ async fn run_group_mysql(
         let floors: Vec<u64> = marks
             .iter()
             .map(|m| m.map_or(0, CdcWatermark::get))
+            .collect();
+        let member_floors: HashMap<String, u64> = ctxs
+            .iter()
+            .zip(&floors)
+            .map(|(c, &fl)| (c.qualified.clone(), fl))
             .collect();
         let cap = member_cap(wm, &floors);
         let seed = ctxs
@@ -1723,35 +1796,45 @@ async fn run_group_mysql(
         // before reaching here. See `crate::shutdown` and the note in `drain_group`.
         let _stop = crate::shutdown::Guard::install();
 
-        if let Some(res) = crate::logbased::mysnap::try_mysql_snapshot_catchup(
-            src_url,
-            &pool,
-            &tenure,
-            &ctxs,
-            wm,
-            cap,
-            opts.changelog,
-        )
-        .await?
-        {
-            stamp(&tenure, &adopt, server).await?;
-            return Ok::<Vec<(u64, usize)>, Error>(res);
-        }
+        // Fast-path accelerators only when every member already has an exact,
+        // non-pending stored column list matching the current catalog.
+        let fast_path_cols_ok = ctxs.iter().all(|c| {
+            col_states
+                .get(&c.qualified)
+                .is_some_and(|st| !st.ddl_pending && !st.refused && st.cols == c.schema.names)
+        });
 
-        if let Some(res) = crate::logbased::mypar::try_parallel_mysql_catchup(
-            src_url,
-            &pool,
-            &tenure,
-            &ctxs,
-            wm,
-            cap,
-            &seed,
-            opts.changelog,
-        )
-        .await?
-        {
-            stamp(&tenure, &adopt, server).await?;
-            return Ok::<Vec<(u64, usize)>, Error>(res);
+        if fast_path_cols_ok {
+            if let Some(res) = crate::logbased::mysnap::try_mysql_snapshot_catchup(
+                src_url,
+                &pool,
+                &tenure,
+                &ctxs,
+                wm,
+                cap,
+                opts.changelog,
+            )
+            .await?
+            {
+                stamp(&tenure, &adopt, server).await?;
+                return Ok::<Vec<(u64, usize)>, Error>(res);
+            }
+
+            if let Some(res) = crate::logbased::mypar::try_parallel_mysql_catchup(
+                src_url,
+                &pool,
+                &tenure,
+                &ctxs,
+                wm,
+                cap,
+                &seed,
+                opts.changelog,
+            )
+            .await?
+            {
+                stamp(&tenure, &adopt, server).await?;
+                return Ok::<Vec<(u64, usize)>, Error>(res);
+            }
         }
 
         // G1.2: the SAME overlapped shape as the Postgres lane — the binlog
@@ -1780,6 +1863,12 @@ async fn run_group_mysql(
                 Arc::new(tokio::sync::Notify::new()),
             )
         });
+        let refused_tables = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let missing_initial_cols: Vec<String> = ctxs
+            .iter()
+            .filter(|c| !col_states.contains_key(&c.qualified))
+            .map(|c| c.qualified.clone())
+            .collect();
         if let Dest::Ice(ice) = tenure.dest() {
             ice.set_batch_commits(true);
         }
@@ -1809,6 +1898,10 @@ async fn run_group_mysql(
                     false,
                     raw_binlog,
                     inflight,
+                    col_states,
+                    dest_user_cols,
+                    member_floors,
+                    Some(refused_tables.clone()),
                 )
                 .await
                 .map(|_| ())
@@ -1822,7 +1915,92 @@ async fn run_group_mysql(
                 ice.abort_pending_commits().await;
             }
         }
+        if drained.is_err() {
+            let refused_list: Vec<String> = refused_tables
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for rq in refused_list {
+                if let Some(c) = ctxs.iter().find(|c| c.qualified == rq) {
+                    let sid = mysource::mysql_cols_source_id(&c.source_id);
+                    let cur = dest
+                        .read_state_text(&c.dest_table, &sid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str::<mysource::MyColState>(s.trim()).ok())
+                        .unwrap_or(mysource::MyColState {
+                            cols: Vec::new(),
+                            ddl_pending: false,
+                            refused: false,
+                        });
+                    let latched = mysource::MyColState {
+                        cols: cur.cols,
+                        ddl_pending: cur.ddl_pending,
+                        refused: true,
+                    };
+                    if let Ok(json) = serde_json::to_string(&latched) {
+                        let save_res: Result<()> = async {
+                            let h = tenure.open(&[c.dest_table.as_str()]).await?;
+                            tenure
+                                .close(
+                                    h,
+                                    vec![Watermark::SetText {
+                                        table: c.dest_table.clone(),
+                                        source_id: sid,
+                                        value: json,
+                                    }],
+                                )
+                                .await
+                        }
+                        .await;
+                        if let Err(se) = save_res {
+                            let msg = format!(
+                                "log_based: failed saving schema-refusal flag for {}: {se}",
+                                c.qualified
+                            );
+                            crate::progress::note(&msg);
+                            eprintln!("[log_based] {msg}");
+                        }
+                    }
+                }
+            }
+        }
         let drained = drained?;
+
+        // Adopt upgraded tables that had no stored `server-identity:mysql-cols:`
+        // yet when the drain was caught up (`start >= stop_line`, so no window ran).
+        if cap.is_none() && !missing_initial_cols.is_empty() {
+            for q in &missing_initial_cols {
+                if let Some(c) = ctxs.iter().find(|c| &c.qualified == q) {
+                    let sid = mysource::mysql_cols_source_id(&c.source_id);
+                    if dest.read_state_text(&c.dest_table, &sid).await?.is_none() {
+                        let json = serde_json::to_string(&mysource::MyColState {
+                            cols: c.schema.names.clone(),
+                            ddl_pending: false,
+                            refused: false,
+                        })
+                        .map_err(|e| {
+                            Error::Transfer(format!(
+                                "log_based: serialize mysql-cols for {}: {e}",
+                                c.qualified
+                            ))
+                        })?;
+                        let h = tenure.open(&[c.dest_table.as_str()]).await?;
+                        tenure
+                            .close(
+                                h,
+                                vec![Watermark::SetText {
+                                    table: c.dest_table.clone(),
+                                    source_id: sid,
+                                    value: json,
+                                }],
+                            )
+                            .await?;
+                    }
+                }
+            }
+        }
 
         stamp(&tenure, &adopt, server).await?;
         Ok::<Vec<(u64, usize)>, Error>(drained.into_iter().map(|r| (r, 1)).collect())
@@ -1842,11 +2020,17 @@ async fn run_group_mysql(
 async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&'a str, &'a str)>) {
     for (table, source_id) in members {
         if let Ok(h) = tenure.open(&[table]).await {
-            let mark = Watermark::Clear {
+            let mut marks = vec![Watermark::Clear {
                 table: table.into(),
                 source_id: source_id.into(),
-            };
-            let _ = tenure.close(h, vec![mark]).await;
+            }];
+            if source_id.starts_with("mysql:") {
+                marks.push(Watermark::Clear {
+                    table: table.into(),
+                    source_id: mysource::mysql_cols_source_id(source_id),
+                });
+            }
+            let _ = tenure.close(h, marks).await;
         }
     }
 }
@@ -2882,18 +3066,21 @@ async fn close_prefix_window(
     t: &Tenure<Dest>,
     dest: &Dest,
     members: &[crate::logbased::dest_bq::Member],
-    per: Vec<(u64, Option<Watermark>, u64)>,
+    per: Vec<(u64, Vec<Watermark>, u64)>,
     rows_per: &mut [u64],
     applied_tx: &tokio::sync::watch::Sender<u64>,
     durable_tx: &tokio::sync::watch::Sender<u64>,
     end: u64,
 ) -> Result<()> {
-    // Members that skipped the window (already past it) carry no mark.
-    let marked: Vec<usize> = (0..per.len()).filter(|&i| per[i].1.is_some()).collect();
+    // Members that skipped the window (already past it) carry no marks.
+    let marked: Vec<usize> = (0..per.len()).filter(|&i| !per[i].1.is_empty()).collect();
     if !marked.is_empty() {
         let e0 = marked.iter().map(|&i| per[i].2).min().unwrap_or(0);
         let tables: Vec<&str> = marked.iter().map(|&i| members[i].0.as_str()).collect();
-        let marks: Vec<Watermark> = marked.iter().filter_map(|&i| per[i].1.clone()).collect();
+        let marks: Vec<Watermark> = marked
+            .iter()
+            .flat_map(|&i| per[i].1.iter().cloned())
+            .collect();
         let h = t.open_at(&tables, Some(e0)).await?;
         t.close(h, marks).await?;
     }
@@ -3012,7 +3199,18 @@ async fn apply_windows(
                     return Err(mismatch());
                 };
                 let applied = dest.apply_group(u, &members, &o, lanes).await?;
-                let (rows, marks): (Vec<u64>, Vec<Watermark>) = applied.into_iter().unzip();
+                let (rows, mut marks): (Vec<u64>, Vec<Watermark>) = applied.into_iter().unzip();
+                for (i, (dt, q, sid)) in members.iter().enumerate() {
+                    if o.id.ver() > floors[i] {
+                        if let Some(val) = o.mysql_col_updates.get(q) {
+                            marks.push(Watermark::SetText {
+                                table: dt.clone(),
+                                source_id: mysource::mysql_cols_source_id(sid),
+                                value: val.clone(),
+                            });
+                        }
+                    }
+                }
                 t.close(h, marks).await?;
                 Ok(rows)
             }
@@ -3065,7 +3263,7 @@ async fn apply_windows(
             // deadline passed un-renewed refuses the whole close and the
             // window replays — never a fresh group pin blessing skipped parts.
             // A member that skipped the window (already past it) has no mark.
-            let marked: Vec<_> = done.iter().filter(|(_, _, m, _)| m.is_some()).collect();
+            let marked: Vec<_> = done.iter().filter(|(_, _, m, _)| !m.is_empty()).collect();
             let closed: Result<()> = if marked.is_empty() {
                 Ok(())
             } else {
@@ -3074,8 +3272,10 @@ async fn apply_windows(
                     .iter()
                     .map(|(i, _, _, _)| members[*i].0.as_str())
                     .collect();
-                let marks: Vec<Watermark> =
-                    marked.iter().filter_map(|(_, _, m, _)| m.clone()).collect();
+                let marks: Vec<Watermark> = marked
+                    .iter()
+                    .flat_map(|(_, _, ms, _)| ms.iter().cloned())
+                    .collect();
                 async {
                     let h = t.open_at(&tables, Some(e0)).await?;
                     t.close(h, marks).await
@@ -3115,7 +3315,7 @@ async fn apply_windows(
                 o: DrainOutcome,
                 _guard: Option<InflightApplyGuard>,
                 id: u64,
-            ) -> Result<(u64, Vec<(u64, Option<Watermark>, u64)>, u64)> {
+            ) -> Result<(u64, Vec<(u64, Vec<Watermark>, u64)>, u64)> {
                 let mut per = Vec::with_capacity(members.len());
                 let end = o.id.end();
                 for (i, (dt, q, sid)) in members.iter().enumerate() {
@@ -3129,7 +3329,7 @@ async fn apply_windows(
             let mut expected = 0u64;
             let mut done: std::collections::BTreeMap<
                 u64,
-                (Vec<(u64, Option<Watermark>, u64)>, u64),
+                (Vec<(u64, Vec<Watermark>, u64)>, u64),
             > = std::collections::BTreeMap::new();
             let mut inflight = futures::stream::FuturesUnordered::new();
             // The window this arm was entered with goes in FIRST: the old
@@ -3349,7 +3549,15 @@ pub(super) async fn apply_member(
         let (n, m) = dest
             .apply(&mut h.unit, dest_table, qualified, source_id, o, src)
             .await?;
-        t.close(h, vec![m]).await?;
+        let mut marks = vec![m];
+        if let Some(val) = o.mysql_col_updates.get(qualified) {
+            marks.push(Watermark::SetText {
+                table: dest_table.to_string(),
+                source_id: mysource::mysql_cols_source_id(source_id),
+                value: val.clone(),
+            });
+        }
+        t.close(h, marks).await?;
         Ok(n)
     }
     .await;
@@ -3370,11 +3578,11 @@ async fn apply_member_pending(
     o: &DrainOutcome,
     src: Option<&PgPool>,
     floor: u64,
-) -> Result<(u64, Option<Watermark>, u64)> {
+) -> Result<(u64, Vec<Watermark>, u64)> {
     // Already past this window (M-55): nothing applied, no mark — its stored
     // watermark stays where it is rather than moving back to this window's.
     if o.id.ver() <= floor {
-        return Ok((0, None, u64::MAX));
+        return Ok((0, Vec::new(), u64::MAX));
     }
     let mut h = t.open(&[dest_table]).await?;
     let (n, m) = t
@@ -3386,7 +3594,15 @@ async fn apply_member_pending(
         _ => 0,
     };
     t.close(h, Vec::new()).await?;
-    Ok((n, Some(m), e0))
+    let mut marks = vec![m];
+    if let Some(val) = o.mysql_col_updates.get(qualified) {
+        marks.push(Watermark::SetText {
+            table: dest_table.to_string(),
+            source_id: mysource::mysql_cols_source_id(source_id),
+            value: val.clone(),
+        });
+    }
+    Ok((n, marks, e0))
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

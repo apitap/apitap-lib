@@ -101,6 +101,10 @@ impl PgDest {
         )
     }
 
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        self.store.user_columns(dest_table).await
+    }
+
     /// The bootstrap's full load lands data without constraints; the drain's
     /// apply needs the identity — add it, inside the unit whose close writes
     /// the state row.
@@ -789,6 +793,31 @@ mod store {
             }))
         }
 
+        pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+            let parts = PgParts::split(dest_table).unwrap_or_else(|| PgParts {
+                schema: "public".into(),
+                bare: dest_table.into(),
+            });
+            let rows: Vec<String> = match sqlx::query_scalar(
+                "SELECT column_name::text FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2 \
+                 ORDER BY ordinal_position",
+            )
+            .bind(&parts.schema)
+            .bind(&parts.bare)
+            .fetch_all(&self.pool)
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            let cols: Vec<String> = rows
+                .into_iter()
+                .filter(|c| !c.starts_with("_apitap_"))
+                .collect();
+            Ok((!cols.is_empty()).then_some(cols))
+        }
+
         /// The source relation oid this table was bootstrapped from (N7), if
         /// one was recorded — see `run::check_source_rels`.
         pub(crate) async fn source_rel(
@@ -988,7 +1017,23 @@ mod store {
                         rows,
                     } => {
                         let st = self.state_table(table);
-                        upsert_state_tx(&mut u.tx, &st, table, source_id, *lsn, *rows).await?
+                        upsert_state_tx(
+                            &mut u.tx,
+                            &st,
+                            table,
+                            source_id,
+                            &lsn.to_string(),
+                            *rows,
+                        )
+                        .await?
+                    }
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => {
+                        let st = self.state_table(table);
+                        upsert_state_tx(&mut u.tx, &st, table, source_id, value, 0).await?
                     }
                     Watermark::Clear { table, source_id } => {
                         let st = self.state_table(table);
@@ -1137,7 +1182,7 @@ async fn upsert_state_tx(
     state_t: &str,
     dest_table: &str,
     source_id: &str,
-    lsn: u64,
+    watermark: &str,
     rows: u64,
 ) -> Result<()> {
     // The spelling this lane has always written, unchanged: every "clear the
@@ -1156,7 +1201,7 @@ async fn upsert_state_tx(
     .bind(bare)
     .bind(source_id)
     .bind(STATE_CURSOR)
-    .bind(lsn.to_string())
+    .bind(watermark)
     .bind(rows as i64)
     .execute(&mut **tx)
     .await

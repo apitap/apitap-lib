@@ -4571,7 +4571,7 @@ pub(crate) async fn cdc_set_watermarks(
     conn: &IcebergConn,
     table: &str,
     cached: Option<TableMetadata>,
-    marks: &[(String, u64, u64)],
+    marks: &[(String, String, u64)],
 ) -> Result<Option<TableMetadata>> {
     if marks.is_empty() {
         return Ok(None);
@@ -4590,8 +4590,8 @@ pub(crate) async fn cdc_set_watermarks(
             })?,
     };
     let mut prop_updates = HashMap::with_capacity(marks.len() * 3);
-    for (source_id, lsn, rows) in marks {
-        prop_updates.insert(wm_prop_for(source_id), lsn.to_string());
+    for (source_id, watermark, rows) in marks {
+        prop_updates.insert(wm_prop_for(source_id), watermark.clone());
         prop_updates.insert(cur_prop_for(source_id), CDC_CURSOR.to_string());
         prop_updates.insert(rows_prop_for(source_id), rows.to_string());
     }
@@ -4622,9 +4622,14 @@ pub(crate) async fn cdc_set_watermark(
     source_id: &str,
     lsn: u64,
 ) -> Result<()> {
-    cdc_set_watermarks(conn, table, None, &[(source_id.to_string(), lsn, 0)])
-        .await
-        .map(|_| ())
+    cdc_set_watermarks(
+        conn,
+        table,
+        None,
+        &[(source_id.to_string(), lsn.to_string(), 0)],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The source relation oid a CDC table was bootstrapped from (N7) — on
@@ -4993,7 +4998,7 @@ pub(crate) struct UploadedCdcWindow {
     pub(crate) source_id: String,
     pub(crate) end_lsn: u64,
     pub(crate) rows: u64,
-    pub(crate) extra_marks: Vec<(String, u64, u64)>,
+    pub(crate) extra_marks: Vec<(String, String, u64)>,
 }
 
 impl CdcBound {
@@ -5026,7 +5031,7 @@ impl CdcBound {
         pk_indices: &[usize],
         w: CdcWindow,
         rows: u64,
-        extra_marks: Vec<(String, u64, u64)>,
+        extra_marks: Vec<(String, String, u64)>,
     ) -> Result<UploadedCdcWindow> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let CdcWindow {
@@ -5403,8 +5408,8 @@ impl CdcBound {
                 prop_updates.insert(wm_prop_for(&w.source_id), w.end_lsn.to_string());
                 prop_updates.insert(cur_prop_for(&w.source_id), CDC_CURSOR.to_string());
                 prop_updates.insert(rows_prop_for(&w.source_id), w.rows.to_string());
-                for (sid, lsn, r) in &w.extra_marks {
-                    prop_updates.insert(wm_prop_for(sid), lsn.to_string());
+                for (sid, wm, r) in &w.extra_marks {
+                    prop_updates.insert(wm_prop_for(sid), wm.clone());
                     prop_updates.insert(cur_prop_for(sid), CDC_CURSOR.to_string());
                     prop_updates.insert(rows_prop_for(sid), r.to_string());
                 }
@@ -5518,7 +5523,7 @@ impl CdcBound {
         pk_indices: &[usize],
         w: CdcWindow,
         rows: u64,
-        extra_marks: &[(String, u64, u64)],
+        extra_marks: &[(String, String, u64)],
     ) -> Result<Option<TableMetadata>> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let mut uploaded: Vec<String> = Vec::new();
@@ -5833,7 +5838,7 @@ impl CdcBound {
         pk_indices: &[usize],
         w: CdcWindow,
         rows: u64,
-        extra_marks: &[(String, u64, u64)],
+        extra_marks: &[(String, String, u64)],
         run_id: &str,
         uploaded: &mut Vec<String>,
         ambiguous: &mut bool,
@@ -6128,8 +6133,8 @@ impl CdcBound {
             prop_updates.insert(wm_prop_for(source_id), end_lsn.to_string());
             prop_updates.insert(cur_prop_for(source_id), CDC_CURSOR.to_string());
             prop_updates.insert(rows_prop_for(source_id), rows.to_string());
-            for (sid, lsn, r) in extra_marks {
-                prop_updates.insert(wm_prop_for(sid), lsn.to_string());
+            for (sid, wm, r) in extra_marks {
+                prop_updates.insert(wm_prop_for(sid), wm.clone());
                 prop_updates.insert(cur_prop_for(sid), CDC_CURSOR.to_string());
                 prop_updates.insert(rows_prop_for(sid), r.to_string());
             }

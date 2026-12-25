@@ -291,20 +291,33 @@ fn with_tls_hint(e: Error, src_url: &str) -> Error {
     }
 }
 
-/// First run: capture the coordinate, then full-load every member.
-/// Returns `(watermark, per-table (rows, parallel))` — the caller writes
-/// the state rows, so no destination handle needs to cross into here.
+/// First run: read each member's ordered source column list BEFORE capturing
+/// the binlog coordinate, then full-load every member. Returns
+/// `(watermark, bootstrap_cols, per-table (rows, parallel))` — the caller
+/// writes the state rows atomically, so no destination handle needs to cross
+/// into here.
 pub(crate) async fn bootstrap<F, Fut>(
     pool: &MySqlPool,
     ctxs: &[MyCtx],
     opts: &TransferOptions,
     mut full_load: F,
-) -> Result<(u64, Vec<(u64, usize)>)>
+) -> Result<(u64, Vec<Vec<String>>, Vec<(u64, usize)>)>
 where
     F: FnMut(String, TransferOptions) -> Fut,
     Fut: std::future::Future<Output = Result<(u64, usize)>>,
 {
     mysource::precheck(pool).await?;
+    // Read each member's ordered source column list strictly BEFORE capturing
+    // the binlog coordinate so the stored column list matches the position
+    // stored in `_apitap_state`.
+    let mut bootstrap_cols = Vec::with_capacity(ctxs.len());
+    for c in ctxs {
+        let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
+            Error::Transfer(format!("log_based: invalid qualified table '{}'", c.qualified))
+        })?;
+        let sc = fetch_schema(pool, db, bare).await?;
+        bootstrap_cols.push(sc.names);
+    }
     // BEFORE the load — see the module docs on why overlap beats a gap.
     let (file, pos) = master_position(pool).await?;
     let mark = pack_pos(&file, pos);
@@ -337,7 +350,7 @@ where
         crate::progress::table_done();
         out.push(r);
     }
-    Ok((mark, out))
+    Ok((mark, bootstrap_cols, out))
 }
 
 /// Later runs: drain windows from `start` to the live stop-line, handing
@@ -369,6 +382,10 @@ pub(crate) async fn drain_windows(
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         std::sync::Arc<tokio::sync::Notify>,
     )>,
+    col_states: HashMap<String, mysource::MyColState>,
+    dest_user_cols: HashMap<String, Vec<String>>,
+    member_floors: HashMap<String, u64>,
+    refused_tables: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
 ) -> Result<u64> {
     let (pre_res, pos_res) = tokio::join!(mysource::precheck(pool), master_position(pool));
     pre_res?;
@@ -474,6 +491,10 @@ pub(crate) async fn drain_windows(
             .collect::<HashMap<_, _>>(),
         keep_old,
         raw_binlog,
+        col_states,
+        dest_user_cols,
+        member_floors,
+        refused_tables,
         ..Default::default()
     };
     for c in ctxs {
@@ -483,6 +504,10 @@ pub(crate) async fn drain_windows(
             &c.pk_cols,
         )?);
         sess.st.schemas.insert(c.qualified.clone(), c.schema.clone());
+        // `c.schema` was read in `resolve()` strictly BEFORE `master_position`
+        // captured `stop_line` above.
+        sess.schema_read_before_stop
+            .insert(c.qualified.clone(), true);
         sess.layouts.insert(c.qualified.clone(), l);
     }
 
@@ -534,7 +559,7 @@ pub(crate) async fn drain_windows(
         .await?;
         let hit_budget = o.hit_budget;
         let end = o.id.end();
-        if end == watermark && o.is_empty() {
+        if end == watermark && o.is_empty() && o.mysql_col_updates.is_empty() {
             // Caught up: the binlog said "nothing new". In follow mode this is
             // not the end — roll the stop line and wait for the next change;
             // without follow it is exactly the old break.
@@ -546,6 +571,9 @@ pub(crate) async fn drain_windows(
             let (lf, lp) = master_position(pool).await?;
             let now = pack_pos(&lf, lp);
             if now > stop_line {
+                for q in sess.st.schemas.keys() {
+                    sess.schema_read_before_stop.insert(q.clone(), true);
+                }
                 stop_line = now;
             } else {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -582,6 +610,9 @@ pub(crate) async fn drain_windows(
             let (lf, lp) = master_position(pool).await?;
             let now = pack_pos(&lf, lp);
             if now > stop_line {
+                for q in sess.st.schemas.keys() {
+                    sess.schema_read_before_stop.insert(q.clone(), true);
+                }
                 stop_line = now;
             } else if watermark >= stop_line {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;

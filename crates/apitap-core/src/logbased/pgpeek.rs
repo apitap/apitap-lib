@@ -1052,6 +1052,7 @@ pub(crate) async fn try_parallel_peek_drain(
         id: WindowId::new(wm, actual_end_lsn),
         hit_budget: false,
         binary: true,
+        mysql_col_updates: HashMap::new(),
     };
 
     let applied_rows = apply_member(

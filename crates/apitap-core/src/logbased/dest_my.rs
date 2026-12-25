@@ -64,6 +64,10 @@ impl MyDest {
         )
     }
 
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        self.store.user_columns(dest_table).await
+    }
+
     /// The bootstrap's replace path may or may not have carried the PK into
     /// the created table — ensure it, inside the unit whose close writes the
     /// state row.
@@ -846,6 +850,30 @@ mod store {
             Ok(row.map(|(wm, cursor, mode)| crate::naming::StateRow::new(wm, cursor, mode)))
         }
 
+        pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+            let mut conn = match self.shared.conn().await {
+                Ok(c) => c,
+                Err(_) => return Ok(None),
+            };
+            let rows: Vec<String> = match conn
+                .exec(
+                    "SELECT CAST(column_name AS CHAR) FROM information_schema.columns \
+                     WHERE table_schema = ? AND table_name = ? \
+                     ORDER BY ordinal_position",
+                    (self.shared.db(), bare(dest_table)),
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => return Ok(None),
+            };
+            let cols: Vec<String> = rows
+                .into_iter()
+                .filter(|c| !c.starts_with("_apitap_"))
+                .collect();
+            Ok((!cols.is_empty()).then_some(cols))
+        }
+
         /// The source relation oid this table was bootstrapped from (N7), if
         /// one was recorded — see `run::check_source_rels`.
         pub(crate) async fn source_rel(
@@ -983,7 +1011,12 @@ mod store {
                         source_id,
                         lsn,
                         rows,
-                    } => state_upsert_sql(&state, table, source_id, *lsn, *rows),
+                    } => state_upsert_sql(&state, table, source_id, &lsn.to_string(), *rows),
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => state_upsert_sql(&state, table, source_id, value, 0),
                     Watermark::Clear { table, source_id } => format!(
                         "DELETE FROM {state} WHERE dest_table = '{}' AND source_id = '{}'",
                         sql_lit(table),
@@ -1075,16 +1108,23 @@ fn load_sql(id: u64, table: &str, cols: &[String], oids: &[u32]) -> String {
     )
 }
 
-fn state_upsert_sql(state: &str, dest_table: &str, source_id: &str, lsn: u64, rows: u64) -> String {
+fn state_upsert_sql(
+    state: &str,
+    dest_table: &str,
+    source_id: &str,
+    watermark: &str,
+    rows: u64,
+) -> String {
     format!(
         "INSERT INTO {state} \
            (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
-         VALUES ('{dt}','{sid}','{STATE_CURSOR}','{lsn}','log_based',{rows},UTC_TIMESTAMP(6)) \
+         VALUES ('{dt}','{sid}','{STATE_CURSOR}','{wm}','log_based',{rows},UTC_TIMESTAMP(6)) \
          ON DUPLICATE KEY UPDATE cursor_col=VALUES(cursor_col), \
            watermark=VALUES(watermark), mode=VALUES(mode), \
            last_rows=VALUES(last_rows), synced_at=VALUES(synced_at)",
         dt = sql_lit(dest_table),
         sid = sql_lit(source_id),
+        wm = sql_lit(watermark),
     )
 }
 

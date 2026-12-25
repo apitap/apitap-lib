@@ -152,6 +152,25 @@ impl BqDest {
         crate::naming::cdc_watermark(t, self.store.read_state(t, source_id).await?)
     }
 
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        let Some(meta) = self.store.table_meta(bare(dest_table)).await.ok().flatten() else {
+            return Ok(None);
+        };
+        let Some(fields) = meta
+            .get("schema")
+            .and_then(|s| s.get("fields"))
+            .and_then(|f| f.as_array())
+        else {
+            return Ok(None);
+        };
+        let cols: Vec<String> = fields
+            .iter()
+            .filter_map(|f| f.get("name").and_then(|n| n.as_str()).map(String::from))
+            .filter(|c| !c.starts_with("_apitap_"))
+            .collect();
+        Ok((!cols.is_empty()).then_some(cols))
+    }
+
     /// The destination's SHAPE must match the mode — see the ClickHouse twin.
     /// Checked at run start, because an empty drain never reaches the apply.
     pub(crate) async fn precheck_mode(&self, dest_table: &str, changelog: bool) -> Result<()> {
@@ -2091,15 +2110,16 @@ mod store {
         state_fq: &str,
         table: &str,
         source_id: &str,
-        lsn: u64,
+        watermark: &str,
         rows: u64,
     ) -> String {
         format!(
             "INSERT INTO {state_fq} \
              (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
-             VALUES ('{dt}', '{sid}', '_lsn', '{lsn}', 'log_based', {rows}, CURRENT_TIMESTAMP());",
+             VALUES ('{dt}', '{sid}', '_lsn', '{wm}', 'log_based', {rows}, CURRENT_TIMESTAMP());",
             dt = sql_str(table),
             sid = sql_str(source_id),
+            wm = sql_str(watermark),
         )
     }
 
@@ -2576,7 +2596,24 @@ mod store {
                         self.ensure_state_table().await?;
                         states.push((
                             bare(table).to_string(),
-                            state_insert_sql(&state, bare(table), source_id, *lsn, *rows),
+                            state_insert_sql(
+                                &state,
+                                bare(table),
+                                source_id,
+                                &lsn.to_string(),
+                                *rows,
+                            ),
+                        ));
+                    }
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => {
+                        self.ensure_state_table().await?;
+                        states.push((
+                            bare(table).to_string(),
+                            state_insert_sql(&state, bare(table), source_id, value, 0),
                         ));
                     }
                     Watermark::Clear { table, source_id } => {
@@ -3373,7 +3410,7 @@ WHEN NOT MATCHED BY TARGET AND _apitap_s._apitap_op = 'U' THEN
             ("t1".to_string(), vec![merge1.clone()]),
             ("t2".to_string(), vec![merge2.clone()]),
         ];
-        let st = |t: &str| store::state_insert_sql("`p.d._apitap_state`", t, "sid", 7, 1);
+        let st = |t: &str| store::state_insert_sql("`p.d._apitap_state`", t, "sid", "7", 1);
         // A member with no traffic has no group yet: its state makes one.
         let states = vec![
             ("t1".to_string(), st("t1")),
@@ -3565,8 +3602,13 @@ WHEN NOT MATCHED BY TARGET AND _apitap_s._apitap_op = 'U' THEN
 
             // The close puts the watermark in the same group, last, and the
             // packer never splits a group: one transaction.
-            let st =
-                store::state_insert_sql("`p.d._apitap_state`", "t", "s'1", plan.watermark(), 1);
+            let st = store::state_insert_sql(
+                "`p.d._apitap_state`",
+                "t",
+                "s'1",
+                &plan.watermark().to_string(),
+                1,
+            );
             let chunks = pack_whole_groups(
                 store::close_groups(
                     vec![("t".to_string(), sql.clone())],

@@ -1849,7 +1849,22 @@ async fn catch_up_all(
                     let (my_tx, mut my_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(1);
                     let ctxs = [ctx];
                     let drainer = crate::logbased::myrun::drain_windows(
-                        &url, &pool, &ctxs, p0, None, &seed, 30, budget, true, my_tx, true, false,
+                        &url,
+                        &pool,
+                        &ctxs,
+                        p0,
+                        None,
+                        &seed,
+                        30,
+                        budget,
+                        true,
+                        my_tx,
+                        true,
+                        false,
+                        None,
+                        HashMap::new(),
+                        HashMap::new(),
+                        HashMap::new(),
                         None,
                     );
                     let forward = async {

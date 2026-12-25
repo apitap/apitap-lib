@@ -129,6 +129,19 @@ impl ChDest {
         )
     }
 
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        let cols = match self.store.columns(dest_table).await {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let names: Vec<String> = cols
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !n.starts_with("_apitap_"))
+            .collect();
+        Ok((!names.is_empty()).then_some(names))
+    }
+
     pub(crate) async fn validate_changelog_ddl(
         &self,
         dest_table: &str,
@@ -4253,7 +4266,7 @@ mod store {
 
     /// The structure `input()` is told for the one-statement mark set.
     pub(super) const STATE_BATCH_INPUT: &str =
-        "dest_key String, dest_table String, source_id String, lsn UInt64, rows UInt64";
+        "dest_key String, dest_table String, source_id String, watermark String, rows UInt64";
 
     /// One window's whole mark set as ONE `_apitap_state` INSERT: each member
     /// is a row of `input()`, and each row is fenced by ITS OWN lease row —
@@ -4272,7 +4285,7 @@ mod store {
     ) -> String {
         format!(
             "INSERT INTO `_apitap_state` (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
-             SELECT dest_table, source_id, '{cursor}', toString(lsn), 'log_based', rows, {version} \
+             SELECT dest_table, source_id, '{cursor}', watermark, 'log_based', rows, {version} \
              FROM input('{structure}') \
              WHERE dest_key IN (SELECT dest_key FROM `{lease}` WHERE token = '{tok}' GROUP BY dest_key \
                    HAVING count() > 0 AND argMax(collected, seq) = 0 AND \
@@ -4292,7 +4305,7 @@ mod store {
         key: &str,
         table: &str,
         source_id: &str,
-        lsn: u64,
+        watermark: &str,
         rows: u64,
         buf: &mut Vec<u8>,
     ) {
@@ -4302,7 +4315,7 @@ mod store {
         buf.push(b'\t');
         copy_escape(source_id.as_bytes(), buf);
         buf.push(b'\t');
-        buf.extend_from_slice(lsn.to_string().as_bytes());
+        copy_escape(watermark.as_bytes(), buf);
         buf.push(b'\t');
         buf.extend_from_slice(rows.to_string().as_bytes());
         buf.push(b'\n');
@@ -4594,7 +4607,7 @@ mod store {
         }
 
         /// The table's columns, in order, with their types.
-        async fn columns(&self, table: &str) -> Result<Vec<(String, String)>> {
+        pub(crate) async fn columns(&self, table: &str) -> Result<Vec<(String, String)>> {
             // TabSeparatedRaw, not TabSeparated: TSV escapes single quotes, so a
             // `DateTime64(6, 'UTC')` column would come back as
             // `DateTime64(6, \'UTC\')` and land verbatim in a CAST or input().
@@ -5713,36 +5726,62 @@ mod store {
             // mark (bootstrap rollback, single-table) and a single mark keep
             // the sequential path. A missing summary header falls back to it
             // too: the per-mark write is idempotent under ReplacingMergeTree.
-            if marks.len() > 1 && marks.iter().all(|m| matches!(m, Watermark::Set { .. })) {
+            if marks.len() > 1
+                && marks
+                    .iter()
+                    .all(|m| matches!(m, Watermark::Set { .. } | Watermark::SetText { .. }))
+            {
                 for m in &marks {
-                    if let Watermark::Set { table, .. } = m {
-                        self.refuse_clustered(table).await?;
+                    match m {
+                        Watermark::Set { table, .. } | Watermark::SetText { table, .. } => {
+                            self.refuse_clustered(table).await?;
+                        }
+                        Watermark::Clear { .. } => {}
                     }
                 }
                 u.keep(false).await?;
                 let mut body = Vec::with_capacity(64 * marks.len());
                 for m in &marks {
-                    if let Watermark::Set {
-                        table,
-                        source_id,
-                        lsn,
-                        rows,
-                    } = m
-                    {
-                        render_state_batch_row(
-                            &self.lease_key(table),
+                    match m {
+                        Watermark::Set {
                             table,
                             source_id,
-                            *lsn,
-                            *rows,
-                            &mut body,
-                        );
+                            lsn,
+                            rows,
+                        } => {
+                            render_state_batch_row(
+                                &self.lease_key(table),
+                                table,
+                                source_id,
+                                &lsn.to_string(),
+                                *rows,
+                                &mut body,
+                            );
+                        }
+                        Watermark::SetText {
+                            table,
+                            source_id,
+                            value,
+                        } => {
+                            render_state_batch_row(
+                                &self.lease_key(table),
+                                table,
+                                source_id,
+                                value,
+                                0,
+                                &mut body,
+                            );
+                        }
+                        Watermark::Clear { .. } => {}
                     }
                 }
                 let keys: Vec<(&str, &str)> = marks
                     .iter()
                     .filter_map(|m| match m {
                         Watermark::Set {
+                            table, source_id, ..
+                        }
+                        | Watermark::SetText {
                             table, source_id, ..
                         } => Some((table.as_str(), source_id.as_str())),
                         _ => None,
@@ -5795,6 +5834,42 @@ mod store {
                                     ))
                                     .await?;
                                 if now.trim() != lsn.to_string() {
+                                    return Err(no_longer_holds(&u.keys));
+                                }
+                            }
+                        }
+                    }
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => {
+                        self.refuse_clustered(table).await?;
+                        self.note("state");
+                        let sql = format!(
+                            "INSERT INTO `_apitap_state` \
+                             (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
+                             SELECT '{dt}', '{sid}', '{STATE_CURSOR}', '{wm}', 'log_based', 0, {v} WHERE {p}",
+                            dt = ch_str(table),
+                            sid = ch_str(source_id),
+                            wm = ch_str(value),
+                            v = crate::sink::clickhouse::state_version_expr(&[(table.as_str(), source_id.as_str())]),
+                            p = u.pred(),
+                        );
+                        match u.written_owned(&sql).await? {
+                            Some(1) => {}
+                            Some(_) => return Err(no_longer_holds(&u.keys)),
+                            None => {
+                                let now = self
+                                    .ch
+                                    .read(&format!(
+                                        "SELECT argMax(watermark, synced_at) FROM `_apitap_state` \
+                                         WHERE dest_table = '{}' AND source_id = '{}' FORMAT TabSeparatedRaw",
+                                        ch_str(table),
+                                        ch_str(source_id),
+                                    ))
+                                    .await?;
+                                if now.trim() != value.as_str() {
                                     return Err(no_longer_holds(&u.keys));
                                 }
                             }
