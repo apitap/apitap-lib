@@ -190,7 +190,7 @@ impl IceDest {
     }
 
     pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
-        let Some(loaded) = self.store.load_table_cached(dest_table).await.ok().flatten() else {
+        let Some(loaded) = self.store.load_table_cached(dest_table).await? else {
             return Ok(None);
         };
         let cols: Vec<String> = loaded
@@ -1362,6 +1362,21 @@ mod store {
                 return Ok(None);
             };
             Ok(cdc_state_from_meta(&loaded.metadata, source_id))
+        }
+
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            for &(dt, sid) in pairs {
+                if let Some(row) = self.read_state(dt, sid).await? {
+                    if let Some(wm) = row.watermark() {
+                        out.insert((dt.to_string(), sid.to_string()), wm.to_string());
+                    }
+                }
+            }
+            Ok(out)
         }
 
         pub(crate) async fn read_watermark_and_rows(

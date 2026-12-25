@@ -674,15 +674,25 @@ pub(crate) struct MyColState {
     pub refused: bool,
 }
 
+fn format_col_preview(cols: &[String]) -> String {
+    const MAX_SHOWN: usize = 10;
+    if cols.len() <= MAX_SHOWN {
+        format!("[{}]", cols.join(", "))
+    } else {
+        let shown = cols[..MAX_SHOWN].join(", ");
+        format!("[{shown}, and {} more]", cols.len() - MAX_SHOWN)
+    }
+}
+
 /// Error message when a table is already latched as refused after an unsafe
 /// concurrent schema change.
 pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize) -> String {
     format!(
-        "log_based: {q} has {catalog_len} columns in the source catalog and the binlog \
+        "log_based: {q} has {catalog_len} columns in the source catalog but the binlog \
          events in this window cannot be applied because this table was previously refused \
          after a schema change while rows were being written — changing columns again will \
-         not recover it. Recovery: clear this table's apitap state (or run Resync / Resync \
-         all) to re-bootstrap from its current schema."
+         not recover it. Recovery: run Resync for this table (or Resync all, or clear this \
+         table's apitap state) to re-bootstrap from its current schema."
     )
 }
 
@@ -704,13 +714,10 @@ pub(crate) fn check_mysql_table_map_cols(
         return Err(format!(
             "log_based: {q} has {} columns in the source catalog \
              but the binlog events in this window describe {} — \
-             the table's definition changed while these changes \
-             were being written, and column positions are the only \
-             way the two are matched. apitap will not guess which \
-             column is which; changing columns again will not recover it. \
-             Recovery: clear this table's apitap state on the destination \
-             and re-run (or run Resync), which bootstraps it from the \
-             schema it has now.",
+             the table's definition changed while rows were being written, \
+             so changing columns again will not recover it. \
+             Recovery: run Resync for this table (or Resync all, or clear \
+             this table's apitap state) to re-bootstrap from its current schema.",
             sc_names.len(),
             map_ncols
         ));
@@ -723,9 +730,9 @@ pub(crate) fn check_mysql_table_map_cols(
                      but the binlog events in this window describe {} while a \
                      prior DDL on this table is still pending — matching by \
                      position across concurrent column changes is unsafe, and \
-                     changing columns again will not recover it. Recovery: clear \
-                     this table's apitap state (or run Resync) to re-bootstrap \
-                     from its current schema.",
+                     changing columns again will not recover it. Recovery: run \
+                     Resync for this table (or Resync all, or clear this table's \
+                     apitap state) to re-bootstrap from its current schema.",
                     sc_names.len(),
                     map_ncols
                 ));
@@ -733,17 +740,15 @@ pub(crate) fn check_mysql_table_map_cols(
             if !sc_names.starts_with(&st.cols) || map_ncols < st.cols.len() {
                 return Err(format!(
                     "log_based: {q} has {} columns in the source catalog \
-                     but the binlog events in this window describe {} and the \
-                     catalog no longer starts with the previously tracked columns \
-                     ({:?}) — a column was added or moved before the end of the \
-                     table while rows were being written, so matching by position \
-                     would shift values into the wrong columns. Changing columns \
-                     again will not recover it. Recovery: clear this table's \
-                     apitap state (or run Resync) to re-bootstrap from its current \
-                     schema.",
+                     but the binlog events in this window describe {} — a column \
+                     was added or moved before the end of the table while rows \
+                     were being written, so changing columns again will not \
+                     recover it. Recovery: run Resync for this table (or Resync \
+                     all, or clear this table's apitap state) to re-bootstrap \
+                     from its current schema (previously tracked columns: {}).",
                     sc_names.len(),
                     map_ncols,
-                    st.cols
+                    format_col_preview(&st.cols)
                 ));
             }
         } else {
@@ -758,9 +763,9 @@ pub(crate) fn check_mysql_table_map_cols(
                      but the binlog events in this window describe {} and no \
                      saved source column order or destination column list is \
                      available to verify that new columns were added at the end — \
-                     changing columns again will not recover it. Recovery: clear \
-                     this table's apitap state (or run Resync) to re-bootstrap \
-                     from its current schema.",
+                     changing columns again will not recover it. Recovery: run \
+                     Resync for this table (or Resync all, or clear this table's \
+                     apitap state) to re-bootstrap from its current schema.",
                     sc_names.len(),
                     map_ncols
                 ));
@@ -783,9 +788,10 @@ pub(crate) fn check_mysql_table_map_cols(
                      but the binlog events in this window describe {} and the \
                      leading catalog columns do not match the destination table's \
                      columns — a column was added or moved before the end of the \
-                     table while rows were being written. Changing columns again \
-                     will not recover it. Recovery: clear this table's apitap \
-                     state (or run Resync) to re-bootstrap from its current schema.",
+                     table while rows were being written, so changing columns \
+                     again will not recover it. Recovery: run Resync for this \
+                     table (or Resync all, or clear this table's apitap state) \
+                     to re-bootstrap from its current schema.",
                     sc_names.len(),
                     map_ncols
                 ));
@@ -802,15 +808,16 @@ pub(crate) fn check_mysql_table_map_cols(
             && !ddl_seen_in_stream
         {
             return Err(format!(
-                "log_based: {q} has {} columns in the source catalog whose order \
-                 changed from the previously tracked layout ({:?}) before the DDL \
-                 reached the binlog events in this window — matching pre-DDL rows \
-                 against the reordered catalog would shift values into the wrong \
-                 columns. Changing columns again will not recover it. Recovery: \
-                 clear this table's apitap state (or run Resync) to re-bootstrap \
-                 from its current schema.",
+                "log_based: {q} has {} columns in the source catalog \
+                 but the binlog events in this window were written before a \
+                 column-order change — matching pre-DDL rows against the \
+                 reordered catalog would shift values into the wrong columns, \
+                 so changing columns again will not recover it. Recovery: run \
+                 Resync for this table (or Resync all, or clear this table's \
+                 apitap state) to re-bootstrap from its current schema \
+                 (previously tracked layout: {}).",
                 sc_names.len(),
-                st.cols
+                format_col_preview(&st.cols)
             ));
         }
     }
@@ -818,21 +825,39 @@ pub(crate) fn check_mysql_table_map_cols(
 }
 
 /// Compute the next persisted `MyColState` for one table at the end of a drained
-/// window. Returns `Some(next)` only when the state changes (zero extra writes
-/// during steady-state CDC).
+/// window (or caught-up / verification check). Returns `Some(next)` only when
+/// the state changes (zero extra writes during steady-state CDC).
+///
+/// Principal invariant: a full catalog list may ONLY be persisted when
+/// `proof_cols` is `Some(R)` AND `reached_stop` is true — meaning `R` was read
+/// strictly before the live position `P`, the stream drained all the way to `P`
+/// (not to a `cap < P`), and no DDL for this table (nor any unparseable
+/// ALTER/RENAME) occurred since `R` was read. Without proof, the stored list
+/// may only grow by the column count of events genuinely applied, or latch
+/// `ddl_pending` when this table's own DDL passed in the stream.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn next_mysql_col_state(
     prev: Option<&MyColState>,
+    proof_cols: Option<&[String]>,
     sc_names: Option<&[String]>,
     dest_user_cols: Option<&[String]>,
     applied_ncols: Option<usize>,
     ddl_passed_in_window: bool,
     ddl_seen_in_stream: bool,
-    schema_read_before_stop: bool,
     reached_stop: bool,
 ) -> Option<MyColState> {
     if prev.is_some_and(|st| st.refused) {
         return None;
+    }
+    if reached_stop {
+        if let Some(proved) = proof_cols {
+            let next = MyColState {
+                cols: proved.to_vec(),
+                ddl_pending: false,
+                refused: false,
+            };
+            return (prev != Some(&next)).then_some(next);
+        }
     }
     let next = match prev {
         Some(st) => match sc_names {
@@ -842,23 +867,12 @@ pub(crate) fn next_mysql_col_state(
                         .unwrap_or(st.cols.len())
                         .max(st.cols.len())
                         .min(sc.len());
-                    let pending = st.ddl_pending && !reached_stop;
                     MyColState {
                         cols: sc[..new_len].to_vec(),
-                        ddl_pending: pending,
+                        ddl_pending: st.ddl_pending,
                         refused: false,
                     }
-                } else if reached_stop {
-                    if schema_read_before_stop || ddl_seen_in_stream {
-                        MyColState {
-                            cols: sc.to_vec(),
-                            ddl_pending: false,
-                            refused: false,
-                        }
-                    } else {
-                        return None;
-                    }
-                } else if ddl_passed_in_window || st.ddl_pending {
+                } else if ddl_passed_in_window || st.ddl_pending || ddl_seen_in_stream {
                     MyColState {
                         cols: st.cols.clone(),
                         ddl_pending: true,
@@ -869,7 +883,7 @@ pub(crate) fn next_mysql_col_state(
                 }
             }
             None => {
-                if !reached_stop && ddl_passed_in_window {
+                if ddl_passed_in_window || st.ddl_pending {
                     MyColState {
                         cols: st.cols.clone(),
                         ddl_pending: true,
@@ -882,23 +896,7 @@ pub(crate) fn next_mysql_col_state(
         },
         None => match sc_names {
             Some(sc) => {
-                if reached_stop {
-                    if let Some(n) = applied_ncols {
-                        MyColState {
-                            cols: sc[..n.min(sc.len())].to_vec(),
-                            ddl_pending: false,
-                            refused: false,
-                        }
-                    } else if schema_read_before_stop || ddl_seen_in_stream {
-                        MyColState {
-                            cols: sc.to_vec(),
-                            ddl_pending: false,
-                            refused: false,
-                        }
-                    } else {
-                        return None;
-                    }
-                } else if ddl_passed_in_window {
+                if ddl_passed_in_window || ddl_seen_in_stream {
                     let base = if let Some(n) = applied_ncols {
                         sc[..n.min(sc.len())].to_vec()
                     } else if let Some(dc) = dest_user_cols {
@@ -922,7 +920,7 @@ pub(crate) fn next_mysql_col_state(
                 }
             }
             None => {
-                if !reached_stop && ddl_passed_in_window {
+                if ddl_passed_in_window {
                     MyColState {
                         cols: dest_user_cols.map(|d| d.to_vec()).unwrap_or_default(),
                         ddl_pending: true,
@@ -934,10 +932,41 @@ pub(crate) fn next_mysql_col_state(
             }
         },
     };
-    if prev == Some(&next) {
+    (prev != Some(&next)).then_some(next)
+}
+
+/// Read one MySQL identifier (backtick-quoted with `\`\`` escapes,
+/// double-quoted with `""` escapes, or unquoted), returning `(ident, rest)`.
+fn read_mysql_ident(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let first = s.chars().next()?;
+    if first == '`' || first == '"' {
+        let q = first;
+        let mut out = String::new();
+        let mut chars = s[q.len_utf8()..].char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == q {
+                if let Some(&(_, next_ch)) = chars.peek() {
+                    if next_ch == q {
+                        chars.next();
+                        out.push(q);
+                        continue;
+                    }
+                }
+                let rest = &s[q.len_utf8() + idx + q.len_utf8()..];
+                return (!out.is_empty()).then_some((out, rest));
+            }
+            out.push(ch);
+        }
         None
     } else {
-        Some(next)
+        let end = s
+            .find(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | '(' | '`' | '"'))
+            .unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some((s[..end].to_string(), &s[end..]))
     }
 }
 
@@ -972,21 +1001,60 @@ fn alter_target(sql: &str, db: &str) -> Option<String> {
     if word(&mut s, "if") {
         word(&mut s, "exists");
     }
-    let end = s
-        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '('))
-        .unwrap_or(s.len());
-    let name: String = s[..end]
-        .chars()
-        .filter(|c| *c != '`' && *c != '"')
-        .collect();
-    if name.is_empty() {
-        return None;
-    }
-    Some(if name.contains('.') {
-        name
+    let (first, rest) = read_mysql_ident(s)?;
+    let rest = rest.trim_start();
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let (second, _) = read_mysql_ident(after_dot)?;
+        Some(format!("{first}.{second}"))
     } else {
-        format!("{db}.{name}")
-    })
+        Some(format!("{db}.{first}"))
+    }
+}
+
+/// Pure proof-invalidation helper for a DDL event in the binlog stream.
+/// Returns `Some(qualified)` when the DDL is a recognized `ALTER TABLE` targeting
+/// a tracked table past its `member_floors` entry (removing only that table's
+/// proof). An `ALTER` or `RENAME` whose target cannot be resolved clears proofs
+/// for all tracked tables.
+pub(crate) fn apply_ddl_to_col_proofs(
+    col_proofs: &mut HashMap<String, Vec<String>>,
+    sql: &str,
+    db: &str,
+    tracked_keys: &[String],
+    member_floors: &HashMap<String, u64>,
+    ddl_pos: u64,
+) -> Option<String> {
+    let owned = strip_comments(sql);
+    let stmt = strip_leading_noise(&owned);
+    if starts_with_word(stmt, "alter") {
+        if let Some(target) = alter_target(sql, db) {
+            let matched = tracked_keys
+                .iter()
+                .find(|k| *k == &target)
+                .or_else(|| tracked_keys.iter().find(|k| k.eq_ignore_ascii_case(&target)))
+                .cloned();
+            if let Some(q) = matched {
+                if !member_floors.get(&q).is_some_and(|&fl| ddl_pos <= fl) {
+                    col_proofs.remove(&q);
+                    return Some(q);
+                }
+            }
+            None
+        } else {
+            // Unparseable ALTER statement (or non-table ALTER): conservatively clear all proofs.
+            if starts_with_word(stmt.trim_start_matches(|c: char| !c.is_whitespace()).trim_start(), "table")
+                || stmt.to_ascii_lowercase().contains("table")
+            {
+                col_proofs.clear();
+            }
+            None
+        }
+    } else if starts_with_word(stmt, "rename") {
+        col_proofs.clear();
+        None
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -1030,9 +1098,12 @@ pub(crate) struct MySession {
     /// below a member's own floor are already applied and skipped before schema
     /// validation so single-table Resync recovers multi-table CDC groups.
     pub member_floors: HashMap<String, u64>,
-    /// Whether `st.schemas[q]` was fetched strictly before the current
-    /// `stop_line` was captured.
-    pub schema_read_before_stop: HashMap<String, bool>,
+    /// Per-table catalog column list proved to have been read strictly before
+    /// the current live `stop_line` (never populated while capped by `cap < live`,
+    /// kept separate from `st.schemas` so an unrelated table's DDL does not
+    /// invalidate it; cleared for a table when its own DDL passes or for all
+    /// tables on an unparseable ALTER/RENAME).
+    pub col_proofs: HashMap<String, Vec<String>>,
     /// Tracked tables whose DDL event has passed in this binlog stream.
     pub ddl_seen_in_stream: std::collections::HashSet<String>,
     /// Shared sink recording any table refused for a positional schema mismatch
@@ -1319,12 +1390,12 @@ pub(crate) async fn drain_binlog(
                 let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
                 if let Some(next) = next_mysql_col_state(
                     prev,
+                    None,
                     sc_names,
                     dcols,
                     Some(n),
                     false,
                     sess.ddl_seen_in_stream.contains(&q),
-                    sess.schema_read_before_stop.get(&q).copied().unwrap_or(false),
                     false,
                 ) {
                     let json = serde_json::to_string(&next).map_err(|e| {
@@ -1345,12 +1416,17 @@ pub(crate) async fn drain_binlog(
     }
 
     loop {
-        if tx_buf.is_empty()
-            && raw_tx.is_empty()
-            && !in_tx
-            && (std::time::Instant::now() > deadline || crate::shutdown::requested())
-        {
-            break;
+        if tx_buf.is_empty() && raw_tx.is_empty() && !in_tx {
+            if crate::shutdown::requested() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                // Wall-clock cap flushes the current window and continues
+                // draining until `stop_line` (P) is reached; only SIGTERM ends
+                // a cycle early.
+                hit_budget = end_mark < stop_line;
+                break;
+            }
         }
         let raw = match w.next_binlog_event_in(EVENT_SILENCE_LIMIT).await? {
             BinlogRead::Event(ev) => ev,
@@ -1428,7 +1504,6 @@ pub(crate) async fn drain_binlog(
                     if !sess.st.schemas.contains_key(&q) {
                         let sc = fetch_schema(pool, &map.db, &map.table).await?;
                         sess.st.schemas.insert(q.clone(), sc);
-                        sess.schema_read_before_stop.insert(q.clone(), false);
                     }
                     // Signedness and ENUM/SET members come from
                     // information_schema (binlog metadata omits both) — stamp
@@ -2000,35 +2075,30 @@ pub(crate) async fn drain_binlog(
                     }
                     // The implicit commit is a transaction boundary too.
                     in_tx = false;
-                    // Record which tracked table(s) this ALTER TABLE targeted so
-                    // only that table marks DDL-seen / ddl_pending (never an
-                    // unrelated sibling whose own pre-DDL rows are still pending).
-                    if let Some(target) = alter_target(head, &db) {
-                        let matched = sess
-                            .tracked
-                            .keys()
-                            .find(|k| *k == &target)
-                            .or_else(|| {
-                                sess.tracked
-                                    .keys()
-                                    .find(|k| k.eq_ignore_ascii_case(&target))
-                            })
-                            .cloned();
-                        if let Some(q) = matched {
-                            if !sess.member_floors.get(&q).is_some_and(|&fl| ddl_pos <= fl) {
-                                sess.ddl_seen_in_stream.insert(q.clone());
-                                window_ddl_passed.insert(q);
-                            }
-                        }
+                    // Record which tracked table(s) this DDL targeted so only
+                    // that table loses its column proof and marks DDL-seen /
+                    // ddl_pending (never an unrelated sibling). An unparseable
+                    // ALTER/RENAME conservatively clears all proofs.
+                    let tracked_keys: Vec<String> = sess.tracked.keys().cloned().collect();
+                    if let Some(q) = apply_ddl_to_col_proofs(
+                        &mut sess.col_proofs,
+                        head,
+                        &db,
+                        &tracked_keys,
+                        &sess.member_floors,
+                        ddl_pos,
+                    ) {
+                        sess.ddl_seen_in_stream.insert(q.clone());
+                        window_ddl_passed.insert(q);
                     }
                     // A DDL may change any table's columns, and the QUERY
                     // event's `db` is the session's default database, not
                     // necessarily the altered table's (`ALTER TABLE other.t`),
                     // so every cached layout goes — with the schemas they were
                     // built from, in the same statement, so no layout can
-                    // outlive the catalog read it came from.
+                    // outlive the catalog read it came from. `col_proofs` is
+                    // kept separate above so an unrelated table keeps its proof.
                     sess.st.schemas.clear();
-                    sess.schema_read_before_stop.clear();
                     sess.layouts.clear();
                     sess.st.maps.clear();
                     sess.map_cache.clear();
@@ -2258,7 +2328,13 @@ pub(crate) async fn drain_binlog(
         }
         let ddl_passed = window_ddl_passed.contains(&q);
         let ddl_ever = sess.ddl_seen_in_stream.contains(&q);
-        let need_schema = !sess.st.schemas.contains_key(&q)
+        let proof_cols = if reached_stop {
+            sess.col_proofs.get(&q).map(Vec::as_slice)
+        } else {
+            None
+        };
+        let need_schema = proof_cols.is_none()
+            && !sess.st.schemas.contains_key(&q)
             && (ddl_passed
                 || (reached_stop
                     && (sess.col_states.get(&q).is_none_or(|s| s.ddl_pending) || ddl_ever)));
@@ -2266,26 +2342,20 @@ pub(crate) async fn drain_binlog(
             if let Some((db, bare)) = q.split_once('.') {
                 let sc = fetch_schema(pool, db, bare).await?;
                 sess.st.schemas.insert(q.clone(), sc);
-                sess.schema_read_before_stop.insert(q.clone(), false);
             }
         }
         let prev = sess.col_states.get(&q);
         let sc_names = sess.st.schemas.get(&q).map(|s| s.names.as_slice());
         let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
         let applied_ncols = window_last_applied_ncols.get(&q).copied();
-        let schema_before_stop = sess
-            .schema_read_before_stop
-            .get(&q)
-            .copied()
-            .unwrap_or(false);
         if let Some(next) = next_mysql_col_state(
             prev,
+            proof_cols,
             sc_names,
             dcols,
             applied_ncols,
             ddl_passed,
             ddl_ever,
-            schema_before_stop,
             reached_stop,
         ) {
             let json = serde_json::to_string(&next).map_err(|e| {
@@ -4210,9 +4280,9 @@ mod tests {
         assert!(next_mysql_col_state(
             Some(&latched),
             Some(&s(&["id", "v", "s0"])),
+            Some(&s(&["id", "v", "s0"])),
             None,
             Some(3),
-            true,
             true,
             true,
             true,
@@ -4242,12 +4312,12 @@ mod tests {
         // Small window cut AFTER DDL on idle table, BEFORE stop_line -> sets ddl_pending=true.
         let cut = next_mysql_col_state(
             Some(&st),
+            None,
             Some(&reordered),
             None,
             None,
             true,
             true,
-            false,
             false,
         )
         .expect("ddl_pending update");
@@ -4275,15 +4345,15 @@ mod tests {
         )
         .is_err());
 
-        // Reaching stop_line with schema_read_before_stop=true clears ddl_pending and stores reordered.
+        // Reaching stop_line with proof_cols=Some(reordered) clears ddl_pending and stores reordered.
         let done = next_mysql_col_state(
             Some(&cut),
+            Some(&reordered),
             Some(&reordered),
             None,
             Some(3),
             false,
             false,
-            true,
             true,
         )
         .expect("clear ddl_pending");
@@ -4306,16 +4376,17 @@ mod tests {
             refused: false,
         };
         // ADD a at end occurred AFTER stop_line was captured, BEFORE fetch_schema ran.
+        // Proof read before stop_line was [id, v] (or None if capped).
         // Window only applied 2-col events (or 0 events) up to stop_line -> cols MUST stay [id, v]!
         assert_eq!(
             next_mysql_col_state(
                 Some(&st),
+                Some(&s(&["id", "v"])),
                 Some(&s(&["id", "v", "a"])),
                 None,
                 Some(2),
                 false,
                 false,
-                false,
                 true,
             ),
             None
@@ -4323,24 +4394,24 @@ mod tests {
         assert_eq!(
             next_mysql_col_state(
                 Some(&st),
+                None,
                 Some(&s(&["id", "v", "a"])),
                 None,
                 None,
                 false,
                 false,
-                false,
                 true,
             ),
             None
         );
-        // Once a 3-col event actually applies, cols grows to [id, v, a].
+        // Once a 3-col event actually applies (without proof), cols grows to [id, v, a].
         assert_eq!(
             next_mysql_col_state(
                 Some(&st),
+                None,
                 Some(&s(&["id", "v", "a"])),
                 None,
                 Some(3),
-                false,
                 false,
                 false,
                 true,
@@ -4351,15 +4422,14 @@ mod tests {
                 refused: false,
             })
         );
-        // Non-prefix catalog change AFTER stop_line (schema_read_before_stop=false, ddl_seen=false):
-        // must NOT overwrite stored cols!
+        // Non-prefix catalog change without proof (ddl_seen=false): must NOT overwrite stored cols!
         assert_eq!(
             next_mysql_col_state(
                 Some(&st),
+                None,
                 Some(&s(&["s0", "id", "v"])),
                 None,
                 None,
-                false,
                 false,
                 false,
                 true,
@@ -4423,6 +4493,793 @@ mod tests {
             alter_target("ALTER TABLE IF EXISTS `users` ADD COLUMN a INT", "app").as_deref(),
             Some("app.users")
         );
+        // Quoted identifiers with spaces, escaped backticks, double quotes, and spaced dot:
+        assert_eq!(
+            alter_target("ALTER TABLE `my table` ADD COLUMN x INT", "app").as_deref(),
+            Some("app.my table")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE `a``b` ADD COLUMN x INT", "app").as_deref(),
+            Some("app.a`b")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE `shop` . `my items` ADD COLUMN x INT", "app").as_deref(),
+            Some("shop.my items")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE \"shop\".\"my items\" MODIFY x INT FIRST", "app").as_deref(),
+            Some("shop.my items")
+        );
         assert_eq!(alter_target("CREATE TABLE t (id INT)", "app"), None);
+        assert_eq!(alter_target("ALTER TABLE `unterminated", "app"), None);
+    }
+
+    #[test]
+    fn mysql_col_proof_handles_idle_add_window_cut_and_capped_passes() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tracked = vec!["app.t".to_string(), "app.other".to_string()];
+        let floors = HashMap::new();
+
+        // Idle ADD a at end -> Cycle 1 verifies & stores [id, v, a] (writes NOTHING
+        // when unchanged). Then row N=3 + ADD b AFTER v -> Cycle 2 REFUSES!
+        let init = MyColState {
+            cols: s(&["id", "v"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        // Verification round after ADD a at end proves [id, v, a].
+        let after_c1 = next_mysql_col_state(
+            Some(&init),
+            Some(&s(&["id", "v", "a"])),
+            Some(&s(&["id", "v", "a"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .expect("idle ADD at end must advance stored cols on proof");
+        assert_eq!(after_c1.cols, s(&["id", "v", "a"]));
+        // Next idle cycle with same proof -> None (zero writes!).
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&after_c1),
+                Some(&s(&["id", "v", "a"])),
+                Some(&s(&["id", "v", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Cycle 2: row N=3 written, then ADD b AFTER v -> catalog [id, v, b, a]. Must REFUSE!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "v", "b", "a"]),
+            Some(&after_c1),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Idle ADD a, c -> Cycle 1 proves [id, v, a, c];
+        // then MODIFY c AFTER v -> catalog [id, v, c, a], row N=4 before DDL -> REFUSED!
+        let after_ac = next_mysql_col_state(
+            Some(&init),
+            Some(&s(&["id", "v", "a", "c"])),
+            Some(&s(&["id", "v", "a", "c"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            4,
+            &s(&["id", "v", "c", "a"]),
+            Some(&after_ac),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Window cut right after DDL: R = [id, v]; before stop_line: row (N=2), ADD s FIRST, row (N=3).
+        // Window 1 cuts right after ADD s FIRST -> proof for app.t is REMOVED (sibling keeps proof!).
+        let mut proofs = HashMap::from([
+            ("app.t".to_string(), s(&["id", "v"])),
+            ("app.other".to_string(), s(&["id", "x"])),
+        ]);
+        let hit = apply_ddl_to_col_proofs(
+            &mut proofs,
+            "ALTER TABLE `t` ADD COLUMN s INT FIRST",
+            "app",
+            &tracked,
+            &floors,
+            200,
+        );
+        assert_eq!(hit.as_deref(), Some("app.t"));
+        assert!(!proofs.contains_key("app.t"));
+        assert_eq!(proofs.get("app.other"), Some(&s(&["id", "x"])));
+        // Window 1 saves ddl_pending=true.
+        let w1 = next_mysql_col_state(
+            Some(&init),
+            None,
+            Some(&s(&["s", "id", "v"])),
+            None,
+            Some(2),
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(w1.ddl_pending);
+        // Window 2 reaches stop_line with NO proof for app.t -> MUST NOT overwrite with stale R=[id, v]!
+        let w2 = next_mysql_col_state(
+            Some(&w1),
+            proofs.get("app.t").map(Vec::as_slice),
+            Some(&s(&["s", "id", "v"])),
+            None,
+            Some(3),
+            false,
+            true,
+            true,
+        );
+        assert!(w2.is_none()); // stays w1 (ddl_pending=true), never reverts to stale R!
+        // Verification round reads fresh R'=[s, id, v] and proves it -> clears ddl_pending!
+        let verified = next_mysql_col_state(
+            Some(&w1),
+            Some(&s(&["s", "id", "v"])),
+            Some(&s(&["s", "id", "v"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            verified,
+            MyColState {
+                cols: s(&["s", "id", "v"]),
+                ddl_pending: false,
+                refused: false,
+            }
+        );
+        // Next cycle: N=3 with [s, id, v] -> ACCEPTED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["s", "id", "v"]),
+            Some(&verified),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // Capped pass (cap < live) -> NO proof! Lagging table [id, v] idle before cap;
+        // after cap: row N=2 then ADD a -> R=[id, v, a]. Stored MUST stay [id, v]!
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&init),
+                None, // cap < live -> no proof
+                Some(&s(&["id", "v", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Next cycle (no cap): pre-DDL row N=2 with catalog [id, v, a] -> ACCEPTED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["id", "v", "a"]),
+            Some(&init),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // Capped pass (cap < live) -> NO proof! Lagging table [id, a, b] idle before cap;
+        // after cap: row N=3 then MODIFY b AFTER id -> R=[id, b, a]. Stored MUST stay [id, a, b]!
+        let ab = MyColState {
+            cols: s(&["id", "a", "b"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&ab),
+                None, // cap < live -> no proof
+                Some(&s(&["id", "b", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Next cycle: pre-DDL row N=3 with catalog [id, b, a] vs stored [id, a, b] -> REFUSED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "b", "a"]),
+            Some(&ab),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Unparseable ALTER/RENAME clears ALL proofs!
+        let mut proofs2 = HashMap::from([
+            ("app.t".to_string(), s(&["id", "v"])),
+            ("app.other".to_string(), s(&["id", "x"])),
+        ]);
+        apply_ddl_to_col_proofs(&mut proofs2, "ALTER TABLE `broken", "app", &tracked, &floors, 300);
+        assert!(proofs2.is_empty());
+        let mut proofs3 = HashMap::from([("app.t".to_string(), s(&["id", "v"]))]);
+        apply_ddl_to_col_proofs(&mut proofs3, "RENAME TABLE x TO y", "app", &tracked, &floors, 300);
+        assert!(proofs3.is_empty());
+    }
+
+    #[test]
+    fn mysql_col_proof_randomized_oracle_never_silently_shifts_and_never_breaks_end_add() {
+        #[derive(Clone, Debug)]
+        enum Ev {
+            Row(Vec<String>),
+            Ddl {
+                cols_after: Vec<String>,
+                sql: String,
+                non_prefix: bool,
+            },
+        }
+        // Simple deterministic xorshift64 PRNG (zero extra dev-dependencies).
+        let mut seed: u64 = 0x5EED_2026_1225_0001;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for trial in 0..250usize {
+            let mut live_cols = vec!["id".to_string(), "v".to_string()];
+            let mut col_seq = 0usize;
+            let mut binlog: Vec<Ev> = Vec::new();
+            let mut wm = 0usize;
+            let mut stored = MyColState {
+                cols: live_cols.clone(),
+                ddl_pending: false,
+                refused: false,
+            };
+            let mut ever_non_prefix = false;
+            let tracked = vec!["app.t".to_string()];
+            let floors = HashMap::new();
+
+            // Run 12 simulated cycles per trial.
+            for _cycle in 0..12 {
+                // Emit 0..6 events before resolve().
+                let n_pre = (next_u64() % 6) as usize;
+                let mut ddls_in_gap = 0usize;
+                let mut writes_between_ddls = false;
+                let mut saw_write_since_ddl = false;
+                for _ in 0..n_pre {
+                    let roll = next_u64() % 10;
+                    if roll < 6 {
+                        binlog.push(Ev::Row(live_cols.clone()));
+                        if ddls_in_gap > 0 {
+                            saw_write_since_ddl = true;
+                        }
+                    } else if roll < 8 {
+                        // ADD at end
+                        col_seq += 1;
+                        let name = format!("c{col_seq}");
+                        live_cols.push(name.clone());
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` ADD COLUMN `{name}` INT"),
+                            non_prefix: false,
+                        });
+                    } else if roll == 8 {
+                        // ADD FIRST or AFTER id
+                        col_seq += 1;
+                        let name = format!("m{col_seq}");
+                        let pos = if next_u64() % 2 == 0 { 0 } else { 1 };
+                        live_cols.insert(pos, name.clone());
+                        ever_non_prefix = true;
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` ADD COLUMN `{name}` INT FIRST"),
+                            non_prefix: true,
+                        });
+                    } else if live_cols.len() >= 3 {
+                        // MODIFY reorder: move last column to index 1
+                        let last = live_cols.pop().unwrap();
+                        live_cols.insert(1, last.clone());
+                        ever_non_prefix = true;
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` MODIFY COLUMN `{last}` INT AFTER `id`"),
+                            non_prefix: true,
+                        });
+                    }
+                }
+                // Possibly inject 1 event between resolve() and stop_line (25% chance).
+                let mut r_cols = live_cols.clone();
+                if next_u64() % 4 == 0 {
+                    if next_u64() % 2 == 0 {
+                        binlog.push(Ev::Row(live_cols.clone()));
+                        if ddls_in_gap > 0 {
+                            saw_write_since_ddl = true;
+                        }
+                    } else {
+                        col_seq += 1;
+                        let name = format!("e{col_seq}");
+                        live_cols.push(name.clone());
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` ADD COLUMN `{name}` INT"),
+                            non_prefix: false,
+                        });
+                    }
+                }
+                let two_alters_with_writes = ddls_in_gap >= 2 && writes_between_ddls;
+                let live_pos = binlog.len();
+                // Sometimes start the cycle with cap < live_pos (25% chance when backlog >= 2),
+                // then continue in the SAME cycle with an uncapped pass to live!
+                let initial_cap = if live_pos > wm + 1 && next_u64() % 4 == 0 {
+                    Some(wm + 1 + ((next_u64() as usize) % (live_pos - wm - 1)))
+                } else {
+                    None
+                };
+                let mut refused_this_cycle = false;
+                let pass_caps: Vec<Option<usize>> = match initial_cap {
+                    Some(c) => vec![Some(c), None],
+                    None => vec![None],
+                };
+
+                for (pass_idx, cap) in pass_caps.into_iter().enumerate() {
+                    if pass_idx > 0 {
+                        // Each subsequent pass reads fresh R strictly before P!
+                        r_cols = live_cols.clone();
+                    }
+                    let pass_live = binlog.len();
+                    let mut stop_line = cap.map_or(pass_live, |c| c.min(pass_live));
+                    let at_live = cap.is_none_or(|c| c >= pass_live);
+
+                    // Caught-up shortcut
+                    if wm >= stop_line {
+                        if at_live && !stored.refused {
+                            if let Some(next) = next_mysql_col_state(
+                                Some(&stored),
+                                Some(&r_cols),
+                                Some(&r_cols),
+                                None,
+                                None,
+                                false,
+                                false,
+                                true,
+                            ) {
+                                stored = next;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut proofs: HashMap<String, Vec<String>> = HashMap::new();
+                    if at_live {
+                        proofs.insert("app.t".to_string(), r_cols.clone());
+                    }
+                    let mut ddl_seen_in_stream = false;
+                    let mut verify_rounds = 0u8;
+
+                    // Drain windows up to stop_line (with random window cuts and verification rounds).
+                    loop {
+                        let win_budget = 1 + ((next_u64() % 3) as usize);
+                        let mut taken = 0usize;
+                        let mut ddl_passed_in_window = false;
+                        let mut applied_ncols: Option<usize> = None;
+                        let mut hit_budget = false;
+
+                        while wm < stop_line {
+                            match &binlog[wm] {
+                                Ev::Row(true_cols) => {
+                                    if stored.refused {
+                                        refused_this_cycle = true;
+                                        break;
+                                    }
+                                    let sc = &live_cols;
+                                    let chk = check_mysql_table_map_cols(
+                                        "app.t",
+                                        true_cols.len(),
+                                        sc,
+                                        Some(&stored),
+                                        None,
+                                        ddl_seen_in_stream,
+                                    );
+                                    match chk {
+                                        Ok(()) => {
+                                            // ORACLE ASSERTION: Every accepted row MUST map every
+                                            // column position 0..true_cols.len() to the EXACT same
+                                            // column name in `sc` (unless 2 ALTERs with writes in 1 gap)!
+                                            let mapped_prefix = &sc[..true_cols.len()];
+                                            if !two_alters_with_writes {
+                                                assert_eq!(
+                                                    mapped_prefix,
+                                                    true_cols.as_slice(),
+                                                    "trial={trial} SILENT COLUMN SHIFT! stored={stored:?} \
+                                                     true={true_cols:?} sc={sc:?} ddl_seen={ddl_seen_in_stream}"
+                                                );
+                                            }
+                                            applied_ncols = Some(true_cols.len());
+                                        }
+                                        Err(_) => {
+                                            // Single pure end-append trial must NEVER false-refuse!
+                                            if !ever_non_prefix {
+                                                panic!(
+                                                    "trial={trial} FALSE REFUSAL on pure end-append! \
+                                                     stored={stored:?} true={true_cols:?} sc={sc:?}"
+                                                );
+                                            }
+                                            stored.refused = true;
+                                            refused_this_cycle = true;
+                                            break;
+                                        }
+                                    }
+                                    wm += 1;
+                                    taken += 1;
+                                    if taken >= win_budget && wm < stop_line {
+                                        hit_budget = true;
+                                        break;
+                                    }
+                                }
+                                Ev::Ddl { sql, .. } => {
+                                    if apply_ddl_to_col_proofs(
+                                        &mut proofs,
+                                        sql,
+                                        "app",
+                                        &tracked,
+                                        &floors,
+                                        (wm + 1) as u64,
+                                    )
+                                    .is_some()
+                                    {
+                                        ddl_seen_in_stream = true;
+                                        ddl_passed_in_window = true;
+                                    }
+                                    wm += 1;
+                                    // Window cuts right after DDL if anything was taken (or randomly).
+                                    if wm < stop_line && (taken > 0 || next_u64() % 2 == 0) {
+                                        hit_budget = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if refused_this_cycle {
+                            break;
+                        }
+                        let reached_stop = !hit_budget && wm >= stop_line;
+                        let proof_opt = if reached_stop {
+                            proofs.get("app.t").map(Vec::as_slice)
+                        } else {
+                            None
+                        };
+                        if let Some(next) = next_mysql_col_state(
+                            Some(&stored),
+                            proof_opt,
+                            Some(&live_cols),
+                            None,
+                            applied_ncols,
+                            ddl_passed_in_window,
+                            ddl_seen_in_stream,
+                            reached_stop,
+                        ) {
+                            stored = next;
+                        }
+                        if reached_stop {
+                            if at_live && !proofs.contains_key("app.t") && verify_rounds < 3 {
+                                verify_rounds += 1;
+                                r_cols = live_cols.clone();
+                                proofs.insert("app.t".to_string(), r_cols.clone());
+                                let p_new = binlog.len();
+                                if p_new <= wm {
+                                    if let Some(next) = next_mysql_col_state(
+                                        Some(&stored),
+                                        Some(&r_cols),
+                                        Some(&r_cols),
+                                        None,
+                                        None,
+                                        false,
+                                        ddl_seen_in_stream,
+                                        true,
+                                    ) {
+                                        stored = next;
+                                    }
+                                    break;
+                                } else {
+                                    stop_line = p_new;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if refused_this_cycle {
+                        break;
+                    }
+                }
+                if refused_this_cycle {
+                    // Recovery via Resync: reset to live_cols at binlog.len().
+                    wm = binlog.len();
+                    stored = MyColState {
+                        cols: live_cols.clone(),
+                        ddl_pending: false,
+                        refused: false,
+                    };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_schema_mismatch_error_messages_keep_prefix_and_advice_within_600_chars() {
+        for ncols in [3usize, 13, 60, 150] {
+            let cols: Vec<String> = (0..ncols)
+                .map(|i| format!("very_long_business_column_name_{i:03}"))
+                .collect();
+            let mut with_extra_first = vec!["inserted_first_col".to_string()];
+            with_extra_first.extend(cols.iter().cloned());
+            let mut reordered = cols.clone();
+            reordered.swap(0, 1);
+
+            let latched = MyColState {
+                cols: cols.clone(),
+                ddl_pending: false,
+                refused: true,
+            };
+            let pending = MyColState {
+                cols: cols.clone(),
+                ddl_pending: true,
+                refused: false,
+            };
+            let tracked = MyColState {
+                cols: cols.clone(),
+                ddl_pending: false,
+                refused: false,
+            };
+
+            let cases: Vec<(&str, String)> = vec![
+                ("refused", mysql_refused_error("app.orders", ncols)),
+                (
+                    "map_gt_catalog",
+                    check_mysql_table_map_cols("app.orders", ncols + 1, &cols, Some(&tracked), None, false)
+                        .unwrap_err(),
+                ),
+                (
+                    "ddl_pending",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        Some(&pending),
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "prefix_mismatch",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        Some(&tracked),
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "no_dest_cols",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        None,
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "upgrade_dest_mismatch",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        None,
+                        Some(&cols),
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "reordered",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &reordered,
+                        Some(&tracked),
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "latched_via_check",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &cols,
+                        Some(&latched),
+                        None,
+                        true,
+                    )
+                    .unwrap_err(),
+                ),
+            ];
+
+            for (label, msg) in cases {
+                // Truncate to agent's 600-char non-ClickHouse limit and verify EVERY check passes!
+                let head600: String = msg.chars().take(600).collect();
+                assert!(
+                    head600.starts_with("log_based: app.orders has ")
+                        && head600.contains(" columns in the source catalog but the binlog events in this window"),
+                    "ncols={ncols} {label} failed ALTERED opening: {head600}"
+                );
+                assert!(
+                    head600.contains("changing columns again will not recover it"),
+                    "ncols={ncols} {label} lost 'will not recover' within 600 chars: {head600}"
+                );
+                assert!(
+                    head600.contains("Resync"),
+                    "ncols={ncols} {label} lost Resync advice within 600 chars: {head600}"
+                );
+                if label == "refused" || label == "latched_via_check" {
+                    assert!(head600.contains("previously refused"), "{label}: {head600}");
+                }
+                if label == "prefix_mismatch" {
+                    assert!(head600.contains("previously tracked columns"), "{label}: {head600}");
+                    if ncols > 10 {
+                        assert!(msg.contains(" more]"), "expected truncated preview: {msg}");
+                    }
+                }
+                if label == "reordered" {
+                    assert!(head600.contains("previously tracked layout"), "{label}: {head600}");
+                    if ncols > 10 {
+                        assert!(msg.contains(" more]"), "expected truncated preview: {msg}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_col_proof_capped_continuation_and_drop_readd_same_name() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Capped pass sequence:
+        // Stored=[a, b]. ADD x at end -> (a, b, x), row (a, b, x).
+        // Pass 0 (capped at pos after DDL and BEFORE row): no proof, so stored stays [a, b].
+        let init = MyColState {
+            cols: s(&["a", "b"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        let after_cap = next_mysql_col_state(
+            Some(&init),
+            None,
+            Some(&s(&["a", "b", "x"])),
+            None,
+            None,
+            true,
+            true,
+            true,
+        );
+        assert!(after_cap.is_none()); // stays [a, b] after cap pass
+        // Uncapped Pass 1 immediately runs in the SAME cycle:
+        // reads fresh R=[a, b, x] before P, applies row (a, b, x) and reaches P with proof!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["a", "b", "x"]),
+            Some(&init),
+            None,
+            false,
+        )
+        .is_ok());
+        let after_pass1 = next_mysql_col_state(
+            Some(&init),
+            Some(&s(&["a", "b", "x"])),
+            Some(&s(&["a", "b", "x"])),
+            None,
+            Some(3),
+            false,
+            false,
+            true,
+        )
+        .expect("uncapped pass advances stored cols to [a, b, x]");
+        assert_eq!(after_pass1.cols, s(&["a", "b", "x"]));
+        // Now customer runs ADD y AFTER b -> (a, b, y, x).
+        // Next cycle sees stored [a, b, x] vs catalog [a, b, y, x]:
+        // any pre-DDL row N=3 is REFUSED (never puts x into y!).
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["a", "b", "y", "x"]),
+            Some(&after_pass1),
+            None,
+            false,
+        )
+        .is_err());
+
+        // DROP b then ADD b back at end (different position): [id, b, c] -> [id, c, b].
+        // Same column count (N=3), same column name `b`, different order!
+        let before_drop_readd = MyColState {
+            cols: s(&["id", "b", "c"]),
+            ddl_pending: false,
+            refused: false,
+        };
+        // Pre-DDL row (N=3) arriving before DDL passes -> REFUSED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "c", "b"]),
+            Some(&before_drop_readd),
+            None,
+            false,
+        )
+        .is_err());
+        // Idle table: both DDLs pass before any row -> verification round proves [id, c, b] -> OK!
+        let after_drop_readd = next_mysql_col_state(
+            Some(&before_drop_readd),
+            Some(&s(&["id", "c", "b"])),
+            Some(&s(&["id", "c", "b"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(after_drop_readd.cols, s(&["id", "c", "b"]));
     }
 }

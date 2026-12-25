@@ -850,12 +850,56 @@ mod store {
             Ok(row.map(|(wm, cursor, mode)| crate::naming::StateRow::new(wm, cursor, mode)))
         }
 
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<std::collections::HashMap<(String, String), String>> {
+            let mut out = std::collections::HashMap::new();
+            if pairs.is_empty() {
+                return Ok(out);
+            }
+            let mut conn = self.shared.conn().await?;
+            for chunk in pairs.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT dest_table, source_id, watermark FROM {} \
+                     WHERE source_id IN ({placeholders})",
+                    self.fq("_apitap_state")
+                );
+                let params: Vec<mysql_async::Value> = chunk
+                    .iter()
+                    .map(|(_, sid)| mysql_async::Value::from(*sid))
+                    .collect();
+                let rows: Vec<(String, String, Option<String>)> = match conn
+                    .exec(sql, mysql_async::Params::Positional(params))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(mysql_async::Error::Server(e)) if e.code == 1146 => return Ok(out),
+                    Err(e) => return Err(Error::Transfer(format!("log_based: mysql state: {e}"))),
+                };
+                let mut raw_map: std::collections::HashMap<(String, String), String> =
+                    std::collections::HashMap::new();
+                for (dt, sid, wm) in rows {
+                    if let Some(w) = wm {
+                        raw_map.insert((dt, sid), w);
+                    }
+                }
+                for &(dt, sid) in chunk {
+                    if let Some(w) = raw_map
+                        .get(&(dt.to_string(), sid.to_string()))
+                        .or_else(|| raw_map.get(&(bare(dt).to_string(), sid.to_string())))
+                    {
+                        out.insert((dt.to_string(), sid.to_string()), w.clone());
+                    }
+                }
+            }
+            Ok(out)
+        }
+
         pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
-            let mut conn = match self.shared.conn().await {
-                Ok(c) => c,
-                Err(_) => return Ok(None),
-            };
-            let rows: Vec<String> = match conn
+            let mut conn = self.shared.conn().await?;
+            let rows: Vec<String> = conn
                 .exec(
                     "SELECT CAST(column_name AS CHAR) FROM information_schema.columns \
                      WHERE table_schema = ? AND table_name = ? \
@@ -863,10 +907,7 @@ mod store {
                     (self.shared.db(), bare(dest_table)),
                 )
                 .await
-            {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
-            };
+                .map_err(|e| Error::Transfer(format!("log_based: mysql user columns: {e}")))?;
             let cols: Vec<String> = rows
                 .into_iter()
                 .filter(|c| !c.starts_with("_apitap_"))

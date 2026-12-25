@@ -110,7 +110,7 @@ pub(crate) fn state_table_ddl(fq: &str) -> String {
             dest_table VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
             source_id VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
             cursor_col VARCHAR(255), \
-            watermark VARCHAR(255), \
+            watermark MEDIUMTEXT CHARACTER SET utf8mb4, \
             mode VARCHAR(16), \
             last_rows BIGINT, \
             synced_at DATETIME(6), \
@@ -119,25 +119,31 @@ pub(crate) fn state_table_ddl(fq: &str) -> String {
     )
 }
 
-/// How many of a state table's key columns are not binary-collated yet (a
-/// table an older release created).
+/// How many of a state table's columns need an in-place upgrade from an older
+/// release: non-binary key collations (`dest_table`, `source_id`) or a narrow
+/// `watermark` column (`VARCHAR(255)` cannot hold wide JSON column-order state).
 pub(crate) fn state_collation_probe(db: &str) -> String {
     format!(
         "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '{}' \
-         AND table_name = '_apitap_state' AND column_name IN ('dest_table', 'source_id') \
-         AND collation_name <> 'utf8mb4_bin'",
+         AND table_name = '_apitap_state' AND ( \
+           (column_name IN ('dest_table', 'source_id') AND collation_name <> 'utf8mb4_bin') \
+           OR (column_name = 'watermark' AND LOWER(data_type) NOT IN ('mediumtext', 'longtext')) \
+         )",
         sql_lit(db)
     )
 }
 
 /// The one-time conversion of such a table. Safe on existing rows: the old
 /// `_ci` primary key already forbade two rows equal under it, so none can
-/// collide under the binary collation.
+/// collide under the binary collation, and widening `watermark` to `MEDIUMTEXT`
+/// preserves every existing watermark string and remains readable by older
+/// releases as a regular string column.
 pub(crate) fn state_collation_fix(fq: &str) -> String {
     format!(
         "ALTER TABLE {fq} \
          MODIFY dest_table VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
-         MODIFY source_id VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
+         MODIFY source_id VARCHAR(512) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+         MODIFY watermark MEDIUMTEXT CHARACTER SET utf8mb4"
     )
 }
 

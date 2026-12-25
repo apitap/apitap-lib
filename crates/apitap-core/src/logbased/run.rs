@@ -324,6 +324,19 @@ impl Dest {
         Ok(row.and_then(|r| r.watermark().map(str::to_string)))
     }
 
+    async fn read_state_texts(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<HashMap<(String, String), String>> {
+        match self {
+            Dest::Pg(d) => d.store().read_state_texts(pairs).await,
+            Dest::Ch(d) => d.store().read_state_texts(pairs).await,
+            Dest::My(d) => d.store().read_state_texts(pairs).await,
+            Dest::Ice(d) => d.store().read_state_texts(pairs).await,
+            Dest::Bq(d) => d.store().read_state_texts(pairs).await,
+        }
+    }
+
     async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
         match self {
             Dest::Pg(d) => d.user_columns(dest_table).await,
@@ -1734,276 +1747,336 @@ async fn run_group_mysql(
             return Ok(out);
         }
 
-        // Load per-member ordered MySQL column state (and destination user
-        // columns ONLY for tables upgraded from older releases that do not yet
-        // have a stored `server-identity:mysql-cols:` row).
-        let mut col_states: HashMap<String, mysource::MyColState> = HashMap::new();
-        let mut dest_user_cols: HashMap<String, Vec<String>> = HashMap::new();
-        for c in &ctxs {
-            let sid = mysource::mysql_cols_source_id(&c.source_id);
-            if let Some(raw) = dest.read_state_text(&c.dest_table, &sid).await? {
-                let st: mysource::MyColState = serde_json::from_str(raw.trim()).map_err(|e| {
-                    Error::Transfer(format!(
-                        "log_based: invalid mysql-cols metadata for {}: {e} — \
-                         clear this table's apitap state (or run Resync) to re-bootstrap",
-                        c.qualified
-                    ))
-                })?;
-                if st.refused {
-                    return Err(Error::InvalidInput(mysource::mysql_refused_error(
-                        &c.qualified,
-                        c.schema.names.len(),
-                    )));
-                }
-                col_states.insert(c.qualified.clone(), st);
-            } else if let Some(dcols) = dest.user_columns(&c.dest_table).await? {
-                dest_user_cols.insert(c.qualified.clone(), dcols);
-            }
-        }
-
-        // Drain from the group minimum — members ahead converge idempotently.
-        let wm = marks
-            .iter()
-            .flatten()
-            .copied()
-            .min()
-            .map_or(0, CdcWatermark::get);
-        // Each member's own position (M-55): see `member_cap`.
-        let floors: Vec<u64> = marks
-            .iter()
-            .map(|m| m.map_or(0, CdcWatermark::get))
-            .collect();
-        let member_floors: HashMap<String, u64> = ctxs
-            .iter()
-            .zip(&floors)
-            .map(|(c, &fl)| (c.qualified.clone(), fl))
-            .collect();
-        let cap = member_cap(wm, &floors);
-        let seed = ctxs
-            .iter()
-            .map(|c| c.source_id.as_str())
-            .collect::<Vec<_>>()
-            .join("\x1e");
-        // The overlap budget. G1.3 gave this lane the FULL budget because its
-        // drain and apply did not overlap — they do now (`run_overlapped`
-        // below, with a window queued in `win_tx`), so a window draining, one
-        // queued and one applying are resident together, each ~3x its byte
-        // count: about 260 MB at the 256 MB cap's 29 MB full budget (MASTER
-        // M-61). The halved budget is what the overlapped Postgres lanes use.
-        let budget = dest.my_cdc_window_bytes();
-
         // Armed for the incremental drain only — the bootstrap branch above returns
         // before reaching here. See `crate::shutdown` and the note in `drain_group`.
         let _stop = crate::shutdown::Guard::install();
 
-        // Fast-path accelerators only when every member already has an exact,
-        // non-pending stored column list matching the current catalog.
-        let fast_path_cols_ok = ctxs.iter().all(|c| {
-            col_states
-                .get(&c.qualified)
-                .is_some_and(|st| !st.ddl_pending && !st.refused && st.cols == c.schema.names)
-        });
-
-        if fast_path_cols_ok {
-            if let Some(res) = crate::logbased::mysnap::try_mysql_snapshot_catchup(
-                src_url,
-                &pool,
-                &tenure,
-                &ctxs,
-                wm,
-                cap,
-                opts.changelog,
-            )
-            .await?
-            {
-                stamp(&tenure, &adopt, server).await?;
-                return Ok::<Vec<(u64, usize)>, Error>(res);
-            }
-
-            if let Some(res) = crate::logbased::mypar::try_parallel_mysql_catchup(
-                src_url,
-                &pool,
-                &tenure,
-                &ctxs,
-                wm,
-                cap,
-                &seed,
-                opts.changelog,
-            )
-            .await?
-            {
-                stamp(&tenure, &adopt, server).await?;
-                return Ok::<Vec<(u64, usize)>, Error>(res);
-            }
-        }
-
-        // G1.2: the SAME overlapped shape as the Postgres lane — the binlog
-        // drain keeps decoding window N+1 while a spawned apply task lands
-        // window N (one unit per member; `apply_windows` batches the group
-        // close), instead of waiting for every member's apply before the next
-        // drain. `None` = no Postgres pool: MySQL windows have no
-        // TOAST-unchanged refetch to resolve.
-        let members: Vec<crate::logbased::dest_bq::Member> = ctxs
-            .iter()
-            .map(|c| {
-                (
-                    c.dest_table.clone(),
-                    c.qualified.clone(),
-                    c.source_id.clone(),
-                )
-            })
-            .collect();
-        let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
-        let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
-        let (durable_tx, _durable_rx) = tokio::sync::watch::channel::<u64>(wm);
-        let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
-        let inflight = raw_binlog.then(|| {
-            (
-                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                Arc::new(tokio::sync::Notify::new()),
-            )
-        });
-        let refused_tables = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let missing_initial_cols: Vec<String> = ctxs
-            .iter()
-            .filter(|c| !col_states.contains_key(&c.qualified))
-            .map(|c| c.qualified.clone())
-            .collect();
-        if let Dest::Ice(ice) = tenure.dest() {
-            ice.set_batch_commits(true);
-        }
-        let apply = AbortOnDrop::spawn(apply_windows(
-            tenure.clone(),
-            None,
-            members,
-            floors,
-            win_rx,
-            applied_tx,
-            durable_tx,
-            inflight.clone(),
-        ));
-        let drained = run_overlapped(
-            async {
-                myrun::drain_windows(
-                    src_url,
-                    &pool,
-                    &ctxs,
-                    wm,
-                    cap,
-                    &seed,
-                    my_window_secs(),
-                    budget,
-                    opts.changelog,
-                    win_tx,
-                    false,
-                    raw_binlog,
-                    inflight,
-                    col_states,
-                    dest_user_cols,
-                    member_floors,
-                    Some(refused_tables.clone()),
-                )
-                .await
-                .map(|_| ())
-            },
-            apply,
-        )
-        .await;
-        if let Dest::Ice(ice) = tenure.dest() {
-            ice.set_batch_commits(false);
-            if drained.is_err() {
-                ice.abort_pending_commits().await;
-            }
-        }
-        if drained.is_err() {
-            let refused_list: Vec<String> = refused_tables
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            for rq in refused_list {
-                if let Some(c) = ctxs.iter().find(|c| c.qualified == rq) {
-                    let sid = mysource::mysql_cols_source_id(&c.source_id);
-                    let cur = dest
-                        .read_state_text(&c.dest_table, &sid)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|s| serde_json::from_str::<mysource::MyColState>(s.trim()).ok())
-                        .unwrap_or(mysource::MyColState {
-                            cols: Vec::new(),
-                            ddl_pending: false,
-                            refused: false,
-                        });
-                    let latched = mysource::MyColState {
-                        cols: cur.cols,
-                        ddl_pending: cur.ddl_pending,
-                        refused: true,
-                    };
-                    if let Ok(json) = serde_json::to_string(&latched) {
-                        let save_res: Result<()> = async {
-                            let h = tenure.open(&[c.dest_table.as_str()]).await?;
-                            tenure
-                                .close(
-                                    h,
-                                    vec![Watermark::SetText {
-                                        table: c.dest_table.clone(),
-                                        source_id: sid,
-                                        value: json,
-                                    }],
-                                )
-                                .await
-                        }
-                        .await;
-                        if let Err(se) = save_res {
-                            let msg = format!(
-                                "log_based: failed saving schema-refusal flag for {}: {se}",
-                                c.qualified
-                            );
-                            crate::progress::note(&msg);
-                            eprintln!("[log_based] {msg}");
-                        }
+        // When group members sit at different watermarks (`cap.is_some()`), run
+        // consecutive passes within this SAME cycle (recomputing member floors,
+        // re-reading fresh catalog `R` before `P`, and re-reading `col_states`
+        // on each subsequent pass) until one final uncapped pass
+        // (`cap.is_none()`) finishes at the live position `P` with full column
+        // proof. Bounded by `ctxs.len() + 1` passes; SIGTERM or error stops
+        // immediately.
+        let mut pass_ctxs = ctxs;
+        let mut total_rows = vec![0u64; pass_ctxs.len()];
+        let max_passes = pass_ctxs.len().saturating_add(1);
+        for pass in 0..max_passes {
+            if pass > 0 {
+                // Re-read member watermarks and fresh source catalog `R`
+                // strictly BEFORE the next pass captures `master_position` (`P`).
+                marks.clear();
+                for c in &pass_ctxs {
+                    let m = dest.read_state(&c.dest_table, &c.source_id).await?;
+                    marks.push(m);
+                }
+                for c in &mut pass_ctxs {
+                    if let Some((db, bare)) = c.qualified.split_once('.') {
+                        c.schema = mysource::fetch_schema(&pool, db, bare).await?;
                     }
                 }
             }
-        }
-        let drained = drained?;
 
-        // Adopt upgraded tables that had no stored `server-identity:mysql-cols:`
-        // yet when the drain was caught up (`start >= stop_line`, so no window ran).
-        if cap.is_none() && !missing_initial_cols.is_empty() {
-            for q in &missing_initial_cols {
-                if let Some(c) = ctxs.iter().find(|c| &c.qualified == q) {
-                    let sid = mysource::mysql_cols_source_id(&c.source_id);
-                    if dest.read_state_text(&c.dest_table, &sid).await?.is_none() {
-                        let json = serde_json::to_string(&mysource::MyColState {
-                            cols: c.schema.names.clone(),
-                            ddl_pending: false,
-                            refused: false,
-                        })
-                        .map_err(|e| {
+            // Load per-member ordered MySQL column state in ONE batched destination
+            // query per group (and destination user columns ONLY for tables upgraded
+            // from older releases that do not yet have a stored `server-identity:mysql-cols:` row).
+            let mut col_states: HashMap<String, mysource::MyColState> = HashMap::new();
+            let mut dest_user_cols: HashMap<String, Vec<String>> = HashMap::new();
+            let col_sids: Vec<String> = pass_ctxs
+                .iter()
+                .map(|c| mysource::mysql_cols_source_id(&c.source_id))
+                .collect();
+            let col_pairs: Vec<(&str, &str)> = pass_ctxs
+                .iter()
+                .zip(&col_sids)
+                .map(|(c, sid)| (c.dest_table.as_str(), sid.as_str()))
+                .collect();
+            let stored_texts = dest.read_state_texts(&col_pairs).await?;
+            for (c, sid) in pass_ctxs.iter().zip(&col_sids) {
+                if let Some(raw) = stored_texts.get(&(c.dest_table.clone(), sid.clone())) {
+                    let st: mysource::MyColState =
+                        serde_json::from_str(raw.trim()).map_err(|e| {
                             Error::Transfer(format!(
-                                "log_based: serialize mysql-cols for {}: {e}",
+                                "log_based: invalid mysql-cols metadata for {}: {e} — \
+                                 clear this table's apitap state (or run Resync) to re-bootstrap",
                                 c.qualified
                             ))
                         })?;
-                        let h = tenure.open(&[c.dest_table.as_str()]).await?;
-                        tenure
-                            .close(
-                                h,
-                                vec![Watermark::SetText {
-                                    table: c.dest_table.clone(),
-                                    source_id: sid,
-                                    value: json,
-                                }],
-                            )
-                            .await?;
+                    if st.refused {
+                        return Err(Error::InvalidInput(mysource::mysql_refused_error(
+                            &c.qualified,
+                            c.schema.names.len(),
+                        )));
+                    }
+                    col_states.insert(c.qualified.clone(), st);
+                } else if let Some(dcols) = dest.user_columns(&c.dest_table).await? {
+                    dest_user_cols.insert(c.qualified.clone(), dcols);
+                }
+            }
+
+            // Drain from the group minimum — members ahead converge idempotently.
+            let wm = marks
+                .iter()
+                .flatten()
+                .copied()
+                .min()
+                .map_or(0, CdcWatermark::get);
+            // Each member's own position (M-55): see `member_cap`.
+            let floors: Vec<u64> = marks
+                .iter()
+                .map(|m| m.map_or(0, CdcWatermark::get))
+                .collect();
+            let member_floors: HashMap<String, u64> = pass_ctxs
+                .iter()
+                .zip(&floors)
+                .map(|(c, &fl)| (c.qualified.clone(), fl))
+                .collect();
+            let cap = member_cap(wm, &floors);
+            let seed = pass_ctxs
+                .iter()
+                .map(|c| c.source_id.as_str())
+                .collect::<Vec<_>>()
+                .join("\x1e");
+            // The overlap budget. G1.3 gave this lane the FULL budget because its
+            // drain and apply did not overlap — they do now (`run_overlapped`
+            // below, with a window queued in `win_tx`), so a window draining, one
+            // queued and one applying are resident together, each ~3x its byte
+            // count: about 260 MB at the 256 MB cap's 29 MB full budget (MASTER
+            // M-61). The halved budget is what the overlapped Postgres lanes use.
+            let budget = dest.my_cdc_window_bytes();
+
+            // Fast-path accelerators only when uncapped (`cap.is_none()`) and
+            // every member already has an exact, non-pending stored column list
+            // matching the current catalog.
+            let fast_path_cols_ok = cap.is_none()
+                && pass_ctxs.iter().all(|c| {
+                    col_states.get(&c.qualified).is_some_and(|st| {
+                        !st.ddl_pending && !st.refused && st.cols == c.schema.names
+                    })
+                });
+
+            if fast_path_cols_ok {
+                if let Some(res) = Box::pin(crate::logbased::mysnap::try_mysql_snapshot_catchup(
+                    src_url,
+                    &pool,
+                    &tenure,
+                    &pass_ctxs,
+                    wm,
+                    cap,
+                    opts.changelog,
+                ))
+                .await?
+                {
+                    stamp(&tenure, &adopt, server).await?;
+                    let merged: Vec<(u64, usize)> = total_rows
+                        .into_iter()
+                        .zip(res)
+                        .map(|(prev, (r, par))| (prev + r, par))
+                        .collect();
+                    return Ok::<Vec<(u64, usize)>, Error>(merged);
+                }
+
+                if let Some(res) = Box::pin(crate::logbased::mypar::try_parallel_mysql_catchup(
+                    src_url,
+                    &pool,
+                    &tenure,
+                    &pass_ctxs,
+                    wm,
+                    cap,
+                    &seed,
+                    opts.changelog,
+                ))
+                .await?
+                {
+                    stamp(&tenure, &adopt, server).await?;
+                    let merged: Vec<(u64, usize)> = total_rows
+                        .into_iter()
+                        .zip(res)
+                        .map(|(prev, (r, par))| (prev + r, par))
+                        .collect();
+                    return Ok::<Vec<(u64, usize)>, Error>(merged);
+                }
+            }
+
+            // G1.2: the SAME overlapped shape as the Postgres lane — the binlog
+            // drain keeps decoding window N+1 while a spawned apply task lands
+            // window N (one unit per member; `apply_windows` batches the group
+            // close), instead of waiting for every member's apply before the next
+            // drain. `None` = no Postgres pool: MySQL windows have no
+            // TOAST-unchanged refetch to resolve.
+            let members: Vec<crate::logbased::dest_bq::Member> = pass_ctxs
+                .iter()
+                .map(|c| {
+                    (
+                        c.dest_table.clone(),
+                        c.qualified.clone(),
+                        c.source_id.clone(),
+                    )
+                })
+                .collect();
+            let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
+            let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
+            let (durable_tx, _durable_rx) = tokio::sync::watch::channel::<u64>(wm);
+            let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
+            let inflight = raw_binlog.then(|| {
+                (
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    Arc::new(tokio::sync::Notify::new()),
+                )
+            });
+            let refused_tables = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let final_col_updates_cell =
+                Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+            if let Dest::Ice(ice) = tenure.dest() {
+                ice.set_batch_commits(true);
+            }
+            let apply = AbortOnDrop::spawn(apply_windows(
+                tenure.clone(),
+                None,
+                members,
+                floors,
+                win_rx,
+                applied_tx,
+                durable_tx,
+                inflight.clone(),
+            ));
+            let drained = Box::pin(run_overlapped(
+                async {
+                    let (_, final_updates) = Box::pin(myrun::drain_windows(
+                        src_url,
+                        &pool,
+                        &pass_ctxs,
+                        wm,
+                        cap,
+                        &seed,
+                        my_window_secs(),
+                        budget,
+                        opts.changelog,
+                        win_tx,
+                        false,
+                        raw_binlog,
+                        inflight,
+                        col_states,
+                        dest_user_cols,
+                        member_floors,
+                        Some(refused_tables.clone()),
+                    ))
+                    .await?;
+                    if !final_updates.is_empty() {
+                        if let Ok(mut guard) = final_col_updates_cell.lock() {
+                            *guard = final_updates;
+                        }
+                    }
+                    Ok(())
+                },
+                apply,
+            ))
+            .await;
+            if let Dest::Ice(ice) = tenure.dest() {
+                ice.set_batch_commits(false);
+                if drained.is_err() {
+                    ice.abort_pending_commits().await;
+                }
+            }
+            if drained.is_err() {
+                let refused_list: Vec<String> = refused_tables
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                for rq in refused_list {
+                    if let Some(c) = pass_ctxs.iter().find(|c| c.qualified == rq) {
+                        let sid = mysource::mysql_cols_source_id(&c.source_id);
+                        let cur = dest
+                            .read_state_text(&c.dest_table, &sid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|s| {
+                                serde_json::from_str::<mysource::MyColState>(s.trim()).ok()
+                            })
+                            .unwrap_or(mysource::MyColState {
+                                cols: Vec::new(),
+                                ddl_pending: false,
+                                refused: false,
+                            });
+                        let latched = mysource::MyColState {
+                            cols: cur.cols,
+                            ddl_pending: cur.ddl_pending,
+                            refused: true,
+                        };
+                        if let Ok(json) = serde_json::to_string(&latched) {
+                            let save_res: Result<()> = async {
+                                let h = tenure.open(&[c.dest_table.as_str()]).await?;
+                                tenure
+                                    .close(
+                                        h,
+                                        vec![Watermark::SetText {
+                                            table: c.dest_table.clone(),
+                                            source_id: sid,
+                                            value: json,
+                                        }],
+                                    )
+                                    .await
+                            }
+                            .await;
+                            if let Err(se) = save_res {
+                                let msg = format!(
+                                    "log_based: failed saving schema-refusal flag for {}: {se}",
+                                    c.qualified
+                                );
+                                crate::progress::note(&msg);
+                                eprintln!("[log_based] {msg}");
+                            }
+                        }
                     }
                 }
+            }
+            let drained = drained?;
+            for (tot, r) in total_rows.iter_mut().zip(drained) {
+                *tot += r;
+            }
+
+            // Persist any proved `server-identity:mysql-cols:` updates produced on
+            // the caught-up shortcut (`start >= stop_line`) or on a verification
+            // round where `P' == watermark` (only tables whose state actually changed).
+            let final_col_updates = final_col_updates_cell
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !final_col_updates.is_empty() {
+                let mut tables_to_open: Vec<&str> = Vec::new();
+                let mut marks_to_write: Vec<Watermark> = Vec::new();
+                for c in &pass_ctxs {
+                    if let Some(json) = final_col_updates.get(&c.qualified) {
+                        tables_to_open.push(c.dest_table.as_str());
+                        marks_to_write.push(Watermark::SetText {
+                            table: c.dest_table.clone(),
+                            source_id: mysource::mysql_cols_source_id(&c.source_id),
+                            value: json.clone(),
+                        });
+                    }
+                }
+                if !marks_to_write.is_empty() {
+                    if matches!(dest.as_ref(), Dest::Ice(_)) {
+                        // Iceberg commits table properties per table.
+                        for (dt, mark) in tables_to_open.into_iter().zip(marks_to_write) {
+                            let h = tenure.open(&[dt]).await?;
+                            tenure.close(h, vec![mark]).await?;
+                        }
+                    } else {
+                        let h = tenure.open(&tables_to_open).await?;
+                        tenure.close(h, marks_to_write).await?;
+                    }
+                }
+            }
+
+            if cap.is_none() || crate::shutdown::requested() {
+                break;
             }
         }
 
         stamp(&tenure, &adopt, server).await?;
-        Ok::<Vec<(u64, usize)>, Error>(drained.into_iter().map(|r| (r, 1)).collect())
+        Ok::<Vec<(u64, usize)>, Error>(total_rows.into_iter().map(|r| (r, 1)).collect())
     }
     .await;
     // Waits for every open unit, stops and joins the keeper, then per member

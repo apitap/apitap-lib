@@ -793,12 +793,62 @@ mod store {
             }))
         }
 
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            if pairs.is_empty() {
+                return Ok(out);
+            }
+            let mut by_table: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+            for &(dt, sid) in pairs {
+                by_table
+                    .entry(self.state_table(dt))
+                    .or_default()
+                    .push((dt, sid));
+            }
+            for (st_tbl, group) in by_table {
+                let sids: Vec<String> = group.iter().map(|(_, s)| (*s).to_string()).collect();
+                let rows: Vec<(String, String, Option<String>)> = match sqlx::query_as(&format!(
+                    "SELECT dest_table, source_id, watermark FROM {st_tbl} \
+                     WHERE source_id = ANY($1)"
+                ))
+                .bind(&sids)
+                .fetch_all(&self.pool)
+                .await
+                {
+                    Ok(r) => r,
+                    Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("42P01") => {
+                        continue
+                    }
+                    Err(e) => return Err(db_err(e)),
+                };
+                let mut raw_map: HashMap<(String, String), String> = HashMap::new();
+                for (dt, sid, wm) in rows {
+                    if let Some(w) = wm {
+                        raw_map.insert((dt, sid), w);
+                    }
+                }
+                for (dt, sid) in group {
+                    let (bare, qualified) = crate::naming::pg_state_keys(dt);
+                    if let Some(w) = raw_map
+                        .get(&(bare.to_string(), sid.to_string()))
+                        .or_else(|| raw_map.get(&(qualified.to_string(), sid.to_string())))
+                    {
+                        out.insert((dt.to_string(), sid.to_string()), w.clone());
+                    }
+                }
+            }
+            Ok(out)
+        }
+
         pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
             let parts = PgParts::split(dest_table).unwrap_or_else(|| PgParts {
                 schema: "public".into(),
                 bare: dest_table.into(),
             });
-            let rows: Vec<String> = match sqlx::query_scalar(
+            let rows: Vec<String> = sqlx::query_scalar(
                 "SELECT column_name::text FROM information_schema.columns \
                  WHERE table_schema = $1 AND table_name = $2 \
                  ORDER BY ordinal_position",
@@ -807,10 +857,7 @@ mod store {
             .bind(&parts.bare)
             .fetch_all(&self.pool)
             .await
-            {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
-            };
+            .map_err(db_err)?;
             let cols: Vec<String> = rows
                 .into_iter()
                 .filter(|c| !c.starts_with("_apitap_"))

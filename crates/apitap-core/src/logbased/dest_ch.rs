@@ -130,10 +130,7 @@ impl ChDest {
     }
 
     pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
-        let cols = match self.store.columns(dest_table).await {
-            Ok(c) => c,
-            Err(_) => return Ok(None),
-        };
+        let cols = self.store.columns(dest_table).await?;
         let names: Vec<String> = cols
             .into_iter()
             .map(|(n, _)| n)
@@ -4675,6 +4672,62 @@ mod store {
                 Err(e) => return Err(e),
             };
             crate::sink::clickhouse::state_row_of(&body)
+        }
+
+        /// Batched text-watermark lookup for a whole group in one round-trip
+        /// per chunk (used for `server-identity:mysql-cols:` on 200+ table groups).
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            if pairs.is_empty() {
+                return Ok(out);
+            }
+            for chunk in pairs.chunks(400) {
+                let mut tuple_list = String::new();
+                for (i, (dt, sid)) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        tuple_list.push(',');
+                    }
+                    tuple_list.push_str("('");
+                    tuple_list.push_str(&ch_str(dt));
+                    tuple_list.push_str("','");
+                    tuple_list.push_str(&ch_str(sid));
+                    tuple_list.push_str("')");
+                }
+                let sql = format!(
+                    "SELECT dest_table, source_id, watermark FROM `_apitap_state` FINAL \
+                     WHERE (dest_table, source_id) IN ({tuple_list}) FORMAT TabSeparated"
+                );
+                let body = match self.ch.read(&sql).await {
+                    Ok(b) => b,
+                    Err(Error::Transfer(m))
+                        if m.contains("UNKNOWN_TABLE") || m.contains("doesn't exist") =>
+                    {
+                        return Ok(out);
+                    }
+                    Err(e) => return Err(e),
+                };
+                for line in body.lines().filter(|l| !l.is_empty()) {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.len() != 3 {
+                        return Err(Error::Transfer(format!(
+                            "malformed batched state row from ClickHouse: {line:?}"
+                        )));
+                    }
+                    let text = |s: &str| {
+                        crate::logbased::rowtext::tsv_unescape(s)
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    };
+                    if let (Some(dt), Some(sid), Some(wm)) = (text(f[0]), text(f[1]), text(f[2])) {
+                        if !wm.is_empty() {
+                            out.insert((dt, sid), wm);
+                        }
+                    }
+                }
+            }
+            Ok(out)
         }
 
         /// The source relation oid this table was bootstrapped from (N7), if

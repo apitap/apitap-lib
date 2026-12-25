@@ -1880,7 +1880,7 @@ async fn catch_up_all(
                         }
                     };
                     let (end, ()) = tokio::join!(drainer, forward);
-                    let end = end?;
+                    let (end, _) = end?;
                     Ok((format!("my:{end}"), None, None))
                 }));
             }

@@ -153,7 +153,7 @@ impl BqDest {
     }
 
     pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
-        let Some(meta) = self.store.table_meta(bare(dest_table)).await.ok().flatten() else {
+        let Some(meta) = self.store.table_meta(bare(dest_table)).await? else {
             return Ok(None);
         };
         let Some(fields) = meta
@@ -2208,6 +2208,54 @@ mod store {
                 }
                 crate::naming::StateRow::new(cell(0), cell(1), cell(2))
             }))
+        }
+
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            if pairs.is_empty() || !self.conn.cdc_state_table_exists().await? {
+                return Ok(out);
+            }
+            for chunk in pairs.chunks(400) {
+                let dts = chunk
+                    .iter()
+                    .map(|(dt, _)| format!("'{}'", sql_str(bare(dt))))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sids = chunk
+                    .iter()
+                    .map(|(_, sid)| format!("'{}'", sql_str(sid)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "WITH s AS (SELECT dest_table, source_id, watermark, synced_at FROM {state} \
+                                WHERE dest_table IN ({dts})), \
+                     b AS (SELECT dest_table, MAX(synced_at) AS ts FROM s \
+                           WHERE source_id = '*' GROUP BY dest_table) \
+                     SELECT s.dest_table, s.source_id, s.watermark \
+                     FROM s LEFT JOIN b ON s.dest_table = b.dest_table \
+                     WHERE s.source_id IN ({sids}) \
+                       AND s.synced_at > IFNULL(b.ts, TIMESTAMP '1970-01-01') \
+                     QUALIFY ROW_NUMBER() OVER (PARTITION BY s.dest_table, s.source_id ORDER BY s.synced_at DESC) = 1",
+                    state = self.conn.state_fq(),
+                );
+                let rows = self.conn.cdc_query(&sql).await?;
+                let mut raw_map: HashMap<(String, String), String> = HashMap::new();
+                for row in rows {
+                    let cell = |i: usize| row.get(i).cloned().flatten();
+                    if let (Some(dt), Some(sid), Some(wm)) = (cell(0), cell(1), cell(2)) {
+                        raw_map.insert((dt, sid), wm);
+                    }
+                }
+                for &(dt, sid) in chunk {
+                    if let Some(w) = raw_map.get(&(bare(dt).to_string(), sid.to_string())) {
+                        out.insert((dt.to_string(), sid.to_string()), w.clone());
+                    }
+                }
+            }
+            Ok(out)
         }
 
         /// `_apitap_cdc_pending`, created on first use — outside any

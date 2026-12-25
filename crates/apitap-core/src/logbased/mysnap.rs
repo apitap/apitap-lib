@@ -547,7 +547,7 @@ pub(crate) async fn try_mysql_snapshot_catchup(
         my_col_names.push(name);
         rb_cols.push(pair);
     }
-    if !pk_ok {
+    if !pk_ok || my_col_names != ctx.schema.names {
         return Ok(None);
     }
 
@@ -598,11 +598,12 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     }
     let mut conn_pk = conn_pk_opt.unwrap();
 
-    // Post-open quiescence & coordinate stability proof:
-    // rw_a == 0 && rw_b == 0 && (file_b, pos_b) == (file_a, pos_a) proves zero
-    // RW transactions committed or were in ordered_commit Stage 1..3 during the
-    // snapshot window, so all 5 ReadViews see the exact DB state at (file_a, pos_a).
-    let (post_res, pos_b_res) = tokio::join!(
+    // Post-open quiescence, coordinate stability, AND catalog column-order
+    // stability proof: rw_a == 0 && rw_b == 0 &&
+    // (file_b, pos_b) == (file_a, pos_a) && post_cols == my_col_names proves
+    // zero RW transactions or ALTERs changed the table between schema read
+    // and end_mark. If columns changed, leave the fast path cleanly.
+    let (post_res, pos_b_res, post_cols_res) = tokio::join!(
         sqlx::query_as::<_, (i64, i64)>(
             "SELECT \
                CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
@@ -614,12 +615,22 @@ pub(crate) async fn try_mysql_snapshot_catchup(
         .bind(bare)
         .fetch_one(pool),
         master_position(pool),
+        sqlx::query_scalar::<_, String>(
+            "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.columns \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+        )
+        .bind(db)
+        .bind(bare)
+        .fetch_all(pool),
     );
     let Ok((rw_b, io_stat_now_i64)) = post_res else {
         return Ok(None);
     };
     let (file_b, pos_b) = pos_b_res?;
-    if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+    let Ok(post_cols) = post_cols_res else {
+        return Ok(None);
+    };
+    if !mysnap_post_quiescence_ok(rw_b, &file_a, pos_a, &file_b, pos_b, &my_col_names, &post_cols) {
         return Ok(None);
     }
 
@@ -1012,7 +1023,7 @@ async fn try_mysql_snapshot_catchup_ice(
         wire_encs.push(ar);
         my_delivered.push(deliv);
     }
-    if !pk_ok {
+    if !pk_ok || my_col_names != ctx.schema.names {
         return Ok(None);
     }
 
@@ -1245,10 +1256,12 @@ async fn try_mysql_snapshot_catchup_ice(
             type PostCheckJoin = tokio::task::JoinHandle<(
                 std::result::Result<(i64, i64), sqlx::Error>,
                 Result<(String, u32)>,
+                std::result::Result<Vec<String>, sqlx::Error>,
             )>;
             let pool_cl = pool.clone();
             let db_owned = db.to_string();
             let bare_owned = bare.to_string();
+            let expected_cols = my_col_names.clone();
             let mut post_check_opt: Option<PostCheckJoin> = Some(tokio::spawn(async move {
                 let pf = sqlx::query_as::<_, (i64, i64)>(
                     "SELECT \
@@ -1260,7 +1273,14 @@ async fn try_mysql_snapshot_catchup_ice(
                 .bind(&db_owned)
                 .bind(&bare_owned)
                 .fetch_one(&pool_cl);
-                tokio::join!(pf, master_position(&pool_cl))
+                let cf = sqlx::query_scalar::<_, String>(
+                    "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.columns \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+                )
+                .bind(&db_owned)
+                .bind(&bare_owned)
+                .fetch_all(&pool_cl);
+                tokio::join!(pf, master_position(&pool_cl), cf)
             }));
             tokio::task::yield_now().await;
 
@@ -1269,6 +1289,7 @@ async fn try_mysql_snapshot_catchup_ice(
                 verified: &mut Option<i64>,
                 file_a: &str,
                 pos_a: u32,
+                expected_cols: &[String],
             ) -> Result<bool> {
                 if verified.is_some() {
                     return Ok(true);
@@ -1276,14 +1297,17 @@ async fn try_mysql_snapshot_catchup_ice(
                 let Some(jh) = opt.take() else {
                     return Ok(false);
                 };
-                let (post_res, pos_b_res) = jh
+                let (post_res, pos_b_res, cols_res) = jh
                     .await
                     .map_err(|e| Error::Transfer(format!("mysnap post check join: {e}")))?;
                 let Ok((rw_b, io_now)) = post_res else {
                     return Ok(false);
                 };
                 let (file_b, pos_b) = pos_b_res?;
-                if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+                let Ok(post_cols) = cols_res else {
+                    return Ok(false);
+                };
+                if !mysnap_post_quiescence_ok(rw_b, file_a, pos_a, &file_b, pos_b, expected_cols, &post_cols) {
                     return Ok(false);
                 }
                 *verified = Some(io_now);
@@ -1535,6 +1559,7 @@ async fn try_mysql_snapshot_catchup_ice(
                                 &mut verified_io_stat,
                                 &file_a,
                                 pos_a,
+                                &expected_cols,
                             )
                             .await
                             {
@@ -1682,6 +1707,7 @@ async fn try_mysql_snapshot_catchup_ice(
                                         &mut verified_io_stat,
                                         &file_a,
                                         pos_a,
+                                        &expected_cols,
                                     )
                                     .await
                                     {
@@ -1808,6 +1834,7 @@ async fn try_mysql_snapshot_catchup_ice(
                     &mut verified_io_stat,
                     &file_a,
                     pos_a,
+                    &expected_cols,
                 )
                 .await
                 {
@@ -1874,20 +1901,33 @@ async fn try_mysql_snapshot_catchup_ice(
             }
             verified_io_stat.unwrap_or(0)
         } else {
-            let (post_res, pos_b_res) = tokio::join!(post_fut, master_position(pool));
+            let (post_res, pos_b_res, post_cols_res) = tokio::join!(
+                post_fut,
+                master_position(pool),
+                sqlx::query_scalar::<_, String>(
+                    "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.columns \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+                )
+                .bind(db)
+                .bind(bare)
+                .fetch_all(pool),
+            );
             let Ok((rw_b, io_stat_now_i64)) = post_res else {
                 return Ok(None);
             };
             let (file_b, pos_b) = pos_b_res?;
-            if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+            let Ok(post_cols) = post_cols_res else {
+                return Ok(None);
+            };
+            if !mysnap_post_quiescence_ok(rw_b, &file_a, pos_a, &file_b, pos_b, &my_col_names, &post_cols) {
                 return Ok(None);
             }
             io_stat_now_i64
         }
     } else {
-        // Post-open quiescence & coordinate stability proof:
-        // rw_trx_0 == 0 && rw_b == 0 && (file_b, pos_b) == (file_a, pos_a).
-        let (post_res, pos_b_res) = tokio::join!(
+        // Post-open quiescence, coordinate stability, AND catalog column-order
+        // stability proof.
+        let (post_res, pos_b_res, post_cols_res) = tokio::join!(
             sqlx::query_as::<_, (i64, i64)>(
                 "SELECT \
                    CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
@@ -1899,6 +1939,13 @@ async fn try_mysql_snapshot_catchup_ice(
             .bind(bare)
             .fetch_one(pool),
             master_position(pool),
+            sqlx::query_scalar::<_, String>(
+                "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.columns \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+            )
+            .bind(db)
+            .bind(bare)
+            .fetch_all(pool),
         );
         let Ok((rw_b, io_stat_now_i64)) = post_res else {
             quit_wires(conns).await;
@@ -1911,7 +1958,11 @@ async fn try_mysql_snapshot_catchup_ice(
                 return Err(e);
             }
         };
-        if rw_b != 0 || file_b != file_a || pos_b != pos_a {
+        let Ok(post_cols) = post_cols_res else {
+            quit_wires(conns).await;
+            return Ok(None);
+        };
+        if !mysnap_post_quiescence_ok(rw_b, &file_a, pos_a, &file_b, pos_b, &my_col_names, &post_cols) {
             quit_wires(conns).await;
             return Ok(None);
         }
@@ -2144,9 +2195,55 @@ async fn try_mysql_snapshot_catchup_ice(
     Ok(Some(vec![(reported_rows, n_lanes.max(1))]))
 }
 
+/// Pure post-quiescence and schema-stability check shared by ClickHouse and
+/// Iceberg snapshot catch-up paths. Rejects any concurrent write, binlog
+/// advance, or column-order change (`ADD FIRST`/`AFTER`, `MODIFY`, `DROP`)
+/// between the pre-snapshot schema read and `pos_b`.
+pub(crate) fn mysnap_post_quiescence_ok(
+    rw_b: i64,
+    file_a: &str,
+    pos_a: u32,
+    file_b: &str,
+    pos_b: u32,
+    expected_cols: &[String],
+    post_cols: &[String],
+) -> bool {
+    rw_b == 0 && file_b == file_a && pos_b == pos_a && post_cols == expected_cols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysnap_post_quiescence_rejects_concurrent_column_order_or_count_changes() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let orig = s(&["id", "email", "note"]);
+        assert!(mysnap_post_quiescence_ok(0, "binlog.000001", 1200, "binlog.000001", 1200, &orig, &orig));
+        // ADD FIRST between schema read and pos_b -> must leave fast path!
+        assert!(!mysnap_post_quiescence_ok(
+            0,
+            "binlog.000001",
+            1200,
+            "binlog.000001",
+            1200,
+            &orig,
+            &s(&["s0", "id", "email", "note"]),
+        ));
+        // MODIFY reorder between schema read and pos_b -> must leave fast path!
+        assert!(!mysnap_post_quiescence_ok(
+            0,
+            "binlog.000001",
+            1200,
+            "binlog.000001",
+            1200,
+            &orig,
+            &s(&["id", "note", "email"]),
+        ));
+        // Active RW tx or moved binlog position -> must leave fast path!
+        assert!(!mysnap_post_quiescence_ok(1, "binlog.000001", 1200, "binlog.000001", 1200, &orig, &orig));
+        assert!(!mysnap_post_quiescence_ok(0, "binlog.000001", 1200, "binlog.000001", 1250, &orig, &orig));
+    }
 
     #[test]
     fn mysnap_meta_roundtrip_and_file_or_pos_change_invalidation() {
