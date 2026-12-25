@@ -53,6 +53,7 @@ mod urlerr;
 mod wire;
 
 pub use error::{Error, Result};
+pub use logbased::mysource::mysql_cols_state_json;
 pub use progress::{live_progress_snapshot, LiveProgressSnapshot};
 pub use read::{read_schema, read_start, ArrowField, ReadHandle, ReadOptions};
 pub use sql::{run as sql_run, run_into as sql_run_into, run_live as sql_run_live, run_stream as sql_run_stream, SqlResult};

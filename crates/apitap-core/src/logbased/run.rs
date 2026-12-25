@@ -1691,17 +1691,8 @@ async fn run_group_mysql(
             for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
                 let extra = mysnap_mark.clone();
-                let col_state_json = serde_json::to_string(&mysource::MyColState {
-                    cols: bcols,
-                    ddl_pending: false,
-                    refused: false,
-                })
-                .map_err(|e| {
-                    Error::Transfer(format!(
-                        "log_based: serialize mysql-cols for {}: {e}",
-                        c.qualified
-                    ))
-                })?;
+                let col_state_json =
+                    mysource::MyColState::from_cols(&bcols, false, false).to_json();
                 let cols_mark = Watermark::SetText {
                     table: c.dest_table.clone(),
                     source_id: mysource::mysql_cols_source_id(&c.source_id),
@@ -1794,14 +1785,13 @@ async fn run_group_mysql(
             let stored_texts = dest.read_state_texts(&col_pairs).await?;
             for (c, sid) in pass_ctxs.iter().zip(&col_sids) {
                 if let Some(raw) = stored_texts.get(&(c.dest_table.clone(), sid.clone())) {
-                    let st: mysource::MyColState =
-                        serde_json::from_str(raw.trim()).map_err(|e| {
-                            Error::Transfer(format!(
-                                "log_based: invalid mysql-cols metadata for {}: {e} — \
-                                 clear this table's apitap state (or run Resync) to re-bootstrap",
-                                c.qualified
-                            ))
-                        })?;
+                    let st = mysource::MyColState::parse_json(raw.trim()).map_err(|e| {
+                        Error::Transfer(format!(
+                            "log_based: invalid mysql-cols metadata for {}: {e} — \
+                             clear this table's apitap state (or run Resync) to re-bootstrap",
+                            c.qualified
+                        ))
+                    })?;
                     if st.refused {
                         return Err(Error::InvalidInput(mysource::mysql_refused_error(
                             &c.qualified,
@@ -1851,7 +1841,7 @@ async fn run_group_mysql(
             let fast_path_cols_ok = cap.is_none()
                 && pass_ctxs.iter().all(|c| {
                     col_states.get(&c.qualified).is_some_and(|st| {
-                        !st.ddl_pending && !st.refused && st.cols == c.schema.names
+                        !st.ddl_pending && !st.refused && st.matches_exact(&c.schema.names)
                     })
                 });
 
@@ -1991,20 +1981,11 @@ async fn run_group_mysql(
                             .await
                             .ok()
                             .flatten()
-                            .and_then(|s| {
-                                serde_json::from_str::<mysource::MyColState>(s.trim()).ok()
-                            })
-                            .unwrap_or(mysource::MyColState {
-                                cols: Vec::new(),
-                                ddl_pending: false,
-                                refused: false,
-                            });
-                        let latched = mysource::MyColState {
-                            cols: cur.cols,
-                            ddl_pending: cur.ddl_pending,
-                            refused: true,
-                        };
-                        if let Ok(json) = serde_json::to_string(&latched) {
+                            .and_then(|s| mysource::MyColState::parse_json(s.trim()).ok())
+                            .unwrap_or_else(mysource::MyColState::refused_only);
+                        let latched = cur.with_refused();
+                        let json = latched.to_json();
+                        {
                             let save_res: Result<()> = async {
                                 let h = tenure.open(&[c.dest_table.as_str()]).await?;
                                 tenure

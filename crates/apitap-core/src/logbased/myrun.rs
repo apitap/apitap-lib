@@ -458,13 +458,7 @@ pub(crate) async fn drain_windows(
                     false,
                     true,
                 ) {
-                    let json = serde_json::to_string(&next).map_err(|e| {
-                        Error::Transfer(format!(
-                            "log_based: serialize mysql-cols for {}: {e}",
-                            c.qualified
-                        ))
-                    })?;
-                    final_col_updates.insert(c.qualified.clone(), json);
+                    final_col_updates.insert(c.qualified.clone(), next.to_json());
                 }
             }
         }
@@ -578,6 +572,7 @@ pub(crate) async fn drain_windows(
 
     let mut watermark = start;
     let mut verify_rounds: u8 = 0;
+    let mut stalled_windows: u8 = 0;
     let mut final_col_updates: HashMap<String, String> = HashMap::new();
     loop {
         if let (Some((ref inflight_bytes, ref notify)), Some(cap)) = (&inflight, cage_dyn_cap) {
@@ -612,6 +607,25 @@ pub(crate) async fn drain_windows(
         let hit_budget = o.hit_budget;
         let end = o.id.end();
         let nothing_sent = end == watermark && o.is_empty() && o.mysql_col_updates.is_empty();
+        // Guard against an infinite loop of empty deadline-only windows (e.g.
+        // heartbeat-only stream that never advances past `stop_line`). Only
+        // count when nothing was sent and no spilled transaction is replaying
+        // chunks (`sess.replay.is_none()`); any row or position progress resets.
+        if !nothing_sent || end > watermark {
+            stalled_windows = 0;
+        } else if hit_budget && sess.replay.is_none() {
+            stalled_windows = stalled_windows.saturating_add(1);
+            if stalled_windows >= 3 {
+                let msg = format!(
+                    "mysql binlog: 3 consecutive windows without position progress \
+                     (watermark={watermark}, target={stop_line}); ending cycle early \
+                     without advancing column state"
+                );
+                crate::progress::note(&msg);
+                eprintln!("[log_based] {msg}");
+                break;
+            }
+        }
         if !nothing_sent {
             let est = o.ram_bytes_est();
             if let Some((ref inflight_bytes, _)) = inflight {
@@ -656,9 +670,11 @@ pub(crate) async fn drain_windows(
                     for q in &unproved {
                         if let Some((db, bare)) = q.split_once('.') {
                             let sc = fetch_schema(pool, db, bare).await?;
+                            // Keep `col_proofs` strictly separate from `st.schemas`
+                            // and `layouts`: populate `st.schemas` only when absent
+                            // (never overwrite an active schema or drop `layouts`).
                             sess.col_proofs.insert(q.clone(), sc.names.clone());
-                            sess.st.schemas.insert(q.clone(), sc);
-                            sess.layouts.remove(q);
+                            sess.st.schemas.entry(q.clone()).or_insert(sc);
                         }
                     }
                     let (lf, lp) = master_position(pool).await?;
@@ -682,11 +698,7 @@ pub(crate) async fn drain_windows(
                             sess.ddl_seen_in_stream.contains(q),
                             true,
                         ) {
-                            let json = serde_json::to_string(&next).map_err(|e| {
-                                Error::Transfer(format!(
-                                    "log_based: serialize mysql-cols for {q}: {e}"
-                                ))
-                            })?;
+                            let json = next.to_json();
                             sess.col_states.insert(q.clone(), next);
                             final_col_updates.insert(q.clone(), json);
                         }
@@ -707,13 +719,13 @@ pub(crate) async fn drain_windows(
             if probe > stop_line {
                 // Follow mode: re-read every tracked table's catalog strictly
                 // BEFORE capturing the new stop_line so proof stays exact.
+                // Keep `col_proofs` strictly separate from `st.schemas` and
+                // `layouts` so cached TABLE_MAP entries never outlive layouts.
                 for c in ctxs {
                     if let Some((db, bare)) = c.qualified.split_once('.') {
                         let sc = fetch_schema(pool, db, bare).await?;
-                        sess.col_proofs
-                            .insert(c.qualified.clone(), sc.names.clone());
-                        sess.st.schemas.insert(c.qualified.clone(), sc);
-                        sess.layouts.remove(&c.qualified);
+                        sess.col_proofs.insert(c.qualified.clone(), sc.names.clone());
+                        sess.st.schemas.entry(c.qualified.clone()).or_insert(sc);
                     }
                 }
                 let (lf2, lp2) = master_position(pool).await?;

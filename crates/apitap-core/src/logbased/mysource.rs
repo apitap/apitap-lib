@@ -664,14 +664,191 @@ pub(crate) fn mysql_cols_source_id(source_id: &str) -> String {
     format!("{MYSQL_COLS_PREFIX}{source_id}")
 }
 
-/// Persisted ordered source column list and DDL state for one MySQL CDC table.
+/// Maximum character count for inline `cols` JSON before compacting to a
+/// SHA-256 fingerprint (`{"cols":[],"n":N,"h":"<64 hex>",...}`, <= 127 chars),
+/// ensuring column-order metadata always fits inside legacy `VARCHAR(255)`
+/// `_apitap_state.watermark` columns across all five destinations without `ALTER`.
+pub(crate) const MYSQL_COLS_JSON_INLINE_LIMIT: usize = 255;
+
+fn mysql_cols_digest(cols: &[String]) -> String {
+    use sha2::Digest as _;
+    let json = serde_json::to_string(cols).unwrap_or_else(|_| "[]".into());
+    hex::encode(sha2::Sha256::digest(json.as_bytes()))
+}
+
+/// Persisted ordered source column list (or SHA-256 fingerprint for wide
+/// tables) and DDL state for one MySQL CDC table.
+///
+/// All column-order comparisons go through the methods on `MyColState` so
+/// callers never read `cols` directly.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MyColState {
-    pub cols: Vec<String>,
+    #[serde(default)]
+    cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    n: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    h: Option<String>,
     #[serde(default)]
     pub ddl_pending: bool,
     #[serde(default)]
     pub refused: bool,
+}
+
+impl MyColState {
+    pub(crate) fn from_cols(cols: &[String], ddl_pending: bool, refused: bool) -> Self {
+        Self::from_cols_with_mode(cols, ddl_pending, refused, false)
+    }
+
+    pub(crate) fn from_cols_with_mode(
+        cols: &[String],
+        ddl_pending: bool,
+        refused: bool,
+        force_digest: bool,
+    ) -> Self {
+        if cols.is_empty() {
+            return Self {
+                cols: Vec::new(),
+                n: None,
+                h: None,
+                ddl_pending,
+                refused,
+            };
+        }
+        if !force_digest {
+            let inline = Self {
+                cols: cols.to_vec(),
+                n: None,
+                h: None,
+                ddl_pending,
+                refused,
+            };
+            if inline.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT {
+                return inline;
+            }
+        }
+        Self {
+            cols: Vec::new(),
+            n: Some(cols.len()),
+            h: Some(mysql_cols_digest(cols)),
+            ddl_pending,
+            refused,
+        }
+    }
+
+    pub(crate) fn refused_only() -> Self {
+        Self {
+            cols: Vec::new(),
+            n: None,
+            h: None,
+            ddl_pending: false,
+            refused: true,
+        }
+    }
+
+    pub(crate) fn with_ddl_pending(&self, ddl_pending: bool) -> Self {
+        if !self.cols.is_empty() {
+            Self::from_cols(&self.cols, ddl_pending, self.refused)
+        } else {
+            Self {
+                cols: Vec::new(),
+                n: self.n,
+                h: self.h.clone(),
+                ddl_pending,
+                refused: self.refused,
+            }
+        }
+    }
+
+    pub(crate) fn with_refused(&self) -> Self {
+        if !self.cols.is_empty() {
+            Self::from_cols(&self.cols, self.ddl_pending, true)
+        } else {
+            Self {
+                cols: Vec::new(),
+                n: self.n,
+                h: self.h.clone(),
+                ddl_pending: self.ddl_pending,
+                refused: true,
+            }
+        }
+    }
+
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        if self.n.is_some() != self.h.is_some() {
+            return Err("incomplete mysql-cols digest: both n and h are required".into());
+        }
+        if !self.cols.is_empty() && self.n.is_some() {
+            return Err("ambiguous mysql-cols state: both cols and digest present".into());
+        }
+        if let Some(ref h) = self.h {
+            if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err("invalid mysql-cols sha256 digest".into());
+            }
+        }
+        if self.n == Some(0) {
+            return Err("invalid mysql-cols digest with zero columns".into());
+        }
+        if self.cols.is_empty() && self.n.is_none() && !self.refused && !self.ddl_pending {
+            return Err("corrupt mysql-cols state: empty column list without digest".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_json(raw: &str) -> std::result::Result<Self, String> {
+        let st: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        st.validate()?;
+        Ok(st)
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            format!(
+                r#"{{"cols":[],"ddl_pending":{},"refused":{}}}"#,
+                self.ddl_pending, self.refused
+            )
+        })
+    }
+
+    pub(crate) fn col_count(&self) -> usize {
+        self.n.unwrap_or(self.cols.len())
+    }
+
+    pub(crate) fn is_prefix_of(&self, catalog: &[String]) -> bool {
+        if let (Some(n), Some(h)) = (self.n, self.h.as_deref()) {
+            n > 0 && catalog.len() >= n && mysql_cols_digest(&catalog[..n]) == h
+        } else if !self.cols.is_empty() {
+            catalog.starts_with(&self.cols)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn matches_exact(&self, catalog: &[String]) -> bool {
+        if let (Some(n), Some(h)) = (self.n, self.h.as_deref()) {
+            n > 0 && catalog.len() == n && mysql_cols_digest(catalog) == h
+        } else if !self.cols.is_empty() {
+            self.cols == catalog
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn format_tracked_summary(&self) -> String {
+        if !self.cols.is_empty() {
+            format_col_preview(&self.cols)
+        } else if let Some(n) = self.n {
+            format!("{n} columns")
+        } else {
+            "0 columns".into()
+        }
+    }
+}
+
+/// Canonical JSON representation for a freshly captured MySQL ordered source
+/// column list (`ddl_pending: false, refused: false`).
+pub fn mysql_cols_state_json(cols: &[String]) -> String {
+    MyColState::from_cols(cols, false, false).to_json()
 }
 
 fn format_col_preview(cols: &[String]) -> String {
@@ -737,7 +914,7 @@ pub(crate) fn check_mysql_table_map_cols(
                     map_ncols
                 ));
             }
-            if !sc_names.starts_with(&st.cols) || map_ncols < st.cols.len() {
+            if !st.is_prefix_of(sc_names) || map_ncols < st.col_count() {
                 return Err(format!(
                     "log_based: {q} has {} columns in the source catalog \
                      but the binlog events in this window describe {} — a column \
@@ -748,7 +925,7 @@ pub(crate) fn check_mysql_table_map_cols(
                      from its current schema (previously tracked columns: {}).",
                     sc_names.len(),
                     map_ncols,
-                    format_col_preview(&st.cols)
+                    st.format_tracked_summary()
                 ));
             }
         } else {
@@ -802,8 +979,8 @@ pub(crate) fn check_mysql_table_map_cols(
         // stored column list and is NOT a pure end-append, accept ONLY after
         // the table's DDL has actually passed in the stream (or ddl_pending was
         // persisted across a window boundary).
-        if st.cols != sc_names
-            && !sc_names.starts_with(&st.cols)
+        if !st.matches_exact(sc_names)
+            && !st.is_prefix_of(sc_names)
             && !st.ddl_pending
             && !ddl_seen_in_stream
         {
@@ -817,7 +994,7 @@ pub(crate) fn check_mysql_table_map_cols(
                  apitap state) to re-bootstrap from its current schema \
                  (previously tracked layout: {}).",
                 sc_names.len(),
-                format_col_preview(&st.cols)
+                st.format_tracked_summary()
             ));
         }
     }
@@ -846,49 +1023,64 @@ pub(crate) fn next_mysql_col_state(
     ddl_seen_in_stream: bool,
     reached_stop: bool,
 ) -> Option<MyColState> {
+    next_mysql_col_state_with_mode(
+        prev,
+        proof_cols,
+        sc_names,
+        dest_user_cols,
+        applied_ncols,
+        ddl_passed_in_window,
+        ddl_seen_in_stream,
+        reached_stop,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_mysql_col_state_with_mode(
+    prev: Option<&MyColState>,
+    proof_cols: Option<&[String]>,
+    sc_names: Option<&[String]>,
+    dest_user_cols: Option<&[String]>,
+    applied_ncols: Option<usize>,
+    ddl_passed_in_window: bool,
+    ddl_seen_in_stream: bool,
+    reached_stop: bool,
+    force_digest: bool,
+) -> Option<MyColState> {
     if prev.is_some_and(|st| st.refused) {
         return None;
     }
     if reached_stop {
         if let Some(proved) = proof_cols {
-            let next = MyColState {
-                cols: proved.to_vec(),
-                ddl_pending: false,
-                refused: false,
-            };
+            let next = MyColState::from_cols_with_mode(proved, false, false, force_digest);
             return (prev != Some(&next)).then_some(next);
         }
     }
     let next = match prev {
         Some(st) => match sc_names {
             Some(sc) => {
-                if sc.starts_with(&st.cols) {
+                if st.is_prefix_of(sc) {
+                    let prev_len = st.col_count();
                     let new_len = applied_ncols
-                        .unwrap_or(st.cols.len())
-                        .max(st.cols.len())
+                        .unwrap_or(prev_len)
+                        .max(prev_len)
                         .min(sc.len());
-                    MyColState {
-                        cols: sc[..new_len].to_vec(),
-                        ddl_pending: st.ddl_pending,
-                        refused: false,
-                    }
+                    MyColState::from_cols_with_mode(
+                        &sc[..new_len],
+                        st.ddl_pending,
+                        false,
+                        force_digest,
+                    )
                 } else if ddl_passed_in_window || st.ddl_pending || ddl_seen_in_stream {
-                    MyColState {
-                        cols: st.cols.clone(),
-                        ddl_pending: true,
-                        refused: false,
-                    }
+                    st.with_ddl_pending(true)
                 } else {
                     return None;
                 }
             }
             None => {
                 if ddl_passed_in_window || st.ddl_pending {
-                    MyColState {
-                        cols: st.cols.clone(),
-                        ddl_pending: true,
-                        refused: false,
-                    }
+                    st.with_ddl_pending(true)
                 } else {
                     return None;
                 }
@@ -898,34 +1090,31 @@ pub(crate) fn next_mysql_col_state(
             Some(sc) => {
                 if ddl_passed_in_window || ddl_seen_in_stream {
                     let base = if let Some(n) = applied_ncols {
-                        sc[..n.min(sc.len())].to_vec()
+                        &sc[..n.min(sc.len())]
                     } else if let Some(dc) = dest_user_cols {
-                        dc.to_vec()
+                        dc
                     } else {
-                        Vec::new()
+                        &[]
                     };
-                    MyColState {
-                        cols: base,
-                        ddl_pending: true,
-                        refused: false,
-                    }
+                    MyColState::from_cols_with_mode(base, true, false, force_digest)
                 } else if let Some(n) = applied_ncols {
-                    MyColState {
-                        cols: sc[..n.min(sc.len())].to_vec(),
-                        ddl_pending: false,
-                        refused: false,
+                    if n == 0 {
+                        return None;
                     }
+                    MyColState::from_cols_with_mode(
+                        &sc[..n.min(sc.len())],
+                        false,
+                        false,
+                        force_digest,
+                    )
                 } else {
                     return None;
                 }
             }
             None => {
                 if ddl_passed_in_window {
-                    MyColState {
-                        cols: dest_user_cols.map(|d| d.to_vec()).unwrap_or_default(),
-                        ddl_pending: true,
-                        refused: false,
-                    }
+                    let base = dest_user_cols.unwrap_or(&[]);
+                    MyColState::from_cols_with_mode(base, true, false, force_digest)
                 } else {
                     return None;
                 }
@@ -1398,9 +1587,7 @@ pub(crate) async fn drain_binlog(
                     sess.ddl_seen_in_stream.contains(&q),
                     false,
                 ) {
-                    let json = serde_json::to_string(&next).map_err(|e| {
-                        Error::Transfer(format!("log_based: serialize mysql-cols for {q}: {e}"))
-                    })?;
+                    let json = next.to_json();
                     sess.col_states.insert(q.clone(), next);
                     mysql_col_updates.insert(q, json);
                 }
@@ -1430,7 +1617,16 @@ pub(crate) async fn drain_binlog(
         }
         let raw = match w.next_binlog_event_in(EVENT_SILENCE_LIMIT).await? {
             BinlogRead::Event(ev) => ev,
-            BinlogRead::Eof => break,
+            BinlogRead::Eof => {
+                if end_mark < stop_line {
+                    return Err(Error::Transfer(format!(
+                        "mysql binlog: server closed the binlog stream before reaching target \
+                         position (at {end_mark}, target {stop_line}) — connection closed before \
+                         message completed; will resume from stored position on next cycle"
+                    )));
+                }
+                break;
+            }
             BinlogRead::TimedOut => {
                 return Err(Error::Transfer(format!(
                     "mysql binlog: no event and no heartbeat for {}s — the \
@@ -2358,9 +2554,7 @@ pub(crate) async fn drain_binlog(
             ddl_ever,
             reached_stop,
         ) {
-            let json = serde_json::to_string(&next).map_err(|e| {
-                Error::Transfer(format!("log_based: serialize mysql-cols for {q}: {e}"))
-            })?;
+            let json = next.to_json();
             sess.col_states.insert(q.clone(), next);
             mysql_col_updates.insert(q, json);
         }
@@ -4183,11 +4377,7 @@ mod tests {
     #[test]
     fn mysql_col_state_refuses_first_and_after_while_writing() {
         let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let st = MyColState {
-            cols: s(&["id", "email", "note"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let st = MyColState::from_cols(&s(&["id", "email", "note"]), false, false);
         // ADD s0 FIRST: catalog [s0, id, email, note], pre-DDL event N=3 -> REFUSED.
         let err = check_mysql_table_map_cols(
             "app.users",
@@ -4261,11 +4451,7 @@ mod tests {
         let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // After ADD s0 FIRST was refused and latched, customer runs MODIFY s0 AFTER v:
         // catalog [id, v, s0] now starts with [id, v] and N=3 matches len, yet latch MUST refuse!
-        let latched = MyColState {
-            cols: s(&["id", "v"]),
-            ddl_pending: false,
-            refused: true,
-        };
+        let latched = MyColState::from_cols(&s(&["id", "v"]), false, true);
         let err = check_mysql_table_map_cols(
             "app.t",
             3,
@@ -4293,11 +4479,7 @@ mod tests {
     #[test]
     fn mysql_col_state_reorder_idle_vs_writing_and_small_window_ddl_pending() {
         let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let st = MyColState {
-            cols: s(&["id", "a", "b"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let st = MyColState::from_cols(&s(&["id", "a", "b"]), false, false);
         let reordered = s(&["id", "b", "a"]);
 
         // Pre-DDL row (N=3) arriving BEFORE DDL passes -> REFUSED.
@@ -4323,11 +4505,7 @@ mod tests {
         .expect("ddl_pending update");
         assert_eq!(
             cut,
-            MyColState {
-                cols: s(&["id", "a", "b"]),
-                ddl_pending: true,
-                refused: false,
-            }
+            MyColState::from_cols(&s(&["id", "a", "b"]), true, false)
         );
 
         // Next window (even after restart, ddl_seen_in_stream=false):
@@ -4359,22 +4537,14 @@ mod tests {
         .expect("clear ddl_pending");
         assert_eq!(
             done,
-            MyColState {
-                cols: reordered,
-                ddl_pending: false,
-                refused: false,
-            }
+            MyColState::from_cols(&reordered, false, false)
         );
     }
 
     #[test]
     fn mysql_col_state_add_between_stop_line_and_fetch_schema_does_not_grow_early() {
         let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let st = MyColState {
-            cols: s(&["id", "v"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let st = MyColState::from_cols(&s(&["id", "v"]), false, false);
         // ADD a at end occurred AFTER stop_line was captured, BEFORE fetch_schema ran.
         // Proof read before stop_line was [id, v] (or None if capped).
         // Window only applied 2-col events (or 0 events) up to stop_line -> cols MUST stay [id, v]!
@@ -4416,11 +4586,7 @@ mod tests {
                 false,
                 true,
             ),
-            Some(MyColState {
-                cols: s(&["id", "v", "a"]),
-                ddl_pending: false,
-                refused: false,
-            })
+            Some(MyColState::from_cols(&s(&["id", "v", "a"]), false, false))
         );
         // Non-prefix catalog change without proof (ddl_seen=false): must NOT overwrite stored cols!
         assert_eq!(
@@ -4522,11 +4688,7 @@ mod tests {
 
         // Idle ADD a at end -> Cycle 1 verifies & stores [id, v, a] (writes NOTHING
         // when unchanged). Then row N=3 + ADD b AFTER v -> Cycle 2 REFUSES!
-        let init = MyColState {
-            cols: s(&["id", "v"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let init = MyColState::from_cols(&s(&["id", "v"]), false, false);
         // Verification round after ADD a at end proves [id, v, a].
         let after_c1 = next_mysql_col_state(
             Some(&init),
@@ -4539,7 +4701,7 @@ mod tests {
             true,
         )
         .expect("idle ADD at end must advance stored cols on proof");
-        assert_eq!(after_c1.cols, s(&["id", "v", "a"]));
+        assert!(after_c1.matches_exact(&s(&["id", "v", "a"])));
         // Next idle cycle with same proof -> None (zero writes!).
         assert_eq!(
             next_mysql_col_state(
@@ -4644,11 +4806,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             verified,
-            MyColState {
-                cols: s(&["s", "id", "v"]),
-                ddl_pending: false,
-                refused: false,
-            }
+            MyColState::from_cols(&s(&["s", "id", "v"]), false, false)
         );
         // Next cycle: N=3 with [s, id, v] -> ACCEPTED!
         assert!(check_mysql_table_map_cols(
@@ -4689,11 +4847,7 @@ mod tests {
 
         // Capped pass (cap < live) -> NO proof! Lagging table [id, a, b] idle before cap;
         // after cap: row N=3 then MODIFY b AFTER id -> R=[id, b, a]. Stored MUST stay [id, a, b]!
-        let ab = MyColState {
-            cols: s(&["id", "a", "b"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let ab = MyColState::from_cols(&s(&["id", "a", "b"]), false, false);
         assert_eq!(
             next_mysql_col_state(
                 Some(&ab),
@@ -4730,8 +4884,7 @@ mod tests {
         assert!(proofs3.is_empty());
     }
 
-    #[test]
-    fn mysql_col_proof_randomized_oracle_never_silently_shifts_and_never_breaks_end_add() {
+    fn run_mysql_col_proof_randomized_oracle(force_digest: bool) {
         #[derive(Clone, Debug)]
         enum Ev {
             Row(Vec<String>),
@@ -4755,11 +4908,8 @@ mod tests {
             let mut col_seq = 0usize;
             let mut binlog: Vec<Ev> = Vec::new();
             let mut wm = 0usize;
-            let mut stored = MyColState {
-                cols: live_cols.clone(),
-                ddl_pending: false,
-                refused: false,
-            };
+            let mut stored = MyColState::from_cols_with_mode(&live_cols, false, false, force_digest);
+            assert!(stored.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT);
             let mut ever_non_prefix = false;
             let tracked = vec!["app.t".to_string()];
             let floors = HashMap::new();
@@ -4993,7 +5143,7 @@ mod tests {
                         } else {
                             None
                         };
-                        if let Some(next) = next_mysql_col_state(
+                        if let Some(next) = next_mysql_col_state_with_mode(
                             Some(&stored),
                             proof_opt,
                             Some(&live_cols),
@@ -5002,8 +5152,11 @@ mod tests {
                             ddl_passed_in_window,
                             ddl_seen_in_stream,
                             reached_stop,
+                            force_digest,
                         ) {
-                            stored = next;
+                            let j = next.to_json();
+                            assert!(j.chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT, "{j}");
+                            stored = MyColState::parse_json(&j).expect("round-trip valid");
                         }
                         if reached_stop {
                             if at_live && !proofs.contains_key("app.t") && verify_rounds < 3 {
@@ -5012,7 +5165,7 @@ mod tests {
                                 proofs.insert("app.t".to_string(), r_cols.clone());
                                 let p_new = binlog.len();
                                 if p_new <= wm {
-                                    if let Some(next) = next_mysql_col_state(
+                                    if let Some(next) = next_mysql_col_state_with_mode(
                                         Some(&stored),
                                         Some(&r_cols),
                                         Some(&r_cols),
@@ -5021,8 +5174,11 @@ mod tests {
                                         false,
                                         ddl_seen_in_stream,
                                         true,
+                                        force_digest,
                                     ) {
-                                        stored = next;
+                                        let j = next.to_json();
+                                        assert!(j.chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT, "{j}");
+                                        stored = MyColState::parse_json(&j).expect("round-trip valid");
                                     }
                                     break;
                                 } else {
@@ -5040,14 +5196,20 @@ mod tests {
                 if refused_this_cycle {
                     // Recovery via Resync: reset to live_cols at binlog.len().
                     wm = binlog.len();
-                    stored = MyColState {
-                        cols: live_cols.clone(),
-                        ddl_pending: false,
-                        refused: false,
-                    };
+                    stored = MyColState::from_cols_with_mode(&live_cols, false, false, force_digest);
                 }
             }
         }
+    }
+
+    #[test]
+    fn mysql_col_proof_randomized_oracle_never_silently_shifts_and_never_breaks_end_add() {
+        run_mysql_col_proof_randomized_oracle(false);
+    }
+
+    #[test]
+    fn mysql_col_proof_randomized_oracle_forced_digest_matches_inline_guarantees() {
+        run_mysql_col_proof_randomized_oracle(true);
     }
 
     #[test]
@@ -5061,21 +5223,10 @@ mod tests {
             let mut reordered = cols.clone();
             reordered.swap(0, 1);
 
-            let latched = MyColState {
-                cols: cols.clone(),
-                ddl_pending: false,
-                refused: true,
-            };
-            let pending = MyColState {
-                cols: cols.clone(),
-                ddl_pending: true,
-                refused: false,
-            };
-            let tracked = MyColState {
-                cols: cols.clone(),
-                ddl_pending: false,
-                refused: false,
-            };
+            let latched = MyColState::from_cols(&cols, false, true);
+            let pending = MyColState::from_cols(&cols, true, false);
+            let tracked = MyColState::from_cols(&cols, false, false);
+            assert!(tracked.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT);
 
             let cases: Vec<(&str, String)> = vec![
                 ("refused", mysql_refused_error("app.orders", ncols)),
@@ -5179,18 +5330,114 @@ mod tests {
                 }
                 if label == "prefix_mismatch" {
                     assert!(head600.contains("previously tracked columns"), "{label}: {head600}");
-                    if ncols > 10 {
-                        assert!(msg.contains(" more]"), "expected truncated preview: {msg}");
+                    if tracked.n.is_some() {
+                        assert!(
+                            msg.contains(&format!("{ncols} columns")),
+                            "digest state should report column count: {msg}"
+                        );
                     }
                 }
                 if label == "reordered" {
                     assert!(head600.contains("previously tracked layout"), "{label}: {head600}");
-                    if ncols > 10 {
-                        assert!(msg.contains(" more]"), "expected truncated preview: {msg}");
+                    if tracked.n.is_some() {
+                        assert!(
+                            msg.contains(&format!("{ncols} columns")),
+                            "digest state should report column count: {msg}"
+                        );
                     }
                 }
             }
         }
+        // Inline > 10 short columns still shows `[..., and N more]`.
+        let short12: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+        let tracked12 = MyColState::from_cols(&short12, false, false);
+        assert!(tracked12.n.is_none());
+        let mut short12_first = vec!["s0".to_string()];
+        short12_first.extend(short12.iter().cloned());
+        let msg12 = check_mysql_table_map_cols(
+            "app.orders",
+            12,
+            &short12_first,
+            Some(&tracked12),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(msg12.contains(" and 2 more]"), "{msg12}");
+    }
+
+    #[test]
+    fn mysql_col_state_digest_boundary_and_corrupt_vs_pending_validation() {
+        // Exact 255 vs 256 char boundary:
+        // `{"cols":["<k chars>"],"ddl_pending":false,"refused":false}` has overhead 49 chars.
+        let c206 = vec!["a".repeat(206)];
+        let st255 = MyColState::from_cols(&c206, false, false);
+        let j255 = st255.to_json();
+        assert_eq!(j255.chars().count(), 255, "{j255}");
+        assert!(!j255.contains("\"n\":"), "255 chars must stay inline: {j255}");
+        assert!(!j255.contains("\"h\":"), "255 chars must stay inline: {j255}");
+
+        let c207 = vec!["a".repeat(207)];
+        let st256 = MyColState::from_cols(&c207, false, false);
+        let j256 = st256.to_json();
+        assert!(j256.chars().count() <= 127, "{j256}");
+        assert!(j256.starts_with(r#"{"cols":[],"n":1,"h":""#), "{j256}");
+        assert!(j256.ends_with(r#"","ddl_pending":false,"refused":false}"#), "{j256}");
+        assert!(st256.matches_exact(&c207));
+        assert!(st256.is_prefix_of(&[c207[0].clone(), "extra".into()]));
+        assert!(!st256.is_prefix_of(&["other".into(), c207[0].clone()]));
+
+        // Non-ASCII character counting (255 chars with multi-byte UTF-8 still fits VARCHAR(255)):
+        let utf_col = vec!["é".repeat(206)];
+        let st_utf_255 = MyColState::from_cols(&utf_col, false, false);
+        assert_eq!(st_utf_255.to_json().chars().count(), 255);
+        assert!(st_utf_255.n.is_none());
+        let utf_col_256 = vec!["é".repeat(207)];
+        let st_utf_256 = MyColState::from_cols(&utf_col_256, false, false);
+        assert!(st_utf_256.n == Some(1));
+        assert!(st_utf_256.matches_exact(&utf_col_256));
+
+        // Comma/quote names hashed as JSON array never collide:
+        let comma_a = vec!["a,b".to_string(), "c\"d".to_string()];
+        let comma_b = vec!["a".to_string(), "b,c\"d".to_string()];
+        let da = MyColState::from_cols_with_mode(&comma_a, false, false, true);
+        let db = MyColState::from_cols_with_mode(&comma_b, false, false, true);
+        assert_ne!(da.h, db.h);
+        assert!(da.matches_exact(&comma_a));
+        assert!(!da.matches_exact(&comma_b));
+
+        // Corrupt state (empty cols, no n/h, refused=false, ddl_pending=false) MUST error!
+        let corrupt = r#"{"cols":[],"ddl_pending":false,"refused":false}"#;
+        assert!(MyColState::parse_json(corrupt).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":[],"n":2,"ddl_pending":false,"refused":false}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":["id"],"n":1,"h":"0000000000000000000000000000000000000000000000000000000000000000","ddl_pending":false,"refused":false}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":[],"n":0,"h":"0000000000000000000000000000000000000000000000000000000000000000","ddl_pending":false,"refused":false}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":[],"n":1,"h":"not-hex","ddl_pending":false,"refused":false}"#).is_err());
+
+        // Legitimate pending empty state: valid, is_prefix=false, matches_exact=false,
+        // refuses map_ncols < catalog len, and recovers cleanly once a cycle proves R!
+        let pending_empty =
+            MyColState::parse_json(r#"{"cols":[],"ddl_pending":true,"refused":false}"#)
+                .expect("empty cols with ddl_pending=true is valid");
+        let cat = vec!["id".to_string(), "v".to_string()];
+        assert!(!pending_empty.is_prefix_of(&cat));
+        assert!(!pending_empty.matches_exact(&cat));
+        assert!(check_mysql_table_map_cols("app.t", 1, &cat, Some(&pending_empty), None, false).is_err());
+        assert!(check_mysql_table_map_cols("app.t", 2, &cat, Some(&pending_empty), None, false).is_ok());
+        let recovered = next_mysql_col_state(
+            Some(&pending_empty),
+            Some(&cat),
+            Some(&cat),
+            None,
+            None,
+            false,
+            false,
+            true,
+        )
+        .expect("proof must recover empty pending state to full list");
+        assert!(!recovered.ddl_pending);
+        assert!(recovered.matches_exact(&cat));
+        assert_eq!(recovered.to_json(), mysql_cols_state_json(&cat));
     }
 
     #[test]
@@ -5199,11 +5446,7 @@ mod tests {
         // Capped pass sequence:
         // Stored=[a, b]. ADD x at end -> (a, b, x), row (a, b, x).
         // Pass 0 (capped at pos after DDL and BEFORE row): no proof, so stored stays [a, b].
-        let init = MyColState {
-            cols: s(&["a", "b"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let init = MyColState::from_cols(&s(&["a", "b"]), false, false);
         let after_cap = next_mysql_col_state(
             Some(&init),
             None,
@@ -5237,7 +5480,7 @@ mod tests {
             true,
         )
         .expect("uncapped pass advances stored cols to [a, b, x]");
-        assert_eq!(after_pass1.cols, s(&["a", "b", "x"]));
+        assert!(after_pass1.matches_exact(&s(&["a", "b", "x"])));
         // Now customer runs ADD y AFTER b -> (a, b, y, x).
         // Next cycle sees stored [a, b, x] vs catalog [a, b, y, x]:
         // any pre-DDL row N=3 is REFUSED (never puts x into y!).
@@ -5253,11 +5496,7 @@ mod tests {
 
         // DROP b then ADD b back at end (different position): [id, b, c] -> [id, c, b].
         // Same column count (N=3), same column name `b`, different order!
-        let before_drop_readd = MyColState {
-            cols: s(&["id", "b", "c"]),
-            ddl_pending: false,
-            refused: false,
-        };
+        let before_drop_readd = MyColState::from_cols(&s(&["id", "b", "c"]), false, false);
         // Pre-DDL row (N=3) arriving before DDL passes -> REFUSED!
         assert!(check_mysql_table_map_cols(
             "app.t",
@@ -5280,6 +5519,6 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(after_drop_readd.cols, s(&["id", "c", "b"]));
+        assert!(after_drop_readd.matches_exact(&s(&["id", "c", "b"])));
     }
 }
