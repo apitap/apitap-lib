@@ -99,8 +99,11 @@ impl ChDest {
     }
 
     /// Default the created table's ORDER BY to the PK so the per-window
-    /// key-join delete probes the sorting key instead of scanning.
+    /// key-join delete probes the sorting key instead of scanning, and publish
+    /// an empty target when the source starts with 0 rows (same D4 rule as
+    /// BigQuery, restricted in `ChSink` to when the destination does not exist).
     pub(crate) fn tweak_bootstrap_opts(&self, o2: &mut crate::TransferOptions, pk_cols: &[String]) {
+        o2.publish_empty = true;
         if o2.order_by.is_none() {
             // Quoted: a key is a column name, whatever MySQL or Postgres
             // allow in one (R1).
@@ -4732,6 +4735,23 @@ mod store {
             partition_by: Option<&str>,
             order_by: Option<&str>,
         ) -> Result<()> {
+            // Verify the destination table exists and has columns BEFORE any
+            // member of the group is rebuilt into a partitioned changelog table
+            // — even when partition_by and order_by are both default (None).
+            let col_count = self
+                .ch
+                .read(&format!(
+                    "SELECT count() FROM system.columns WHERE database = currentDatabase() \
+                     AND table = '{}'",
+                    ch_str(dest_table),
+                ))
+                .await?;
+            if col_count.trim() == "0" {
+                return Err(Error::Transfer(format!(
+                    "log_based changelog: ClickHouse table {dest_table} has no columns — \
+                     the bootstrap must run first"
+                )));
+            }
             let ft = ch_ident(dest_table);
             // partition_by is checked in its EXPANDED form — a bare column name
             // is a month, not a raw key — so validation and DDL can never
@@ -7125,6 +7145,105 @@ mod chunk_by_bytes_tests {
         assert_eq!(
             super::decode_binlog_decimal_i64(&dpos, 12, 2, 4),
             Some(123_456_789_012_00i64)
+        );
+    }
+
+    #[tokio::test]
+    async fn changelog_group_preflight_fails_before_first_rebuild_when_any_table_has_no_columns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+                    seen_c.lock().unwrap().push(body.clone());
+                    let resp_body = if body.contains("table = 'tbl_a'") {
+                        "3\n"
+                    } else if body.contains("table = 'tbl_b'") {
+                        "0\n"
+                    } else {
+                        ""
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}/testdb", addr.port());
+        let dest = super::ChDest::connect(&url).unwrap();
+
+        let mut opts = crate::TransferOptions::default();
+        dest.tweak_bootstrap_opts(&mut opts, &["id".into()]);
+        assert!(opts.publish_empty, "log_based bootstrap must set publish_empty");
+        assert_eq!(opts.order_by.as_deref(), Some("`id`"));
+
+        // Validating [tbl_a, tbl_b] with default (None, None) DDL must pass tbl_a and
+        // fail on tbl_b BEFORE any rebuild DDL is ever issued.
+        dest.validate_changelog_ddl("tbl_a", None, None).await.unwrap();
+        let err = dest
+            .validate_changelog_ddl("tbl_b", None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ClickHouse table tbl_b has no columns"),
+            "got: {err}"
+        );
+        let sqls = seen.lock().unwrap().clone();
+        assert!(
+            !sqls
+                .iter()
+                .any(|q| q.contains("CREATE TABLE") || q.contains("EXCHANGE TABLES")),
+            "must fail before any table rebuild, got: {sqls:?}"
         );
     }
 }
