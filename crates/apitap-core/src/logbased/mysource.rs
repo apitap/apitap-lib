@@ -1200,6 +1200,38 @@ fn alter_target(sql: &str, db: &str) -> Option<String> {
     }
 }
 
+/// Resolve a trustworthy binlog coordinate for an event.
+///
+/// MariaDB 11.4+ (`binlog_legacy_event_pos=OFF`, the default) writes `log_pos = 0`
+/// on in-transaction events (`TABLE_MAP`, `ROWS`, `ANNOTATE_ROWS`) while keeping
+/// the real byte offset on the opening `GTID` (or `BEGIN`) event and the closing
+/// `XID` / `QUERY COMMIT` event. When `log_pos == 0`, fall back to `tx_start_pos`.
+/// Returns `None` when neither is non-zero so callers never silently drop an event
+/// as "at or below member floor" without a trustworthy coordinate.
+pub(crate) fn effective_event_pos(
+    file: &str,
+    log_pos: u32,
+    tx_start_pos: Option<u64>,
+) -> Option<u64> {
+    if log_pos > 0 {
+        Some(pack_pos(file, log_pos))
+    } else {
+        tx_start_pos
+    }
+}
+
+/// Whether an event for tracked table `q` is provably at or below `q`'s stored
+/// watermark floor. Returns `false` when `ev_pos` is `None` so an event without
+/// a trustworthy position is never silently dropped (re-sent rows are still
+/// filtered at apply time, and schema mismatches fail closed instead of dropping).
+pub(crate) fn should_skip_by_member_floor(
+    member_floors: &HashMap<String, u64>,
+    q: &str,
+    ev_pos: Option<u64>,
+) -> bool {
+    ev_pos.is_some_and(|pos| member_floors.get(q).is_some_and(|&fl| pos <= fl))
+}
+
 /// Pure proof-invalidation helper for a DDL event in the binlog stream.
 /// Returns `Some(qualified)` when the DDL is a recognized `ALTER TABLE` targeting
 /// a tracked table past its `member_floors` entry (removing only that table's
@@ -1211,7 +1243,7 @@ pub(crate) fn apply_ddl_to_col_proofs(
     db: &str,
     tracked_keys: &[String],
     member_floors: &HashMap<String, u64>,
-    ddl_pos: u64,
+    ddl_pos: Option<u64>,
 ) -> Option<String> {
     let owned = strip_comments(sql);
     let stmt = strip_leading_noise(&owned);
@@ -1223,7 +1255,7 @@ pub(crate) fn apply_ddl_to_col_proofs(
                 .or_else(|| tracked_keys.iter().find(|k| k.eq_ignore_ascii_case(&target)))
                 .cloned();
             if let Some(q) = matched {
-                if !member_floors.get(&q).is_some_and(|&fl| ddl_pos <= fl) {
+                if !should_skip_by_member_floor(member_floors, &q, ddl_pos) {
                     col_proofs.remove(&q);
                     return Some(q);
                 }
@@ -1515,6 +1547,7 @@ pub(crate) async fn drain_binlog(
     // The open transaction's ops past `tx_limit`, on disk (A2).
     let mut tx_spill: Option<TxSpill> = None;
     let mut tx_ncols: HashMap<String, usize> = HashMap::new();
+    let mut tx_start_pos: Option<u64> = None;
     let mut window_last_applied_ncols: HashMap<String, usize> = HashMap::new();
     let mut window_ddl_passed: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -1662,6 +1695,7 @@ pub(crate) async fn drain_binlog(
                 // Artificial rotate (ts=0) only restates where we are.
                 if !name.is_empty() {
                     sess.file = name;
+                    tx_start_pos = None;
                 }
             }
             bl::TYPE_FDE => {}
@@ -1674,7 +1708,7 @@ pub(crate) async fn drain_binlog(
             }
             bl::TYPE_TABLE_MAP => {
                 let table_id = rows_table_id(body)?;
-                let ev_pos = pack_pos(&sess.file, h.log_pos);
+                let ev_pos = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
                 if sess
                     .map_cache
                     .get(&table_id)
@@ -1691,8 +1725,9 @@ pub(crate) async fn drain_binlog(
                     // before schema checks so an old pre-Resync layout does not
                     // block recovery. Do not insert into `map_cache` so any
                     // later event with the same table_id past the floor is
-                    // parsed and validated normally.
-                    if sess.member_floors.get(&q).is_some_and(|&fl| ev_pos <= fl) {
+                    // parsed and validated normally. Never skip when `ev_pos`
+                    // is `None` (no trustworthy non-zero coordinate).
+                    if should_skip_by_member_floor(&sess.member_floors, &q, ev_pos) {
                         sess.st.maps.remove(&map.table_id);
                         sess.map_cache.remove(&table_id);
                         continue;
@@ -2036,6 +2071,7 @@ pub(crate) async fn drain_binlog(
                     tx_spill = None;
                     tx_ncols.clear();
                     in_tx = true;
+                    tx_start_pos = (h.log_pos > 0).then(|| pack_pos(&sess.file, h.log_pos));
                     continue;
                 }
                 let (db, sql) = bl::parse_query(body)?;
@@ -2053,6 +2089,7 @@ pub(crate) async fn drain_binlog(
                     tx_spill = None;
                     tx_ncols.clear();
                     in_tx = true;
+                    tx_start_pos = (h.log_pos > 0).then(|| pack_pos(&sess.file, h.log_pos));
                 } else if verb == QueryVerb::Rollback {
                     // The transaction never happened. Left in the buffer, its
                     // rows were applied by whatever drained next — a DDL's
@@ -2066,6 +2103,7 @@ pub(crate) async fn drain_binlog(
                     tx_spill = None;
                     tx_ncols.clear();
                     in_tx = false;
+                    tx_start_pos = None;
                 } else if verb == QueryVerb::RollbackTo {
                     // Which of the buffered rows the savepoint undid is not in
                     // the event. Guessing either way is wrong data, so a
@@ -2109,6 +2147,9 @@ pub(crate) async fn drain_binlog(
                     // next GTID event cleared the buffer before it was drained
                     // (the rows vanished silently) and MySQL held them until the
                     // next XID (system review 2026-10-07, R1).
+                    let commit_pos = effective_event_pos(&sess.file, h.log_pos, tx_start_pos)
+                        .unwrap_or(end_mark)
+                        .max(end_mark);
                     if let Some((f, names)) = tx_spill.take() {
                         // Spilled (A2): it replays from the next window on, in
                         // chunks; this window ends at the previous commit.
@@ -2120,14 +2161,14 @@ pub(crate) async fn drain_binlog(
                             file: Some(f.into_reader()?),
                             tail: tail.into_iter(),
                             names,
-                            commit: pack_pos(&sess.file, h.log_pos),
+                            commit: commit_pos,
                             k: 0,
                             ncols: std::mem::take(&mut tx_ncols),
                         });
+                        tx_start_pos = None;
                         hit_budget = true;
                         break;
                     }
-                    let commit_pos = pack_pos(&sess.file, h.log_pos);
                     if !raw_tx.is_empty() {
                         drain_raw_tx(
                             &mut raw_tx,
@@ -2157,7 +2198,10 @@ pub(crate) async fn drain_binlog(
                         window_last_applied_ncols.insert(t, n);
                     }
                     in_tx = false;
-                    end_mark = commit_pos;
+                    tx_start_pos = None;
+                    if commit_pos > end_mark {
+                        end_mark = commit_pos;
+                    }
                     if end_mark >= stop_line {
                         w.set_binlog_catching_up(false);
                         break;
@@ -2187,7 +2231,8 @@ pub(crate) async fn drain_binlog(
                         break;
                     }
                 } else if verb == QueryVerb::Ddl {
-                    let ddl_pos = pack_pos(&sess.file, h.log_pos);
+                    let ddl_pos_opt = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
+                    let ddl_pos = ddl_pos_opt.unwrap_or(end_mark).max(end_mark);
                     // A DDL that removes rows without row events (D13): the
                     // destination cannot follow it, so the run stops before
                     // anything of it is applied, naming the fix.
@@ -2202,7 +2247,7 @@ pub(crate) async fn drain_binlog(
                         let Some(q) = sess.tracked.keys().find(hit) else {
                             continue;
                         };
-                        if sess.member_floors.get(q).is_some_and(|&fl| ddl_pos <= fl) {
+                        if should_skip_by_member_floor(&sess.member_floors, q, ddl_pos_opt) {
                             continue;
                         }
                         return Err(Error::Transfer(format!(
@@ -2271,6 +2316,7 @@ pub(crate) async fn drain_binlog(
                     }
                     // The implicit commit is a transaction boundary too.
                     in_tx = false;
+                    tx_start_pos = None;
                     // Record which tracked table(s) this DDL targeted so only
                     // that table loses its column proof and marks DDL-seen /
                     // ddl_pending (never an unrelated sibling). An unparseable
@@ -2282,7 +2328,7 @@ pub(crate) async fn drain_binlog(
                         &db,
                         &tracked_keys,
                         &sess.member_floors,
-                        ddl_pos,
+                        ddl_pos_opt,
                     ) {
                         sess.ddl_seen_in_stream.insert(q.clone());
                         window_ddl_passed.insert(q);
@@ -2347,7 +2393,11 @@ pub(crate) async fn drain_binlog(
                             // truncate was skipped exactly as before the fix. The
                             // unit test passed; the e2e leg caught it.
                             Some(t) if sess.tracked.contains_key(&t) => {
-                                if !sess.member_floors.get(&t).is_some_and(|&fl| ddl_pos <= fl) {
+                                if !should_skip_by_member_floor(
+                                    &sess.member_floors,
+                                    &t,
+                                    ddl_pos_opt,
+                                ) {
                                     // The truncate needs the table's layout like any
                                     // op: often it is the table's only event in the
                                     // window, and it carries no columns. 0.56.0 had
@@ -2393,8 +2443,10 @@ pub(crate) async fn drain_binlog(
                     // and one window never spans a layout change. The next
                     // window starts at the next event, under fresh layouts. At
                     // the stop-line there is no next window to ask for.
-                    if ddl_pos > end_mark {
-                        end_mark = ddl_pos;
+                    if let Some(p) = ddl_pos_opt {
+                        if p > end_mark {
+                            end_mark = p;
+                        }
                     }
                     if !collapsers.is_empty() || !changelogs.is_empty() || end_mark >= stop_line {
                         hit_budget = end_mark < stop_line;
@@ -2405,6 +2457,9 @@ pub(crate) async fn drain_binlog(
             bl::TYPE_XID => {
                 // Commit boundary: the buffered ops become real, and the
                 // watermark advances to the position AFTER this event.
+                let commit_pos = effective_event_pos(&sess.file, h.log_pos, tx_start_pos)
+                    .unwrap_or(end_mark)
+                    .max(end_mark);
                 if let Some((f, names)) = tx_spill.take() {
                     // Spilled (A2): it replays from the next window on, in
                     // chunks; this window ends at the previous commit.
@@ -2416,14 +2471,14 @@ pub(crate) async fn drain_binlog(
                         file: Some(f.into_reader()?),
                         tail: tail.into_iter(),
                         names,
-                        commit: pack_pos(&sess.file, h.log_pos),
+                        commit: commit_pos,
                         k: 0,
                         ncols: std::mem::take(&mut tx_ncols),
                     });
+                    tx_start_pos = None;
                     hit_budget = true;
                     break;
                 }
-                let commit_pos = pack_pos(&sess.file, h.log_pos);
                 if !raw_tx.is_empty() {
                     drain_raw_tx(
                         &mut raw_tx,
@@ -2453,7 +2508,10 @@ pub(crate) async fn drain_binlog(
                     window_last_applied_ncols.insert(t, n);
                 }
                 in_tx = false;
-                end_mark = commit_pos;
+                tx_start_pos = None;
+                if commit_pos > end_mark {
+                    end_mark = commit_pos;
+                }
                 if end_mark >= stop_line {
                     w.set_binlog_catching_up(false);
                     break;
@@ -2494,6 +2552,7 @@ pub(crate) async fn drain_binlog(
                 tx_spill = None;
                 tx_ncols.clear();
                 in_tx = true;
+                tx_start_pos = (h.log_pos > 0).then(|| pack_pos(&sess.file, h.log_pos));
             }
             t if bl::skippable(t) => {
                 // Heartbeats carry the live position: they let an idle
@@ -4762,7 +4821,7 @@ mod tests {
             "app",
             &tracked,
             &floors,
-            200,
+            Some(200),
         );
         assert_eq!(hit.as_deref(), Some("app.t"));
         assert!(!proofs.contains_key("app.t"));
@@ -4877,10 +4936,10 @@ mod tests {
             ("app.t".to_string(), s(&["id", "v"])),
             ("app.other".to_string(), s(&["id", "x"])),
         ]);
-        apply_ddl_to_col_proofs(&mut proofs2, "ALTER TABLE `broken", "app", &tracked, &floors, 300);
+        apply_ddl_to_col_proofs(&mut proofs2, "ALTER TABLE `broken", "app", &tracked, &floors, Some(300));
         assert!(proofs2.is_empty());
         let mut proofs3 = HashMap::from([("app.t".to_string(), s(&["id", "v"]))]);
-        apply_ddl_to_col_proofs(&mut proofs3, "RENAME TABLE x TO y", "app", &tracked, &floors, 300);
+        apply_ddl_to_col_proofs(&mut proofs3, "RENAME TABLE x TO y", "app", &tracked, &floors, Some(300));
         assert!(proofs3.is_empty());
     }
 
@@ -5118,7 +5177,7 @@ mod tests {
                                         "app",
                                         &tracked,
                                         &floors,
-                                        (wm + 1) as u64,
+                                        Some((wm + 1) as u64),
                                     )
                                     .is_some()
                                     {
@@ -5520,5 +5579,601 @@ mod tests {
         )
         .unwrap();
         assert!(after_drop_readd.matches_exact(&s(&["id", "c", "b"])));
+    }
+
+    #[test]
+    fn b214_mariadb_zero_log_pos_uses_gtid_tx_start_and_never_drops_unknown_pos() {
+        let floor_old = pack_pos("mariadb-bin.000002", 1089);
+        let floor_resynced = pack_pos("mariadb-bin.000002", 2500);
+        let floors = HashMap::from([
+            ("app.t1".to_string(), floor_old),
+            ("app.t2".to_string(), floor_resynced),
+        ]);
+
+        // 1) MariaDB 11.4+ default (`binlog_legacy_event_pos=OFF`):
+        //    GTID at 1131 opens tx; TABLE_MAP carries `log_pos = 0`.
+        //    `app.t1` (floor 1089) MUST NOT be skipped; `app.t2` (floor 2500, resynced) IS skipped.
+        let gtid_1131 = Some(pack_pos("mariadb-bin.000002", 1131));
+        let ev_pos_tx1 = effective_event_pos("mariadb-bin.000002", 0, gtid_1131);
+        assert_eq!(ev_pos_tx1, gtid_1131);
+        assert!(!should_skip_by_member_floor(&floors, "app.t1", ev_pos_tx1));
+        assert!(should_skip_by_member_floor(&floors, "app.t2", ev_pos_tx1));
+
+        // 2) Transaction AFTER `app.t2`'s single-table Resync (GTID at 2542):
+        //    TABLE_MAP with `log_pos = 0` MUST NOT be skipped for either table.
+        let gtid_2542 = Some(pack_pos("mariadb-bin.000002", 2542));
+        let ev_pos_tx2 = effective_event_pos("mariadb-bin.000002", 0, gtid_2542);
+        assert!(!should_skip_by_member_floor(&floors, "app.t1", ev_pos_tx2));
+        assert!(!should_skip_by_member_floor(&floors, "app.t2", ev_pos_tx2));
+
+        // 3) No trustworthy coordinate (`log_pos == 0` AND `tx_start_pos == None`):
+        //    MUST return `None` and NEVER skip by member floor (neither TABLE_MAP nor DDL).
+        let unknown_pos = effective_event_pos("mariadb-bin.000002", 0, None);
+        assert_eq!(unknown_pos, None);
+        assert!(!should_skip_by_member_floor(&floors, "app.t1", unknown_pos));
+        assert!(!should_skip_by_member_floor(&floors, "app.t2", unknown_pos));
+
+        let mut proofs = HashMap::from([
+            ("app.t1".to_string(), vec!["id".to_string(), "v".to_string()]),
+            ("app.t2".to_string(), vec!["id".to_string(), "v".to_string()]),
+        ]);
+        let tracked = vec!["app.t1".to_string(), "app.t2".to_string()];
+        // DDL with `None` pos MUST NOT be skipped for resynced table `app.t2`.
+        let hit_unknown = apply_ddl_to_col_proofs(
+            &mut proofs,
+            "ALTER TABLE `t2` ADD COLUMN c INT",
+            "app",
+            &tracked,
+            &floors,
+            None,
+        );
+        assert_eq!(hit_unknown.as_deref(), Some("app.t2"));
+        assert!(!proofs.contains_key("app.t2"));
+
+        // DDL with real pos <= floor IS skipped for resynced table `app.t2`.
+        proofs.insert("app.t2".to_string(), vec!["id".to_string(), "v".to_string()]);
+        let hit_old = apply_ddl_to_col_proofs(
+            &mut proofs,
+            "ALTER TABLE `t2` ADD COLUMN c INT",
+            "app",
+            &tracked,
+            &floors,
+            Some(pack_pos("mariadb-bin.000002", 2389)),
+        );
+        assert_eq!(hit_old, None);
+        assert!(proofs.contains_key("app.t2"));
+
+        // 4) Non-zero `log_pos` (MySQL, MariaDB <=10.11, or 11.4+ `binlog_legacy_event_pos=ON`):
+        //    always prefers the event's own `log_pos`.
+        let own = effective_event_pos("mariadb-bin.000002", 2800, gtid_1131);
+        assert_eq!(own, Some(pack_pos("mariadb-bin.000002", 2800)));
+        assert!(!should_skip_by_member_floor(&floors, "app.t2", own));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b214_mariadb_cdc_and_changelog_matrix() {
+        use crate::{Mode, TransferOptions};
+        use sqlx::Row;
+
+        let my_dsn = std::env::var("TEST_MY_DSN")
+            .expect("TEST_MY_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN")
+            .expect("TEST_CH_DSN required");
+        let tag = std::env::var("TEST_TAG").unwrap_or_else(|_| format!("{}", std::process::id()));
+        let my_db = my_dsn
+            .rsplit('/')
+            .next()
+            .unwrap_or("app")
+            .split('?')
+            .next()
+            .unwrap_or("app")
+            .to_string();
+        let ch_db = format!("b214_ch_{tag}");
+        let ch_dsn = {
+            let (prefix, _) = ch_dsn_base.rsplit_once('/').unwrap();
+            format!("{prefix}/{ch_db}")
+        };
+        let ch_http_base = ch_dsn_base
+            .replace("clickhouse://", "http://")
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_string();
+        let (ch_user, ch_pass, ch_hp) = {
+            let s = ch_http_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = s.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), s.to_string())
+            }
+        };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let u = ch_user.clone();
+            let p = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !u.is_empty() {
+                    req = req.basic_auth(u, Some(p));
+                }
+                let resp = req.send().await.expect("CH HTTP request");
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(status.is_success(), "CH HTTP {status}: {body}");
+                body
+            }
+        };
+
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{ch_db}`")).await;
+
+        let pool = sqlx::MySqlPool::connect(&my_dsn).await.expect("connect MariaDB");
+        let ver: String = sqlx::query_scalar("SELECT VERSION()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let legacy_pos: String = sqlx::query_scalar(
+            "SELECT CAST(@@global.binlog_legacy_event_pos AS CHAR)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|_| "N/A".into());
+        eprintln!("[b214] testing {ver} (binlog_legacy_event_pos={legacy_pos}) -> CH {ch_db}");
+
+        let make_opts = |dest_t: &str, changelog: bool| {
+            let mut o = TransferOptions::default();
+            o.mode = Mode::LogBased;
+            o.changelog = changelog;
+            o.dest_table = Some(dest_t.to_string());
+            o
+        };
+        let make_group_opts = |changelog: bool| {
+            let mut o = TransferOptions::default();
+            o.mode = Mode::LogBased;
+            o.changelog = changelog;
+            o
+        };
+
+        async fn read_src(pool: &sqlx::MySqlPool, db: &str, tbl: &str, cols: &[&str]) -> Vec<String> {
+            let sel: Vec<String> = cols
+                .iter()
+                .map(|c| format!("COALESCE(CAST(`{c}` AS CHAR), '__NULL__')"))
+                .collect();
+            let sql = format!("SELECT {} FROM `{db}`.`{tbl}` ORDER BY `id` ASC", sel.join(", "));
+            let rows = sqlx::query(&sql).fetch_all(pool).await.unwrap();
+            rows.into_iter()
+                .map(|r| {
+                    (0..cols.len())
+                        .map(|i| r.try_get::<String, _>(i).unwrap_or_else(|_| "__NULL__".into()))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect()
+        }
+
+        async fn read_ch_cdc(
+            ch_q: &impl Fn(&str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>,
+            ch_db: &str,
+            tbl: &str,
+            cols: &[&str],
+        ) -> Vec<String> {
+            let eng = ch_q(
+                "default",
+                &format!("SELECT engine FROM system.tables WHERE database = '{ch_db}' AND name = '{tbl}' FORMAT TabSeparatedRaw"),
+            )
+            .await;
+            let sel: Vec<String> = cols
+                .iter()
+                .map(|c| format!("ifNull(toString(`{c}`), '__NULL__')"))
+                .collect();
+            let q = if eng.trim().contains("Replacing") {
+                format!("SELECT {} FROM `{ch_db}`.`{tbl}` FINAL WHERE `_apitap_deleted` = 0 ORDER BY `id` ASC FORMAT TabSeparatedRaw", sel.join(", "))
+            } else {
+                format!("SELECT {} FROM `{ch_db}`.`{tbl}` ORDER BY `id` ASC FORMAT TabSeparatedRaw", sel.join(", "))
+            };
+            ch_q(ch_db, &q)
+                .await
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        }
+        let ch_q_boxed = |db: &str, sql: &str| -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+            Box::pin(ch_q(db, sql))
+        };
+
+        // Run FULL matrix for BOTH CDC (changelog=false) AND Changelog (changelog=true)
+        for &changelog in &[false, true] {
+            let mode_lbl = if changelog { "cl" } else { "cdc" };
+            let t_inno = format!("b214_{mode_lbl}_inno_{tag}");
+            let t_sib = format!("b214_{mode_lbl}_sib_{tag}");
+            let t_aria = format!("b214_{mode_lbl}_aria_{tag}");
+            let t_myisam = format!("b214_{mode_lbl}_myisam_{tag}");
+            let t_trunc = format!("b214_{mode_lbl}_trunc_{tag}");
+            let t_ren = format!("b214_{mode_lbl}_ren_{tag}");
+            let t_ren2 = format!("b214_{mode_lbl}_ren2_{tag}");
+
+            for t in [&t_inno, &t_sib, &t_aria, &t_myisam, &t_trunc, &t_ren, &t_ren2] {
+                sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_inno}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_sib}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_aria}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=Aria CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_myisam}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=MyISAM CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_trunc}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_ren}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (1, 'init1'), (2, 'init2'), (3, 'init3')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (1, 'sib1')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_aria}` VALUES (1, 'aria1')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_myisam}` VALUES (1, 'myisam1')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_trunc}` VALUES (1, 'tr1'), (2, 'tr2')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_ren}` VALUES (1, 'r1')")).execute(&pool).await.unwrap();
+
+            // Bootstrap all tables via group transfer_many (inno+sib+aria+myisam+trunc) and standalone ren
+            let grp_tables = vec![
+                format!("{my_db}.{t_inno}"),
+                format!("{my_db}.{t_sib}"),
+                format!("{my_db}.{t_aria}"),
+                format!("{my_db}.{t_myisam}"),
+                format!("{my_db}.{t_trunc}"),
+            ];
+            let rep0 = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp_tables, &make_group_opts(changelog)))
+                .await
+                .unwrap();
+            for t in &rep0.tables {
+                assert!(t.error.is_none(), "bootstrap error on {}: {:?}", t.table, t.error);
+            }
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren}"), &make_opts(&t_ren, changelog)))
+                .await
+                .unwrap();
+
+            // 1) INSERT, UPDATE, DELETE, multi-row tx (25 rows), multi-table tx (inno + sib), Aria, MyISAM
+            sqlx::query(&format!("UPDATE `{my_db}`.`{t_inno}` SET v = 'upd2' WHERE id = 2")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("DELETE FROM `{my_db}`.`{t_inno}` WHERE id = 3")).execute(&pool).await.unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            for i in 10..35i64 {
+                sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES ({i}, 'batch_{i}')"))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (2, 'sib_in_multitx')"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            // Non-transactional Aria + MyISAM DML (commits with QUERY COMMIT, not XID)
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_aria}` VALUES (2, 'aria2'), (3, 'aria3')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("UPDATE `{my_db}`.`{t_aria}` SET v = 'aria2_upd' WHERE id = 2")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("DELETE FROM `{my_db}`.`{t_aria}` WHERE id = 3")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_myisam}` VALUES (2, 'myisam2')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("UPDATE `{my_db}`.`{t_myisam}` SET v = 'myisam1_upd' WHERE id = 1")).execute(&pool).await.unwrap();
+
+            // Binlog rotation (FLUSH LOGS) + post-rotation DML
+            sqlx::query("FLUSH LOGS").execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (100, 'after_rotate')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (3, 'sib_after_rotate')")).execute(&pool).await.unwrap();
+
+            // TRUNCATE + post-truncate insert
+            sqlx::query(&format!("TRUNCATE TABLE `{my_db}`.`{t_trunc}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_trunc}` VALUES (99, 'post_trunc')")).execute(&pool).await.unwrap();
+
+            // ADD COLUMN mid-stream on t_inno (rows before AND after ADD COLUMN)
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_inno}` ADD COLUMN extra VARCHAR(32)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (101, 'post_add', 'ext101')")).execute(&pool).await.unwrap();
+            ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_inno}` ADD COLUMN IF NOT EXISTS `extra` Nullable(String)")).await;
+
+            // Sync all 5 tables!
+            let rep1 = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp_tables, &make_group_opts(changelog)))
+                .await
+                .unwrap();
+            for t in &rep1.tables {
+                assert!(t.error.is_none(), "[{mode_lbl}] sync1 error on {}: {:?}", t.table, t.error);
+            }
+
+            if !changelog {
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_inno, &["id", "v", "extra"]).await, read_src(&pool, &my_db, &t_inno, &["id", "v", "extra"]).await, "inno CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_sib, &["id", "v"]).await, read_src(&pool, &my_db, &t_sib, &["id", "v"]).await, "sib CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_aria, &["id", "v"]).await, read_src(&pool, &my_db, &t_aria, &["id", "v"]).await, "aria CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_myisam, &["id", "v"]).await, read_src(&pool, &my_db, &t_myisam, &["id", "v"]).await, "myisam CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_trunc, &["id", "v"]).await, read_src(&pool, &my_db, &t_trunc, &["id", "v"]).await, "trunc CDC mismatch");
+            } else {
+                // Changelog: verify __current view (or latest per id) matches source AND history contains ops!
+                for (tbl, cols) in [
+                    (&t_inno, &["id", "v", "extra"][..]),
+                    (&t_sib, &["id", "v"][..]),
+                    (&t_aria, &["id", "v"][..]),
+                    (&t_myisam, &["id", "v"][..]),
+                    (&t_trunc, &["id", "v"][..]),
+                ] {
+                    let sel: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("argMax(ifNull(toString(`{c}`), '__NULL__'), (`_apitap_lsn`, `_apitap_seq`))"))
+                        .collect();
+                    let has_trunc: u64 = ch_q(
+                        &ch_db,
+                        &format!("SELECT countIf(`_apitap_op` = 'T') FROM `{ch_db}`.`{tbl}` FORMAT TabSeparatedRaw"),
+                    )
+                    .await
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                    let latest = if has_trunc > 0 {
+                        ch_q(
+                            &ch_db,
+                            &format!(
+                                "WITH (SELECT maxIf((`_apitap_lsn`, `_apitap_seq`), `_apitap_op` = 'T') FROM `{ch_db}`.`{tbl}`) AS tkey \
+                                 SELECT {} FROM `{ch_db}`.`{tbl}` WHERE (`_apitap_lsn`, `_apitap_seq`) > tkey \
+                                 GROUP BY `id` HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                                 ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                                sel.join(", ")
+                            ),
+                        )
+                        .await
+                    } else {
+                        ch_q(
+                            &ch_db,
+                            &format!(
+                                "SELECT {} FROM `{ch_db}`.`{tbl}` \
+                                 GROUP BY `id` HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                                 ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                                sel.join(", ")
+                            ),
+                        )
+                        .await
+                    };
+                    let ch_rows: Vec<String> = latest.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+                    assert_eq!(ch_rows, read_src(&pool, &my_db, tbl, cols).await, "changelog state mismatch on {tbl}");
+                }
+                let hist_cnt: u64 = ch_q(
+                    &ch_db,
+                    &format!("SELECT count() FROM `{ch_db}`.`{t_inno}` FORMAT TabSeparatedRaw"),
+                )
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+                assert!(hist_cnt >= 31, "changelog history missing events on {t_inno}: {hist_cnt}");
+            }
+
+            // 2) RENAME TABLE swap (gh-ost/pt-osc cut-over so `t_ren` still exists in catalog)
+            //    must be refused in binlog `data_ddl` (never silent!).
+            let t_ren_old = format!("b214_{mode_lbl}_renold_{tag}");
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_old}`")).execute(&pool).await;
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_ren2}` LIKE `{my_db}`.`{t_ren}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!(
+                "RENAME TABLE `{my_db}`.`{t_ren}` TO `{my_db}`.`{t_ren_old}`, `{my_db}`.`{t_ren2}` TO `{my_db}`.`{t_ren}`"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let ren_err = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren}"), &make_opts(&t_ren, changelog)))
+                .await
+                .expect_err("RENAME TABLE must be refused");
+            assert!(ren_err.to_string().contains("RENAME TABLE"), "unexpected RENAME err: {ren_err}");
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_old}`")).execute(&pool).await;
+
+            // 3) Single-table Resync in a 2-table group with old changes AND old reordering ALTER before Resync!
+            //    Write old rows on BOTH t_sib and t_inno, plus reordering ALTER FIRST on t_inno (without syncing yet!).
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (50, 'sib_before_resync')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (200, 'pre_first_alter', 'e200')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_inno}` ADD COLUMN lead_c VARCHAR(16) FIRST")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` (lead_c, id, v, extra) VALUES ('L201', 201, 'after_first', 'e201')")).execute(&pool).await.unwrap();
+
+            // Single-table Resync of `t_inno` ONLY (drop t_inno + clear its state rows, re-bootstrap t_inno alone!).
+            // `t_sib` remains at the OLD watermark BEFORE `id=50` and BEFORE `ADD COLUMN lead_c FIRST`!
+            ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{t_inno}`")).await;
+            ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{t_inno}' SETTINGS mutations_sync = 1")).await;
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_inno}"), &make_opts(&t_inno, changelog)))
+                .await
+                .expect("single-table resync bootstrap must succeed");
+
+            // Now write NEW rows AFTER Resync on BOTH tables!
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (51, 'sib_after_resync')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` (lead_c, id, v, extra) VALUES ('L202', 202, 'post_resync', 'e202')")).execute(&pool).await.unwrap();
+
+            // Run 2-table group sync: starts from t_sib's old watermark, skips t_inno's pre-resync
+            // rows & old ALTER FIRST using GTID tx_start_pos (even when TABLE_MAP log_pos==0!),
+            // applies t_sib's old+new rows AND t_inno's post-resync row!
+            let two_grp = vec![format!("{my_db}.{t_inno}"), format!("{my_db}.{t_sib}")];
+            let rep2 = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &two_grp, &make_group_opts(changelog)))
+                .await
+                .unwrap();
+            for t in &rep2.tables {
+                assert!(t.error.is_none(), "[{mode_lbl}] post-resync group error on {}: {:?}", t.table, t.error);
+            }
+            if !changelog {
+                assert_eq!(
+                    read_ch_cdc(&ch_q_boxed, &ch_db, &t_inno, &["lead_c", "id", "v", "extra"]).await,
+                    read_src(&pool, &my_db, &t_inno, &["lead_c", "id", "v", "extra"]).await,
+                    "post-resync t_inno CDC mismatch"
+                );
+                assert_eq!(
+                    read_ch_cdc(&ch_q_boxed, &ch_db, &t_sib, &["id", "v"]).await,
+                    read_src(&pool, &my_db, &t_sib, &["id", "v"]).await,
+                    "post-resync t_sib CDC mismatch"
+                );
+            } else {
+                for (tbl, cols) in [
+                    (&t_inno, &["lead_c", "id", "v", "extra"][..]),
+                    (&t_sib, &["id", "v"][..]),
+                ] {
+                    let sel: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("argMax(ifNull(toString(`{c}`), '__NULL__'), (`_apitap_lsn`, `_apitap_seq`))"))
+                        .collect();
+                    let latest = ch_q(
+                        &ch_db,
+                        &format!(
+                            "SELECT {} FROM `{ch_db}`.`{tbl}` \
+                             GROUP BY `id` HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                             ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                            sel.join(", ")
+                        ),
+                    )
+                    .await;
+                    let ch_rows: Vec<String> = latest.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+                    assert_eq!(ch_rows, read_src(&pool, &my_db, tbl, cols).await, "post-resync changelog mismatch on {tbl}");
+                }
+            }
+
+            for t in [&t_inno, &t_sib, &t_aria, &t_myisam, &t_trunc, &t_ren, &t_ren2] {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
+            }
+        }
+
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        eprintln!("[b214] PASS: {ver} (binlog_legacy_event_pos={legacy_pos}) — CDC & Changelog 100% match!");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b193_b202_mysql_regression() {
+        use crate::{Mode, TransferOptions};
+        use sqlx::Row;
+
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let tag = std::env::var("TEST_TAG").unwrap_or_else(|_| format!("{}", std::process::id()));
+        let my_db = my_dsn.rsplit('/').next().unwrap_or("app").split('?').next().unwrap_or("app").to_string();
+        let ch_db = format!("b193_b202_{tag}");
+        let ch_dsn = format!("{}/{ch_db}", ch_dsn_base.rsplit_once('/').unwrap().0);
+        let ch_hp = ch_dsn_base
+            .replace("clickhouse://", "http://")
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .strip_prefix("http://")
+            .unwrap()
+            .split('@')
+            .last()
+            .unwrap()
+            .to_string();
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let sql = sql.to_string();
+            async move {
+                let resp = http.post(&url).body(sql).send().await.expect("CH HTTP");
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(st.is_success(), "CH HTTP {st}: {body}");
+                body
+            }
+        };
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{ch_db}`")).await;
+
+        let pool = sqlx::MySqlPool::connect(&my_dsn).await.expect("connect MySQL");
+        let ver: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&pool).await.unwrap();
+
+        // 1) B193: empty table in changelog mode bootstraps cleanly (0 rows), then receives INSERT/UPDATE/DELETE
+        let t_empty = format!("b193_empty_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_empty}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_empty}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+        let mut cl_opts = TransferOptions::default();
+        cl_opts.mode = Mode::LogBased;
+        cl_opts.changelog = true;
+        cl_opts.dest_table = Some(t_empty.clone());
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_empty}"), &cl_opts))
+            .await
+            .expect("B193 empty table changelog bootstrap must succeed");
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_empty}` VALUES (1, 'a'), (2, 'b')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("UPDATE `{my_db}`.`{t_empty}` SET v = 'a2' WHERE id = 1")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("DELETE FROM `{my_db}`.`{t_empty}` WHERE id = 2")).execute(&pool).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_empty}"), &cl_opts))
+            .await
+            .expect("B193 post-empty changelog CDC must succeed");
+        let b193_live = ch_q(
+            &ch_db,
+            &format!(
+                "SELECT id, argMax(v, (`_apitap_lsn`, `_apitap_seq`)) FROM `{ch_db}`.`{t_empty}` \
+                 GROUP BY id HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                 ORDER BY id FORMAT TabSeparatedRaw"
+            ),
+        )
+        .await;
+        assert_eq!(b193_live.trim(), "1\ta2", "B193 live mismatch: {b193_live}");
+
+        // 2) B202: ADD at end succeeds; ADD FIRST while writing is refused + latched across self-fix MODIFY AFTER;
+        //    single-table Resync in 2-table group recovers while sibling keeps syncing!
+        let t_a = format!("b202_a_{tag}");
+        let t_b = format!("b202_b_{tag}");
+        for t in [&t_a, &t_b] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t}` VALUES (1, 'init')")).execute(&pool).await.unwrap();
+        }
+        let mut grp_opts = TransferOptions::default();
+        grp_opts.mode = Mode::LogBased;
+        let grp = vec![format!("{my_db}.{t_a}"), format!("{my_db}.{t_b}")];
+        Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await.unwrap();
+
+        // Healthy ADD COLUMN at end on t_a
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` VALUES (2, 'pre_end')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_a}` ADD COLUMN tail_c VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` VALUES (3, 'post_end', 't3')")).execute(&pool).await.unwrap();
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_a}` ADD COLUMN IF NOT EXISTS `tail_c` Nullable(String)")).await;
+        let r_end = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await.unwrap();
+        assert!(r_end.tables.iter().all(|t| t.error.is_none()), "ADD at end failed: {:?}", r_end.tables);
+
+        // Unsafe ADD FIRST while writing on t_a -> REFUSED + latched!
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_b}` VALUES (2, 'sib_during_err')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` VALUES (4, 'pre_first', 't4')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_a}` ADD COLUMN lead_c VARCHAR(32) FIRST")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` (lead_c, id, v, tail_c) VALUES ('L5', 5, 'post_first', 't5')")).execute(&pool).await.unwrap();
+        let r_bad = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await;
+        assert!(
+            r_bad.is_err() || r_bad.as_ref().unwrap().tables.iter().any(|t| t.error.is_some()),
+            "ADD FIRST while writing MUST be refused"
+        );
+        // Self-fix MODIFY AFTER -> MUST stay refused via persisted latch!
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_a}` MODIFY COLUMN lead_c VARCHAR(32) AFTER tail_c")).execute(&pool).await.unwrap();
+        let r_latch = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await;
+        let latch_msg = match r_latch {
+            Err(e) => e.to_string(),
+            Ok(rep) => rep.tables.iter().find_map(|t| t.error.clone()).unwrap_or_default(),
+        };
+        assert!(latch_msg.contains("previously refused"), "latch did not hold: {latch_msg}");
+
+        // Single-table Resync of t_a -> clears latch & recovers group while t_b gets id=2 and id=3!
+        ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{t_a}`")).await;
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{t_a}' SETTINGS mutations_sync = 1")).await;
+        let mut single_opts = TransferOptions::default();
+        single_opts.mode = Mode::LogBased;
+        single_opts.dest_table = Some(t_a.clone());
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_a}"), &single_opts)).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` (id, v, tail_c, lead_c) VALUES (6, 'post_resync', 't6', 'L6')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_b}` VALUES (3, 'sib_post_resync')")).execute(&pool).await.unwrap();
+        let r_rec = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await.unwrap();
+        assert!(r_rec.tables.iter().all(|t| t.error.is_none()), "post-resync group failed: {:?}", r_rec.tables);
+
+        // Verify exact row counts on MySQL vs ClickHouse for both t_a and t_b!
+        let my_a_cnt: i64 = sqlx::query(&format!("SELECT COUNT(*) FROM `{my_db}`.`{t_a}`")).fetch_one(&pool).await.unwrap().get(0);
+        let my_b_cnt: i64 = sqlx::query(&format!("SELECT COUNT(*) FROM `{my_db}`.`{t_b}`")).fetch_one(&pool).await.unwrap().get(0);
+        let ch_a_cnt: i64 = ch_q(&ch_db, &format!("SELECT count() FROM `{ch_db}`.`{t_a}` FORMAT TabSeparatedRaw")).await.trim().parse().unwrap();
+        let ch_b_cnt: i64 = ch_q(&ch_db, &format!("SELECT count() FROM `{ch_db}`.`{t_b}` FORMAT TabSeparatedRaw")).await.trim().parse().unwrap();
+        assert_eq!(ch_a_cnt, my_a_cnt);
+        assert_eq!(ch_b_cnt, my_b_cnt);
+
+        for t in [&t_empty, &t_a, &t_b] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
+        }
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        eprintln!("[b193+b202] PASS on MySQL {ver} (empty changelog + ADD end + ADD FIRST latch + single-table Resync)!");
     }
 }
