@@ -855,6 +855,7 @@ impl Source for GithubApiSource {
                 .map(|c| c.name.to_string())
                 .collect(),
             cursor_col: None,
+            pg_rel: None,
         })
     }
 

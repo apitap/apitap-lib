@@ -92,6 +92,9 @@ pub(crate) struct TablePlan {
     /// without it fell back to ONE statement on MySQL — `read(columns=..,
     /// parallel=8)` ran single-stream, silently (P2).
     pub cursor_col: Option<ColumnPlan>,
+    /// Postgres: resolved `(schema, table)` from `pg_namespace`/`pg_class` so
+    /// `PgSource::run_workers` can guard `relfilenode` across the copy snapshot.
+    pub pg_rel: Option<(String, String)>,
 }
 
 impl TablePlan {
@@ -493,6 +496,7 @@ mod wm_tests {
             cursor: Some("id".into()),
             pk_cols: vec!["id".into()],
             cursor_col: None,
+            pg_rel: None,
         };
         // As read_impl narrows a projection to ["name"].
         plan.cursor_col = plan.cursor_plan().cloned();
@@ -524,6 +528,7 @@ mod wm_tests {
             cursor: Some("c".into()),
             pk_cols: vec![],
             cursor_col: None,
+            pg_rel: None,
         };
         // As the pipeline keeps it, then as the ClickHouse sink adjusts it.
         plan.cursor_col = plan.cursor_plan().cloned();
@@ -717,6 +722,7 @@ mod auto_cursor_tests {
             cursor: None,
             pk_cols: vec!["tenant_id".into(), "sku".into()],
             cursor_col: None,
+            pg_rel: None,
         };
         assert_eq!(composite.auto_cursor(), None);
         assert_eq!(composite.single_int_pk().as_deref(), Some("tenant_id"));

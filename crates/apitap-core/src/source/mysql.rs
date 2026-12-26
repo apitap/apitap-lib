@@ -2086,6 +2086,7 @@ impl Source for MySqlSource {
             cursor: None,
             pk_cols,
             cursor_col: None,
+            pg_rel: None,
         })
     }
 

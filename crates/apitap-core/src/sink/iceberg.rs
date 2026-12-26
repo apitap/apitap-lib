@@ -7541,6 +7541,7 @@ mod tests {
                 pk_cols: vec!["id".into()],
                 cursor: Some("id".into()),
                 cursor_col: None,
+                pg_rel: None,
             };
             let lane = Lane {
                 format: WireFormat::PgCopyBinary,
@@ -8001,6 +8002,7 @@ mod tests {
             pk_cols: vec!["id".into()],
             cursor: Some("id".into()),
             cursor_col: None,
+            pg_rel: None,
         };
         let lane = Lane {
             format: WireFormat::PgCopyBinary,
@@ -8528,6 +8530,7 @@ mod tests {
             pk_cols: vec!["id".into()],
             cursor: Some("id".into()),
             cursor_col: None,
+            pg_rel: None,
         };
         let lane = Lane {
             format: WireFormat::PgCopyBinary,

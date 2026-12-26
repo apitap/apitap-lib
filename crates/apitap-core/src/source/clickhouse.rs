@@ -440,6 +440,7 @@ impl crate::source::Source for ChSource {
             cursor,
             pk_cols,
             cursor_col: None,
+            pg_rel: None,
         })
     }
 
