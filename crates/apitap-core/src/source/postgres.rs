@@ -1147,6 +1147,58 @@ where
     })
 }
 
+/// B252: Guard a pooled `sqlx::PgConnection` across a read-only transaction.
+/// On normal completion `commit()` returns the clean connection to the pool
+/// with 0 extra round-trips; on explicit SQL errors `rollback()` rolls back
+/// and returns it if clean; if the future is cancelled/dropped (between
+/// `BEGIN` and the first query, mid-query, mid-`COPY OUT`, or mid-`COMMIT`/
+/// `ROLLBACK`) or if `COMMIT`/`ROLLBACK` fails, `Drop` marks `close_on_drop()`
+/// so sqlx sends `Terminate` and closes the socket immediately instead of
+/// returning an idle-in-transaction connection to the pool or blocking on a
+/// cancelled server query.
+struct PgPooledTx {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+impl PgPooledTx {
+    fn new(conn: sqlx::pool::PoolConnection<sqlx::Postgres>) -> Self {
+        Self { conn: Some(conn) }
+    }
+
+    fn conn_mut(&mut self) -> &mut sqlx::PgConnection {
+        self.conn.as_mut().expect("PgPooledTx active")
+    }
+
+    async fn commit(mut self) -> std::result::Result<(), sqlx::Error> {
+        use sqlx::Executor as _;
+        if let Some(c) = self.conn.as_mut() {
+            c.execute("COMMIT").await?;
+            // Only release back to pool once COMMIT succeeded cleanly.
+            let _ = self.conn.take();
+        }
+        Ok(())
+    }
+
+    async fn rollback(mut self) {
+        use sqlx::Executor as _;
+        if let Some(c) = self.conn.as_mut() {
+            if c.execute("ROLLBACK").await.is_ok() {
+                // Cleanly rolled back: return connection to pool for reuse.
+                let _ = self.conn.take();
+            }
+        }
+        // Otherwise Drop marks `close_on_drop()`.
+    }
+}
+
+impl Drop for PgPooledTx {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            c.close_on_drop();
+        }
+    }
+}
+
 /// Read root + leaf snapshot inside an existing exported snapshot (`SET TRANSACTION SNAPSHOT`).
 async fn fetch_pg_relfilenodes_in_snapshot(
     pool: &PgPool,
@@ -1155,25 +1207,32 @@ async fn fetch_pg_relfilenodes_in_snapshot(
     table: &str,
 ) -> Result<PgRelSnapshot> {
     use sqlx::Executor as _;
-    let mut c = pool
+    let c = pool
         .acquire()
         .await
         .map_err(|e| Error::Transfer(format!("acquire connection for relfilenode snapshot of {schema}.{table}: {e}")))?;
-    c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    let mut tx = PgPooledTx::new(c);
+    tx.conn_mut()
+        .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(|e| Error::Transfer(format!("BEGIN snapshot tx for {schema}.{table}: {e}")))?;
     let res = async {
-        c.execute(format!("SET TRANSACTION SNAPSHOT '{}'", snapshot.replace('\'', "''")).as_str())
+        tx.conn_mut()
+            .execute(format!("SET TRANSACTION SNAPSHOT '{}'", snapshot.replace('\'', "''")).as_str())
             .await
             .map_err(|e| {
                 Error::Transfer(format!(
                     "SET TRANSACTION SNAPSHOT for relfilenode check of {schema}.{table}: {e}"
                 ))
             })?;
-        fetch_pg_relfilenodes(&mut *c, schema, table).await
+        fetch_pg_relfilenodes(tx.conn_mut(), schema, table).await
     }
     .await;
-    let _ = c.execute("COMMIT").await;
+    if res.is_ok() {
+        let _ = tx.commit().await;
+    } else {
+        tx.rollback().await;
+    }
     res
 }
 
@@ -1528,13 +1587,13 @@ async fn verify_pg_copy_guard_ws(
 }
 
 async fn verify_pg_copy_guard_sqlx(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    conn: &mut sqlx::PgConnection,
     guard: &PgCopyRelGuard,
 ) -> Result<()> {
     let q = build_pg_fast_guard_sql(&guard.schema, &guard.table, &guard.before);
     let raw_rows: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)> =
         sqlx::query_as(&q)
-            .fetch_all(&mut **conn)
+            .fetch_all(&mut *conn)
             .await
             .map_err(|e| {
                 Error::Transfer(format!(
@@ -1565,7 +1624,7 @@ async fn verify_pg_copy_guard_sqlx(
                     for (oid, qualified, old_rfn, new_rfn) in probes {
                         let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, root_oid, oid);
                         let row: Option<(i32,)> = sqlx::query_as(&pq)
-                            .fetch_optional(&mut **conn)
+                            .fetch_optional(&mut *conn)
                             .await
                             .map_err(|e| {
                                 Error::Transfer(format!(
@@ -1681,30 +1740,35 @@ impl PgSource {
         if self.snapshot.is_none() && self.source_deadline.is_none() {
             return sqlx::query_as::<_, T>(q).fetch_one(&self.pool).await;
         }
-        let mut c = self.pool.acquire().await?;
+        let c = self.pool.acquire().await?;
+        let mut tx = PgPooledTx::new(c);
         if self.snapshot.is_some() {
-            c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+            tx.conn_mut()
+                .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
         } else {
-            c.execute("BEGIN READ ONLY").await?;
+            tx.conn_mut().execute("BEGIN READ ONLY").await?;
         }
         let r = async {
             if let Some(snap) = &self.snapshot {
-                c.execute(format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str()).await?;
+                tx.conn_mut()
+                    .execute(format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str())
+                    .await?;
             }
             if let Some(dl) = self.source_deadline {
                 let rem_ms = dl
                     .saturating_duration_since(std::time::Instant::now())
                     .as_millis()
                     .clamp(1, i32::MAX as u128) as u64;
-                c.execute(pg_local_timeout_sql(rem_ms).as_str()).await?;
+                tx.conn_mut().execute(pg_local_timeout_sql(rem_ms).as_str()).await?;
             }
-            sqlx::query_as::<_, T>(q).fetch_one(&mut *c).await
+            sqlx::query_as::<_, T>(q).fetch_one(tx.conn_mut()).await
         }
         .await;
         if r.is_ok() {
-            c.execute("COMMIT").await?;
+            tx.commit().await?;
         } else {
-            let _ = c.execute("ROLLBACK").await;
+            tx.rollback().await;
         }
         r
     }
@@ -2302,26 +2366,30 @@ async fn copy_out_worker<L: Loader>(
         // dedicated connection inside a read-only transaction (with optional
         // SET TRANSACTION SNAPSHOT and transaction-local statement_timeout).
         let mut pinned_conn = if need_tx {
-            let mut conn = acquire_waiting(&pool, "pin acquire").await?;
+            let conn = acquire_waiting(&pool, "pin acquire").await?;
+            let mut tx = PgPooledTx::new(conn);
             let pin = async {
                 use sqlx::Executor as _;
                 if let Some(snap) = &snapshot {
-                    conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    tx.conn_mut()
+                        .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                         .await?;
-                    conn.execute(
-                        format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str(),
-                    )
-                    .await?;
+                    tx.conn_mut()
+                        .execute(
+                            format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str(),
+                        )
+                        .await?;
                 } else {
-                    conn.execute("BEGIN READ ONLY").await?;
+                    tx.conn_mut().execute("BEGIN READ ONLY").await?;
                 }
                 if let Some(ms) = rem_timeout_ms {
-                    conn.execute(pg_local_timeout_sql(ms).as_str()).await?;
+                    tx.conn_mut().execute(pg_local_timeout_sql(ms).as_str()).await?;
                 }
                 Ok::<_, sqlx::Error>(())
             }
             .await;
             if let Err(e) = pin {
+                tx.rollback().await;
                 if snapshot.is_some() {
                     return Err(Error::Transfer(format!(
                         "SET TRANSACTION SNAPSHOT: {e} — the session that exported it \
@@ -2334,7 +2402,7 @@ async fn copy_out_worker<L: Loader>(
                     source_deadline,
                 ));
             }
-            Some(conn)
+            Some(tx)
         } else {
             None
         };
@@ -2342,70 +2410,81 @@ async fn copy_out_worker<L: Loader>(
             Some(_) => None,
             None => Some(acquire_waiting(&pool, "read").await?),
         };
-        let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
-            (Some(conn), _) | (None, Some(conn)) => conn.copy_out_raw(&sql).await,
-            (None, None) => unreachable!("one connection is held"),
-        } {
-            Ok(s) => s,
-            Err(e) => {
-                return Err(crate::read::map_source_timeout_err(
-                    Error::Transfer(format!("COPY OUT: {e}")),
-                    source_deadline,
-                ));
-            }
-        };
-        if matches!(mode, PgReadMode::FrameStrip) && !strip_started {
-            out.reserve(chunk + 64 * 1024);
-            crate::wire::pgcopy::header(&mut out);
-            strip_started = true;
-        }
-        let mut state = match &mode {
-            PgReadMode::Transcode(cols) => SpanState::Rb(Transcoder::new(cols.clone())),
-            PgReadMode::MyTsv(cols) => SpanState::My(PgToMyTsv::new(cols.clone())),
-            PgReadMode::FrameStrip => SpanState::Strip(SpanStrip::new()),
-            // Verbatim passthrough keeps each span's framing — exactly what
-            // the multi-span Arrow builder wants from the fallback plane too.
-            PgReadMode::FrameRaw => SpanState::Raw,
-            PgReadMode::Text => SpanState::Raw,
-        };
-        loop {
-            let piece = match stream.try_next().await {
-                Ok(Some(b)) => b,
-                Ok(None) => break,
+        let copy_res: Result<()> = 'copy_sqlx: {
+            let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
+                (Some(tx), _) => tx.conn_mut().copy_out_raw(&sql).await,
+                (None, Some(conn)) => conn.copy_out_raw(&sql).await,
+                (None, None) => unreachable!("one connection is held"),
+            } {
+                Ok(s) => s,
                 Err(e) => {
-                    return Err(crate::read::map_source_timeout_err(
-                        Error::Transfer(format!("pg read: {e}")),
+                    break 'copy_sqlx Err(crate::read::map_source_timeout_err(
+                        Error::Transfer(format!("COPY OUT: {e}")),
                         source_deadline,
                     ));
                 }
             };
-            state.push(&piece, &mut out)?;
-            // mem::replace (not take): take leaves capacity 0 and the next chunk pays
-            // ~1 extra full copy in geometric regrowth. A loader that finishes with
-            // its buffers hands them back — at steady state this loop allocates
-            // nothing (the fresh 4 MiB Vec per chunk was 99.9% of allocator traffic).
-            if out.len() >= chunk {
-                let fresh = pipe
-                    .reclaim()
-                    .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024));
-                let full = std::mem::replace(&mut out, fresh);
-                pipe.send(full).await?;
+            if matches!(mode, PgReadMode::FrameStrip) && !strip_started {
+                out.reserve(chunk + 64 * 1024);
+                crate::wire::pgcopy::header(&mut out);
+                strip_started = true;
             }
+            let mut state = match &mode {
+                PgReadMode::Transcode(cols) => SpanState::Rb(Transcoder::new(cols.clone())),
+                PgReadMode::MyTsv(cols) => SpanState::My(PgToMyTsv::new(cols.clone())),
+                PgReadMode::FrameStrip => SpanState::Strip(SpanStrip::new()),
+                // Verbatim passthrough keeps each span's framing — exactly what
+                // the multi-span Arrow builder wants from the fallback plane too.
+                PgReadMode::FrameRaw => SpanState::Raw,
+                PgReadMode::Text => SpanState::Raw,
+            };
+            loop {
+                let piece = match stream.try_next().await {
+                    Ok(Some(b)) => b,
+                    Ok(None) => break,
+                    Err(e) => {
+                        break 'copy_sqlx Err(crate::read::map_source_timeout_err(
+                            Error::Transfer(format!("pg read: {e}")),
+                            source_deadline,
+                        ));
+                    }
+                };
+                if let Err(e) = state.push(&piece, &mut out) {
+                    break 'copy_sqlx Err(e);
+                }
+                // mem::replace (not take): take leaves capacity 0 and the next chunk pays
+                // ~1 extra full copy in geometric regrowth. A loader that finishes with
+                // its buffers hands them back — at steady state this loop allocates
+                // nothing (the fresh 4 MiB Vec per chunk was 99.9% of allocator traffic).
+                if out.len() >= chunk {
+                    let fresh = pipe
+                        .reclaim()
+                        .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024));
+                    let full = std::mem::replace(&mut out, fresh);
+                    if let Err(e) = pipe.send(full).await {
+                        break 'copy_sqlx Err(e);
+                    }
+                }
+            }
+            if !state.finished() {
+                break 'copy_sqlx Err(Error::Transfer("pg binary COPY ended mid-stream".into()));
+            }
+            Ok(())
+        };
+        if let Err(e) = copy_res {
+            if let Some(tx) = pinned_conn {
+                tx.rollback().await;
+            }
+            return Err(e);
         }
-        if !state.finished() {
-            return Err(Error::Transfer("pg binary COPY ended mid-stream".into()));
-        }
-        drop(stream);
-        if let Some(mut conn) = pinned_conn {
+        if let Some(mut tx) = pinned_conn {
             if let Some(ref guard) = rel_guard {
-                if let Err(e) = verify_pg_copy_guard_sqlx(&mut conn, guard).await {
-                    use sqlx::Executor as _;
-                    let _ = conn.execute("ROLLBACK").await;
+                if let Err(e) = verify_pg_copy_guard_sqlx(tx.conn_mut(), guard).await {
+                    tx.rollback().await;
                     return Err(e);
                 }
             }
-            use sqlx::Executor as _;
-            let _ = conn.execute("COMMIT").await;
+            let _ = tx.commit().await;
         }
     }
     if strip_started {
@@ -3644,6 +3723,293 @@ mod tests {
         ))
         .execute(&pg_pool)
         .await;
+    }
+
+    /// B252 real-Postgres integration test: verifies all 3 pooled transaction sites
+    /// (`fetch_one_pinned`, `fetch_pg_relfilenodes_in_snapshot`, and `copy_out_worker` sqlx path)
+    /// under BOTH mid-query cancellation and between-BEGIN-and-first-query cancellation on a
+    /// 1-connection pool (`max_connections(1)`):
+    ///   (a) subsequent queries (including `SET TRANSACTION SNAPSHOT`) succeed,
+    ///   (b) subsequent queries see rows committed AFTER the cancellation (no stale RR snapshot),
+    ///   (c) `pg_stat_activity` has 0 `idle in transaction` sessions for the pool after cleanup.
+    #[tokio::test]
+    #[ignore = "requires live Postgres (TEST_PG_DSN)"]
+    async fn b252_real_db_cancelled_tx_pool_hygiene() {
+        use std::str::FromStr;
+        use std::time::{Duration, Instant};
+        use sqlx::{Connection as _, Executor as _};
+
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let tag = format!("{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 100000);
+        let app_name = format!("apitap_b252_pool_{tag}");
+        let t_vis = format!("b252_vis_{tag}");
+        let t_lock = format!("b252_lock_{tag}");
+        let t_big = format!("b252_big_{tag}");
+
+        let admin_pool = connect_pool(&pg_dsn, 4).await.unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_vis}\", public.\"{t_lock}\", public.\"{t_big}\"")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_vis}\" (id INT PRIMARY KEY, v INT NOT NULL)")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_vis}\" VALUES (1, 100)")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_lock}\" (id INT PRIMARY KEY)")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_lock}\" VALUES (1)")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_big}\" (id INT PRIMARY KEY, pad TEXT)")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_big}\" SELECT g, repeat('x', 200) FROM generate_series(1, 20000) g")).execute(&admin_pool).await.unwrap();
+
+        let opts = sqlx::postgres::PgConnectOptions::from_str(&pg_dsn)
+            .unwrap()
+            .application_name(&app_name);
+        let one_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        let assert_pool_clean = |case: &'static str, next_val: i32| {
+            let admin = admin_pool.clone();
+            let pool = one_pool.clone();
+            let app = app_name.clone();
+            let tv = t_vis.clone();
+            let dsn = pg_dsn.clone();
+            async move {
+                // (c) Wait briefly for sqlx's async close-on-drop task, then assert 0 idle-in-tx.
+                let mut idle_in_tx: i64 = -1;
+                for _ in 0..40 {
+                    let row: (i64,) = sqlx::query_as(
+                        "SELECT count(*)::bigint FROM pg_stat_activity \
+                         WHERE application_name = $1 AND state LIKE 'idle in transaction%'"
+                    )
+                    .bind(&app)
+                    .fetch_one(&admin)
+                    .await
+                    .unwrap();
+                    idle_in_tx = row.0;
+                    if idle_in_tx == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert_eq!(idle_in_tx, 0, "{case}: leaked idle-in-transaction session in pg_stat_activity");
+
+                // Commit a new row AFTER the cancellation.
+                sqlx::query(&format!("INSERT INTO public.\"{tv}\" VALUES ({next_val}, {next_val})"))
+                    .execute(&admin)
+                    .await
+                    .unwrap();
+
+                // (a) Next `SET TRANSACTION SNAPSHOT` via `fetch_pg_relfilenodes_in_snapshot` MUST succeed.
+                let (snap, holder) = export_snapshot(&admin).await.unwrap();
+                let rfn = fetch_pg_relfilenodes_in_snapshot(&pool, &snap, "public", &tv)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: subsequent SET TRANSACTION SNAPSHOT failed: {e}"));
+                let _ = holder.close().await;
+                assert!(rfn.root.is_some(), "{case}: expected root relfilenode");
+
+                // (b) Next `fetch_one_pinned` (BEGIN READ ONLY) AND plain query MUST see `next_val`.
+                let src_ro = PgSource {
+                    pool: pool.clone(),
+                    url: std::sync::Arc::from(dsn.as_str()),
+                    snapshot: None,
+                    cdc_bootstrap_pubtruncate: None,
+                    source_deadline: Some(Instant::now() + Duration::from_secs(10)),
+                };
+                let (max_ro,): (i32,) = src_ro
+                    .fetch_one_pinned(&format!("SELECT max(v) FROM public.\"{tv}\""))
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: subsequent fetch_one_pinned failed: {e}"));
+                assert_eq!(max_ro, next_val, "{case}: fetch_one_pinned saw stale snapshot");
+
+                let (max_plain,): (i32,) = sqlx::query_as(&format!("SELECT max(v) FROM public.\"{tv}\""))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: subsequent plain query failed: {e}"));
+                assert_eq!(max_plain, next_val, "{case}: plain query saw stale snapshot");
+
+                // Re-check (c) after follow-up queries too.
+                let (idle_after,): (i64,) = sqlx::query_as(
+                    "SELECT count(*)::bigint FROM pg_stat_activity \
+                     WHERE application_name = $1 AND state LIKE 'idle in transaction%'"
+                )
+                .bind(&app)
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+                assert_eq!(idle_after, 0, "{case}: idle-in-tx leaked after follow-up queries");
+                eprintln!("[b252] PASS: {case}");
+            }
+        };
+
+        // 0. Direct PgPooledTx drop strictly between BEGIN and first query (verified idle-in-tx on PG).
+        {
+            let c = one_pool.acquire().await.unwrap();
+            let mut tx = PgPooledTx::new(c);
+            tx.conn_mut().execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.unwrap();
+            let (in_tx,): (i64,) = sqlx::query_as(
+                "SELECT count(*)::bigint FROM pg_stat_activity \
+                 WHERE application_name = $1 AND state = 'idle in transaction'"
+            )
+            .bind(&app_name)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+            assert_eq!(in_tx, 1, "expected 1 active idle-in-tx session before dropping PgPooledTx");
+            drop(tx);
+            assert_pool_clean("0_pg_pooled_tx_drop_after_begin", 200).await;
+        }
+
+        // 1a. Place 1 (`fetch_one_pinned`): cancel MID-QUERY (`pg_sleep(10)`).
+        {
+            let (snap, holder) = export_snapshot(&admin_pool).await.unwrap();
+            let src = PgSource {
+                pool: one_pool.clone(),
+                url: std::sync::Arc::from(pg_dsn.as_str()),
+                snapshot: Some(snap),
+                cdc_bootstrap_pubtruncate: None,
+                source_deadline: Some(Instant::now() + Duration::from_secs(30)),
+            };
+            let res = tokio::time::timeout(
+                Duration::from_millis(80),
+                src.fetch_one_pinned::<(String,)>("SELECT pg_sleep(10)::text"),
+            )
+            .await;
+            assert!(res.is_err(), "1a: expected timeout cancellation mid-query");
+            let _ = holder.close().await;
+            assert_pool_clean("1a_fetch_one_pinned_mid_query", 201).await;
+        }
+
+        // 1b. Place 1 (`fetch_one_pinned`): cancel right after BEGIN + SET TRANSACTION SNAPSHOT
+        //     (blocked on ACCESS EXCLUSIVE lock before first table read executes).
+        {
+            let mut lock_con = admin_pool.acquire().await.unwrap();
+            lock_con.execute("BEGIN").await.unwrap();
+            lock_con.execute(format!("LOCK TABLE public.\"{t_lock}\" IN ACCESS EXCLUSIVE MODE").as_str()).await.unwrap();
+            let (snap, holder) = export_snapshot(&admin_pool).await.unwrap();
+            let src = PgSource {
+                pool: one_pool.clone(),
+                url: std::sync::Arc::from(pg_dsn.as_str()),
+                snapshot: Some(snap),
+                cdc_bootstrap_pubtruncate: None,
+                source_deadline: None,
+            };
+            let res = tokio::time::timeout(
+                Duration::from_millis(80),
+                src.fetch_one_pinned::<(i64,)>(&format!("SELECT count(*) FROM public.\"{t_lock}\"")),
+            )
+            .await;
+            assert!(res.is_err(), "1b: expected timeout cancellation after BEGIN");
+            lock_con.execute("ROLLBACK").await.unwrap();
+            drop(lock_con);
+            let _ = holder.close().await;
+            assert_pool_clean("1b_fetch_one_pinned_after_begin", 202).await;
+        }
+
+        // 2a & 2b. Place 2 (`fetch_pg_relfilenodes_in_snapshot`): repeated sub-millisecond & short
+        //          cancellations across BEGIN / SET TRANSACTION SNAPSHOT / catalog query.
+        {
+            let (snap, holder) = export_snapshot(&admin_pool).await.unwrap();
+            for ms in [1u64, 2, 4, 8, 15, 1, 2, 5] {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(ms),
+                    fetch_pg_relfilenodes_in_snapshot(&one_pool, &snap, "public", &t_vis),
+                )
+                .await;
+            }
+            let _ = holder.close().await;
+            assert_pool_clean("2_fetch_pg_relfilenodes_in_snapshot_cancel_sweep", 203).await;
+        }
+
+        // Helper dummy loader for Place 3 (`copy_out_worker` sqlx `pinned_conn` path).
+        struct SlowLoader {
+            delay_ms: u64,
+            got_chunk: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl crate::sink::Loader for SlowLoader {
+            async fn send(&mut self, _buf: Vec<u8>) -> Result<()> {
+                self.got_chunk.store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                }
+                Ok(())
+            }
+            async fn finish(self) -> Result<u64> {
+                Ok(0)
+            }
+            async fn abort(self, err: Error) -> Error {
+                err
+            }
+        }
+
+        // 3a. Place 3 (`copy_out_worker` sqlx `pinned_conn`): cancel MID-`COPY OUT` stream.
+        {
+            let (snap, holder) = export_snapshot(&admin_pool).await.unwrap();
+            let got = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sql = format!("COPY (SELECT id, pad FROM public.\"{t_big}\") TO STDOUT");
+            let pipes = crate::pipe::Pipes::for_read(vec![SlowLoader {
+                delay_ms: 500,
+                got_chunk: got.clone(),
+            }]);
+            let body = PgBody {
+                pool: one_pool.clone(),
+                url: std::sync::Arc::from(pg_dsn.as_str()),
+                mode: PgReadMode::Text,
+                chunk: 4096,
+                snapshot: Some(snap),
+                sockets: crate::rcvbuf::Sockets::unplanned(1),
+                source_deadline: Some(Instant::now() + Duration::from_secs(30)),
+                rel_guard: None,
+            };
+            let res = tokio::time::timeout(
+                Duration::from_millis(120),
+                pipes.run_inline(vec![sql], body),
+            )
+            .await;
+            assert!(res.is_err(), "3a: expected timeout cancellation mid-COPY OUT");
+            assert!(got.load(std::sync::atomic::Ordering::SeqCst), "3a: COPY OUT must have started streaming before cancel");
+            let _ = holder.close().await;
+            assert_pool_clean("3a_copy_out_worker_sqlx_mid_copy", 204).await;
+        }
+
+        // 3b. Place 3 (`copy_out_worker` sqlx `pinned_conn`): cancel right after BEGIN +
+        //     SET TRANSACTION SNAPSHOT (COPY blocked on ACCESS EXCLUSIVE lock before first row).
+        {
+            let mut lock_con = admin_pool.acquire().await.unwrap();
+            lock_con.execute("BEGIN").await.unwrap();
+            lock_con.execute(format!("LOCK TABLE public.\"{t_lock}\" IN ACCESS EXCLUSIVE MODE").as_str()).await.unwrap();
+            let (snap, holder) = export_snapshot(&admin_pool).await.unwrap();
+            let got = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sql = format!("COPY (SELECT id FROM public.\"{t_lock}\") TO STDOUT");
+            let pipes = crate::pipe::Pipes::for_read(vec![SlowLoader {
+                delay_ms: 0,
+                got_chunk: got,
+            }]);
+            let body = PgBody {
+                pool: one_pool.clone(),
+                url: std::sync::Arc::from(pg_dsn.as_str()),
+                mode: PgReadMode::Text,
+                chunk: 4096,
+                snapshot: Some(snap),
+                sockets: crate::rcvbuf::Sockets::unplanned(1),
+                source_deadline: None,
+                rel_guard: None,
+            };
+            let res = tokio::time::timeout(
+                Duration::from_millis(80),
+                pipes.run_inline(vec![sql], body),
+            )
+            .await;
+            assert!(res.is_err(), "3b: expected timeout cancellation after BEGIN before COPY");
+            lock_con.execute("ROLLBACK").await.unwrap();
+            drop(lock_con);
+            let _ = holder.close().await;
+            assert_pool_clean("3b_copy_out_worker_sqlx_after_begin", 205).await;
+        }
+
+        // Cleanup
+        one_pool.close().await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_vis}\", public.\"{t_lock}\", public.\"{t_big}\""))
+            .execute(&admin_pool)
+            .await;
+        admin_pool.close().await;
     }
 
     /// B255 real Postgres 11 integration test (`TEST_PG11_DSN`):
