@@ -962,6 +962,7 @@ async fn try_fused_pg_keys(
         Keys(KeySet),
     }
 
+    let dl = super::sql_deadline();
     let mut handles = Vec::with_capacity(pg_sqls.len());
     for sql in pg_sqls {
         let url = clean_url.clone();
@@ -977,18 +978,9 @@ async fn try_fused_pg_keys(
             } else {
                 crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
             };
-            let start_res = async {
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await
-            }
-            .await;
-            if start_res.is_err() && from_pool {
+            let start_res = super::fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await;
+            let timed_out = dl.is_some_and(|d| d <= std::time::Instant::now());
+            if start_res.is_err() && from_pool && !timed_out {
                 let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
                 let _ = fresh.simple_query("SET jit = off").await;
                 _rcv = if fresh.raw_fd() >= 0 {
@@ -997,14 +989,7 @@ async fn try_fused_pg_keys(
                     crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
                 };
                 ws = fresh;
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await?;
+                super::fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await?;
             } else {
                 start_res?;
             }
@@ -1034,7 +1019,12 @@ async fn try_fused_pg_keys(
             let mut header_done = false;
             let mut eof_trailer = false;
 
-            while !eof_trailer && ws.copy_out_next(&mut piece, 256 << 10).await? {
+            while !eof_trailer
+                && ws
+                    .copy_out_next(&mut piece, 256 << 10)
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?
+            {
                 let use_carry = !carry.is_empty();
                 if use_carry {
                     carry.extend_from_slice(&piece);
@@ -1160,7 +1150,7 @@ async fn try_fused_pg_keys(
                     carry.clear();
                 }
             }
-            if snap.is_some() {
+            if snap.is_some() || dl.is_some() {
                 ws.simple_query("COMMIT").await?;
             }
             ws.return_read_pooled(&url);
@@ -1362,6 +1352,7 @@ async fn try_fused_pg_having(
     let ncols = if venc_opt.is_some() { 2usize } else { 1usize };
 
     let mut handles = Vec::with_capacity(pg_sqls.len());
+    let dl = super::sql_deadline();
     for sql in pg_sqls {
         let url = clean_url.clone();
         let snap = snap.clone();
@@ -1376,18 +1367,9 @@ async fn try_fused_pg_having(
             } else {
                 crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
             };
-            let start_res = async {
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await
-            }
-            .await;
-            if start_res.is_err() && from_pool {
+            let start_res = super::fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await;
+            let timed_out = dl.is_some_and(|d| d <= std::time::Instant::now());
+            if start_res.is_err() && from_pool && !timed_out {
                 let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
                 let _ = fresh.simple_query("SET jit = off").await;
                 _rcv = if fresh.raw_fd() >= 0 {
@@ -1396,14 +1378,7 @@ async fn try_fused_pg_having(
                     crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
                 };
                 ws = fresh;
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await?;
+                super::fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await?;
             } else {
                 start_res?;
             }
@@ -1420,7 +1395,13 @@ async fn try_fused_pg_having(
             let mut run_sum: i64 = 0;
             let mut run_cnt: u32 = 0;
 
-            while !eof_trailer && !ov.load(Relaxed) && ws.copy_out_next(&mut piece, 256 << 10).await? {
+            while !eof_trailer
+                && !ov.load(Relaxed)
+                && ws
+                    .copy_out_next(&mut piece, 256 << 10)
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?
+            {
                 let use_carry = !carry.is_empty();
                 if use_carry {
                     carry.extend_from_slice(&piece);
@@ -1570,7 +1551,7 @@ async fn try_fused_pg_having(
                 }
                 cnts_s[run_idx].fetch_add(run_cnt, Relaxed);
             }
-            if snap.is_some() {
+            if snap.is_some() || dl.is_some() {
                 let _ = ws.simple_query("COMMIT").await;
             }
             if !ov.load(Relaxed) {
@@ -1608,7 +1589,15 @@ async fn keys(sub: &Sub, not_in: bool, cmp: Option<usize>) -> Result<KeySet> {
     // Only a HAVING's groups need the key range up front (its passes split
     // it); a plain set widens to its keys as they come.
     let (kr, parts) = if sub.having.is_some() {
-        key_range_of(sub.side.dialect, sub.side.name.clone(), sub.side.url.clone(), sub.side.table.clone(), kname.clone()).await?
+        key_range_of(
+            sub.side.dialect,
+            sub.side.name.clone(),
+            sub.side.url.clone(),
+            sub.side.table.clone(),
+            kname.clone(),
+            super::sql_deadline(),
+        )
+        .await?
     } else {
         (Kr::Unknown, Vec::new())
     };
@@ -2340,6 +2329,7 @@ async fn try_fused_pg_keys_pair(s_base: &Semi, s_ext: &Semi) -> Result<bool> {
         Keys(KeySet, KeySet),
     }
 
+    let dl = super::sql_deadline();
     let mut handles = Vec::with_capacity(pg_sqls.len());
     for sql in pg_sqls {
         let url = clean_url.clone();
@@ -2355,18 +2345,9 @@ async fn try_fused_pg_keys_pair(s_base: &Semi, s_ext: &Semi) -> Result<bool> {
             } else {
                 crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
             };
-            let start_res = async {
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await
-            }
-            .await;
-            if start_res.is_err() && from_pool {
+            let start_res = super::fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await;
+            let timed_out = dl.is_some_and(|d| d <= std::time::Instant::now());
+            if start_res.is_err() && from_pool && !timed_out {
                 let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
                 let _ = fresh.simple_query("SET jit = off").await;
                 _rcv = if fresh.raw_fd() >= 0 {
@@ -2375,14 +2356,7 @@ async fn try_fused_pg_keys_pair(s_base: &Semi, s_ext: &Semi) -> Result<bool> {
                     crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
                 };
                 ws = fresh;
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await?;
+                super::fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await?;
             } else {
                 start_res?;
             }
@@ -2417,7 +2391,12 @@ async fn try_fused_pg_keys_pair(s_base: &Semi, s_ext: &Semi) -> Result<bool> {
             let mut header_done = false;
             let mut eof_trailer = false;
 
-            while !eof_trailer && ws.copy_out_next(&mut piece, 256 << 10).await? {
+            while !eof_trailer
+                && ws
+                    .copy_out_next(&mut piece, 256 << 10)
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?
+            {
                 let use_carry = !carry.is_empty();
                 if use_carry {
                     carry.extend_from_slice(&piece);
@@ -2613,7 +2592,7 @@ async fn try_fused_pg_keys_pair(s_base: &Semi, s_ext: &Semi) -> Result<bool> {
                     carry.clear();
                 }
             }
-            if snap.is_some() {
+            if snap.is_some() || dl.is_some() {
                 ws.simple_query("COMMIT").await?;
             }
             ws.return_read_pooled(&url);
