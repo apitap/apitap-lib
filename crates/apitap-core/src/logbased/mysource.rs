@@ -934,6 +934,64 @@ pub(crate) fn mysql_refused_error_for_state(
     }
 }
 
+/// Extract column names dropped by `ops` that actually existed before the ALTER
+/// (skipping no-op MariaDB `DROP COLUMN IF EXISTS` when `exact_before` proves the
+/// column was absent), and check whether any dropped column still exists in the
+/// live source catalog (`DROP` followed by re-adding the same name).
+fn check_mysql_dropped_readd(
+    q: &str,
+    ops: &[crate::logbased::myalter::ColOp],
+    exact_before: Option<&[String]>,
+    live_catalog_cols: &[String],
+    changelog: bool,
+) -> std::result::Result<(), String> {
+    let dropped_names = collect_mysql_dropped_names(ops, exact_before);
+    for dname in dropped_names {
+        if live_catalog_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(dname))
+        {
+            let recovery = if changelog {
+                "Recovery: run Resync all (which permanently deletes the change history \
+                 already stored in ClickHouse) to re-bootstrap from its current schema."
+            } else {
+                "Recovery: run Resync for this table (or Resync all, or clear this table's \
+                 apitap state) to re-bootstrap from its current schema."
+            };
+            return Err(format!(
+                "log_based: {q} has {} columns in the source catalog but the binlog \
+                 events in this window include DROP COLUMN {dname} followed by re-adding \
+                 that column — applying rows across a drop-and-readd would corrupt the \
+                 table, so changing columns again will not recover it. {recovery}",
+                live_catalog_cols.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_mysql_dropped_names<'a>(
+    ops: &'a [crate::logbased::myalter::ColOp],
+    exact_before: Option<&[String]>,
+) -> Vec<&'a str> {
+    ops.iter()
+        .filter_map(|op| match op {
+            crate::logbased::myalter::ColOp::Drop { name, if_exists } => {
+                if *if_exists
+                    && exact_before.is_some_and(|cols| {
+                        !cols.iter().any(|c| c.eq_ignore_ascii_case(name))
+                    })
+                {
+                    None
+                } else {
+                    Some(name.as_str())
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Validate a MySQL `TABLE_MAP` column count against the live source catalog and
 /// our persisted ordered column state (`MyColState`), refusing before a single
 /// row is decoded whenever positional matching could shift columns or leak PII.
@@ -2743,91 +2801,55 @@ pub(crate) async fn drain_binlog(
                                                         mysql_renamed_error(&q, old_n, new_n),
                                                     ));
                                                 }
-                                                let dropped_names: Vec<&str> = ops
-                                                    .iter()
-                                                    .filter_map(|op| match op {
-                                                        crate::logbased::myalter::ColOp::Drop {
-                                                            name,
-                                                            if_exists,
-                                                        } => {
-                                                            if *if_exists
-                                                                && exact_before.is_some_and(|cols| {
-                                                                    !cols.iter().any(|c| c.eq_ignore_ascii_case(name))
-                                                                })
-                                                            {
-                                                                None
-                                                            } else {
-                                                                Some(name.as_str())
-                                                            }
-                                                        }
-                                                        _ => None,
-                                                    })
-                                                    .collect();
-                                                if !dropped_names.is_empty() {
-                                                    if let Some((db_n, bare_n)) = q.split_once('.')
-                                                    {
-                                                        // Always read the live source catalog here:
-                                                        // `sess.st.schemas` was seeded during
-                                                        // `resolve()` before `master_position`, so
-                                                        // a plain `DROP COLUMN` in that gap still
-                                                        // appears in the cached schema and would be
-                                                        // falsely rejected as drop-and-readd.
-                                                        let sc = fetch_schema(pool, db_n, bare_n)
-                                                            .await?;
-                                                        for dname in dropped_names {
+                                            }
+                                            let dropped_names =
+                                                collect_mysql_dropped_names(&ops, exact_before);
+                                            let need_live_schema = (changelog && !renamed_pairs.is_empty())
+                                                || !dropped_names.is_empty();
+                                            if need_live_schema {
+                                                if let Some((db_n, bare_n)) = q.split_once('.') {
+                                                    // Always read the live source catalog here:
+                                                    // `sess.st.schemas` was seeded during
+                                                    // `resolve()` before `master_position`, so
+                                                    // a plain `DROP COLUMN` in that gap still
+                                                    // appears in the cached schema and would be
+                                                    // falsely rejected as drop-and-readd.
+                                                    // Transient `fetch_schema` errors return
+                                                    // without calling `note_refused`, so they
+                                                    // retry rather than latching refusal.
+                                                    let sc = fetch_schema(pool, db_n, bare_n).await?;
+                                                    if changelog {
+                                                        // Changelog mode: refuse RENAME a TO b when `a`
+                                                        // still exists in the live source catalog (column
+                                                        // swap or RENAME a TO b followed by ADD COLUMN a).
+                                                        for &(old_n, new_n) in &renamed_pairs {
                                                             if sc
                                                                 .names
                                                                 .iter()
-                                                                .any(|c| c.eq_ignore_ascii_case(dname))
+                                                                .any(|c| c.eq_ignore_ascii_case(old_n))
                                                             {
-                                                                sess.note_refused(&q);
+                                                                sess.note_refused_rename(
+                                                                    &q,
+                                                                    Some((
+                                                                        old_n.to_string(),
+                                                                        new_n.to_string(),
+                                                                    )),
+                                                                );
                                                                 return Err(Error::InvalidInput(
-                                                                    format!(
-                                                                        "log_based: {q} has {} \
-                                                                         columns in the source \
-                                                                         catalog but the binlog \
-                                                                         events in this window \
-                                                                         include DROP COLUMN {dname} \
-                                                                         followed by re-adding that \
-                                                                         column — applying rows across \
-                                                                         a drop-and-readd would corrupt \
-                                                                         the table, so changing columns \
-                                                                         again will not recover it. \
-                                                                         Recovery: run Resync for this \
-                                                                         table (or Resync all, or clear \
-                                                                         this table's apitap state) to \
-                                                                         re-bootstrap from its current \
-                                                                         schema.",
-                                                                        sc.names.len()
-                                                                    ),
+                                                                    mysql_renamed_error(&q, old_n, new_n),
                                                                 ));
                                                             }
                                                         }
                                                     }
-                                                }
-                                            } else if !renamed_pairs.is_empty() {
-                                                // Changelog mode: refuse RENAME a TO b when `a`
-                                                // still exists in the live source catalog (column
-                                                // swap or RENAME a TO b followed by ADD COLUMN a).
-                                                if let Some((db_n, bare_n)) = q.split_once('.') {
-                                                    let sc = fetch_schema(pool, db_n, bare_n).await?;
-                                                    for &(old_n, new_n) in &renamed_pairs {
-                                                        if sc
-                                                            .names
-                                                            .iter()
-                                                            .any(|c| c.eq_ignore_ascii_case(old_n))
-                                                        {
-                                                            sess.note_refused_rename(
-                                                                &q,
-                                                                Some((
-                                                                    old_n.to_string(),
-                                                                    new_n.to_string(),
-                                                                )),
-                                                            );
-                                                            return Err(Error::InvalidInput(
-                                                                mysql_renamed_error(&q, old_n, new_n),
-                                                            ));
-                                                        }
+                                                    if let Err(msg) = check_mysql_dropped_readd(
+                                                        &q,
+                                                        &ops,
+                                                        exact_before,
+                                                        &sc.names,
+                                                        changelog,
+                                                    ) {
+                                                        sess.note_refused(&q);
+                                                        return Err(Error::InvalidInput(msg));
                                                     }
                                                 }
                                             }
@@ -8896,6 +8918,379 @@ mod tests {
                 let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
                 let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{t}`")).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL/MariaDB + ClickHouse (TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b245_real_db_changelog_drop_readd_mysql_and_mariadb() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .expect("connect mysql/mariadb");
+        let (ver,): (String,) = sqlx::query_as("SELECT VERSION()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let run_cl = |src: &str, dst: &str, tbl: &str| {
+            let src = src.to_string();
+            let dst = dst.to_string();
+            let tbl = tbl.to_string();
+            async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    changelog: true,
+                    dest_table: Some(tbl.clone()),
+                    ..crate::TransferOptions::default()
+                };
+                Box::pin(crate::transfer(&src, &dst, &tbl, &opts)).await
+            }
+        };
+
+        let ch_count = |ch: &crate::sink::clickhouse::ChConn, tbl: &str| {
+            let ch_q = format!("SELECT count() FROM `{tbl}` FORMAT TabSeparatedRaw");
+            let ch = ch.clone();
+            async move {
+                ch.query_stream(&ch_q)
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            }
+        };
+
+        // 1. DROP x then ADD x while BUSY -> refused & latched, 0 new rows written.
+        let t_busy = format!("b245_busy_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_busy}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_busy}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_busy}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_busy).await.unwrap();
+        assert_eq!(ch_count(&ch_conn, &t_busy).await, 1);
+        sqlx::query(&format!("INSERT INTO `{t_busy}` VALUES (2, 'pre2')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_busy}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_busy}` ADD COLUMN akhir VARCHAR(80)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_busy}` VALUES (3, 'new3')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e1 = run_cl(&my_dsn, &ch_dsn, &t_busy)
+            .await
+            .expect_err("changelog DROP+ADD busy must be refused")
+            .to_string();
+        assert!(
+            e1.contains("include DROP COLUMN akhir followed by re-adding that column")
+                && e1.contains("Resync all")
+                && e1.contains("permanently deletes")
+                && !e1.contains("Resync for this table"),
+            "unexpected B245 busy error: {e1}"
+        );
+        assert_eq!(ch_count(&ch_conn, &t_busy).await, 1, "0 new rows may be written on refusal");
+        let e1_retry = run_cl(&my_dsn, &ch_dsn, &t_busy)
+            .await
+            .expect_err("changelog DROP+ADD retry must stay latched")
+            .to_string();
+        assert!(e1_retry.contains("previously refused"), "unexpected retry error: {e1_retry}");
+        eprintln!("[b245] server={ver} PASS 1: changelog DROP+ADD busy refused & latched, 0 new rows");
+
+        // 2. DROP x then ADD x while IDLE -> refused & latched, 0 new rows written.
+        let t_idle = format!("b245_idle_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_idle}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_idle}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_idle}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_idle).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_idle}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_idle}` ADD COLUMN akhir VARCHAR(80)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e2 = run_cl(&my_dsn, &ch_dsn, &t_idle)
+            .await
+            .expect_err("changelog DROP+ADD idle must be refused")
+            .to_string();
+        assert!(
+            e2.contains("include DROP COLUMN akhir followed by re-adding that column")
+                && e2.contains("Resync all")
+                && !e2.contains("Resync for this table"),
+            "unexpected B245 idle error: {e2}"
+        );
+        assert_eq!(ch_count(&ch_conn, &t_idle).await, 1);
+        run_cl(&my_dsn, &ch_dsn, &t_idle)
+            .await
+            .expect_err("changelog DROP+ADD idle retry must stay latched");
+        eprintln!("[b245] server={ver} PASS 2: changelog DROP+ADD idle refused & latched");
+
+        // 3. Single ALTER: DROP x, ADD x -> refused & latched!
+        let t_one = format!("b245_one_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_one}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_one}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_one}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_one).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_one}` DROP COLUMN akhir, ADD COLUMN akhir VARCHAR(80)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_one}` VALUES (2, 'new2')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e3 = run_cl(&my_dsn, &ch_dsn, &t_one)
+            .await
+            .expect_err("changelog single-ALTER DROP+ADD must be refused")
+            .to_string();
+        assert!(
+            e3.contains("include DROP COLUMN akhir followed by re-adding that column")
+                && e3.contains("Resync all"),
+            "unexpected single-ALTER error: {e3}"
+        );
+        assert_eq!(ch_count(&ch_conn, &t_one).await, 1);
+        eprintln!("[b245] server={ver} PASS 3: changelog single-ALTER DROP+ADD refused");
+
+        // 4. Plain DROP x while IDLE -> succeeds; while BUSY -> refused (same as a770a5d).
+        let t_drop_idle = format!("b245_drop_idle_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_drop_idle}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_drop_idle}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_idle}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_idle).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_drop_idle}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_idle}` VALUES (2)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_idle)
+            .await
+            .expect("plain DROP while idle in changelog must succeed");
+        assert_eq!(ch_count(&ch_conn, &t_drop_idle).await, 2);
+
+        let t_drop_busy = format!("b245_drop_busy_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_drop_busy}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_drop_busy}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_busy}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_busy).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_busy}` VALUES (2, 'pre2')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_drop_busy}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_busy}` VALUES (3)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_busy)
+            .await
+            .expect_err("plain DROP while busy in changelog stays refused like a770a5d");
+        eprintln!("[b245] server={ver} PASS 4: plain DROP idle ok, plain DROP busy refused");
+
+        // 5. DROP EMAIL then ADD email -> refused in changelog!
+        let t_ci = format!("b245_ci_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_ci}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_ci}` (id BIGINT PRIMARY KEY, `EMAIL` VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ci}` VALUES (1, 'a@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_ci).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_ci}` DROP COLUMN `EMAIL`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_ci}` ADD COLUMN `email` VARCHAR(80)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e5 = run_cl(&my_dsn, &ch_dsn, &t_ci)
+            .await
+            .expect_err("changelog DROP EMAIL + ADD email must be refused")
+            .to_string();
+        assert!(
+            e5.contains("include DROP COLUMN EMAIL followed by re-adding that column")
+                && e5.contains("Resync all"),
+            "unexpected B245 case-insensitive DROP+ADD error: {e5}"
+        );
+        eprintln!("[b245] server={ver} PASS 5: changelog DROP EMAIL + ADD email refused");
+
+        // 6. Case-only rename (`Email` -> `email`) in changelog -> keeps running!
+        let t_case = format!("b245_case_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_case}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_case}` (id BIGINT PRIMARY KEY, `Email` VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_case}` VALUES (1, 'a@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_case).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_case}` VALUES (2, 'b@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_case}` RENAME COLUMN `Email` TO `email`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_case}` VALUES (3, 'c@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        ch_conn
+            .exec(&format!(
+                "ALTER TABLE `{t_case}` ADD COLUMN IF NOT EXISTS `email` Nullable(String)"
+            ))
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_case)
+            .await
+            .expect("case-only rename in changelog must keep running");
+        assert_eq!(ch_count(&ch_conn, &t_case).await, 3);
+        eprintln!("[b245] server={ver} PASS 6: changelog case-only rename Email->email succeeded");
+
+        for t in [&t_busy, &t_idle, &t_one, &t_drop_idle, &t_drop_busy, &t_ci, &t_case] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
+            let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{t}`")).await;
+        }
+    }
+
+    #[test]
+    fn b245_unit_drop_only_drop_readd_and_drop_if_exists_both_modes() {
+        use crate::logbased::myalter::ColOp;
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let before = s(&["id", "akhir"]);
+
+        for changelog in [false, true] {
+            // 1. Plain DROP (column no longer in live catalog) -> OK in both CDC and changelog.
+            let drop_op = [ColOp::Drop {
+                name: "akhir".into(),
+                if_exists: false,
+            }];
+            assert!(
+                check_mysql_dropped_readd("app.t", &drop_op, Some(&before), &s(&["id"]), changelog)
+                    .is_ok()
+            );
+
+            // 2. DROP followed by ADD (column back in live catalog, exact or different case) -> REFUSED!
+            for cat in [s(&["id", "akhir"]), s(&["id", "AKHIR"])] {
+                let err = check_mysql_dropped_readd(
+                    "app.t",
+                    &drop_op,
+                    Some(&before),
+                    &cat,
+                    changelog,
+                )
+                .expect_err("DROP+ADD must be refused in both modes");
+                assert!(
+                    err.starts_with(
+                        "log_based: app.t has 2 columns in the source catalog but the binlog events in this window include DROP COLUMN akhir followed by re-adding that column"
+                    ),
+                    "unexpected prefix (changelog={changelog}): {err}"
+                );
+                assert!(err.contains(" Recovery:"), "missing Recovery: in {err}");
+                if changelog {
+                    assert!(err.contains("Resync all") && !err.contains("Resync for this table"));
+                } else {
+                    assert!(err.contains("Resync for this table"));
+                }
+            }
+
+            // 3. MariaDB `DROP COLUMN IF EXISTS ghost` where `ghost` was NOT in `exact_before`
+            // (even if `ghost` was added later in the same window!) -> skipped as no-op!
+            let drop_if_absent = [ColOp::Drop {
+                name: "ghost".into(),
+                if_exists: true,
+            }];
+            assert!(
+                check_mysql_dropped_readd(
+                    "app.t",
+                    &drop_if_absent,
+                    Some(&before),
+                    &s(&["id", "akhir", "ghost"]),
+                    changelog,
+                )
+                .is_ok()
+            );
+
+            // 4. MariaDB `DROP COLUMN IF EXISTS akhir` where `akhir` WAS in `exact_before` and
+            // is back in live catalog -> REFUSED!
+            let drop_if_present = [ColOp::Drop {
+                name: "akhir".into(),
+                if_exists: true,
+            }];
+            assert!(
+                check_mysql_dropped_readd(
+                    "app.t",
+                    &drop_if_present,
+                    Some(&before),
+                    &s(&["id", "akhir"]),
+                    changelog,
+                )
+                .is_err()
+            );
         }
     }
 }
