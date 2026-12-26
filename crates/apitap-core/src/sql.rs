@@ -5628,6 +5628,7 @@ fn fold_probe<'m>(
     let na = p.aggs.len();
     let deadline = sql_deadline();
     let mut deadline_ticks: u32 = 0;
+    let mut last_cg_bytes: u64 = cg.as_deref().map_or(0, |g| g.bytes);
     let ps = p.agg_side;
     let pgroup = sx.is_some_and(|x| !x.0.pgroup.is_empty());
     let has_local = !p.sides[ps].local.is_empty() || !p.sides[ps].semis.is_empty();
@@ -5949,6 +5950,7 @@ fn fold_probe<'m>(
                             tmp_ck.extend_from_slice(v);
                         }
                     }
+                    let prev_len = cg_ref.keys.len();
                     let id = cg_ref.id(tmp_ck)?;
                     flat_to_cg[flat] = id;
                     let c = id as usize;
@@ -5957,6 +5959,9 @@ fn fold_probe<'m>(
                     }
                     if hit.len() <= c {
                         hit.resize(c + 1, false);
+                    }
+                    if cg_ref.keys.len() > prev_len && (cg_ref.keys.len() & 1023) == 0 {
+                        groups_check(cg_ref, accs.len(), hit.len())?;
                     }
                     Ok(id)
                 }
@@ -6834,6 +6839,7 @@ fn fold_probe<'m>(
                             ck.extend_from_slice(v);
                         }
                     }
+                    let prev_len = cg.keys.len();
                     let tail = &ck[4..];
                     let c = if tail.len() <= 24 {
                         let slot = ((g as usize).wrapping_mul(31)
@@ -6865,6 +6871,16 @@ fn fold_probe<'m>(
                     }
                     if hit.len() <= c {
                         hit.resize(c + 1, false);
+                    }
+                    // B231: Check group memory budget mid-probe whenever new groups
+                    // accumulate (every 1024 new groups or +1 MiB of key bytes) so a
+                    // many-to-many join cannot blow past a 256 MB cage within a single batch.
+                    if cg.keys.len() > prev_len
+                        && ((cg.keys.len() & 1023) == 0
+                            || cg.bytes.saturating_sub(last_cg_bytes) >= (1 << 20))
+                    {
+                        last_cg_bytes = cg.bytes;
+                        groups_check(cg, accs.len(), hit.len())?;
                     }
                     c
                 }
@@ -7809,11 +7825,32 @@ fn sql_deadline() -> Option<std::time::Instant> {
     SQL_DEADLINE.try_with(|d| *d).ok().flatten()
 }
 
+/// B231: Number of active `sql::run*` statements running concurrently in this process,
+/// used to divide the per-statement `group_budget` under memory-limited cages.
+static ACTIVE_SQL_STATEMENTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveSqlGuard;
+
+impl ActiveSqlGuard {
+    fn enter() -> Self {
+        ACTIVE_SQL_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveSqlGuard {
+    fn drop(&mut self) {
+        ACTIVE_SQL_STATEMENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Run one statement with its own [`STMT_HEADROOM`], [`STMT_PLAN`], and [`SQL_DEADLINE`].
 async fn statement_scope_with_deadline<T>(
     deadline: Option<std::time::Instant>,
     f: impl std::future::Future<Output = T>,
 ) -> T {
+    let _active = ActiveSqlGuard::enter();
     SQL_DEADLINE
         .scope(
             deadline,
@@ -8292,11 +8329,23 @@ fn topn_cut(p: &Plan, groups: &mut Groups, accs: &mut Vec<Acc>, spare: &mut Grou
     Ok(())
 }
 
+/// Compute per-statement group memory budget from `mem_limit` and concurrent
+/// active SQL statements (B231): single query keeps `m / 8` (32 MiB at 256 MiB),
+/// concurrent queries share `m / 8` down to an 8 MiB floor.
+fn group_budget_for(mem_limit: Option<u64>, active: usize) -> u64 {
+    match mem_limit {
+        None => 512 << 20,
+        Some(m) => {
+            let base = m / 8;
+            let div = active.max(1) as u64;
+            (base / div).max(8 << 20).min(base)
+        }
+    }
+}
+
 /// The bytes a GROUP BY's groups may hold (keys, index, accumulators):
 /// `APITAP_SQL_GROUP_BYTES` (a test lever), else an eighth of the memory
-/// limit, else 512 MiB. An eighth: the finalize copies the groups up to
-/// three times (`combine`, `strip`, `collate`), and a key-range pass holds
-/// its own groups beside the kept ones (TPC-H Q13/Q16 10g seed died at a quarter).
+/// limit shared across active concurrent SQL statements (B231), else 512 MiB.
 fn group_budget() -> u64 {
     if let Some(b) = std::env::var("APITAP_SQL_GROUP_BYTES")
         .ok()
@@ -8305,7 +8354,8 @@ fn group_budget() -> u64 {
     {
         return b;
     }
-    crate::pipeline::mem_limit_bytes().map_or(512 << 20, |m| m / 8)
+    let active = ACTIVE_SQL_STATEMENTS.load(std::sync::atomic::Ordering::Acquire);
+    group_budget_for(crate::pipeline::mem_limit_bytes(), active)
 }
 
 fn groups_bytes(g: &Groups, accs: usize, hit: usize) -> u64 {
@@ -17671,5 +17721,148 @@ mod tests {
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{pg_tbl}\"")).execute(&pg_pool).await;
         let _ = sqlx::query(&format!("DROP VIEW IF EXISTS `{my_tbl}_slow`")).execute(&my_pool).await;
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_tbl}`")).execute(&my_pool).await;
+    }
+
+    #[test]
+    fn b231_unit_shared_group_budget_scales_with_active_statements() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(group_budget_for(None, 1), 512 * MB);
+        assert_eq!(group_budget_for(None, 4), 512 * MB);
+        // 256 MiB cage: 1 active = 32 MiB (unchanged), 2 active = 16 MiB each, 4+ = 8 MiB floor
+        assert_eq!(group_budget_for(Some(256 * MB), 0), 32 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), 1), 32 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), 2), 16 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), 4), 8 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), 8), 8 * MB);
+        // 1 GiB cage: 1 active = 128 MiB, 2 active = 64 MiB
+        assert_eq!(group_budget_for(Some(1024 * MB), 1), 128 * MB);
+        assert_eq!(group_budget_for(Some(1024 * MB), 2), 64 * MB);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres 16 + MySQL 8.4 (TEST_PG_DSN, TEST_MY_DSN)"]
+    async fn b231_real_db_many_to_many_join_refused_without_oom() {
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let phase = std::env::var("B231_PHASE").unwrap_or_else(|_| "all".to_string());
+        let tbl = std::env::var("B231_TABLE").unwrap_or_else(|_| "b231_berat".to_string());
+
+        if phase == "prep" || phase == "all" {
+            let pg_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&pg_dsn)
+                .await
+                .unwrap();
+            let my_pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(4)
+                .connect(&my_dsn)
+                .await
+                .unwrap();
+            sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\""))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE public.\"{tbl}\" (id INT PRIMARY KEY, k INT NOT NULL, isi TEXT NOT NULL)"
+            ))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO public.\"{tbl}\" SELECT g, (g % 20) + 1, 'pg_' || lpad(g::text, 10, '0') || '_' || repeat('x', 40) FROM generate_series(1, 60000) g"
+            ))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`"))
+                .execute(&my_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{tbl}` (id INT PRIMARY KEY, k INT NOT NULL, isi VARCHAR(80) NOT NULL)"
+            ))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+            let mut vals = Vec::with_capacity(1000);
+            for start in (1..=60000).step_by(1000) {
+                vals.clear();
+                for g in start..start + 1000 {
+                    vals.push(format!("({g},{},'my_{g:010}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')", (g % 20) + 1));
+                }
+                let q = format!("INSERT INTO `{tbl}` VALUES {}", vals.join(","));
+                sqlx::query(&q).execute(&my_pool).await.unwrap();
+            }
+            eprintln!("[b231] PREP done: 60000 PG + 60000 MySQL rows with 20 keys on {tbl}");
+            if phase == "prep" {
+                return;
+            }
+        }
+
+        let mut sources = HashMap::new();
+        sources.insert("pg".to_string(), pg_dsn);
+        sources.insert("my".to_string(), my_dsn);
+
+        // 1. Exact QA B231 repro: 60k x 60k on 20 keys (180M pairs) + ORDER BY + LIMIT 5
+        //    MUST be refused cleanly with "groups past their memory budget" (0 OOM!)
+        let t0 = std::time::Instant::now();
+        let err = match run_with_timeout(
+            &format!(
+                "SELECT a.isi, b.isi AS isi2 FROM pg.{tbl} a JOIN my.{tbl} b ON a.k = b.k ORDER BY a.isi DESC, b.isi LIMIT 5"
+            ),
+            &sources,
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("B231 runaway many-to-many join must be refused by group memory budget"),
+        };
+        let elapsed = t0.elapsed().as_secs_f64();
+        assert!(
+            err.contains(GROUPS_OVER),
+            "expected '{GROUPS_OVER}', got: {err}"
+        );
+        eprintln!(
+            "[b231] PASS 1: runaway JOIN refused cleanly in {elapsed:.2}s (mem_limit={:?}): {err}",
+            crate::pipeline::mem_limit_bytes()
+        );
+
+        // 2. Cooperative CPU-bound JOIN timeout (B225/B230): 180M-pair aggregated
+        //    JOIN with 2s timeout stops cooperatively inside `fold_probe` at ~2s!
+        let t_cpu = std::time::Instant::now();
+        let cpu_err = match run_with_timeout(
+            &format!(
+                "SELECT a.k, COUNT(*) AS cnt FROM pg.{tbl} a JOIN my.{tbl} b ON a.k = b.k GROUP BY a.k ORDER BY a.k"
+            ),
+            &sources,
+            Some(std::time::Duration::from_secs(2)),
+        )
+        .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("CPU-heavy 180M-pair join in debug mode should time out at 2s"),
+        };
+        let cpu_elapsed = t_cpu.elapsed().as_secs_f64();
+        assert!(
+            cpu_err.contains("sql: query timed out"),
+            "expected cooperative timeout, got: {cpu_err}"
+        );
+        assert!(cpu_elapsed < 8.0, "cooperative join timeout took too long: {cpu_elapsed:.2}s");
+        eprintln!("[b231] PASS 2: cooperative CPU join timeout fired cleanly in {cpu_elapsed:.2}s");
+
+        // 3. Safe aggregated JOIN on the same 20 keys (filtered slice) MUST still succeed!
+        let ok = run_with_timeout(
+            &format!(
+                "SELECT a.k, COUNT(*) AS cnt FROM pg.{tbl} a JOIN my.{tbl} b ON a.k = b.k WHERE a.id <= 2000 AND b.id <= 2000 GROUP BY a.k ORDER BY a.k"
+            ),
+            &sources,
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect("safe aggregated GROUP BY a.k join on 20 keys must still succeed");
+        assert_eq!(ok.batch.rows, 20);
+        eprintln!("[b231] PASS 3: safe GROUP BY a.k join succeeded (20 rows)");
     }
 }
