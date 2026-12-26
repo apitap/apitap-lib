@@ -1402,6 +1402,10 @@ pub(crate) struct MySession {
     pub keep_old: bool,
     /// ClickHouse replica mode: allow zero-copy `TupleCells::BinlogRaw` rows.
     pub raw_binlog: bool,
+    /// Destination treats column names case-sensitively (ClickHouse, Postgres):
+    /// on non-changelog CDC, case-only renames (`Email` -> `email`) create a
+    /// distinct column at the destination and must be refused like any rename.
+    pub dest_case_sensitive: bool,
     /// A committed transaction whose ops went to disk past
     /// `APITAP_TX_BUF_BYTES` (A2), replayed in window-sized chunks by the next
     /// drains before the binlog is read again.
@@ -1879,6 +1883,25 @@ pub(crate) async fn drain_binlog(
                                 let (reordered_arc, needs_named) = if *full_names == sc.names {
                                     (Arc::new(sc.clone()), false)
                                 } else {
+                                    if !changelog && sess.dest_case_sensitive {
+                                        for want in full_names {
+                                            if !sc.names.iter().any(|c| c == want) {
+                                                if let Some(new_n) = sc
+                                                    .names
+                                                    .iter()
+                                                    .find(|c| c.eq_ignore_ascii_case(want))
+                                                {
+                                                    sess.note_refused_rename(
+                                                        &q,
+                                                        Some((want.clone(), new_n.clone())),
+                                                    );
+                                                    return Err(Error::InvalidInput(
+                                                        mysql_renamed_error(&q, want, new_n),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
                                     let r = sc.reorder_by_names(full_names).map_err(|missing| {
                                         sess.note_refused(&q);
                                         Error::InvalidInput(format!(
@@ -1985,6 +2008,21 @@ pub(crate) async fn drain_binlog(
                                             .iter()
                                             .zip(sc.names.iter())
                                             .all(|(a, b)| a.eq_ignore_ascii_case(b));
+                                    if matches_prefix && !changelog && sess.dest_case_sensitive {
+                                        if let Some((old_n, new_n)) = live
+                                            .iter()
+                                            .zip(sc.names.iter())
+                                            .find(|(a, b)| a != b)
+                                        {
+                                            sess.note_refused_rename(
+                                                &q,
+                                                Some((old_n.clone(), new_n.clone())),
+                                            );
+                                            return Err(Error::InvalidInput(mysql_renamed_error(
+                                                &q, old_n, new_n,
+                                            )));
+                                        }
+                                    }
                                     if !matches_prefix {
                                         sess.note_refused(&q);
                                         return Err(Error::InvalidInput(format!(
@@ -2646,6 +2684,15 @@ pub(crate) async fn drain_binlog(
                                                     Some(LiveColState::Exact(c)) => Some(c.as_slice()),
                                                     _ => None,
                                                 };
+                                            // For CDC on case-sensitive destinations (ClickHouse,
+                                            // Postgres), a case-only rename (`Email` -> `email`,
+                                            // including `CHANGE email email` when the prior column
+                                            // was `Email`) creates a distinct column at the
+                                            // destination and must be refused. For MySQL/MariaDB/
+                                            // BigQuery and for changelog's swap/re-add guard,
+                                            // only case-insensitive name changes count as renames.
+                                            let cdc_case_sensitive =
+                                                !changelog && sess.dest_case_sensitive;
                                             let renamed_pairs: Vec<(&str, &str)> = ops
                                                 .iter()
                                                 .filter_map(|op| match op {
@@ -2659,15 +2706,28 @@ pub(crate) async fn drain_binlog(
                                                         new_name,
                                                         if_exists,
                                                         ..
-                                                    } if !old_name.eq_ignore_ascii_case(new_name) => {
+                                                    } => {
+                                                        let prior_match = exact_before.and_then(|cols| {
+                                                            cols.iter()
+                                                                .find(|c| c.eq_ignore_ascii_case(old_name))
+                                                                .map(String::as_str)
+                                                        });
                                                         if *if_exists
-                                                            && exact_before.is_some_and(|cols| {
-                                                                !cols.iter().any(|c| c.eq_ignore_ascii_case(old_name))
-                                                            })
+                                                            && exact_before.is_some()
+                                                            && prior_match.is_none()
                                                         {
-                                                            None
+                                                            return None;
+                                                        }
+                                                        let eff_old = prior_match.unwrap_or(old_name.as_str());
+                                                        let is_rename = if cdc_case_sensitive {
+                                                            eff_old != new_name.as_str()
                                                         } else {
-                                                            Some((old_name.as_str(), new_name.as_str()))
+                                                            !eff_old.eq_ignore_ascii_case(new_name)
+                                                        };
+                                                        if is_rename {
+                                                            Some((eff_old, new_name.as_str()))
+                                                        } else {
+                                                            None
                                                         }
                                                     }
                                                     _ => None,
@@ -7469,7 +7529,8 @@ mod tests {
         .await
         .expect("ENUM('FIRST','AFTER','DROP') + non-column ALTER must succeed");
 
-        // Now generated VIRTUAL column MUST fail closed!
+        // Generated VIRTUAL column at the end must succeed on MySQL 8.4 (writes VIRTUAL values
+        // in binlog_row_image=FULL just like ordinary columns) and land the computed value!
         sqlx::query(&format!(
             "ALTER TABLE `{my_db}`.`{tricky_tbl}` ADD COLUMN g INT GENERATED ALWAYS AS (ver + 1) VIRTUAL"
         ))
@@ -7482,15 +7543,27 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let gen_err = Box::pin(crate::transfer(
+        ch_q(
+            &ch_db,
+            &format!("ALTER TABLE `{ch_db}`.`{tricky_tbl}` ADD COLUMN g Nullable(Int32)"),
+        )
+        .await;
+        Box::pin(crate::transfer(
             &my_dsn,
             &ch_dsn,
             &format!("{my_db}.{tricky_tbl}"),
             &cdc_opts(&tricky_tbl),
         ))
         .await
-        .expect_err("VIRTUAL generated column must fail closed");
-        assert!(gen_err.to_string().contains("generated"));
+        .expect("VIRTUAL generated column at end must succeed");
+        let g_val = ch_q(
+            &ch_db,
+            &format!(
+                "SELECT g FROM `{ch_db}`.`{tricky_tbl}` FINAL WHERE id = 3 FORMAT TabSeparatedRaw"
+            ),
+        )
+        .await;
+        assert_eq!(g_val.trim(), "4", "VIRTUAL generated column value must land: {g_val}");
 
         // Part C3: DROP COLUMN v then ADD COLUMN v back (same name) MUST fail closed!
         let dr_tbl = format!("b204_drop_readd_{tag}");
@@ -8261,5 +8334,568 @@ mod tests {
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_readd}`")).execute(&pool).await;
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_readd}`")).execute(&pool).await;
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_swap}`")).execute(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.4 + ClickHouse + Postgres (TEST_MY_DSN, TEST_CH_DSN, TEST_PG_DSN)"]
+    async fn b204_real_db_case_only_rename_clickhouse_postgres_mysql() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let my_dest_dsn = std::env::var("TEST_MY_DEST_DSN").unwrap_or_else(|_| {
+            // Use a separate schema `app_dest` on the same MySQL server.
+            let base = my_dsn.rsplit_once('/').map(|(b, _)| b).unwrap_or(&my_dsn);
+            format!("{base}/app_dest")
+        });
+
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .expect("connect mysql");
+        sqlx::query("CREATE DATABASE IF NOT EXISTS `app_dest`")
+            .execute(&pool)
+            .await
+            .expect("create app_dest");
+
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let make_src = |pool: &sqlx::MySqlPool, tbl: &str, col_name: &str| {
+            let pool = pool.clone();
+            let tbl = tbl.to_string();
+            let col_name = col_name.to_string();
+            async move {
+                sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(&format!(
+                    "CREATE TABLE `{tbl}` (id BIGINT PRIMARY KEY, `{col_name}` VARCHAR(64))"
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(&format!("INSERT INTO `{tbl}` VALUES (1, 'a@x.com')"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let run_cdc = |src: &str, dst: &str, tbl: &str, changelog: bool| {
+            let src = src.to_string();
+            let dst = dst.to_string();
+            let tbl = tbl.to_string();
+            async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    changelog,
+                    dest_table: Some(tbl.clone()),
+                    ..crate::TransferOptions::default()
+                };
+                Box::pin(crate::transfer(&src, &dst, &tbl, &opts)).await
+            }
+        };
+
+        // 1. ClickHouse CDC: idle RENAME Email->email refused & latched on retry.
+        let t_ch_idle = format!("case_ch_idle_{tag}");
+        make_src(&pool, &t_ch_idle, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_idle, false).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_idle}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let e1 = run_cdc(&my_dsn, &ch_dsn, &t_ch_idle, false)
+            .await
+            .expect_err("CH CDC idle case-only rename must be refused")
+            .to_string();
+        assert!(
+            e1.contains("renamed column `Email` to `email` in the binlog")
+                && e1.contains("changing columns again will not recover"),
+            "unexpected CH idle error: {e1}"
+        );
+        let e1_retry = run_cdc(&my_dsn, &ch_dsn, &t_ch_idle, false)
+            .await
+            .expect_err("CH CDC latched retry must stay refused")
+            .to_string();
+        assert!(
+            e1_retry.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected CH retry error: {e1_retry}"
+        );
+        eprintln!("[b204-case] PASS 1a: ClickHouse CDC idle RENAME Email->email refused & latched");
+
+        // 1b. ClickHouse CDC: busy CHANGE Email email refused & latched.
+        let t_ch_busy = format!("case_ch_busy_{tag}");
+        make_src(&pool, &t_ch_busy, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_busy, false).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_busy}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_busy}` CHANGE COLUMN `Email` `email` VARCHAR(100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_busy}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e1b = run_cdc(&my_dsn, &ch_dsn, &t_ch_busy, false)
+            .await
+            .expect_err("CH CDC busy CHANGE Email->email must be refused")
+            .to_string();
+        assert!(
+            e1b.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected CH busy error: {e1b}"
+        );
+        eprintln!("[b204-case] PASS 1b: ClickHouse CDC busy CHANGE Email->email refused");
+
+        // 1c. ClickHouse CDC: exact same-case CHANGE email email succeeds.
+        let t_ch_same = format!("case_ch_same_{tag}");
+        make_src(&pool, &t_ch_same, "email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_same, false).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_same}` CHANGE COLUMN `email` `email` VARCHAR(120)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_same}` VALUES (2, 'ok@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_same, false)
+            .await
+            .expect("CH CDC exact same-case CHANGE email email must succeed");
+        eprintln!("[b204-case] PASS 1c: ClickHouse CDC CHANGE email email succeeded");
+
+        // 1d. ClickHouse CDC: DROP Email + ADD email refused.
+        let t_ch_da = format!("case_ch_da_{tag}");
+        make_src(&pool, &t_ch_da, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_da, false).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_ch_da}` DROP COLUMN `Email`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_da}` ADD COLUMN `email` VARCHAR(64)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let e1d = run_cdc(&my_dsn, &ch_dsn, &t_ch_da, false)
+            .await
+            .expect_err("CH CDC DROP Email + ADD email must be refused")
+            .to_string();
+        assert!(
+            e1d.contains("DROP COLUMN Email") && e1d.contains("followed by re-adding"),
+            "unexpected CH DROP+ADD error: {e1d}"
+        );
+        eprintln!("[b204-case] PASS 1d: ClickHouse CDC DROP Email + ADD email refused");
+
+        // 2. ClickHouse Changelog: busy RENAME Email->email keeps running (not refused by drain_binlog;
+        // once destination adds the new column `email` as agent auto_schema_evolution does, rows land).
+        let t_ch_cl = format!("case_ch_cl_{tag}");
+        make_src(&pool, &t_ch_cl, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_cl, true).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_cl}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_cl}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_cl}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ch_cl_first = run_cdc(&my_dsn, &ch_dsn, &t_ch_cl, true).await;
+        match ch_cl_first {
+            Ok(_) => {}
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("column email is not in the destination table")
+                        && !msg.contains("renamed column"),
+                    "CH changelog must NOT refuse case-only rename, got: {msg}"
+                );
+                // Simulate agent auto_schema_evolution adding the new column in ClickHouse.
+                let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+                ch_conn
+                    .exec(&format!("ALTER TABLE `{t_ch_cl}` ADD COLUMN IF NOT EXISTS `email` Nullable(String)"))
+                    .await
+                    .unwrap();
+                run_cdc(&my_dsn, &ch_dsn, &t_ch_cl, true)
+                    .await
+                    .expect("CH changelog busy case-only rename must keep running after dest ADD COLUMN");
+            }
+        }
+        eprintln!("[b204-case] PASS 2: ClickHouse Changelog busy RENAME Email->email succeeded");
+
+        // 3. Postgres CDC: busy RENAME Email->email refused & latched; exact same-case CHANGE succeeds.
+        let t_pg_cdc = format!("case_pg_cdc_{tag}");
+        make_src(&pool, &t_pg_cdc, "Email").await;
+        run_cdc(&my_dsn, &pg_dsn, &t_pg_cdc, false).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_pg_cdc}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_pg_cdc}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_pg_cdc}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e3 = run_cdc(&my_dsn, &pg_dsn, &t_pg_cdc, false)
+            .await
+            .expect_err("PG CDC busy case-only rename must be refused")
+            .to_string();
+        assert!(
+            e3.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected PG CDC error: {e3}"
+        );
+        let e3_retry = run_cdc(&my_dsn, &pg_dsn, &t_pg_cdc, false)
+            .await
+            .expect_err("PG CDC retry must stay latched")
+            .to_string();
+        assert!(
+            e3_retry.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected PG CDC retry error: {e3_retry}"
+        );
+        // Postgres CDC: exact same-case CHANGE email email succeeds.
+        let t_pg_same = format!("case_pg_same_{tag}");
+        make_src(&pool, &t_pg_same, "email").await;
+        run_cdc(&my_dsn, &pg_dsn, &t_pg_same, false).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_pg_same}` CHANGE COLUMN `email` `email` VARCHAR(120)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_pg_same}` VALUES (2, 'ok@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &pg_dsn, &t_pg_same, false)
+            .await
+            .expect("PG CDC exact same-case CHANGE email email must succeed");
+        eprintln!("[b204-case] PASS 3: Postgres CDC busy RENAME refused & latched; CHANGE email email succeeded");
+
+        // 4. MySQL destination CDC: busy RENAME Email->email AND CHANGE email->Email BOTH succeed!
+        let t_my_cdc = format!("case_my_cdc_{tag}");
+        make_src(&pool, &t_my_cdc, "Email").await;
+        run_cdc(&my_dsn, &my_dest_dsn, &t_my_cdc, false).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_my_cdc}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_my_cdc}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_my_cdc}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &my_dest_dsn, &t_my_cdc, false)
+            .await
+            .expect("MySQL dest CDC busy RENAME Email->email must succeed");
+        let dest_rows: Vec<(i64, String)> = sqlx::query_as(&format!(
+            "SELECT id, email FROM `app_dest`.`{t_my_cdc}` ORDER BY id"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            dest_rows,
+            vec![
+                (1, "a@x.com".to_string()),
+                (2, "pre@x.com".to_string()),
+                (3, "post@x.com".to_string()),
+            ]
+        );
+        // Also verify MySQL dest CDC CHANGE COLUMN `email` `Email` VARCHAR(100) succeeds.
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_my_cdc}` CHANGE COLUMN `email` `Email` VARCHAR(100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_my_cdc}` VALUES (4, 'post2@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &my_dest_dsn, &t_my_cdc, false)
+            .await
+            .expect("MySQL dest CDC CHANGE email->Email must succeed");
+        let dest_cnt: (i64,) = sqlx::query_as(&format!(
+            "SELECT COUNT(*) FROM `app_dest`.`{t_my_cdc}`"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(dest_cnt.0, 4);
+        eprintln!("[b204-case] PASS 4: MySQL dest CDC busy RENAME & CHANGE succeeded with all 4 rows");
+
+        // 5. Busy VIRTUAL generated column ADD (both CDC and Changelog) to ClickHouse:
+        // must keep running and land the computed VIRTUAL value without failing closed!
+        let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        for (lbl, cl) in [("cdc", false), ("cl", true)] {
+            let tv = format!("virt_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{tv}`"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{tv}` (id BIGINT PRIMARY KEY, ver INT)"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{tv}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &tv, cl).await.unwrap();
+            // Busy write -> VIRTUAL generated ADD -> post-ALTER write!
+            sqlx::query(&format!("INSERT INTO `{tv}` VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{tv}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{tv}` (id, ver) VALUES (3, 30)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            // Simulate agent auto_schema_evolution adding `g` in ClickHouse if missing.
+            match run_cdc(&my_dsn, &ch_dsn, &tv, cl).await {
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains("column g is not in the destination table"),
+                        "VIRTUAL generated ADD ({lbl}) must NOT be refused by myalter/drain_binlog, got: {msg}"
+                    );
+                    ch_conn
+                        .exec(&format!(
+                            "ALTER TABLE `{tv}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"
+                        ))
+                        .await
+                        .unwrap();
+                    run_cdc(&my_dsn, &ch_dsn, &tv, cl)
+                        .await
+                        .expect("VIRTUAL generated ADD must succeed after dest ADD COLUMN");
+                }
+            }
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{tv}`"))
+                .execute(&pool)
+                .await;
+            let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{tv}`")).await;
+        }
+        eprintln!("[b204-case] PASS 5: ClickHouse CDC & Changelog busy VIRTUAL generated column ADD succeeded");
+
+        // Cleanup MySQL source + dest tables.
+        for t in [
+            &t_ch_idle, &t_ch_busy, &t_ch_same, &t_ch_da, &t_ch_cl, &t_pg_cdc, &t_pg_same, &t_my_cdc,
+        ] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `app_dest`.`{t}`"))
+                .execute(&pool)
+                .await;
+        }
+        if let Ok(pg_pool) = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&pg_dsn)
+            .await
+        {
+            for t in [&t_pg_cdc, &t_pg_same] {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t}\""))
+                    .execute(&pg_pool)
+                    .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL/MariaDB + ClickHouse (TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b204_real_db_virtual_generated_end_and_middle_mysql_mariadb() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .expect("connect mysql/mariadb");
+        let (ver,): (String,) = sqlx::query_as("SELECT VERSION()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let run_cdc = |src: &str, dst: &str, tbl: &str, changelog: bool| {
+            let src = src.to_string();
+            let dst = dst.to_string();
+            let tbl = tbl.to_string();
+            async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    changelog,
+                    dest_table: Some(tbl.clone()),
+                    ..crate::TransferOptions::default()
+                };
+                Box::pin(crate::transfer(&src, &dst, &tbl, &opts)).await
+            }
+        };
+
+        for (lbl, cl) in [("cdc", false), ("cl", true)] {
+            // Case A: VIRTUAL at END, busy table (pre-ALTER write + ALTER + post-ALTER write).
+            let t_end = format!("virt_end_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t_end}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{t_end}` (id BIGINT PRIMARY KEY, ver INT)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_end}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &t_end, cl).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_end}` VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{t_end}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_end}` (id, ver) VALUES (3, 30)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ch_conn
+                .exec(&format!("ALTER TABLE `{t_end}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"))
+                .await
+                .unwrap();
+            let res_end = run_cdc(&my_dsn, &ch_dsn, &t_end, cl).await;
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=END result={res_end:?}");
+            res_end.expect("busy VIRTUAL at END must succeed");
+            let q_rows = format!("SELECT id, ver, coalesce(g, 'NULL') FROM `{t_end}` ORDER BY id FORMAT TabSeparatedRaw");
+            let rows_txt = ch_conn.query_stream(&q_rows).await.unwrap().text().await.unwrap();
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=END rows:\n{}", rows_txt.trim());
+            assert!(
+                rows_txt.contains("3\t30\tg:3:30"),
+                "server={ver} mode={lbl} pos=END missing expected VIRTUAL value g:3:30 in:\n{rows_txt}"
+            );
+
+            // Case B: VIRTUAL in MIDDLE (`AFTER id`), busy table (pre-ALTER write + ALTER + post-ALTER write).
+            let t_mid = format!("virt_mid_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t_mid}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{t_mid}` (id BIGINT PRIMARY KEY, ver INT)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &t_mid, cl).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid}` VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{t_mid}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL AFTER id"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid}` (id, ver) VALUES (3, 30)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ch_conn
+                .exec(&format!("ALTER TABLE `{t_mid}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"))
+                .await
+                .unwrap();
+            let res_mid = run_cdc(&my_dsn, &ch_dsn, &t_mid, cl).await;
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=MIDDLE_BUSY result={res_mid:?}");
+            // With binlog_row_metadata=MINIMAL, inserting a column in the middle while pre-ALTER
+            // rows exist in the same window MUST fail closed (just like any ordinary ADD AFTER).
+            assert!(
+                res_mid.is_err(),
+                "server={ver} mode={lbl} pos=MIDDLE_BUSY must refuse positional shift under MINIMAL metadata"
+            );
+
+            // Case C: VIRTUAL in MIDDLE (`AFTER id`), idle table (no pre-ALTER write, only post-ALTER write).
+            let t_mid_idle = format!("virt_mid_idle_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t_mid_idle}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{t_mid_idle}` (id BIGINT PRIMARY KEY, ver INT)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid_idle}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &t_mid_idle, cl).await.unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{t_mid_idle}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL AFTER id"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid_idle}` (id, ver) VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ch_conn
+                .exec(&format!("ALTER TABLE `{t_mid_idle}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"))
+                .await
+                .unwrap();
+            let res_mid_idle = run_cdc(&my_dsn, &ch_dsn, &t_mid_idle, cl).await;
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=MIDDLE_IDLE result={res_mid_idle:?}");
+            res_mid_idle.expect("idle VIRTUAL AFTER id must succeed");
+            let q_idle = format!("SELECT id, ver, coalesce(g, 'NULL') FROM `{t_mid_idle}` ORDER BY id FORMAT TabSeparatedRaw");
+            let idle_txt = ch_conn.query_stream(&q_idle).await.unwrap().text().await.unwrap();
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=MIDDLE_IDLE rows:\n{}", idle_txt.trim());
+            assert!(
+                idle_txt.contains("2\t20\tg:2:20"),
+                "server={ver} mode={lbl} pos=MIDDLE_IDLE missing g:2:20 in:\n{idle_txt}"
+            );
+
+            for t in [&t_end, &t_mid, &t_mid_idle] {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
+                let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{t}`")).await;
+            }
+        }
     }
 }

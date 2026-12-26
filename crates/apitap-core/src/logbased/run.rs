@@ -1909,6 +1909,7 @@ async fn run_group_mysql(
             let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
             let (durable_tx, _durable_rx) = tokio::sync::watch::channel::<u64>(wm);
             let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
+            let dest_case_sensitive = matches!(tenure.dest(), Dest::Ch(_) | Dest::Pg(_));
             let inflight = raw_binlog.then(|| {
                 (
                     Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1947,6 +1948,7 @@ async fn run_group_mysql(
                         win_tx,
                         false,
                         raw_binlog,
+                        dest_case_sensitive,
                         inflight,
                         col_states,
                         dest_user_cols,

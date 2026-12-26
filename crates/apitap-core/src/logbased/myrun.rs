@@ -395,6 +395,9 @@ pub(crate) async fn drain_windows(
     // ClickHouse replica mode: scan full single-int-PK binlog rows zero-copy
     // as `TupleCells::BinlogRaw` and transcode directly to ClickHouse RowBinary.
     raw_binlog: bool,
+    // Case-sensitive destination column names (ClickHouse, Postgres): treat
+    // case-only renames (`Email` -> `email`) as column renames on CDC.
+    dest_case_sensitive: bool,
     // Optional in-flight apply RAM backpressure (live-RAM 1-window collapse on
     // raw-binlog ClickHouse cages).
     inflight: Option<(
@@ -532,6 +535,7 @@ pub(crate) async fn drain_windows(
             .collect::<HashMap<_, _>>(),
         keep_old,
         raw_binlog,
+        dest_case_sensitive,
         col_states,
         dest_user_cols,
         member_floors,

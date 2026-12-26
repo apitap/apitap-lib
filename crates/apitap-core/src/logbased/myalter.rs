@@ -401,23 +401,13 @@ fn parse_col_def_position(def: &[Tok]) -> std::result::Result<Option<ColPos>, St
     if top.is_empty() {
         return Err("column definition missing type".into());
     }
-    // Fail closed on VIRTUAL/STORED generated columns: MySQL omits VIRTUAL
-    // Generated columns: STORED / PERSISTENT generated columns ARE written in
-    // MySQL and MariaDB binlog row images just like ordinary columns, so they
-    // track cleanly. VIRTUAL generated columns (and bare `AS (...)`, which
-    // defaults to VIRTUAL) are omitted from binlog row images while appearing
-    // in information_schema, so fail closed on VIRTUAL.
-    let has_generated = top.iter().any(|&idx| {
-        def[idx].is_kw("generated")
-            || (def[idx].is_kw("as") && def.get(idx + 1).is_some_and(|t| t.is_punct('(')))
-    });
-    let has_virtual = top.iter().any(|&idx| def[idx].is_kw("virtual"));
-    let has_stored = top
-        .iter()
-        .any(|&idx| def[idx].is_kw("stored") || def[idx].is_kw("persistent"));
-    if has_virtual || (has_generated && !has_stored) {
-        return Err("virtual generated column in ALTER TABLE".into());
-    }
+    // Generated columns (both STORED/PERSISTENT and VIRTUAL / bare `AS (...)`):
+    // MySQL 8.x with `binlog_row_image=FULL` writes VIRTUAL generated column
+    // values in binlog row images just like ordinary columns, so tracking them
+    // as normal ADD/MODIFY/CHANGE keeps CDC/changelog running without false
+    // refusals. If any server/setting ever omits a VIRTUAL column from its
+    // binlog row image, `mysource.rs`'s `live.len() != map.cols.len()` check
+    // still fails closed before a single row is decoded.
 
     let last_pos = top.len() - 1;
     let last_idx = top[last_pos];
@@ -1318,10 +1308,19 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_on_generated_columns_versioned_add_and_tablespace() {
+    fn generated_virtual_columns_track_like_ordinary_add_and_other_unknowns_fail_closed() {
+        let virt = replay(
+            &["id", "ver"],
+            &[
+                "ALTER TABLE t ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL",
+                "ALTER TABLE t ADD COLUMN g2 INT AS (id + 1)",
+                "ALTER TABLE t ADD COLUMN g3 INT GENERATED ALWAYS AS (id * 2) VIRTUAL AFTER id",
+            ],
+        )
+        .unwrap();
+        assert_eq!(virt, vec!["id", "g3", "ver", "g", "g2"]);
+
         for bad in [
-            "ALTER TABLE t ADD COLUMN g INT GENERATED ALWAYS AS (id + 1) VIRTUAL",
-            "ALTER TABLE t ADD COLUMN g INT AS (id + 1)",
             "ALTER TABLE t /*!99999 ADD COLUMN x INT */",
             "ALTER TABLE t DISCARD TABLESPACE",
             "ALTER TABLE t IMPORT TABLESPACE",
