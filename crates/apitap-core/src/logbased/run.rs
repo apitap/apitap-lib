@@ -2511,10 +2511,10 @@ async fn bootstrap_group(
                 // Failed bootstrap leaves no STATE behind: drop the slot;
                 // already-loaded members are plain tables the re-run replaces.
                 drop_slot().await;
-                return Err(Error::Transfer(format!(
-                    "log_based: bootstrap of {} failed (group rolled back to \
-                     no-state; re-run re-bootstraps all): {e}",
-                    c.qualified
+                let msg = e.to_string();
+                return Err(Error::Transfer(format_pg_bootstrap_error(
+                    &c.qualified,
+                    &msg,
                 )));
             }
         }
@@ -4258,6 +4258,17 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
+fn format_pg_bootstrap_error(qualified: &str, inner: &str) -> String {
+    if inner.trim_end().ends_with("The next run copies it again.") {
+        format!("log_based: bootstrap of {qualified} failed: {inner}")
+    } else {
+        format!(
+            "log_based: bootstrap of {qualified} failed (group rolled back to \
+             no-state; re-run re-bootstraps all): {inner}"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4677,5 +4688,21 @@ mod tests {
         assert_eq!(ice_apply_lanes(Some(128 << 20)), 2);
         assert_eq!(ice_apply_lanes(Some(512 << 20)), 16);
         assert_eq!(ice_apply_lanes(None), 12);
+    }
+
+    #[test]
+    fn pg_bootstrap_error_omits_rerun_wrapper_when_next_run_sentence_present() {
+        let b236 = "postgres: table public.orders changed while being copied. \
+                    The destination table was not changed. The next run copies it again.";
+        let wrapped = format_pg_bootstrap_error("public.orders", b236);
+        assert_eq!(wrapped, format!("log_based: bootstrap of public.orders failed: {b236}"));
+        assert!(!wrapped.contains("re-run"), "wrapped={wrapped}");
+
+        let other = "permission denied for table orders";
+        let wrapped_other = format_pg_bootstrap_error("public.orders", other);
+        assert_eq!(
+            wrapped_other,
+            "log_based: bootstrap of public.orders failed (group rolled back to no-state; re-run re-bootstraps all): permission denied for table orders"
+        );
     }
 }

@@ -3555,11 +3555,36 @@ mod tests {
             .execute(&pg_pool)
             .await
             .unwrap();
-        // Parent is EMPTY; rows live ONLY in child!
-        sqlx::query(&format!("INSERT INTO public.\"{t_inh_c}\" VALUES (1, 100), (2, 200)"))
+        // Parent has 0 live rows but STILL has heap pages (rows moved to child via DELETE
+        // without VACUUM), forcing ctid-range splitting so a broken ONLY probe would silently
+        // allow VACUUM FULL on the child!
+        sqlx::query(&format!(
+            "INSERT INTO public.\"{t_inh_p}\" SELECT g, g * 10 FROM generate_series(1, 500) g"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("DELETE FROM ONLY public.\"{t_inh_p}\""))
             .execute(&pg_pool)
             .await
             .unwrap();
+        let parent_bytes: (i64,) = sqlx::query_as(&format!(
+            "SELECT pg_relation_size('public.\"{t_inh_p}\"'::regclass)"
+        ))
+        .fetch_one(&pg_pool)
+        .await
+        .unwrap();
+        assert!(
+            parent_bytes.0 > 0,
+            "INHERITS parent must retain heap pages after DELETE without VACUUM (got {} bytes)",
+            parent_bytes.0
+        );
+        sqlx::query(&format!(
+            "INSERT INTO public.\"{t_inh_c}\" SELECT g, g * 100 FROM generate_series(1, 200) g"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
         {
             let (snap_inh, holder_inh) = export_snapshot(&pg_pool).await.unwrap();
             sqlx::query(&format!("VACUUM FULL public.\"{t_inh_c}\"")).execute(&pg_pool).await.unwrap();
