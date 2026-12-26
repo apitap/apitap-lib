@@ -1397,6 +1397,7 @@ async fn run_group(
                 &tenure,
                 &src,
                 slot,
+                &publication,
                 &ctxs,
                 budget_denom,
             )
@@ -2355,6 +2356,7 @@ async fn bootstrap_group(
     tenure: &Tenure<Dest>,
     src: &PgPool,
     slot: &str,
+    publication: &str,
     ctxs: &[TableCtx],
     budget_denom: usize,
 ) -> Result<Vec<(u64, usize)>> {
@@ -2426,8 +2428,21 @@ async fn bootstrap_group(
     // table still gets the full pipe budget, and per-table destination knobs
     // (ClickHouse ORDER BY = that table's PK) stay per-table. The walsender
     // session stays open for the whole load (idle; the slot retains WAL).
+    // B236: Mark CDC initial copy separately from `apitap.sql()`'s `__apitap_snapshot`
+    // and carry `pg_publication.pubtruncate` so TRUNCATE-between-snapshot-and-COPY
+    // is only permitted when WAL actually publishes TRUNCATE.
+    let pub_truncate: bool = sqlx::query_scalar(
+        "SELECT pubtruncate FROM pg_publication WHERE pubname = $1",
+    )
+    .bind(publication)
+    .fetch_optional(src)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
     let sep = if src_url.contains('?') { '&' } else { '?' };
-    let pinned_url = format!("{src_url}{sep}__apitap_snapshot={snapshot}");
+    let trunc_flag = if pub_truncate { "1" } else { "0" };
+    let pinned_url = format!("{src_url}{sep}__apitap_snapshot={snapshot}&__apitap_cdc_truncate={trunc_flag}");
     // BigQuery's per-table bootstrap is a chain of load/copy JOBS (I/O, ~0 local
     // CPU) — running a group's tables serially made a 10-table load pay 10× the
     // job latency. Fan them out (bounded, so N concurrent source COPYs stay

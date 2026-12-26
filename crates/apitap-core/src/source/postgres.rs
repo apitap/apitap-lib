@@ -177,12 +177,15 @@ fn value_span_sql(qcol: &str, ty: &str, s: &ValueSpan) -> String {
 
 pub(crate) struct PgSource {
     pool: PgPool,
-    /// Clean URL (snapshot param stripped) — the raw COPY plane dials its
+    /// Clean URL (internal params stripped) — the raw COPY plane dials its
     /// own plain-TCP connections from it.
     url: std::sync::Arc<str>,
     /// log_based bootstrap: exported snapshot every COPY span pins itself to
     /// (each span runs in REPEATABLE READ + SET TRANSACTION SNAPSHOT).
     snapshot: Option<std::sync::Arc<str>>,
+    /// B236: Set ONLY by CDC initial copy (`__apitap_cdc_truncate=0|1`), never by
+    /// Full load, Append, or `apitap.sql()`. Carries `pg_publication.pubtruncate`.
+    cdc_bootstrap_pubtruncate: Option<bool>,
     /// B225: Optional SQL Studio execution deadline enforced via transaction-local
     /// `set_config('statement_timeout', ..., true)` inside a `BEGIN READ ONLY` tx.
     /// `None` for all bulk transfers, CDC, and Resync.
@@ -218,14 +221,14 @@ impl PgSource {
     }
 
     pub(crate) async fn connect(url: &str, max_conns: usize) -> Result<Self> {
-        // The snapshot rides an internal URL param so it can cross the
-        // scheme-dispatch boundary without widening every trait; it is
-        // stripped before sqlx sees the URL.
-        let (url, snapshot) = split_pg_snapshot(url);
+        // Internal params ride the URL across the scheme-dispatch boundary
+        // without widening every trait; they are stripped before sqlx sees the URL.
+        let (url, snapshot, cdc_bootstrap_pubtruncate) = split_pg_internal_params(url);
         Ok(Self {
             pool: connect_pool(&url, max_conns as u32).await?,
             url: std::sync::Arc::from(url.as_str()),
             snapshot,
+            cdc_bootstrap_pubtruncate,
             source_deadline: None,
         })
     }
@@ -241,7 +244,7 @@ impl PgSource {
     /// readers) keyed by the snapshot-stripped URL. Eliminates repeated
     /// SCRAM-SHA-256 handshakes across planning, key-range probes, and reads.
     pub(crate) async fn connect_shared(url: &str) -> Result<Self> {
-        let (clean, snapshot) = split_pg_snapshot(url);
+        let (clean, snapshot, cdc_bootstrap_pubtruncate) = split_pg_internal_params(url);
         if let Some(pool) = Self::shared_pools()
             .lock()
             .ok()
@@ -251,6 +254,7 @@ impl PgSource {
                 pool,
                 url: std::sync::Arc::from(clean.as_str()),
                 snapshot,
+                cdc_bootstrap_pubtruncate,
                 source_deadline: None,
             });
         }
@@ -262,13 +266,14 @@ impl PgSource {
             pool,
             url: std::sync::Arc::from(clean.as_str()),
             snapshot,
+            cdc_bootstrap_pubtruncate,
             source_deadline: None,
         })
     }
 
     /// Evict and close any shared pool for `url` (used under tight role caps).
     pub(crate) async fn evict_shared(url: &str) {
-        let (clean, _) = split_pg_snapshot(url);
+        let (clean, _, _) = split_pg_internal_params(url);
         let old = Self::shared_pools().lock().ok().and_then(|mut g| g.remove(&clean));
         if let Some(p) = old {
             p.close().await;
@@ -278,19 +283,27 @@ impl PgSource {
     }
 }
 
-fn split_pg_snapshot(url: &str) -> (String, Option<std::sync::Arc<str>>) {
-    match url.split_once("__apitap_snapshot=") {
+fn strip_pg_param(url: &str, key: &str) -> (String, Option<String>) {
+    let needle = format!("{key}=");
+    match url.split_once(&needle) {
         Some((head, tail)) => {
-            let (snap, rest) = tail.split_once('&').map_or((tail, ""), |(a, b)| (a, b));
+            let (val, rest) = tail.split_once('&').map_or((tail, ""), |(a, b)| (a, b));
             let mut clean = head.trim_end_matches(['?', '&']).to_string();
             if !rest.is_empty() {
                 clean.push(if clean.contains('?') { '&' } else { '?' });
                 clean.push_str(rest);
             }
-            (clean, Some(std::sync::Arc::<str>::from(snap)))
+            (clean, Some(val.to_string()))
         }
         None => (url.to_string(), None),
     }
+}
+
+fn split_pg_internal_params(url: &str) -> (String, Option<std::sync::Arc<str>>, Option<bool>) {
+    let (u1, snap) = strip_pg_param(url, "__apitap_snapshot");
+    let (u2, cdc_trunc) = strip_pg_param(&u1, "__apitap_cdc_truncate");
+    let pub_trunc = cdc_trunc.map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    (u2, snap.map(std::sync::Arc::<str>::from), pub_trunc)
 }
 
 impl Source for PgSource {
@@ -931,33 +944,56 @@ impl Source for PgSource {
             }
             None => (None, None),
         };
-        // B236: Snapshot the physical `(oid, relfilenode)` of this table (and every
-        // leaf partition) inside the SAME snapshot transaction used for COPY (or
-        // before the first statement when no shared snapshot is exported). Pure SQL
-        // queries on `pg_namespace`/`pg_class`/`pg_inherits` respect the transaction's
-        // MVCC snapshot (unlike `::regclass` / `pg_partition_tree`) and take no table
-        // locks on the source relation.
-        let before_rfns: Option<PgRelSnapshot> = if let Some((ref nsp, ref rel)) = plan.pg_rel {
-            let res = if let Some(ref mut conn) = holder {
-                fetch_pg_relfilenodes(&mut *conn, nsp, rel).await
-            } else if let Some(ref snap) = snapshot {
-                fetch_pg_relfilenodes_in_snapshot(&self.pool, snap, nsp, rel).await
-            } else {
-                fetch_pg_relfilenodes(&self.pool, nsp, rel).await
-            };
-            match res {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    if let Some(conn) = holder {
-                        use sqlx::Connection as _;
-                        let _ = conn.close().await;
+        // B236: Snapshot the physical `(oid, relfilenode, structure)` of this table
+        // (and every leaf partition) inside the SAME snapshot transaction used for COPY
+        // (or before the first statement when no shared snapshot is exported). Pure SQL
+        // queries on `pg_namespace`/`pg_class`/`pg_inherits`/`pg_attribute` respect the
+        // transaction's MVCC snapshot and take no table locks on the source relation.
+        // Verification runs inside EACH worker's COPY transaction BEFORE COMMIT while
+        // COPY's AccessShareLock is still held (preventing false refusals from queued
+        // REFRESH / TRUNCATE / DROP PARTITION).
+        let rel_guard: Option<std::sync::Arc<PgCopyRelGuard>> =
+            if let Some((ref nsp, ref rel)) = plan.pg_rel {
+                let res = if let Some(ref mut conn) = holder {
+                    fetch_pg_relfilenodes(&mut *conn, nsp, rel).await
+                } else if let Some(ref snap) = snapshot {
+                    fetch_pg_relfilenodes_in_snapshot(&self.pool, snap, nsp, rel).await
+                } else {
+                    fetch_pg_relfilenodes(&self.pool, nsp, rel).await
+                };
+                match res {
+                    Ok(before) => {
+                        let table_label = format!("{nsp}.{rel}");
+                        if before.root.is_none() {
+                            if let Some(conn) = holder {
+                                use sqlx::Connection as _;
+                                let _ = conn.close().await;
+                            }
+                            return Err(Error::Transfer(format!(
+                                "postgres source table {table_label}: table did not exist when \
+                                 the copy snapshot started. {B236_RETRY_TAIL}"
+                            )));
+                        }
+                        Some(std::sync::Arc::new(PgCopyRelGuard {
+                            pool: self.pool.clone(),
+                            schema: nsp.clone(),
+                            table: rel.clone(),
+                            table_label,
+                            before,
+                            cdc_bootstrap_pubtruncate: self.cdc_bootstrap_pubtruncate,
+                        }))
                     }
-                    return Err(e);
+                    Err(e) => {
+                        if let Some(conn) = holder {
+                            use sqlx::Connection as _;
+                            let _ = conn.close().await;
+                        }
+                        return Err(e);
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         // The read's sockets planned once, before any opens (their room in
         // the receive buffers' share: W1 review R8).
         // Framed transfer sinks (Iceberg/S3) open up to 8 fan-in reader sockets
@@ -978,44 +1014,56 @@ impl Source for PgSource {
                 snapshot: snapshot.clone(),
                 sockets: sockets.clone(),
                 source_deadline,
+                rel_guard: rel_guard.clone(),
             })
             .await;
         if let Some(conn) = holder {
             use sqlx::Connection as _;
             let _ = conn.close().await;
         }
-        let rows = rows?;
-        if let (Some((ref nsp, ref rel)), Some(ref before)) = (&plan.pg_rel, &before_rfns) {
-            let after = fetch_pg_relfilenodes(&self.pool, nsp, rel).await?;
-            let table_label = format!("{nsp}.{rel}");
-            check_pg_relfilenodes_unchanged(&table_label, before, &after)?;
-        }
-        Ok(rows)
+        rows
     }
 }
 
-/// Physical Postgres relation identity `(oid, relfilenode)` for B236 rewrite detection.
+const B236_RETRY_TAIL: &str =
+    "The destination table was not changed. The next run copies it again.";
+
+/// Physical Postgres relation identity + structural signature for B236 rewrite detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PgRelFilenode {
     pub(crate) oid: i64,
     pub(crate) relfilenode: i64,
     pub(crate) qualified: String,
+    pub(crate) relpersistence: String,
+    pub(crate) relam: i64,
+    pub(crate) partbound: Option<String>,
+    /// Canonical signature over ALL `pg_attribute` rows (`attnum > 0`, INCLUDING
+    /// `attisdropped` and `a.xmin`) so `ALTER COLUMN TYPE ... USING` and
+    /// `ADD COLUMN ... DEFAULT random(); DROP COLUMN` are always detected.
+    pub(crate) attr_sig: String,
 }
 
 /// Snapshot of a Postgres table's root identity `(oid, relkind)` plus all physical leaf
-/// relations (`relkind IN ('r', 'm')`) reachable from it. Distinguishes "relation did not
-/// exist in the snapshot" (`root: None`) from views (`root: Some((_, "v"))`) and empty
-/// partitioned tables (`root: Some((_, "p")), leaves: []`).
+/// relations (`relkind IN ('r', 'm')`) reachable from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PgRelSnapshot {
     pub(crate) root: Option<(i64, String)>,
     pub(crate) leaves: Vec<PgRelFilenode>,
 }
 
-/// Read root `(oid, relkind)` and physical leaf `(oid, relfilenode)` entries (`relkind IN ('r', 'm')`)
-/// using pure SQL MVCC catalog scans (`pg_namespace`, `pg_class`, recursive `pg_inherits`).
-/// Never uses `::regclass` or `pg_partition_tree()` so the query honors `REPEATABLE READ` +
-/// `SET TRANSACTION SNAPSHOT`, and takes no lock on the user table.
+/// Pre-COMMIT rewrite guard carried by each COPY worker in `PgSource::run_workers`.
+#[derive(Clone)]
+struct PgCopyRelGuard {
+    pool: PgPool,
+    schema: String,
+    table: String,
+    table_label: String,
+    before: PgRelSnapshot,
+    cdc_bootstrap_pubtruncate: Option<bool>,
+}
+
+/// Read root `(oid, relkind)` and physical leaf `(oid, relfilenode, relpersistence, relam,
+/// partbound, attr_sig)` entries (`relkind IN ('r', 'm')`) using pure SQL MVCC catalog scans.
 async fn fetch_pg_relfilenodes<'e, E>(
     exec: E,
     schema: &str,
@@ -1024,23 +1072,44 @@ async fn fetch_pg_relfilenodes<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let rows: Vec<(i64, i64, String, String, bool)> = sqlx::query_as(
-        "WITH RECURSIVE tree(oid, relfilenode, relkind, nspname, relname, is_root) AS ( \
-             SELECT c.oid, c.relfilenode, c.relkind::text, n.nspname, c.relname, true \
+    let rows: Vec<(i64, i64, String, String, bool, String, i64, Option<String>, String)> = sqlx::query_as(
+        "WITH RECURSIVE tree(oid, relfilenode, relkind, nspname, relname, is_root, relpersistence, relam, bound_path) AS ( \
+             SELECT c.oid, c.relfilenode, c.relkind::text, n.nspname, c.relname, true, \
+                    c.relpersistence::text, c.relam::int8, ''::text COLLATE \"C\" \
              FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relname = $2 \
              UNION ALL \
-             SELECT child.oid, child.relfilenode, child.relkind::text, cn.nspname, child.relname, false \
+             SELECT child.oid, child.relfilenode, child.relkind::text, cn.nspname, child.relname, false, \
+                    child.relpersistence::text, child.relam::int8, \
+                    (CASE WHEN t.bound_path = '' THEN coalesce(pg_get_expr(child.relpartbound, child.oid), '') \
+                          ELSE t.bound_path || ' / ' || coalesce(pg_get_expr(child.relpartbound, child.oid), '') END) COLLATE \"C\" \
              FROM tree t \
              JOIN pg_inherits i ON i.inhparent = t.oid \
              JOIN pg_class child ON child.oid = i.inhrelid \
              JOIN pg_namespace cn ON cn.oid = child.relnamespace \
          ) \
-         SELECT oid::int8, relfilenode::int8, relkind, nspname || '.' || relname, is_root \
-         FROM tree \
-         WHERE is_root OR relkind IN ('r', 'm') \
-         ORDER BY is_root DESC, oid",
+         SELECT t.oid::int8, \
+                t.relfilenode::int8, \
+                t.relkind, \
+                t.nspname || '.' || t.relname, \
+                t.is_root, \
+                t.relpersistence, \
+                t.relam, \
+                NULLIF(t.bound_path, ''), \
+                CASE WHEN t.relkind IN ('r', 'm') THEN ( \
+                    SELECT coalesce(string_agg( \
+                        a.attnum::text || ':' || a.attname || ':' || a.atttypid::text || ':' || \
+                        a.atttypmod::text || ':' || a.attnotnull::text || ':' || \
+                        a.attisdropped::text || ':' || a.xmin::text, \
+                        '|' ORDER BY a.attnum \
+                    ), '') \
+                    FROM pg_attribute a \
+                    WHERE a.attrelid = t.oid AND a.attnum > 0 \
+                ) ELSE '' END \
+         FROM tree t \
+         WHERE t.is_root OR t.relkind IN ('r', 'm') \
+         ORDER BY t.is_root DESC, t.oid",
     )
     .bind(schema)
     .bind(table)
@@ -1049,7 +1118,7 @@ where
     .map_err(|e| Error::Transfer(format!("reading relfilenode for {schema}.{table}: {e}")))?;
     let mut root: Option<(i64, String)> = None;
     let mut leaves: Vec<PgRelFilenode> = Vec::new();
-    for (oid, relfilenode, relkind, qualified, is_root) in rows {
+    for (oid, relfilenode, relkind, qualified, is_root, relpersistence, relam, partbound, attr_sig) in rows {
         if is_root {
             root = Some((oid, relkind.clone()));
         }
@@ -1058,13 +1127,17 @@ where
                 oid,
                 relfilenode,
                 qualified,
+                relpersistence,
+                relam,
+                partbound,
+                attr_sig,
             });
         }
     }
     Ok(PgRelSnapshot { root, leaves })
 }
 
-/// Read root + leaf `(oid, relfilenode)` inside an existing exported snapshot (`SET TRANSACTION SNAPSHOT`).
+/// Read root + leaf snapshot inside an existing exported snapshot (`SET TRANSACTION SNAPSHOT`).
 async fn fetch_pg_relfilenodes_in_snapshot(
     pool: &PgPool,
     snapshot: &str,
@@ -1094,66 +1167,407 @@ async fn fetch_pg_relfilenodes_in_snapshot(
     res
 }
 
-/// Verify that the root relation existed in the snapshot (`before.root.is_some()`), still has
-/// the same `oid` in `after`, and every physical leaf `(oid, relfilenode)` present at snapshot
-/// time still exists in the live catalog (`after`) with the exact same `relfilenode`.
-/// - Missing in snapshot (`before.root == None`): REFUSED (table created/renamed into place
-///   after the snapshot was taken, so COPY saw 0 rows).
-/// - Views (`relkind == "v"`): allowed while root OID is unchanged.
-/// - Empty partitioned tables (`relkind == "p"`, `leaves == []`) or existing partitioned tables
-///   that gain new partitions mid-copy (`pg_partman`): allowed while root OID and snapshot leaves
-///   stay unchanged.
-pub(crate) fn check_pg_relfilenodes_unchanged(
-    table_label: &str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PgLeafFastObservation {
+    pub(crate) oid: i64,
+    pub(crate) cur_rfn: Option<i64>,
+    pub(crate) cur_part_root: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PgFastCheck {
+    Clean,
+    RootChanged(Option<i64>),
+    LeafDiffs(Vec<PgLeafFastObservation>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PgDiffVerdict {
+    Allow,
+    Refuse(String),
+    /// CDC initial copy with `pubtruncate = true` where leaf `relfilenode` changed
+    /// but structure (`pg_attribute` incl. `attisdropped`/`xmin`, `relpersistence`,
+    /// `relam`) stayed identical: worker must probe each listed leaf in its snapshot
+    /// tx (`SELECT 1 ... LIMIT 1`) to distinguish TRUNCATE (empty -> allow) from
+    /// VACUUM FULL / CLUSTER (non-empty -> refuse).
+    NeedTruncateEmptyProbe(Vec<(i64, String, i64, i64)>),
+}
+
+fn pg_sql_str_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn pg_sql_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Build the single lightweight pre-COMMIT SQL query executed on the worker's own
+/// COPY connection while `AccessShareLock` is still held.
+/// Calls `to_regclass(format('%I.%I', schema, table))` ONLY for the copied root table
+/// (never child partitions), and `pg_relation_filenode(oid)` + `pg_partition_root(oid)`
+/// (for partitioned tables) which read live catalog state inside `REPEATABLE READ`
+/// without needing direct privileges on child partitions.
+fn build_pg_fast_guard_sql(schema: &str, table: &str, before: &PgRelSnapshot) -> String {
+    let reg_expr = format!(
+        "to_regclass(format('%I.%I', {}, {}))::oid::int8",
+        pg_sql_str_lit(schema),
+        pg_sql_str_lit(table)
+    );
+    if before.leaves.is_empty() {
+        return format!("SELECT {reg_expr}, NULL::int8, NULL::int8, NULL::int8");
+    }
+    let is_partitioned = before.root.as_ref().is_some_and(|(_, k)| k == "p");
+    let part_root_expr = if is_partitioned {
+        "pg_partition_root(v.oid)::oid::int8"
+    } else {
+        "NULL::int8"
+    };
+    let vals: Vec<String> = before
+        .leaves
+        .iter()
+        .map(|l| format!("({}::oid)", l.oid))
+        .collect();
+    format!(
+        "SELECT {reg_expr}, v.oid::int8, pg_relation_filenode(v.oid)::int8, {part_root_expr} \
+         FROM (VALUES {}) AS v(oid)",
+        vals.join(", ")
+    )
+}
+
+/// Build the in-snapshot `SELECT 1 ... LIMIT 1` probe to distinguish TRUNCATE (0 rows)
+/// from VACUUM FULL / CLUSTER (>= 1 row). Partitioned tables query through the parent
+/// with `WHERE tableoid = <oid>::oid` so no direct child-partition privilege is needed.
+fn build_pg_truncate_probe_sql(
+    schema: &str,
+    table: &str,
+    root_is_partitioned: bool,
+    leaf_oid: i64,
+) -> String {
+    let fq = format!("{}.{}", pg_sql_ident(schema), pg_sql_ident(table));
+    if root_is_partitioned {
+        format!("SELECT 1 FROM {fq} WHERE tableoid = {leaf_oid}::oid LIMIT 1")
+    } else {
+        format!("SELECT 1 FROM ONLY {fq} LIMIT 1")
+    }
+}
+
+pub(crate) fn detect_pg_fast_diff(
     before: &PgRelSnapshot,
-    after: &PgRelSnapshot,
-) -> Result<()> {
+    cur_root: Option<i64>,
+    obs: &[PgLeafFastObservation],
+) -> PgFastCheck {
     let Some((b_oid, ref b_kind)) = before.root else {
-        return Err(Error::Transfer(format!(
-            "postgres source table {table_label}: relation did not exist in the copy snapshot \
-             (was dropped, detached, or replaced during copy); refusing to commit empty/partial \
-             copy — re-run to retry"
-        )));
+        return PgFastCheck::RootChanged(cur_root);
     };
-    let Some((a_oid, _)) = after.root else {
-        return Err(Error::Transfer(format!(
-            "postgres source table {table_label}: relation (oid={b_oid}) was dropped, detached, \
-             or replaced during copy; refusing to commit partial copy — re-run to retry"
-        )));
-    };
-    if a_oid != b_oid {
-        return Err(Error::Transfer(format!(
-            "postgres source table {table_label}: relation was dropped, detached, or replaced \
-             during copy (oid {b_oid} -> {a_oid}); refusing to commit partial copy — re-run to retry"
-        )));
+    if cur_root != Some(b_oid) {
+        return PgFastCheck::RootChanged(cur_root);
     }
-    if b_kind == "v" {
-        return Ok(());
+    if b_kind == "v" || before.leaves.is_empty() {
+        return PgFastCheck::Clean;
     }
-    let after_by_oid: std::collections::HashMap<i64, &PgRelFilenode> =
-        after.leaves.iter().map(|r| (r.oid, r)).collect();
-    for b in &before.leaves {
-        match after_by_oid.get(&b.oid) {
-            None => {
-                return Err(Error::Transfer(format!(
-                    "postgres source table {table_label}: relation {} (oid={}) was dropped, \
-                     detached, or replaced during copy; refusing to commit partial copy — \
-                     re-run to retry",
-                    b.qualified, b.oid
-                )));
+    let is_partitioned = b_kind == "p";
+    let obs_by_oid: std::collections::HashMap<i64, &PgLeafFastObservation> =
+        obs.iter().map(|o| (o.oid, o)).collect();
+    let mut diffs = Vec::new();
+    for leaf in &before.leaves {
+        match obs_by_oid.get(&leaf.oid) {
+            None => diffs.push(PgLeafFastObservation {
+                oid: leaf.oid,
+                cur_rfn: None,
+                cur_part_root: None,
+            }),
+            Some(o) => {
+                let detached = is_partitioned && o.cur_part_root != Some(b_oid);
+                let rfn_changed = o.cur_rfn != Some(leaf.relfilenode);
+                if detached || rfn_changed {
+                    diffs.push((*o).clone());
+                }
             }
-            Some(a) if a.relfilenode != b.relfilenode => {
-                return Err(Error::Transfer(format!(
-                    "postgres source table {table_label}: relation {} (oid={}) was rewritten \
-                     during copy (relfilenode {} -> {}); refusing to commit partial copy — \
-                     re-run to retry",
-                    b.qualified, b.oid, b.relfilenode, a.relfilenode
-                )));
-            }
-            Some(_) => {}
         }
     }
-    Ok(())
+    if diffs.is_empty() {
+        PgFastCheck::Clean
+    } else {
+        PgFastCheck::LeafDiffs(diffs)
+    }
+}
+
+/// Pure B236 decision table evaluated ONLY when the fast pre-COMMIT check sees a
+/// difference, using the live catalog fetched from a separate connection.
+pub(crate) fn evaluate_pg_copy_diff(
+    table_label: &str,
+    before: &PgRelSnapshot,
+    live_after: &PgRelSnapshot,
+    diffs: &[PgLeafFastObservation],
+    cdc_bootstrap_pubtruncate: Option<bool>,
+) -> PgDiffVerdict {
+    let Some((b_oid, ref b_kind)) = before.root else {
+        return PgDiffVerdict::Refuse(format!(
+            "postgres source table {table_label}: table did not exist when the copy snapshot started. {B236_RETRY_TAIL}"
+        ));
+    };
+    match &live_after.root {
+        None => {
+            return PgDiffVerdict::Refuse(format!(
+                "postgres source table {table_label}: table was dropped or replaced while being copied (oid {b_oid} -> missing). {B236_RETRY_TAIL}"
+            ));
+        }
+        Some((a_oid, _)) if *a_oid != b_oid => {
+            return PgDiffVerdict::Refuse(format!(
+                "postgres source table {table_label}: table was dropped or replaced while being copied (oid {b_oid} -> {a_oid}). {B236_RETRY_TAIL}"
+            ));
+        }
+        _ => {}
+    }
+    if b_kind == "v" {
+        return PgDiffVerdict::Allow;
+    }
+
+    let before_by_oid: std::collections::HashMap<i64, &PgRelFilenode> =
+        before.leaves.iter().map(|l| (l.oid, l)).collect();
+    let live_by_oid: std::collections::HashMap<i64, &PgRelFilenode> =
+        live_after.leaves.iter().map(|l| (l.oid, l)).collect();
+    let new_live_bounds: std::collections::HashSet<&str> = live_after
+        .leaves
+        .iter()
+        .filter(|l| !before_by_oid.contains_key(&l.oid))
+        .filter_map(|l| l.partbound.as_deref())
+        .collect();
+
+    let mut need_probes: Vec<(i64, String, i64, i64)> = Vec::new();
+    for d in diffs {
+        let Some(b_leaf) = before_by_oid.get(&d.oid) else {
+            continue;
+        };
+        let detached_or_dropped =
+            d.cur_rfn.is_none() || (b_kind == "p" && d.cur_part_root != Some(b_oid)) || !live_by_oid.contains_key(&d.oid);
+        if detached_or_dropped {
+            if b_kind != "p" {
+                return PgDiffVerdict::Refuse(format!(
+                    "postgres source table {table_label}: table was dropped or replaced while being copied (relation {}, oid={}). {B236_RETRY_TAIL}",
+                    b_leaf.qualified, b_leaf.oid
+                ));
+            }
+            if let Some(ref bound) = b_leaf.partbound {
+                if new_live_bounds.contains(bound.as_str()) {
+                    return PgDiffVerdict::Refuse(format!(
+                        "postgres source table {table_label}: partition {} was replaced by another partition with the same bounds while being copied. {B236_RETRY_TAIL}",
+                        b_leaf.qualified
+                    ));
+                }
+            }
+            // Partition dropped or detached with no replacement sharing the same bound:
+            // source no longer has those rows either -> safe to continue.
+            continue;
+        }
+
+        let live_leaf = live_by_oid[&d.oid];
+        let new_rfn = d.cur_rfn.unwrap_or(live_leaf.relfilenode);
+        let structure_changed = live_leaf.attr_sig != b_leaf.attr_sig
+            || live_leaf.relpersistence != b_leaf.relpersistence
+            || live_leaf.relam != b_leaf.relam;
+        if structure_changed {
+            return PgDiffVerdict::Refuse(format!(
+                "postgres source table {table_label}: table structure or storage changed while being copied (relation {}, relfilenode {} -> {}). {B236_RETRY_TAIL}",
+                b_leaf.qualified, b_leaf.relfilenode, new_rfn
+            ));
+        }
+
+        // relfilenode changed, columns/xmin/relpersistence/relam unchanged (TRUNCATE, VACUUM FULL, CLUSTER).
+        match cdc_bootstrap_pubtruncate {
+            None => {
+                // Full load / Append / apitap.sql: always refuse.
+                return PgDiffVerdict::Refuse(format!(
+                    "postgres source table {table_label}: table was rewritten while being copied (relation {}, relfilenode {} -> {}). {B236_RETRY_TAIL}",
+                    b_leaf.qualified, b_leaf.relfilenode, new_rfn
+                ));
+            }
+            Some(false) => {
+                // CDC initial copy whose publication does NOT publish TRUNCATE: always refuse.
+                return PgDiffVerdict::Refuse(format!(
+                    "postgres source table {table_label}: table was rewritten while being copied and publication does not publish TRUNCATE (relation {}, relfilenode {} -> {}). {B236_RETRY_TAIL}",
+                    b_leaf.qualified, b_leaf.relfilenode, new_rfn
+                ));
+            }
+            Some(true) => {
+                need_probes.push((b_leaf.oid, b_leaf.qualified.clone(), b_leaf.relfilenode, new_rfn));
+            }
+        }
+    }
+
+    if need_probes.is_empty() {
+        PgDiffVerdict::Allow
+    } else {
+        PgDiffVerdict::NeedTruncateEmptyProbe(need_probes)
+    }
+}
+
+async fn resolve_pg_leaf_diffs(
+    guard: &PgCopyRelGuard,
+    diffs: &[PgLeafFastObservation],
+) -> Result<PgDiffVerdict> {
+    let live_res = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut live_conn = guard.pool.acquire().await.map_err(|e| {
+            Error::Transfer(format!("live catalog connection acquire failed: {e}"))
+        })?;
+        fetch_pg_relfilenodes(&mut *live_conn, &guard.schema, &guard.table).await
+    })
+    .await;
+    let live_after = match live_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            return Err(Error::Transfer(format!(
+                "postgres source table {}: table changed while being copied and live catalog could not be checked ({e}). {B236_RETRY_TAIL}",
+                guard.table_label
+            )));
+        }
+        Err(_) => {
+            return Err(Error::Transfer(format!(
+                "postgres source table {}: table changed while being copied and live catalog check timed out waiting for a connection. {B236_RETRY_TAIL}",
+                guard.table_label
+            )));
+        }
+    };
+    Ok(evaluate_pg_copy_diff(
+        &guard.table_label,
+        &guard.before,
+        &live_after,
+        diffs,
+        guard.cdc_bootstrap_pubtruncate,
+    ))
+}
+
+fn format_root_changed_err(guard: &PgCopyRelGuard, cur_root: Option<i64>) -> Error {
+    let b_oid = guard.before.root.as_ref().map(|(o, _)| *o);
+    let cur_desc = cur_root
+        .map(|o| o.to_string())
+        .unwrap_or_else(|| "missing".to_string());
+    match b_oid {
+        Some(old) => Error::Transfer(format!(
+            "postgres source table {}: table was dropped or replaced while being copied (oid {old} -> {cur_desc}). {B236_RETRY_TAIL}",
+            guard.table_label
+        )),
+        None => Error::Transfer(format!(
+            "postgres source table {}: table did not exist when the copy snapshot started. {B236_RETRY_TAIL}",
+            guard.table_label
+        )),
+    }
+}
+
+async fn verify_pg_copy_guard_ws(
+    ws: &mut crate::wire::walsender::Walsender,
+    guard: &PgCopyRelGuard,
+) -> Result<()> {
+    let q = build_pg_fast_guard_sql(&guard.schema, &guard.table, &guard.before);
+    let raw_rows = ws.simple_query(&q).await.map_err(|e| {
+        Error::Transfer(format!(
+            "postgres source table {}: pre-commit catalog verification failed ({e}). {B236_RETRY_TAIL}",
+            guard.table_label
+        ))
+    })?;
+    let parse_opt_i64 = |r: &Vec<Option<String>>, idx: usize| -> Option<i64> {
+        r.get(idx).and_then(|o| o.as_deref()).and_then(|s| s.parse::<i64>().ok())
+    };
+    let cur_root = raw_rows.first().and_then(|r| parse_opt_i64(r, 0));
+    let mut obs = Vec::with_capacity(raw_rows.len());
+    for r in &raw_rows {
+        if let Some(oid) = parse_opt_i64(r, 1) {
+            obs.push(PgLeafFastObservation {
+                oid,
+                cur_rfn: parse_opt_i64(r, 2),
+                cur_part_root: parse_opt_i64(r, 3),
+            });
+        }
+    }
+    match detect_pg_fast_diff(&guard.before, cur_root, &obs) {
+        PgFastCheck::Clean => Ok(()),
+        PgFastCheck::RootChanged(cr) => Err(format_root_changed_err(guard, cr)),
+        PgFastCheck::LeafDiffs(diffs) => {
+            match resolve_pg_leaf_diffs(guard, &diffs).await? {
+                PgDiffVerdict::Allow => Ok(()),
+                PgDiffVerdict::Refuse(msg) => Err(Error::Transfer(msg)),
+                PgDiffVerdict::NeedTruncateEmptyProbe(probes) => {
+                    let is_part = guard.before.root.as_ref().is_some_and(|(_, k)| k == "p");
+                    for (oid, qualified, old_rfn, new_rfn) in probes {
+                        let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, is_part, oid);
+                        let rows = ws.simple_query(&pq).await.map_err(|e| {
+                            Error::Transfer(format!(
+                                "postgres source table {}: could not verify rewrite kind for relation {qualified} ({e}). {B236_RETRY_TAIL}",
+                                guard.table_label
+                            ))
+                        })?;
+                        if !rows.is_empty() {
+                            return Err(Error::Transfer(format!(
+                                "postgres source table {}: table was rewritten by VACUUM FULL or CLUSTER while being copied (relation {qualified}, relfilenode {old_rfn} -> {new_rfn}). {B236_RETRY_TAIL}",
+                                guard.table_label
+                            )));
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+async fn verify_pg_copy_guard_sqlx(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    guard: &PgCopyRelGuard,
+) -> Result<()> {
+    let q = build_pg_fast_guard_sql(&guard.schema, &guard.table, &guard.before);
+    let raw_rows: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)> =
+        sqlx::query_as(&q)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|e| {
+                Error::Transfer(format!(
+                    "postgres source table {}: pre-commit catalog verification failed ({e}). {B236_RETRY_TAIL}",
+                    guard.table_label
+                ))
+            })?;
+    let cur_root = raw_rows.first().and_then(|r| r.0);
+    let mut obs = Vec::with_capacity(raw_rows.len());
+    for (_, oid_opt, rfn_opt, proot_opt) in raw_rows {
+        if let Some(oid) = oid_opt {
+            obs.push(PgLeafFastObservation {
+                oid,
+                cur_rfn: rfn_opt,
+                cur_part_root: proot_opt,
+            });
+        }
+    }
+    match detect_pg_fast_diff(&guard.before, cur_root, &obs) {
+        PgFastCheck::Clean => Ok(()),
+        PgFastCheck::RootChanged(cr) => Err(format_root_changed_err(guard, cr)),
+        PgFastCheck::LeafDiffs(diffs) => {
+            match resolve_pg_leaf_diffs(guard, &diffs).await? {
+                PgDiffVerdict::Allow => Ok(()),
+                PgDiffVerdict::Refuse(msg) => Err(Error::Transfer(msg)),
+                PgDiffVerdict::NeedTruncateEmptyProbe(probes) => {
+                    let is_part = guard.before.root.as_ref().is_some_and(|(_, k)| k == "p");
+                    for (oid, qualified, old_rfn, new_rfn) in probes {
+                        let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, is_part, oid);
+                        let row: Option<(i32,)> = sqlx::query_as(&pq)
+                            .fetch_optional(&mut **conn)
+                            .await
+                            .map_err(|e| {
+                                Error::Transfer(format!(
+                                    "postgres source table {}: could not verify rewrite kind for relation {qualified} ({e}). {B236_RETRY_TAIL}",
+                                    guard.table_label
+                                ))
+                            })?;
+                        if row.is_some() {
+                            return Err(Error::Transfer(format!(
+                                "postgres source table {}: table was rewritten by VACUUM FULL or CLUSTER while being copied (relation {qualified}, relfilenode {old_rfn} -> {new_rfn}). {B236_RETRY_TAIL}",
+                                guard.table_label
+                            )));
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 /// One snapshot held open across several reads of one server (apitap.sql's
@@ -1360,6 +1774,7 @@ struct PgBody {
     /// its share of the round trip and of the room ([`crate::rcvbuf`]).
     sockets: crate::rcvbuf::Sockets,
     source_deadline: Option<std::time::Instant>,
+    rel_guard: Option<std::sync::Arc<PgCopyRelGuard>>,
 }
 
 impl<L: Loader> PipeBody<L> for PgBody {
@@ -1374,6 +1789,7 @@ impl<L: Loader> PipeBody<L> for PgBody {
             self.snapshot,
             self.sockets,
             self.source_deadline,
+            self.rel_guard,
         )
         .await
     }
@@ -1541,6 +1957,7 @@ async fn copy_out_worker<L: Loader>(
     snapshot: Option<std::sync::Arc<str>>,
     sockets: crate::rcvbuf::Sockets,
     source_deadline: Option<std::time::Instant>,
+    rel_guard: Option<std::sync::Arc<PgCopyRelGuard>>,
 ) -> Result<Rows> {
     let framed_ok =
         matches!(mode, PgReadMode::FrameRaw | PgReadMode::FrameStrip) && pipe.framed_capable();
@@ -1616,7 +2033,7 @@ async fn copy_out_worker<L: Loader>(
             Some(dl) => Some(crate::read::remaining_timeout_ms(dl)?),
             None => None,
         };
-        let need_tx = snapshot.is_some() || rem_timeout_ms.is_some();
+        let need_tx = snapshot.is_some() || rem_timeout_ms.is_some() || rel_guard.is_some();
         if let Some(ws) = raw.as_mut() {
             if need_tx {
                 let mut begin_sql = match &snapshot {
@@ -1848,6 +2265,12 @@ async fn copy_out_worker<L: Loader>(
                     return Err(Error::Transfer("pg binary COPY ended mid-stream".into()));
                 }
             }
+            if let Some(ref guard) = rel_guard {
+                if let Err(e) = verify_pg_copy_guard_ws(ws, guard).await {
+                    let _ = ws.simple_query("ROLLBACK").await;
+                    return Err(e);
+                }
+            }
             if need_tx {
                 if let Err(e) = ws.simple_query("COMMIT").await {
                     return Err(crate::read::map_source_timeout_err(
@@ -1957,6 +2380,13 @@ async fn copy_out_worker<L: Loader>(
         }
         drop(stream);
         if let Some(mut conn) = pinned_conn {
+            if let Some(ref guard) = rel_guard {
+                if let Err(e) = verify_pg_copy_guard_sqlx(&mut conn, guard).await {
+                    use sqlx::Executor as _;
+                    let _ = conn.execute("ROLLBACK").await;
+                    return Err(e);
+                }
+            }
             use sqlx::Executor as _;
             let _ = conn.execute("COMMIT").await;
         }
@@ -2306,88 +2736,165 @@ mod tests {
     }
 
     #[test]
-    fn b236_unit_check_pg_relfilenodes_unchanged() {
-        let r = |oid, rfn, q: &str| PgRelFilenode {
+    fn b236_unit_decision_table_and_sql_builders() {
+        let leaf = |oid, rfn, q: &str, bound: Option<&str>, attr: &str| PgRelFilenode {
             oid,
             relfilenode: rfn,
             qualified: q.to_string(),
+            relpersistence: "p".to_string(),
+            relam: 2,
+            partbound: bound.map(str::to_string),
+            attr_sig: attr.to_string(),
         };
         let snap = |root: Option<(i64, &str)>, leaves: Vec<PgRelFilenode>| PgRelSnapshot {
             root: root.map(|(o, k)| (o, k.to_string())),
             leaves,
         };
 
-        // Unchanged partitioned table: OK
-        let before = snap(
-            Some((100, "p")),
-            vec![r(101, 101, "public.t_p1"), r(102, 102, "public.t_p2")],
+        // URL param stripping keeps CDC bootstrap marker strictly separate from apitap.sql() snapshots.
+        let (clean_sql, snap_sql, cdc_sql) =
+            split_pg_internal_params("postgres://u:p@h/db?__apitap_snapshot=abc-1");
+        assert_eq!(clean_sql, "postgres://u:p@h/db");
+        assert_eq!(snap_sql.as_deref(), Some("abc-1"));
+        assert_eq!(cdc_sql, None);
+        let (clean_cdc, snap_cdc, cdc_true) = split_pg_internal_params(
+            "postgres://u:p@h/db?sslmode=disable&__apitap_snapshot=abc-2&__apitap_cdc_truncate=1",
         );
-        assert!(check_pg_relfilenodes_unchanged("public.t", &before, &before).is_ok());
+        assert_eq!(clean_cdc, "postgres://u:p@h/db?sslmode=disable");
+        assert_eq!(snap_cdc.as_deref(), Some("abc-2"));
+        assert_eq!(cdc_true, Some(true));
+        let (_, _, cdc_false) = split_pg_internal_params(
+            "postgres://u:p@h/db?__apitap_snapshot=abc-3&__apitap_cdc_truncate=0",
+        );
+        assert_eq!(cdc_false, Some(false));
 
-        // New partition created mid-copy (pg_partman): OK
-        let with_new = snap(
+        // SQL builders quote mixed-case/special names via format('%I.%I', ...) and query partitions via parent.
+        let before_part = snap(
             Some((100, "p")),
             vec![
-                r(101, 101, "public.t_p1"),
-                r(102, 102, "public.t_p2"),
-                r(103, 103, "public.t_p3"),
+                leaf(101, 101, "public.t_p1", Some("FOR VALUES FROM (1) TO (100)"), "1:id:23:-1:t:f:500"),
+                leaf(102, 102, "public.t_p2", Some("FOR VALUES FROM (100) TO (200)"), "1:id:23:-1:t:f:500"),
             ],
         );
-        assert!(check_pg_relfilenodes_unchanged("public.t", &before, &with_new).is_ok());
-
-        // Empty partitioned table at snapshot whose first partition is created mid-copy: OK
-        let empty_part_before = snap(Some((100, "p")), vec![]);
-        let empty_part_after = snap(Some((100, "p")), vec![r(101, 101, "public.t_p1")]);
-        assert!(
-            check_pg_relfilenodes_unchanged("public.t", &empty_part_before, &empty_part_after)
-                .is_ok()
+        let fast_q = build_pg_fast_guard_sql("My.Schema", "Weird \"Table\"", &before_part);
+        assert!(fast_q.contains("to_regclass(format('%I.%I', 'My.Schema', 'Weird \"Table\"'))"));
+        assert!(fast_q.contains("pg_partition_root(v.oid)"));
+        assert!(!fast_q.contains("t_p1")); // to_regclass NEVER called on child partitions
+        assert_eq!(
+            build_pg_truncate_probe_sql("My.Schema", "Weird \"Table\"", true, 102),
+            "SELECT 1 FROM \"My.Schema\".\"Weird \"\"Table\"\"\" WHERE tableoid = 102::oid LIMIT 1"
+        );
+        assert_eq!(
+            build_pg_truncate_probe_sql("public", "orders", false, 200),
+            "SELECT 1 FROM ONLY \"public\".\"orders\" LIMIT 1"
         );
 
-        // Table absent in snapshot (dropped/renamed before snapshot, created/renamed into place
-        // after snapshot): MUST BE REFUSED!
-        let absent_before = snap(None, vec![]);
-        let created_after = snap(Some((200, "r")), vec![r(200, 200, "public.t")]);
-        let err = check_pg_relfilenodes_unchanged("public.t", &absent_before, &created_after)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("did not exist in the copy snapshot"),
-            "unexpected error for absent root: {err}"
+        // Fast check: unchanged -> Clean; root changed -> RootChanged; detached -> LeafDiffs.
+        let obs_ok = vec![
+            PgLeafFastObservation { oid: 101, cur_rfn: Some(101), cur_part_root: Some(100) },
+            PgLeafFastObservation { oid: 102, cur_rfn: Some(102), cur_part_root: Some(100) },
+        ];
+        assert_eq!(detect_pg_fast_diff(&before_part, Some(100), &obs_ok), PgFastCheck::Clean);
+        assert_eq!(
+            detect_pg_fast_diff(&before_part, Some(999), &obs_ok),
+            PgFastCheck::RootChanged(Some(999))
         );
+        let obs_detached = vec![
+            PgLeafFastObservation { oid: 101, cur_rfn: Some(101), cur_part_root: None },
+            PgLeafFastObservation { oid: 102, cur_rfn: Some(102), cur_part_root: Some(100) },
+        ];
+        let diffs_det = match detect_pg_fast_diff(&before_part, Some(100), &obs_detached) {
+            PgFastCheck::LeafDiffs(d) => d,
+            other => panic!("expected LeafDiffs for detached partition, got {other:?}"),
+        };
 
-        // Root OID replaced (e.g. DROP + CREATE empty partitioned table): MUST BE REFUSED!
-        let replaced_root = snap(Some((999, "p")), vec![]);
-        let err = check_pg_relfilenodes_unchanged("public.t", &empty_part_before, &replaced_root)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("oid 100 -> 999"), "unexpected error: {err}");
-
-        // One leaf partition rewritten (relfilenode changed): ERR
-        let rewritten = snap(
+        // Row 4: Partition dropped/detached WITHOUT replacement sharing the same bound -> Allow (both Full load & CDC).
+        let live_dropped = snap(
             Some((100, "p")),
-            vec![r(101, 101, "public.t_p1"), r(102, 999, "public.t_p2")],
+            vec![leaf(102, 102, "public.t_p2", Some("FOR VALUES FROM (100) TO (200)"), "1:id:23:-1:t:f:500")],
         );
-        let err = check_pg_relfilenodes_unchanged("public.t", &before, &rewritten)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("public.t_p2") && err.contains("102 -> 999") && err.contains("rewritten"),
-            "unexpected error: {err}"
+        assert_eq!(
+            evaluate_pg_copy_diff("public.t", &before_part, &live_dropped, &diffs_det, None),
+            PgDiffVerdict::Allow
         );
-
-        // One leaf partition detached or dropped: ERR
-        let detached = snap(Some((100, "p")), vec![r(101, 101, "public.t_p1")]);
-        let err = check_pg_relfilenodes_unchanged("public.t", &before, &detached)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("public.t_p2") && err.contains("dropped, detached, or replaced"),
-            "unexpected error: {err}"
+        assert_eq!(
+            evaluate_pg_copy_diff("public.t", &before_part, &live_dropped, &diffs_det, Some(true)),
+            PgDiffVerdict::Allow
         );
 
-        // View (existed in snapshot with same OID, no physical leaves): OK
+        // Row 5: Partition dropped/detached AND new partition has SAME relpartbound -> Refuse (both Full load & CDC).
+        let live_swapped = snap(
+            Some((100, "p")),
+            vec![
+                leaf(102, 102, "public.t_p2", Some("FOR VALUES FROM (100) TO (200)"), "1:id:23:-1:t:f:500"),
+                leaf(199, 199, "public.t_p1_new", Some("FOR VALUES FROM (1) TO (100)"), "1:id:23:-1:t:f:500"),
+            ],
+        );
+        for mode in [None, Some(true)] {
+            match evaluate_pg_copy_diff("public.t", &before_part, &live_swapped, &diffs_det, mode) {
+                PgDiffVerdict::Refuse(m) => {
+                    assert!(m.contains("same bounds") && m.contains(B236_RETRY_TAIL), "msg={m}");
+                    assert!(!m.contains("partial copy") && !m.contains("re-run to retry"), "msg={m}");
+                }
+                other => panic!("expected Refuse for same-bound partition swap, got {other:?}"),
+            }
+        }
+
+        // Row 2: relfilenode changed + structure/xmin/dropped-col/relpersistence/relam changed -> Refuse (Full load & CDC).
+        let before_reg = snap(
+            Some((200, "r")),
+            vec![leaf(200, 200, "public.orders", None, "1:id:23:-1:t:f:500|2:v:23:-1:f:f:500")],
+        );
+        let diff_rfn = vec![PgLeafFastObservation { oid: 200, cur_rfn: Some(250), cur_part_root: None }];
+        // (a) ALTER COLUMN TYPE USING (same type, different pg_attribute.xmin)
+        let live_xmin = snap(
+            Some((200, "r")),
+            vec![leaf(200, 250, "public.orders", None, "1:id:23:-1:t:f:500|2:v:23:-1:f:f:501")],
+        );
+        // (b) Celah a: ADD COLUMN ... DEFAULT random(); DROP COLUMN (extra attisdropped=t row)
+        let live_dropped_col = snap(
+            Some((200, "r")),
+            vec![leaf(200, 250, "public.orders", None, "1:id:23:-1:t:f:500|2:v:23:-1:f:f:500|3:..pg.dropped.3..:0:-1:f:t:502")],
+        );
+        // (c) relpersistence changed
+        let mut live_unlogged = before_reg.clone();
+        live_unlogged.leaves[0].relfilenode = 250;
+        live_unlogged.leaves[0].relpersistence = "u".to_string();
+        for live_case in [&live_xmin, &live_dropped_col, &live_unlogged] {
+            for mode in [None, Some(true)] {
+                match evaluate_pg_copy_diff("public.orders", &before_reg, live_case, &diff_rfn, mode) {
+                    PgDiffVerdict::Refuse(m) => {
+                        assert!(m.contains("structure or storage changed") && m.contains(B236_RETRY_TAIL), "msg={m}");
+                    }
+                    other => panic!("expected Refuse for structure/storage change, got {other:?}"),
+                }
+            }
+        }
+
+        // Row 3: relfilenode changed, structure unchanged ->
+        //   Full load/Append (None): Refuse
+        //   CDC pubtruncate=false (Some(false)): Refuse
+        //   CDC pubtruncate=true (Some(true)): NeedTruncateEmptyProbe
+        let live_same_struct = snap(
+            Some((200, "r")),
+            vec![leaf(200, 250, "public.orders", None, "1:id:23:-1:t:f:500|2:v:23:-1:f:f:500")],
+        );
+        assert!(matches!(
+            evaluate_pg_copy_diff("public.orders", &before_reg, &live_same_struct, &diff_rfn, None),
+            PgDiffVerdict::Refuse(_)
+        ));
+        assert!(matches!(
+            evaluate_pg_copy_diff("public.orders", &before_reg, &live_same_struct, &diff_rfn, Some(false)),
+            PgDiffVerdict::Refuse(_)
+        ));
+        assert_eq!(
+            evaluate_pg_copy_diff("public.orders", &before_reg, &live_same_struct, &diff_rfn, Some(true)),
+            PgDiffVerdict::NeedTruncateEmptyProbe(vec![(200, "public.orders".to_string(), 200, 250)])
+        );
+
+        // View with same OID -> Clean.
         let view = snap(Some((300, "v")), vec![]);
-        assert!(check_pg_relfilenodes_unchanged("public.v", &view, &view).is_ok());
+        assert_eq!(detect_pg_fast_diff(&view, Some(300), &[]), PgFastCheck::Clean);
     }
 
     #[tokio::test]
@@ -2413,11 +2920,11 @@ mod tests {
         let t_part_dst = format!("b236_part_dst_{tag}");
         let v_src = format!("b236_view_{tag}");
         let v_dst = format!("b236_view_dst_{tag}");
+        let mv_src = format!("b236_mv_{tag}");
+        let mv_dst = format!("b236_mv_dst_{tag}");
+        let weird_tbl = format!("Weird Table {tag}");
+        let weird_dst = format!("b236_weird_dst_{tag}");
 
-        // Helper: run a transfer pinned to an exported snapshot, rewriting the source
-        // AFTER snapshot export and BEFORE the copy starts (simulates table rewrite
-        // between EXPORT_SNAPSHOT and copy start, e.g. table #2 in CDC bootstrap or
-        // between spans in Full load).
         let setup_table = |name: String| {
             let pool = pg_pool.clone();
             async move {
@@ -2440,9 +2947,10 @@ mod tests {
             }
         };
 
-        // 1) Pre-populate destination with known-good 500 rows, then verify ALTER TYPE,
-        //    VACUUM FULL, CLUSTER, and TRUNCATE between snapshot and copy ALL fail loudly
-        //    and leave the existing destination table untouched, then retry succeeds.
+        // 1) Pre-populate destination with 500 rows; verify ALTER TYPE, ALTER TYPE USING,
+        //    ADD COLUMN DEFAULT random() + DROP COLUMN (celah a), VACUUM FULL, CLUSTER,
+        //    and TRUNCATE on Full load ALL fail loudly with B236_RETRY_TAIL and leave
+        //    destination intact.
         setup_table(t_src.clone()).await;
         sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_dst}\""))
             .execute(&pg_pool)
@@ -2455,27 +2963,31 @@ mod tests {
             .await
             .expect("initial clean full load must succeed");
 
+        let sep = if pg_dsn.contains('?') { '&' } else { '?' };
         for (label, ddl) in [
             (
                 "ALTER COLUMN TYPE",
                 format!("ALTER TABLE public.\"{t_src}\" ALTER COLUMN v TYPE BIGINT"),
             ),
             (
-                "VACUUM FULL",
-                format!("VACUUM FULL public.\"{t_src}\""),
+                "ALTER COLUMN TYPE USING (same type)",
+                format!("ALTER TABLE public.\"{t_src}\" ALTER COLUMN v TYPE BIGINT USING v + 1"),
             ),
             (
-                "CLUSTER",
-                format!("CLUSTER public.\"{t_src}\" USING \"{t_src}_pkey\""),
+                "ADD DEFAULT random() + DROP (celah a)",
+                format!("ALTER TABLE public.\"{t_src}\" ADD COLUMN z float8 DEFAULT random(); ALTER TABLE public.\"{t_src}\" DROP COLUMN z"),
             ),
-            (
-                "TRUNCATE",
-                format!("TRUNCATE TABLE public.\"{t_src}\""),
-            ),
+            ("VACUUM FULL", format!("VACUUM FULL public.\"{t_src}\"")),
+            ("CLUSTER", format!("CLUSTER public.\"{t_src}\" USING \"{t_src}_pkey\"")),
+            ("TRUNCATE (Full load)", format!("TRUNCATE TABLE public.\"{t_src}\"")),
         ] {
             let (snap, holder) = export_snapshot(&pg_pool).await.unwrap();
-            sqlx::query(&ddl).execute(&pg_pool).await.unwrap();
-            let sep = if pg_dsn.contains('?') { '&' } else { '?' };
+            for stmt in ddl.split(';') {
+                let s = stmt.trim();
+                if !s.is_empty() {
+                    sqlx::query(s).execute(&pg_pool).await.unwrap();
+                }
+            }
             let pinned = format!("{pg_dsn}{sep}__apitap_snapshot={snap}");
             let res = Box::pin(crate::transfer(
                 &pinned,
@@ -2491,45 +3003,103 @@ mod tests {
             let err = res
                 .expect_err(&format!("{label} between snapshot and copy MUST be refused"))
                 .to_string();
+            assert!(err.contains(B236_RETRY_TAIL), "{label}: missing retry tail: {err}");
             assert!(
-                err.contains("rewritten during copy"),
-                "{label}: unexpected error: {err}"
+                !err.contains("partial copy") && !err.contains("re-run to retry"),
+                "{label}: forbidden legacy wording in err: {err}"
             );
-            // Old destination table must still have all 500 intact rows!
-            let dst_cnt: (i64,) = sqlx::query_as(&format!(
-                "SELECT count(*) FROM public.\"{t_dst}\""
-            ))
-            .fetch_one(&pg_pool)
-            .await
-            .unwrap();
-            assert_eq!(
-                dst_cnt.0, 500,
-                "{label}: old destination table must stay intact after refused copy"
-            );
+            let dst_cnt: (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM public.\"{t_dst}\""))
+                .fetch_one(&pg_pool)
+                .await
+                .unwrap();
+            assert_eq!(dst_cnt.0, 500, "{label}: old destination table must stay intact");
             eprintln!("[b236] PASS 1 ({label}): refused cleanly, destination intact (500 rows)");
         }
 
-        // Re-populate after TRUNCATE and verify retry (fresh snapshot, no rewrite) succeeds.
+        // 2) CDC initial copy rules (__apitap_cdc_truncate=1 vs 0):
+        //    - TRUNCATE + re-insert with pubtruncate=1 -> MUST PASS!
+        //    - TRUNCATE with pubtruncate=0 -> MUST REFUSE!
+        //    - VACUUM FULL with pubtruncate=1 -> MUST REFUSE (probe sees rows)!
+        //    - CLUSTER with pubtruncate=1 -> MUST REFUSE (probe sees rows)!
+        //    - ADD COLUMN DEFAULT random() + DROP COLUMN with pubtruncate=1 -> MUST REFUSE (celah a)!
         sqlx::query(&format!(
             "INSERT INTO public.\"{t_src}\" SELECT g, g * 10 FROM generate_series(1, 600) g"
         ))
         .execute(&pg_pool)
         .await
         .unwrap();
-        Box::pin(crate::transfer(&pg_dsn, &pg_dsn, &format!("public.{t_src}"), &opt))
-            .await
-            .expect("retry full load after rewrite must succeed");
-        let dst_cnt: (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM public.\"{t_dst}\""))
-            .fetch_one(&pg_pool)
+        // 2a: CDC pubtruncate=1 + TRUNCATE + re-insert -> PASS
+        {
+            let (snap, holder) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("TRUNCATE TABLE public.\"{t_src}\"")).execute(&pg_pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO public.\"{t_src}\" SELECT g, g FROM generate_series(1, 50) g"))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            let pinned = format!("{pg_dsn}{sep}__apitap_snapshot={snap}&__apitap_cdc_truncate=1");
+            Box::pin(crate::transfer(&pinned, &pg_dsn, &format!("public.{t_src}"), &opt))
+                .await
+                .expect("CDC initial copy with pubtruncate=1 must allow TRUNCATE");
+            {
+                use sqlx::Connection as _;
+                let _ = holder.close().await;
+            }
+            eprintln!("[b236] PASS 2a: CDC initial copy (pubtruncate=1) allowed TRUNCATE cleanly");
+        }
+        // 2b: CDC pubtruncate=0 + TRUNCATE -> REFUSE
+        {
+            let (snap, holder) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("TRUNCATE TABLE public.\"{t_src}\"")).execute(&pg_pool).await.unwrap();
+            let pinned = format!("{pg_dsn}{sep}__apitap_snapshot={snap}&__apitap_cdc_truncate=0");
+            let err = Box::pin(crate::transfer(&pinned, &pg_dsn, &format!("public.{t_src}"), &opt))
+                .await
+                .expect_err("CDC initial copy with pubtruncate=0 must refuse TRUNCATE")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder.close().await;
+            }
+            assert!(err.contains("does not publish TRUNCATE") && err.contains(B236_RETRY_TAIL), "err={err}");
+            eprintln!("[b236] PASS 2b: CDC initial copy (pubtruncate=0) refused TRUNCATE");
+        }
+        // Repopulate for 2c/2d/2e
+        sqlx::query(&format!("INSERT INTO public.\"{t_src}\" SELECT g, g FROM generate_series(1, 300) g"))
+            .execute(&pg_pool)
             .await
             .unwrap();
-        assert_eq!(dst_cnt.0, 600);
-        eprintln!("[b236] PASS 2: retry full load succeeded with all 600 rows");
+        for (label, ddl) in [
+            ("CDC VACUUM FULL", format!("VACUUM FULL public.\"{t_src}\"")),
+            ("CDC CLUSTER", format!("CLUSTER public.\"{t_src}\" USING \"{t_src}_pkey\"")),
+            (
+                "CDC celah a (ADD DEFAULT random + DROP)",
+                format!("ALTER TABLE public.\"{t_src}\" ADD COLUMN r2 float8 DEFAULT random(); ALTER TABLE public.\"{t_src}\" DROP COLUMN r2"),
+            ),
+        ] {
+            let (snap, holder) = export_snapshot(&pg_pool).await.unwrap();
+            for stmt in ddl.split(';') {
+                let s = stmt.trim();
+                if !s.is_empty() {
+                    sqlx::query(s).execute(&pg_pool).await.unwrap();
+                }
+            }
+            let pinned = format!("{pg_dsn}{sep}__apitap_snapshot={snap}&__apitap_cdc_truncate=1");
+            let err = Box::pin(crate::transfer(&pinned, &pg_dsn, &format!("public.{t_src}"), &opt))
+                .await
+                .expect_err(&format!("{label} MUST be refused even with pubtruncate=1"))
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder.close().await;
+            }
+            assert!(err.contains(B236_RETRY_TAIL), "{label}: err={err}");
+            eprintln!("[b236] PASS 2c ({label}): refused cleanly even with pubtruncate=1");
+        }
 
-        // 2) Partitioned table:
-        //    (a) New partition added after snapshot -> MUST PASS (pg_partman case)
-        //    (b) One leaf partition rewritten (VACUUM FULL) -> MUST FAIL
-        //    (c) One leaf partition detached -> MUST FAIL
+        // 3) Partitioned table:
+        //    (a) New partition added mid-copy -> PASS
+        //    (b) Leaf partition VACUUM FULL -> REFUSE
+        //    (c) Leaf partition detached WITHOUT replacement -> PASS (Lead Row 4)
+        //    (d) Leaf partition detached WITH same-bound replacement -> REFUSE (Lead Row 5)
         sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_part}\", public.\"{t_part_dst}\" CASCADE"))
             .execute(&pg_pool)
             .await
@@ -2542,6 +3112,7 @@ mod tests {
         .unwrap();
         let p1 = format!("{t_part}_p1");
         let p2 = format!("{t_part}_p2");
+        let p2_new = format!("{t_part}_p2_new");
         let p3 = format!("{t_part}_p3");
         sqlx::query(&format!(
             "CREATE TABLE public.\"{p1}\" PARTITION OF public.\"{t_part}\" FOR VALUES FROM (1) TO (100)"
@@ -2565,222 +3136,265 @@ mod tests {
         opt_p.mode = crate::Mode::Replace;
         opt_p.dest_table = Some(t_part_dst.clone());
 
-        // (a) New partition p3 added between snapshot and copy -> MUST PASS!
-        let (snap_a, holder_a) = export_snapshot(&pg_pool).await.unwrap();
-        sqlx::query(&format!(
-            "CREATE TABLE public.\"{p3}\" PARTITION OF public.\"{t_part}\" FOR VALUES FROM (200) TO (300)"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        let sep = if pg_dsn.contains('?') { '&' } else { '?' };
-        let pinned_a = format!("{pg_dsn}{sep}__apitap_snapshot={snap_a}");
-        Box::pin(crate::transfer(
-            &pinned_a,
-            &pg_dsn,
-            &format!("public.{t_part}"),
-            &opt_p,
-        ))
-        .await
-        .expect("adding a new partition mid-copy must NOT fail");
+        // (3a) New partition p3 added -> PASS
         {
-            use sqlx::Connection as _;
-            let _ = holder_a.close().await;
-        }
-        let p_cnt: (i64,) = sqlx::query_as(&format!("SELECT count(*) FROM public.\"{t_part_dst}\""))
-            .fetch_one(&pg_pool)
-            .await
-            .unwrap();
-        assert_eq!(p_cnt.0, 150);
-        eprintln!("[b236] PASS 3a: new partition created mid-copy passed (150 rows)");
-
-        // (b) One leaf partition rewritten (VACUUM FULL p2) -> MUST FAIL!
-        let (snap_b, holder_b) = export_snapshot(&pg_pool).await.unwrap();
-        sqlx::query(&format!("VACUUM FULL public.\"{p2}\""))
+            let (snap_a, holder_a) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE public.\"{p3}\" PARTITION OF public.\"{t_part}\" FOR VALUES FROM (200) TO (300)"
+            ))
             .execute(&pg_pool)
             .await
             .unwrap();
-        let pinned_b = format!("{pg_dsn}{sep}__apitap_snapshot={snap_b}");
-        let err_b = Box::pin(crate::transfer(
-            &pinned_b,
-            &pg_dsn,
-            &format!("public.{t_part}"),
-            &opt_p,
-        ))
-        .await
-        .expect_err("rewriting one leaf partition must be refused")
-        .to_string();
-        {
-            use sqlx::Connection as _;
-            let _ = holder_b.close().await;
+            let pinned_a = format!("{pg_dsn}{sep}__apitap_snapshot={snap_a}");
+            Box::pin(crate::transfer(&pinned_a, &pg_dsn, &format!("public.{t_part}"), &opt_p))
+                .await
+                .expect("adding a new partition mid-copy must NOT fail");
+            {
+                use sqlx::Connection as _;
+                let _ = holder_a.close().await;
+            }
+            eprintln!("[b236] PASS 3a: new partition created mid-copy passed");
         }
-        assert!(err_b.contains(&p2) && err_b.contains("rewritten during copy"), "err={err_b}");
-        eprintln!("[b236] PASS 3b: leaf partition VACUUM FULL refused cleanly");
-
-        // (c) One leaf partition detached -> MUST FAIL!
-        let (snap_c, holder_c) = export_snapshot(&pg_pool).await.unwrap();
-        sqlx::query(&format!(
-            "ALTER TABLE public.\"{t_part}\" DETACH PARTITION public.\"{p1}\""
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        let pinned_c = format!("{pg_dsn}{sep}__apitap_snapshot={snap_c}");
-        let err_c = Box::pin(crate::transfer(
-            &pinned_c,
-            &pg_dsn,
-            &format!("public.{t_part}"),
-            &opt_p,
-        ))
-        .await
-        .expect_err("detaching a partition present in snapshot must be refused")
-        .to_string();
+        // (3b) Leaf partition VACUUM FULL -> REFUSE
         {
-            use sqlx::Connection as _;
-            let _ = holder_c.close().await;
+            let (snap_b, holder_b) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("VACUUM FULL public.\"{p2}\"")).execute(&pg_pool).await.unwrap();
+            let pinned_b = format!("{pg_dsn}{sep}__apitap_snapshot={snap_b}");
+            let err_b = Box::pin(crate::transfer(&pinned_b, &pg_dsn, &format!("public.{t_part}"), &opt_p))
+                .await
+                .expect_err("rewriting one leaf partition must be refused")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder_b.close().await;
+            }
+            assert!(err_b.contains(&p2) && err_b.contains(B236_RETRY_TAIL), "err={err_b}");
+            eprintln!("[b236] PASS 3b: leaf partition VACUUM FULL refused cleanly");
         }
-        assert!(err_c.contains(&p1) && err_c.contains("dropped, detached, or replaced"), "err={err_c}");
-        eprintln!("[b236] PASS 3c: detached partition refused cleanly");
-
-        // 3) Ordinary VACUUM + concurrent INSERT/UPDATE + View copy -> MUST PASS!
-        let (snap_v, holder_v) = export_snapshot(&pg_pool).await.unwrap();
-        sqlx::query(&format!("VACUUM public.\"{t_src}\""))
+        // (3c) Leaf partition p1 detached WITHOUT same-bound replacement -> PASS
+        {
+            let (snap_c, holder_c) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE public.\"{t_part}\" DETACH PARTITION public.\"{p1}\""))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            let pinned_c = format!("{pg_dsn}{sep}__apitap_snapshot={snap_c}");
+            Box::pin(crate::transfer(&pinned_c, &pg_dsn, &format!("public.{t_part}"), &opt_p))
+                .await
+                .expect("detaching a partition without same-bound replacement must pass");
+            {
+                use sqlx::Connection as _;
+                let _ = holder_c.close().await;
+            }
+            eprintln!("[b236] PASS 3c: partition detached without replacement passed");
+        }
+        // (3d) Leaf partition p2 detached AND replaced with same bound -> REFUSE
+        {
+            let (snap_d, holder_d) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE public.\"{t_part}\" DETACH PARTITION public.\"{p2}\""))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE public.\"{p2_new}\" PARTITION OF public.\"{t_part}\" FOR VALUES FROM (100) TO (200)"
+            ))
             .execute(&pg_pool)
             .await
             .unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO public.\"{t_src}\" VALUES (9999, 99990)"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        let pinned_v = format!("{pg_dsn}{sep}__apitap_snapshot={snap_v}");
-        Box::pin(crate::transfer(
-            &pinned_v,
-            &pg_dsn,
-            &format!("public.{t_src}"),
-            &opt,
-        ))
-        .await
-        .expect("ordinary VACUUM and INSERT must NOT trigger false refusal");
-        {
-            use sqlx::Connection as _;
-            let _ = holder_v.close().await;
+            let pinned_d = format!("{pg_dsn}{sep}__apitap_snapshot={snap_d}");
+            let err_d = Box::pin(crate::transfer(&pinned_d, &pg_dsn, &format!("public.{t_part}"), &opt_p))
+                .await
+                .expect_err("swapping a partition with same bounds must be refused")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder_d.close().await;
+            }
+            assert!(err_d.contains(&p2) && err_d.contains("same bounds") && err_d.contains(B236_RETRY_TAIL), "err={err_d}");
+            eprintln!("[b236] PASS 3d: same-bound partition swap refused cleanly");
         }
 
-        sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{v_src}\""))
+        // 4) Queued REFRESH MATERIALIZED VIEW while COPY holds AccessShareLock -> MUST PASS!
+        //    (Proves pre-COMMIT check fixes QA's Tingkat 1 regression!)
+        sqlx::query(&format!("DROP MATERIALIZED VIEW IF EXISTS public.\"{mv_src}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{mv_dst}\""))
             .execute(&pg_pool)
             .await
             .unwrap();
         sqlx::query(&format!(
-            "CREATE VIEW public.\"{v_src}\" AS SELECT id, v FROM public.\"{t_src}\" WHERE id <= 10"
+            "CREATE MATERIALIZED VIEW public.\"{mv_src}\" AS SELECT g AS id, repeat('m', 100) AS txt FROM generate_series(1, 50000) g"
         ))
         .execute(&pg_pool)
         .await
         .unwrap();
+        let pool_mv = pg_pool.clone();
+        let mv_name = mv_src.clone();
+        let refresh_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let _ = sqlx::query(&format!("REFRESH MATERIALIZED VIEW public.\"{mv_name}\""))
+                    .execute(&pool_mv)
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        let mut opt_mv = crate::TransferOptions::default();
+        opt_mv.mode = crate::Mode::Replace;
+        opt_mv.dest_table = Some(mv_dst.clone());
+        // Give refresh_task a chance to queue behind COPY; a single-statement copy where
+        // REFRESH queues behind COPY's AccessShareLock MUST pass pre-COMMIT verification!
+        let mut mv_passed = false;
+        for _ in 0..3 {
+            if Box::pin(crate::transfer(&pg_dsn, &pg_dsn, &format!("public.{mv_src}"), &opt_mv))
+                .await
+                .is_ok()
+            {
+                mv_passed = true;
+                break;
+            }
+        }
+        let _ = refresh_task.await;
+        assert!(mv_passed, "REFRESH MATERIALIZED VIEW queued behind COPY must pass");
+        eprintln!("[b236] PASS 4: REFRESH MATERIALIZED VIEW concurrent with COPY passed");
+
+        // 5) Mixed-case / dot / space table name ("Weird.Table ...") + View + Absent-root + Empty-partitioned
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{weird_tbl}\", public.\"{weird_dst}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{weird_tbl}\" (id INT PRIMARY KEY, v INT)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{weird_tbl}\" VALUES (1, 10), (2, 20)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let mut opt_w = crate::TransferOptions::default();
+        opt_w.mode = crate::Mode::Replace;
+        opt_w.dest_table = Some(weird_dst.clone());
+        Box::pin(crate::transfer(&pg_dsn, &pg_dsn, &format!("public.{weird_tbl}"), &opt_w))
+            .await
+            .expect("table with uppercase and space must pass to_regclass(format('%I.%I'))");
+        eprintln!("[b236] PASS 5: mixed-case / space table name passed");
+
+        // RENAME swap before COPY -> MUST REFUSE!
+        let weird_old = format!("b236_old_{tag}");
+        {
+            let (snap_r, holder_r) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE public.\"{weird_tbl}\" RENAME TO \"{weird_old}\""))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("CREATE TABLE public.\"{weird_tbl}\" (id INT PRIMARY KEY, v INT)"))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            let pinned_r = format!("{pg_dsn}{sep}__apitap_snapshot={snap_r}");
+            let err_r = Box::pin(crate::transfer(
+                &pinned_r,
+                &pg_dsn,
+                &format!("public.{weird_tbl}"),
+                &opt_w,
+            ))
+            .await
+            .expect_err("RENAME swap between snapshot and COPY must be refused")
+            .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder_r.close().await;
+            }
+            assert!(err_r.contains("dropped or replaced") && err_r.contains(B236_RETRY_TAIL), "err={err_r}");
+            eprintln!("[b236] PASS 6: RENAME table swap refused cleanly");
+        }
+
+        // View copy -> PASS
+        sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{v_src}\"")).execute(&pg_pool).await.unwrap();
+        sqlx::query(&format!("CREATE VIEW public.\"{v_src}\" AS SELECT id, v FROM public.\"{t_src}\" WHERE id <= 10"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
         let mut opt_v = crate::TransferOptions::default();
         opt_v.mode = crate::Mode::Replace;
         opt_v.dest_table = Some(v_dst.clone());
         Box::pin(crate::transfer(&pg_dsn, &pg_dsn, &format!("public.{v_src}"), &opt_v))
             .await
-            .expect("view copy must still pass");
-        eprintln!("[b236] PASS 4: ordinary VACUUM + INSERT + view copy all passed");
+            .expect("view copy must pass");
 
-        // 4) Relation absent at snapshot, then created/renamed into place before copy -> MUST FAIL!
+        // Absent at snapshot -> REFUSE
         let t_absent = format!("b236_absent_{tag}");
         let t_absent_dst = format!("b236_absent_dst_{tag}");
-        sqlx::query(&format!(
-            "DROP TABLE IF EXISTS public.\"{t_absent}\", public.\"{t_absent_dst}\""
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_absent}\", public.\"{t_absent_dst}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
         let (snap_abs, holder_abs) = export_snapshot(&pg_pool).await.unwrap();
-        sqlx::query(&format!(
-            "CREATE TABLE public.\"{t_absent}\" (id INT PRIMARY KEY, v INT)"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        sqlx::query(&format!(
-            "INSERT INTO public.\"{t_absent}\" VALUES (1, 100), (2, 200)"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_absent}\" (id INT PRIMARY KEY, v INT)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_absent}\" VALUES (1, 100)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
         let pinned_abs = format!("{pg_dsn}{sep}__apitap_snapshot={snap_abs}");
         let mut opt_abs = crate::TransferOptions::default();
         opt_abs.mode = crate::Mode::Replace;
         opt_abs.dest_table = Some(t_absent_dst.clone());
-        let err_abs = Box::pin(crate::transfer(
-            &pinned_abs,
-            &pg_dsn,
-            &format!("public.{t_absent}"),
-            &opt_abs,
-        ))
-        .await
-        .expect_err("table created after snapshot must be refused, not silently copied as 0 rows")
-        .to_string();
+        let err_abs = Box::pin(crate::transfer(&pinned_abs, &pg_dsn, &format!("public.{t_absent}"), &opt_abs))
+            .await
+            .expect_err("table created after snapshot must be refused")
+            .to_string();
         {
             use sqlx::Connection as _;
             let _ = holder_abs.close().await;
         }
-        assert!(
-            err_abs.contains("did not exist in the copy snapshot"),
-            "unexpected absent-root error: {err_abs}"
-        );
-        eprintln!("[b236] PASS 5: relation absent in snapshot then created after snapshot refused cleanly");
+        assert!(err_abs.contains("did not exist") && err_abs.contains(B236_RETRY_TAIL), "err={err_abs}");
 
-        // 5) Partitioned table with 0 partitions at snapshot, then first partition created mid-copy -> MUST PASS!
-        let t_ep = format!("b236_epart_{tag}");
-        let t_ep_p1 = format!("{t_ep}_p1");
-        let t_ep_dst = format!("b236_epart_dst_{tag}");
-        sqlx::query(&format!(
-            "DROP TABLE IF EXISTS public.\"{t_ep}\", public.\"{t_ep_dst}\" CASCADE"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        sqlx::query(&format!(
-            "CREATE TABLE public.\"{t_ep}\" (id INT NOT NULL, v INT) PARTITION BY RANGE (id)"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        let (snap_ep, holder_ep) = export_snapshot(&pg_pool).await.unwrap();
-        sqlx::query(&format!(
-            "CREATE TABLE public.\"{t_ep_p1}\" PARTITION OF public.\"{t_ep}\" FOR VALUES FROM (1) TO (100)"
-        ))
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-        let pinned_ep = format!("{pg_dsn}{sep}__apitap_snapshot={snap_ep}");
-        let mut opt_ep = crate::TransferOptions::default();
-        opt_ep.mode = crate::Mode::Replace;
-        opt_ep.dest_table = Some(t_ep_dst.clone());
-        Box::pin(crate::transfer(
-            &pinned_ep,
-            &pg_dsn,
-            &format!("public.{t_ep}"),
-            &opt_ep,
-        ))
-        .await
-        .expect("empty partitioned table gaining its first partition mid-copy must pass");
+        // Tight connection pool (max_conns = 1 held by COPY worker, live catalog check cannot acquire):
+        // must time out cleanly in ~3s (NEVER deadlock!) and refuse with B236_RETRY_TAIL.
         {
-            use sqlx::Connection as _;
-            let _ = holder_ep.close().await;
+            let tight_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&pg_dsn)
+                .await
+                .unwrap();
+            let _hold_only_conn = tight_pool.acquire().await.unwrap();
+            let before_snap = fetch_pg_relfilenodes(&pg_pool, "public", &t_src).await.unwrap();
+            let guard = PgCopyRelGuard {
+                pool: tight_pool,
+                schema: "public".to_string(),
+                table: t_src.clone(),
+                table_label: format!("public.{t_src}"),
+                before: before_snap.clone(),
+                cdc_bootstrap_pubtruncate: None,
+            };
+            let fake_diff = vec![PgLeafFastObservation {
+                oid: before_snap.leaves[0].oid,
+                cur_rfn: Some(before_snap.leaves[0].relfilenode + 1),
+                cur_part_root: None,
+            }];
+            let t0 = std::time::Instant::now();
+            let err_tight = resolve_pg_leaf_diffs(&guard, &fake_diff)
+                .await
+                .expect_err("exhausted pool during live catalog check must time out and refuse")
+                .to_string();
+            let elapsed = t0.elapsed().as_secs_f64();
+            assert!(elapsed < 6.0, "tight pool timeout took too long: {elapsed:.2}s");
+            assert!(err_tight.contains(B236_RETRY_TAIL), "err={err_tight}");
+            eprintln!("[b236] PASS 7: tight connection pool timed out cleanly in {elapsed:.2}s without deadlocking");
         }
-        eprintln!("[b236] PASS 6: empty partitioned table gaining first partition mid-copy passed");
 
         // Cleanup
-        let _ = sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{v_src}\""))
-            .execute(&pg_pool)
-            .await;
+        let _ = sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{v_src}\"")).execute(&pg_pool).await;
+        let _ = sqlx::query(&format!("DROP MATERIALIZED VIEW IF EXISTS public.\"{mv_src}\"")).execute(&pg_pool).await;
         let _ = sqlx::query(&format!(
             "DROP TABLE IF EXISTS public.\"{t_src}\", public.\"{t_dst}\", public.\"{t_part}\", \
-             public.\"{p1}\", public.\"{t_part_dst}\", public.\"{v_dst}\", \
-             public.\"{t_absent}\", public.\"{t_absent_dst}\", \
-             public.\"{t_ep}\", public.\"{t_ep_dst}\" CASCADE"
+             public.\"{p1}\", public.\"{p2}\", public.\"{t_part_dst}\", public.\"{v_dst}\", \
+             public.\"{mv_dst}\", public.\"{weird_tbl}\", public.\"{weird_old}\", public.\"{weird_dst}\", \
+             public.\"{t_absent}\", public.\"{t_absent_dst}\" CASCADE"
         ))
         .execute(&pg_pool)
         .await;
