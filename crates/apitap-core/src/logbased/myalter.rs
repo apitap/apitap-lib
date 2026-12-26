@@ -1097,13 +1097,16 @@ pub(crate) fn apply_col_ops(
                     }
                     return Err(format!("MODIFY column '{name}' not found"));
                 };
+                // B237: MySQL/MariaDB `MODIFY COLUMN EMAIL ...` updates the column's
+                // catalog spelling from `email` to `EMAIL` just like `CHANGE`.
+                cols[idx] = name.clone();
                 if let Some(p) = pos {
-                    let preserved = cols.remove(idx);
+                    let moved = cols.remove(idx);
                     match p {
-                        ColPos::End => cols.push(preserved),
-                        ColPos::First => cols.insert(0, preserved),
+                        ColPos::End => cols.push(moved),
+                        ColPos::First => cols.insert(0, moved),
                         ColPos::After(r) => {
-                            if r.eq_ignore_ascii_case(&preserved) {
+                            if r.eq_ignore_ascii_case(&moved) {
                                 return Err(format!("MODIFY {name} AFTER itself"));
                             }
                             let Some(ridx) = find_ci(cols, r) else {
@@ -1111,7 +1114,7 @@ pub(crate) fn apply_col_ops(
                                     "MODIFY {name} AFTER '{r}': reference column not found"
                                 ));
                             };
-                            cols.insert(ridx + 1, preserved);
+                            cols.insert(ridx + 1, moved);
                         }
                     }
                 }
@@ -1338,5 +1341,22 @@ mod tests {
                 "expected fail-closed for `{bad}`, got {r:?}"
             );
         }
+    }
+
+    #[test]
+    fn b237_modify_column_updates_letter_case() {
+        let r = replay(
+            &["id", "email", "note"],
+            &["ALTER TABLE t MODIFY COLUMN EMAIL VARCHAR(120)"],
+        )
+        .unwrap();
+        assert_eq!(r, vec!["id", "EMAIL", "note"]);
+
+        let r_move = replay(
+            &["id", "email", "note"],
+            &["ALTER TABLE t MODIFY COLUMN EMAIL VARCHAR(120) AFTER note"],
+        )
+        .unwrap();
+        assert_eq!(r_move, vec!["id", "note", "EMAIL"]);
     }
 }

@@ -934,6 +934,69 @@ pub(crate) fn mysql_refused_error_for_state(
     }
 }
 
+/// Collect `(old_name, new_name)` rename pairs from `ops`.
+/// When `cdc_case_sensitive` is true (non-changelog CDC into ClickHouse or Postgres),
+/// case-only changes — including `MODIFY COLUMN EMAIL` when the prior column was `email`
+/// (B237) — are reported as renames because MySQL/MariaDB updates the catalog casing and
+/// case-sensitive destinations would create a second empty column.
+fn collect_mysql_renamed_pairs<'a>(
+    ops: &'a [crate::logbased::myalter::ColOp],
+    prior_cols: Option<&'a [String]>,
+    cdc_case_sensitive: bool,
+) -> Vec<(&'a str, &'a str)> {
+    ops.iter()
+        .filter_map(|op| match op {
+            crate::logbased::myalter::ColOp::Rename {
+                old_name,
+                new_name,
+                if_exists,
+            }
+            | crate::logbased::myalter::ColOp::Change {
+                old_name,
+                new_name,
+                if_exists,
+                ..
+            } => {
+                let prior_match = prior_cols.and_then(|cols| {
+                    cols.iter()
+                        .find(|c| c.eq_ignore_ascii_case(old_name))
+                        .map(String::as_str)
+                });
+                if *if_exists && prior_cols.is_some() && prior_match.is_none() {
+                    return None;
+                }
+                let eff_old = prior_match.unwrap_or(old_name.as_str());
+                let is_rename = if cdc_case_sensitive {
+                    eff_old != new_name.as_str()
+                } else {
+                    !eff_old.eq_ignore_ascii_case(new_name)
+                };
+                if is_rename {
+                    Some((eff_old, new_name.as_str()))
+                } else {
+                    None
+                }
+            }
+            crate::logbased::myalter::ColOp::Modify {
+                name, if_exists, ..
+            } if cdc_case_sensitive => {
+                let prior_match = prior_cols.and_then(|cols| {
+                    cols.iter()
+                        .find(|c| c.eq_ignore_ascii_case(name))
+                        .map(String::as_str)
+                });
+                if *if_exists && prior_cols.is_some() && prior_match.is_none() {
+                    return None;
+                }
+                prior_match
+                    .filter(|eff_old| *eff_old != name.as_str())
+                    .map(|eff_old| (eff_old, name.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Extract column names dropped by `ops` that actually existed before the ALTER
 /// (skipping no-op MariaDB `DROP COLUMN IF EXISTS` when `exact_before` proves the
 /// column was absent), and check whether any dropped column still exists in the
@@ -2817,53 +2880,24 @@ pub(crate) async fn drain_binlog(
                                                 };
                                             // For CDC on case-sensitive destinations (ClickHouse,
                                             // Postgres), a case-only rename (`Email` -> `email`,
-                                            // including `CHANGE email email` when the prior column
-                                            // was `Email`) creates a distinct column at the
-                                            // destination and must be refused. For MySQL/MariaDB/
-                                            // BigQuery and for changelog's swap/re-add guard,
-                                            // only case-insensitive name changes count as renames.
+                                            // including `CHANGE email email` or `MODIFY COLUMN EMAIL`
+                                            // (B237) when the prior column was `email`) creates a
+                                            // distinct column at the destination and must be refused.
+                                            // When `exact_before` is absent (legacy fallback), check
+                                            // `dest_user_cols` so prior destination casing is still caught.
                                             let cdc_case_sensitive =
                                                 !changelog && sess.dest_case_sensitive;
-                                            let renamed_pairs: Vec<(&str, &str)> = ops
-                                                .iter()
-                                                .filter_map(|op| match op {
-                                                    crate::logbased::myalter::ColOp::Rename {
-                                                        old_name,
-                                                        new_name,
-                                                        if_exists,
-                                                    }
-                                                    | crate::logbased::myalter::ColOp::Change {
-                                                        old_name,
-                                                        new_name,
-                                                        if_exists,
-                                                        ..
-                                                    } => {
-                                                        let prior_match = exact_before.and_then(|cols| {
-                                                            cols.iter()
-                                                                .find(|c| c.eq_ignore_ascii_case(old_name))
-                                                                .map(String::as_str)
-                                                        });
-                                                        if *if_exists
-                                                            && exact_before.is_some()
-                                                            && prior_match.is_none()
-                                                        {
-                                                            return None;
-                                                        }
-                                                        let eff_old = prior_match.unwrap_or(old_name.as_str());
-                                                        let is_rename = if cdc_case_sensitive {
-                                                            eff_old != new_name.as_str()
-                                                        } else {
-                                                            !eff_old.eq_ignore_ascii_case(new_name)
-                                                        };
-                                                        if is_rename {
-                                                            Some((eff_old, new_name.as_str()))
-                                                        } else {
-                                                            None
-                                                        }
-                                                    }
-                                                    _ => None,
-                                                })
-                                                .collect();
+                                            let prior_for_rename: Option<&[String]> = exact_before
+                                                .or_else(|| {
+                                                    sess.dest_user_cols
+                                                        .get(&q)
+                                                        .map(Vec::as_slice)
+                                                });
+                                            let renamed_pairs = collect_mysql_renamed_pairs(
+                                                &ops,
+                                                prior_for_rename,
+                                                cdc_case_sensitive,
+                                            );
                                             if !changelog {
                                                 if let Some(&(old_n, new_n)) = renamed_pairs.first() {
                                                     sess.note_refused_rename(
@@ -9532,5 +9566,196 @@ mod tests {
             rep.rows,
             crate::pipeline::mem_limit_bytes()
         );
+    }
+
+    #[test]
+    fn b237_unit_modify_column_case_change_detection() {
+        use crate::logbased::myalter::ColOp;
+        let prior = vec!["id".to_string(), "email".to_string()];
+
+        // MODIFY COLUMN EMAIL on `email`: refused on case-sensitive CDC (CH/PG), allowed on
+        // case-insensitive CDC (MySQL/BQ) and changelog.
+        let mod_upper = [ColOp::Modify {
+            name: "EMAIL".into(),
+            pos: None,
+            if_exists: false,
+        }];
+        assert_eq!(
+            collect_mysql_renamed_pairs(&mod_upper, Some(&prior), true),
+            vec![("email", "EMAIL")]
+        );
+        assert!(collect_mysql_renamed_pairs(&mod_upper, Some(&prior), false).is_empty());
+
+        // Same-case MODIFY COLUMN email varchar(200): allowed everywhere.
+        let mod_same = [ColOp::Modify {
+            name: "email".into(),
+            pos: None,
+            if_exists: false,
+        }];
+        assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), true).is_empty());
+        assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), false).is_empty());
+
+        // MariaDB MODIFY COLUMN IF EXISTS on absent column: no-op everywhere.
+        let mod_absent = [ColOp::Modify {
+            name: "GHOST".into(),
+            pos: None,
+            if_exists: true,
+        }];
+        assert!(collect_mysql_renamed_pairs(&mod_absent, Some(&prior), true).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.4 + ClickHouse 24.8 + Postgres 16 (TEST_MY_DSN, TEST_CH_DSN, TEST_PG_DSN)"]
+    async fn b237_real_db_modify_column_case_change() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let my_pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        let pg_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&pg_dsn)
+            .await
+            .unwrap();
+        let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let t_ch = format!("b237_ch_{tag}");
+        let t_pg = format!("b237_pg_{tag}");
+        let t_my = format!("b237_my_{tag}");
+        let t_my_dst = format!("b237_my_dst_{tag}");
+        let t_cl = format!("b237_cl_{tag}");
+
+        for t in [&t_ch, &t_pg, &t_my, &t_cl] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`"))
+                .execute(&my_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{t}` (id INT PRIMARY KEY, email VARCHAR(40))"
+            ))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO `{t}` VALUES (1, 'a@example.com'), (2, 'b@example.com')"
+            ))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_my_dst}`"))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_pg}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{t_ch}`")).await;
+        let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{t_cl}`")).await;
+
+        let mk = |dst_tbl: &str, cl: bool| crate::TransferOptions {
+            mode: crate::Mode::LogBased,
+            changelog: cl,
+            dest_table: Some(dst_tbl.to_string()),
+            ..crate::TransferOptions::default()
+        };
+
+        // Initial bootstrap + 1 steady sync (so MyColState is saved, matching "dengan satu sync di antaranya")
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_ch, &mk(&t_ch, false))).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &pg_dsn, &t_pg, &mk(&t_pg, false))).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &my_dsn, &t_my, &mk(&t_my_dst, false))).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_cl, &mk(&t_cl, true))).await.unwrap();
+
+        for t in [&t_ch, &t_pg, &t_my, &t_cl] {
+            sqlx::query(&format!("INSERT INTO `{t}` VALUES (3, 'c@example.com')"))
+                .execute(&my_pool)
+                .await
+                .unwrap();
+        }
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_ch, &mk(&t_ch, false))).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &pg_dsn, &t_pg, &mk(&t_pg, false))).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &my_dsn, &t_my, &mk(&t_my_dst, false))).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_cl, &mk(&t_cl, true))).await.unwrap();
+
+        // Run MODIFY COLUMN EMAIL VARCHAR(80) on all four, then write row 4!
+        for t in [&t_ch, &t_pg, &t_my, &t_cl] {
+            sqlx::query(&format!("ALTER TABLE `{t}` MODIFY COLUMN EMAIL VARCHAR(80)"))
+                .execute(&my_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t}` VALUES (4, 'd@example.com')"))
+                .execute(&my_pool)
+                .await
+                .unwrap();
+        }
+
+        // 1. ClickHouse CDC: MUST BE REFUSED with rename message (`email` -> `EMAIL`), and stays latched!
+        let err_ch = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_ch, &mk(&t_ch, false)))
+            .await
+            .expect_err("CH CDC must refuse MODIFY COLUMN EMAIL on email")
+            .to_string();
+        assert!(
+            err_ch.contains("renamed column `email` to `EMAIL` in the binlog"),
+            "unexpected CH error: {err_ch}"
+        );
+        let err_ch2 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_ch, &mk(&t_ch, false)))
+            .await
+            .expect_err("CH CDC retry must stay latched")
+            .to_string();
+        assert!(
+            err_ch2.contains("renamed column `email` to `EMAIL` in the binlog"),
+            "unexpected CH retry error: {err_ch2}"
+        );
+        eprintln!("[b237] PASS 1: ClickHouse CDC refused MODIFY COLUMN EMAIL & stayed latched");
+
+        // 2. Postgres CDC: MUST BE REFUSED with rename message (`email` -> `EMAIL`)!
+        let err_pg = Box::pin(crate::transfer(&my_dsn, &pg_dsn, &t_pg, &mk(&t_pg, false)))
+            .await
+            .expect_err("PG CDC must refuse MODIFY COLUMN EMAIL on email")
+            .to_string();
+        assert!(
+            err_pg.contains("renamed column `email` to `EMAIL` in the binlog"),
+            "unexpected PG error: {err_pg}"
+        );
+        eprintln!("[b237] PASS 2: Postgres CDC refused MODIFY COLUMN EMAIL");
+
+        // 3. MySQL CDC (case-insensitive destination): MUST SUCCEED with all 4 rows!
+        Box::pin(crate::transfer(&my_dsn, &my_dsn, &t_my, &mk(&t_my_dst, false)))
+            .await
+            .expect("MySQL CDC must allow MODIFY COLUMN EMAIL");
+        let (my_cnt,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM `{t_my_dst}`"))
+            .fetch_one(&my_pool)
+            .await
+            .unwrap();
+        assert_eq!(my_cnt, 4);
+        eprintln!("[b237] PASS 3: MySQL CDC allowed MODIFY COLUMN EMAIL (4 rows)");
+
+        // 4. ClickHouse changelog: MUST SUCCEED with all 4 rows (after agent-side ADD COLUMN)!
+        ch.exec(&format!(
+            "ALTER TABLE `{t_cl}` ADD COLUMN IF NOT EXISTS `EMAIL` Nullable(String)"
+        ))
+        .await
+        .unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &t_cl, &mk(&t_cl, true)))
+            .await
+            .expect("CH changelog must allow MODIFY COLUMN EMAIL");
+        eprintln!("[b237] PASS 4: ClickHouse changelog allowed MODIFY COLUMN EMAIL");
+
+        // Cleanup
+        for t in [&t_ch, &t_pg, &t_my, &t_my_dst, &t_cl] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&my_pool).await;
+        }
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_pg}\"")).execute(&pg_pool).await;
+        let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{t_ch}`")).await;
+        let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{t_cl}`")).await;
     }
 }
