@@ -1644,6 +1644,65 @@ pub(crate) const HEARTBEAT_SECS: u64 = 5;
 /// in seconds instead of hanging until someone notices.
 const EVENT_SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(HEARTBEAT_SECS * 6);
 
+/// B243: Total in-memory budget for overlapped MySQL raw-binlog CDC (`inflight_apply` +
+/// current `drain_binlog` collapsers) under a container cgroup memory limit.
+/// Reserves half the cgroup limit for runtime, HTTP apply buffers, glibc arena overhead,
+/// and kernel page/socket cache so 256 MB agents catch up large binlog backlogs without
+/// OOM-killing while keeping 1 GiB+ and small-backlog 256 MB throughput at full speed.
+pub(crate) fn mysql_live_ram_cap(cage: Option<u64>, held_base: u64) -> Option<usize> {
+    cage.map(|c| {
+        usize::try_from((c / 2).saturating_sub(held_base))
+            .unwrap_or(usize::MAX)
+            .max(8 << 20)
+    })
+}
+
+/// B243: Per-window `live_ram_bytes()` cut limit for `use_live_ram` MySQL CDC.
+/// Under tight cages (<= 384 MiB, e.g. 256 MB), caps each window to 56 MiB (paired
+/// with `mysql_inflight_reserve` serializing large windows and the 60% RSS valve) so
+/// backlogs that already fit in 1 window (~50 MiB) stay at 1 window (0% slowdown) while
+/// 234+ MiB backlogs catch up cleanly in ~5 windows with >100 MiB OOM headroom.
+pub(crate) fn mysql_window_ram_limit(
+    dyn_cap: Option<usize>,
+    inflight_now: usize,
+    _max_buf_bytes: usize,
+    cage: Option<u64>,
+) -> usize {
+    let Some(cap) = dyn_cap else {
+        return 256 << 20;
+    };
+    let room = cap.saturating_sub(inflight_now);
+    let raw = (room * 3 / 4).max(4 << 20);
+    if cage.is_some_and(|c| c <= (384 << 20)) {
+        raw.min(56 << 20)
+    } else if cage.is_some_and(|c| c <= (512 << 20)) {
+        raw.min(96 << 20)
+    } else {
+        raw
+    }
+}
+
+/// B243: Headroom reserve used by `myrun::drain_windows` before starting the next
+/// overlapped MySQL CDC drain window. On tight cages (<= 512 MiB), reserves half of
+/// `cap` so a full window (~56 MiB at 256 MB) finishes applying before the next large
+/// window drains (preventing two 56+ MiB windows from overlapping past 256 MiB).
+pub(crate) fn mysql_inflight_reserve(cap: usize, cage: Option<u64>) -> usize {
+    if cage.is_some_and(|c| c <= (512 << 20)) {
+        (cap / 2).max(4 << 20)
+    } else {
+        (cap / 2).min(48 << 20)
+    }
+}
+
+/// B243: Hard anonymous-RSS safety valve (60% of cgroup limit) to cut a window
+/// before allocator/encode overhead can trigger a cgroup OOM-kill.
+pub(crate) fn mysql_anon_rss_over_limit(cage: Option<u64>, anon_now: Option<u64>) -> bool {
+    match (cage, anon_now) {
+        (Some(c), Some(a)) => a >= (c * 3 / 5),
+        _ => false,
+    }
+}
+
 /// One drain window off a live binlog stream.
 ///
 /// Mirrors `logbased::drain::drain`: buffer a transaction's ops, flush them
@@ -1679,21 +1738,19 @@ pub(crate) async fn drain_binlog(
         && sess.raw_binlog
         && std::env::var("APITAP_CDC_WINDOW_BYTES").is_err();
     let explicit_tx_cap = crate::logbased::drain::env_tx_override();
+    let cage = crate::pipeline::mem_limit_bytes();
     let dyn_cap: Option<usize> = if use_live_ram {
-        crate::pipeline::mem_limit_bytes().map(|c| {
-            let inflight_now = inflight_apply_bytes
-                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire))
-                as u64;
-            let held_base = crate::logbased::drain::anon_now_bytes()
-                .unwrap_or(40 << 20)
-                .saturating_sub(inflight_now);
-            usize::try_from((c * 3 / 4).saturating_sub(held_base))
-                .unwrap_or(usize::MAX)
-                .max(8 << 20)
-        })
+        let inflight_now = inflight_apply_bytes
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire))
+            as u64;
+        let held_base = crate::logbased::drain::anon_now_bytes()
+            .unwrap_or(40 << 20)
+            .saturating_sub(inflight_now);
+        mysql_live_ram_cap(cage, held_base)
     } else {
         None
     };
+    let mut commits_in_window: u32 = 0;
     // A transaction is open, tracked OR NOT (deep review 3, R18): an
     // untracked one's rows are skipped below and never enter `tx_buf`, so an
     // empty `tx_buf` on its own cannot tell "between transactions" from
@@ -2309,7 +2366,12 @@ pub(crate) async fn drain_binlog(
                         let cur_live: usize =
                             collapsers.values().map(|c| c.live_ram_bytes()).sum();
                         let room = cap.saturating_sub(inflight_now).saturating_sub(cur_live);
-                        (room * 3 / 4).max(1 << 20)
+                        let cap_eff = if cage.is_some_and(|c| c <= (512 << 20)) {
+                            (room * 3 / 4).min(max_buf_bytes.saturating_mul(2))
+                        } else {
+                            room * 3 / 4
+                        };
+                        cap_eff.max(1 << 20)
                     } else {
                         tx_limit.limit
                     };
@@ -2588,25 +2650,36 @@ pub(crate) async fn drain_binlog(
                         w.set_binlog_catching_up(false);
                         break;
                     }
+                    commits_in_window = commits_in_window.wrapping_add(1);
                     let window_full = if use_live_ram {
-                        let limit = if let Some(cap) = dyn_cap {
-                            let inflight_now = inflight_apply_bytes
-                                .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
-                            (cap.saturating_sub(inflight_now) * 3 / 4).max(4 << 20)
-                        } else {
-                            256 << 20
-                        };
+                        let inflight_now = inflight_apply_bytes
+                            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+                        let limit =
+                            mysql_window_ram_limit(dyn_cap, inflight_now, max_buf_bytes, cage);
                         let mut cur: usize =
                             collapsers.values().map(|c| c.live_ram_bytes()).sum();
-                        if cur >= limit {
+                        let rss_hot = cage.is_some()
+                            && (commits_in_window % 256 == 0 || cur >= limit / 2)
+                            && mysql_anon_rss_over_limit(
+                                cage,
+                                crate::logbased::drain::anon_now_bytes(),
+                            );
+                        if cur >= limit || rss_hot {
                             for c in collapsers.values_mut() {
                                 c.compact_slabs();
                             }
                             cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
                         }
-                        cur >= limit
+                        cur >= limit || rss_hot
                     } else {
-                        buf_bytes >= max_buf_bytes
+                        let rss_hot = cage.is_some()
+                            && commits_in_window % 256 == 0
+                            && buf_bytes > 0
+                            && mysql_anon_rss_over_limit(
+                                cage,
+                                crate::logbased::drain::anon_now_bytes(),
+                            );
+                        buf_bytes >= max_buf_bytes || rss_hot
                     };
                     if window_full {
                         hit_budget = true;
@@ -3150,24 +3223,35 @@ pub(crate) async fn drain_binlog(
                     w.set_binlog_catching_up(false);
                     break;
                 }
+                commits_in_window = commits_in_window.wrapping_add(1);
                 let window_full = if use_live_ram {
-                    let limit = if let Some(cap) = dyn_cap {
-                        let inflight_now = inflight_apply_bytes
-                            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
-                        (cap.saturating_sub(inflight_now) * 3 / 4).max(4 << 20)
-                    } else {
-                        256 << 20
-                    };
+                    let inflight_now = inflight_apply_bytes
+                        .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+                    let limit =
+                        mysql_window_ram_limit(dyn_cap, inflight_now, max_buf_bytes, cage);
                     let mut cur: usize = collapsers.values().map(|c| c.live_ram_bytes()).sum();
-                    if cur >= limit {
+                    let rss_hot = cage.is_some()
+                        && (commits_in_window % 256 == 0 || cur >= limit / 2)
+                        && mysql_anon_rss_over_limit(
+                            cage,
+                            crate::logbased::drain::anon_now_bytes(),
+                        );
+                    if cur >= limit || rss_hot {
                         for c in collapsers.values_mut() {
                             c.compact_slabs();
                         }
                         cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
                     }
-                    cur >= limit
+                    cur >= limit || rss_hot
                 } else {
-                    buf_bytes >= max_buf_bytes
+                    let rss_hot = cage.is_some()
+                        && commits_in_window % 256 == 0
+                        && buf_bytes > 0
+                        && mysql_anon_rss_over_limit(
+                            cage,
+                            crate::logbased::drain::anon_now_bytes(),
+                        );
+                    buf_bytes >= max_buf_bytes || rss_hot
                 };
                 if window_full {
                     hit_budget = true;
@@ -9292,5 +9376,161 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn b243_unit_mysql_live_ram_budget_and_rss_valve() {
+        const MB: u64 = 1 << 20;
+        const MBU: usize = 1 << 20;
+
+        // Uncaged host: preserves 256 MiB window ceiling and never trips RSS valve.
+        assert_eq!(mysql_live_ram_cap(None, 35 * MB), None);
+        assert_eq!(mysql_window_ram_limit(None, 0, 128 * MBU, None), 256 * MBU);
+        assert!(!mysql_anon_rss_over_limit(None, Some(500 * MB)));
+
+        // 256 MiB container:
+        // total cap = 128 - 35 = 93 MiB; per-window limit = min(93 * 3/4, 56) = 56 MiB
+        // (lets ~50 MiB backlogs finish in 1 window like 0.75.14 while keeping 234 MiB
+        // catch-up safely under 256 MiB because inflight_reserve = cap/2 serializes large windows).
+        let c256 = Some(256 * MB);
+        let cap256 = mysql_live_ram_cap(c256, 35 * MB).unwrap();
+        assert_eq!(cap256, 93 * MBU);
+        let max_buf_256 = (14 * MBU) + (512 << 10);
+        let lim_w1 = mysql_window_ram_limit(Some(cap256), 0, max_buf_256, c256);
+        assert_eq!(lim_w1, 56 * MBU, "256 MB window 1 must cap at 56 MiB");
+        let lim_w2 = mysql_window_ram_limit(Some(cap256), 56 * MBU, max_buf_256, c256);
+        assert!(lim_w2 <= 56 * MBU && lim_w2 >= 4 * MBU);
+        assert_eq!(mysql_inflight_reserve(cap256, c256), cap256 / 2);
+        assert!(!mysql_anon_rss_over_limit(c256, Some(150 * MB)));
+        assert!(mysql_anon_rss_over_limit(c256, Some(154 * MB)));
+
+        // 512 MiB container: total cap = 256 - 40 = 216 MiB, window capped at 96 MiB.
+        let c512 = Some(512 * MB);
+        let cap512 = mysql_live_ram_cap(c512, 40 * MB).unwrap();
+        assert_eq!(cap512, 216 * MBU);
+        let max_buf_512 = 30 * MBU;
+        let lim512 = mysql_window_ram_limit(Some(cap512), 0, max_buf_512, c512);
+        assert_eq!(lim512, 96 * MBU);
+
+        // 1 GiB container: total cap = 512 - 35 = 477 MiB; window 1 = 477 * 3/4 ≈ 357 MiB
+        // (drains a 234 MiB backlog in 1 window at full speed, matching 0.75.14 throughput).
+        let c1g = Some(1024 * MB);
+        let cap1g = mysql_live_ram_cap(c1g, 35 * MB).unwrap();
+        assert_eq!(cap1g, 477 * MBU);
+        let lim1g = mysql_window_ram_limit(Some(cap1g), 0, 62 * MBU, c1g);
+        assert!(lim1g > 350 * MBU, "1 GB window 1 must stay large: {lim1g}");
+        assert_eq!(mysql_inflight_reserve(cap1g, c1g), 48 * MBU);
+        assert!(!mysql_anon_rss_over_limit(c1g, Some(300 * MB)));
+        assert!(mysql_anon_rss_over_limit(c1g, Some(620 * MB)));
+
+        // 4 GiB container: stays large and uncapped by small-cage logic.
+        let c4g = Some(4096 * MB);
+        let cap4g = mysql_live_ram_cap(c4g, 40 * MB).unwrap();
+        assert_eq!(cap4g, (2048 - 40) * MBU);
+        assert_eq!(mysql_inflight_reserve(cap4g, c4g), 48 * MBU);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.4 + ClickHouse 24.8 (TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b243_real_db_backlog_catchup() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let tbl = std::env::var("B243_TABLE").unwrap_or_else(|_| "b243_besar".to_string());
+        let dest_tbl = std::env::var("B243_DEST_TABLE").unwrap_or_else(|_| tbl.clone());
+        let changelog = std::env::var("B243_MODE").ok().as_deref() == Some("changelog");
+        let phase = std::env::var("B243_PHASE").unwrap_or_else(|_| "all".to_string());
+        let batches: usize = std::env::var("B243_BATCHES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1200);
+
+        let opts = crate::TransferOptions {
+            mode: crate::Mode::LogBased,
+            changelog,
+            dest_table: Some(dest_tbl.clone()),
+            ..crate::TransferOptions::default()
+        };
+
+        if phase == "prep" || phase == "all" {
+            let pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(4)
+                .connect(&my_dsn)
+                .await
+                .unwrap();
+            let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+            let _ = ch
+                .exec(&format!("DROP TABLE IF EXISTS `{dest_tbl}`"))
+                .await;
+            let _ = ch
+                .exec(&format!("DROP VIEW IF EXISTS `{dest_tbl}__current`"))
+                .await;
+            let _ = ch
+                .exec(&format!(
+                    "ALTER TABLE `_apitap_state` DELETE WHERE dest_table = '{dest_tbl}' SETTINGS mutations_sync = 1"
+                ))
+                .await;
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{tbl}` (id INT PRIMARY KEY AUTO_INCREMENT, isi VARCHAR(2100))"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{tbl}` (isi) VALUES ('awal')"))
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // Bootstrap initial 1-row state
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts))
+                .await
+                .expect("b243 bootstrap failed");
+
+            // Insert `batches * 100` rows of 2000 bytes (~234 MiB binlog at 1200 batches)
+            let row_vals = vec!["(REPEAT('x', 2000))"; 100].join(",");
+            let ins_sql = format!("INSERT INTO `{tbl}` (isi) VALUES {row_vals}");
+            for _ in 0..batches {
+                sqlx::query(&ins_sql).execute(&pool).await.unwrap();
+            }
+            let (cnt,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM `{tbl}`"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            eprintln!("[b243] PREP done table={tbl} dest={dest_tbl} changelog={changelog} rows={cnt}");
+            if phase == "prep" {
+                return;
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let rep = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts))
+            .await
+            .expect("b243 catchup failed");
+        let elapsed = t0.elapsed().as_secs_f64();
+
+        let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let q = format!("SELECT count(), sum(length(isi)) FROM `{dest_tbl}` FORMAT TabSeparatedRaw");
+        let raw_line = ch
+            .query_stream(&q)
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut parts = raw_line.trim().split('\t');
+        let got: u64 = parts.next().unwrap().parse().unwrap();
+        let sum_len: u64 = parts.next().unwrap().parse().unwrap();
+        let expected = (batches as u64) * 100 + 1;
+        let expected_len = (batches as u64) * 100 * 2000 + 4;
+        assert_eq!(got, expected, "row count mismatch after catchup");
+        assert_eq!(sum_len, expected_len, "content length mismatch after catchup");
+        eprintln!(
+            "[b243] CATCHUP PASS table={tbl} dest={dest_tbl} changelog={changelog} rows={got} bytes_len={sum_len} moved={} elapsed_s={elapsed:.2} mem_limit={:?}",
+            rep.rows,
+            crate::pipeline::mem_limit_bytes()
+        );
     }
 }

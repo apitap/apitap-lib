@@ -564,17 +564,14 @@ pub(crate) async fn drain_windows(
         sess.layouts.insert(c.qualified.clone(), l);
     }
 
+    let cage = crate::pipeline::mem_limit_bytes();
     let cage_dyn_cap: Option<usize> = if raw_binlog
         && !changelog
         && !keep_old
         && std::env::var("APITAP_CDC_WINDOW_BYTES").is_err()
     {
-        crate::pipeline::mem_limit_bytes().map(|c| {
-            let held = crate::logbased::drain::anon_now_bytes().unwrap_or(40 << 20);
-            usize::try_from((c * 3 / 4).saturating_sub(held))
-                .unwrap_or(usize::MAX)
-                .max(8 << 20)
-        })
+        let held = crate::logbased::drain::anon_now_bytes().unwrap_or(40 << 20);
+        mysource::mysql_live_ram_cap(cage, held)
     } else {
         None
     };
@@ -585,17 +582,19 @@ pub(crate) async fn drain_windows(
     let mut final_col_updates: HashMap<String, String> = HashMap::new();
     loop {
         if let (Some((ref inflight_bytes, ref notify)), Some(cap)) = (&inflight, cage_dyn_cap) {
-            while inflight_bytes
-                .load(std::sync::atomic::Ordering::Acquire)
-                .saturating_add(48 << 20)
-                > cap
-            {
+            let reserve = mysource::mysql_inflight_reserve(cap, cage);
+            let should_wait = || {
+                let cur = inflight_bytes.load(std::sync::atomic::Ordering::Acquire);
+                cur.saturating_add(reserve) > cap
+                    || (cur > 0
+                        && mysource::mysql_anon_rss_over_limit(
+                            cage,
+                            crate::logbased::drain::anon_now_bytes(),
+                        ))
+            };
+            while should_wait() {
                 let notified = notify.notified();
-                if inflight_bytes
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    .saturating_add(48 << 20)
-                    <= cap
-                {
+                if !should_wait() {
                     break;
                 }
                 notified.await;
