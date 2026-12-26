@@ -956,16 +956,34 @@ pub(crate) fn mysql_refused_error_for_state(
     }
 }
 
+/// Find a column name in `cols`, preferring an exact case-sensitive match
+/// before falling back to an ASCII case-insensitive match (so a destination
+/// holding both `email` and `EMAIL` from an earlier version matches `EMAIL`
+/// verbatim instead of falsely matching `email`).
+fn find_prior_col<'a>(cols: &'a [String], target: &str) -> Option<&'a str> {
+    cols.iter()
+        .find(|c| c.as_str() == target)
+        .or_else(|| cols.iter().find(|c| c.eq_ignore_ascii_case(target)))
+        .map(String::as_str)
+}
+
 /// Collect `(old_name, new_name)` rename pairs from `ops`.
 /// When `cdc_case_sensitive` is true (non-changelog CDC into ClickHouse or Postgres),
 /// case-only changes — including `MODIFY COLUMN EMAIL` when the prior column was `email`
 /// (B237) — are reported as renames because MySQL/MariaDB updates the catalog casing and
 /// case-sensitive destinations would create a second empty column.
+///
+/// `exact_before` is the authoritative tracked source column list (`LiveColState::Exact`).
+/// `dest_fallback` (`dest_user_cols`, when `exact_before` is unavailable) is used ONLY
+/// to look up prior column casing — never to treat an `IF EXISTS` clause as a no-op,
+/// because a column absent from the destination may still exist at the source.
 fn collect_mysql_renamed_pairs<'a>(
     ops: &'a [crate::logbased::myalter::ColOp],
-    prior_cols: Option<&'a [String]>,
+    exact_before: Option<&'a [String]>,
+    dest_fallback: Option<&'a [String]>,
     cdc_case_sensitive: bool,
 ) -> Vec<(&'a str, &'a str)> {
+    let casing_source = exact_before.or(dest_fallback);
     ops.iter()
         .filter_map(|op| match op {
             crate::logbased::myalter::ColOp::Rename {
@@ -979,14 +997,12 @@ fn collect_mysql_renamed_pairs<'a>(
                 if_exists,
                 ..
             } => {
-                let prior_match = prior_cols.and_then(|cols| {
-                    cols.iter()
-                        .find(|c| c.eq_ignore_ascii_case(old_name))
-                        .map(String::as_str)
-                });
-                if *if_exists && prior_cols.is_some() && prior_match.is_none() {
+                if *if_exists
+                    && exact_before.is_some_and(|cols| find_prior_col(cols, old_name).is_none())
+                {
                     return None;
                 }
+                let prior_match = casing_source.and_then(|cols| find_prior_col(cols, old_name));
                 let eff_old = prior_match.unwrap_or(old_name.as_str());
                 let is_rename = if cdc_case_sensitive {
                     eff_old != new_name.as_str()
@@ -1002,14 +1018,12 @@ fn collect_mysql_renamed_pairs<'a>(
             crate::logbased::myalter::ColOp::Modify {
                 name, if_exists, ..
             } if cdc_case_sensitive => {
-                let prior_match = prior_cols.and_then(|cols| {
-                    cols.iter()
-                        .find(|c| c.eq_ignore_ascii_case(name))
-                        .map(String::as_str)
-                });
-                if *if_exists && prior_cols.is_some() && prior_match.is_none() {
+                if *if_exists
+                    && exact_before.is_some_and(|cols| find_prior_col(cols, name).is_none())
+                {
                     return None;
                 }
+                let prior_match = casing_source.and_then(|cols| find_prior_col(cols, name));
                 prior_match
                     .filter(|eff_old| *eff_old != name.as_str())
                     .map(|eff_old| (eff_old, name.as_str()))
@@ -2956,15 +2970,14 @@ pub(crate) async fn drain_binlog(
                                             // `dest_user_cols` so prior destination casing is still caught.
                                             let cdc_case_sensitive =
                                                 !changelog && sess.dest_case_sensitive;
-                                            let prior_for_rename: Option<&[String]> = exact_before
-                                                .or_else(|| {
-                                                    sess.dest_user_cols
-                                                        .get(&q)
-                                                        .map(Vec::as_slice)
-                                                });
+                                            let dest_fallback: Option<&[String]> = sess
+                                                .dest_user_cols
+                                                .get(&q)
+                                                .map(Vec::as_slice);
                                             let renamed_pairs = collect_mysql_renamed_pairs(
                                                 &ops,
-                                                prior_for_rename,
+                                                exact_before,
+                                                dest_fallback,
                                                 cdc_case_sensitive,
                                             );
                                             if !changelog {
@@ -9823,10 +9836,10 @@ mod tests {
             if_exists: false,
         }];
         assert_eq!(
-            collect_mysql_renamed_pairs(&mod_upper, Some(&prior), true),
+            collect_mysql_renamed_pairs(&mod_upper, Some(&prior), None, true),
             vec![("email", "EMAIL")]
         );
-        assert!(collect_mysql_renamed_pairs(&mod_upper, Some(&prior), false).is_empty());
+        assert!(collect_mysql_renamed_pairs(&mod_upper, Some(&prior), None, false).is_empty());
 
         // Same-case MODIFY COLUMN email varchar(200): allowed everywhere.
         let mod_same = [ColOp::Modify {
@@ -9834,16 +9847,77 @@ mod tests {
             pos: None,
             if_exists: false,
         }];
-        assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), true).is_empty());
-        assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), false).is_empty());
+        assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), None, true).is_empty());
+        assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), None, false).is_empty());
 
-        // MariaDB MODIFY COLUMN IF EXISTS on absent column: no-op everywhere.
+        // MariaDB MODIFY COLUMN IF EXISTS on absent column: no-op when `exact_before` proves absence.
         let mod_absent = [ColOp::Modify {
             name: "GHOST".into(),
             pos: None,
             if_exists: true,
         }];
-        assert!(collect_mysql_renamed_pairs(&mod_absent, Some(&prior), true).is_empty());
+        assert!(collect_mysql_renamed_pairs(&mod_absent, Some(&prior), None, true).is_empty());
+
+        // B237 follow-up 1: when `dest_fallback` holds BOTH `email` and `EMAIL` (left over
+        // from an older version), exact match `EMAIL` wins so `MODIFY COLUMN EMAIL VARCHAR(300)`
+        // and `CHANGE COLUMN EMAIL EMAIL VARCHAR(300)` are NOT falsely refused as renames.
+        let dest_both = vec!["id".to_string(), "email".to_string(), "EMAIL".to_string()];
+        assert!(
+            collect_mysql_renamed_pairs(&mod_upper, None, Some(&dest_both), true).is_empty(),
+            "exact match EMAIL in dest_fallback must not be falsely flagged as rename from email"
+        );
+        let chg_same_upper = [ColOp::Change {
+            old_name: "EMAIL".into(),
+            new_name: "EMAIL".into(),
+            pos: None,
+            if_exists: false,
+        }];
+        assert!(
+            collect_mysql_renamed_pairs(&chg_same_upper, None, Some(&dest_both), true).is_empty(),
+            "exact match EMAIL on CHANGE EMAIL EMAIL must not be falsely flagged"
+        );
+        // Meanwhile a genuinely new casing (`Email`) still catches against `dest_fallback`.
+        let mod_mixed = [ColOp::Modify {
+            name: "Email".into(),
+            pos: None,
+            if_exists: false,
+        }];
+        assert_eq!(
+            collect_mysql_renamed_pairs(&mod_mixed, None, Some(&dest_both), true),
+            vec![("email", "Email")]
+        );
+
+        // B237 follow-up 2: `IF EXISTS` no-op suppression ONLY uses `exact_before`, NEVER
+        // `dest_fallback` (a column absent from destination may still exist at the source,
+        // e.g. newly added before this ALTER).
+        let ren_if_exists = [ColOp::Rename {
+            old_name: "a".into(),
+            new_name: "b".into(),
+            if_exists: true,
+        }];
+        // With `exact_before` lacking `a`: proven no-op.
+        assert!(collect_mysql_renamed_pairs(&ren_if_exists, Some(&prior), None, true).is_empty());
+        // With `exact_before = None` and only `dest_fallback` lacking `a`: MUST NOT skip!
+        assert_eq!(
+            collect_mysql_renamed_pairs(&ren_if_exists, None, Some(&prior), true),
+            vec![("a", "b")]
+        );
+        assert_eq!(
+            collect_mysql_renamed_pairs(&ren_if_exists, None, Some(&prior), false),
+            vec![("a", "b")]
+        );
+        // Same for `CHANGE COLUMN IF EXISTS a b`.
+        let chg_if_exists = [ColOp::Change {
+            old_name: "a".into(),
+            new_name: "b".into(),
+            pos: None,
+            if_exists: true,
+        }];
+        assert!(collect_mysql_renamed_pairs(&chg_if_exists, Some(&prior), None, true).is_empty());
+        assert_eq!(
+            collect_mysql_renamed_pairs(&chg_if_exists, None, Some(&prior), true),
+            vec![("a", "b")]
+        );
     }
 
     #[tokio::test]
