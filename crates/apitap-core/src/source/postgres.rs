@@ -908,8 +908,7 @@ impl Source for PgSource {
         // queries on `pg_namespace`/`pg_class`/`pg_inherits` respect the transaction's
         // MVCC snapshot (unlike `::regclass` / `pg_partition_tree`) and take no table
         // locks on the source relation.
-        let before_rfns: Option<Vec<PgRelFilenode>> = if let Some((ref nsp, ref rel)) = plan.pg_rel
-        {
+        let before_rfns: Option<PgRelSnapshot> = if let Some((ref nsp, ref rel)) = plan.pg_rel {
             let res = if let Some(ref mut conn) = holder {
                 fetch_pg_relfilenodes(&mut *conn, nsp, rel).await
             } else if let Some(ref snap) = snapshot {
@@ -972,7 +971,17 @@ pub(crate) struct PgRelFilenode {
     pub(crate) qualified: String,
 }
 
-/// Read `(oid, relfilenode)` for a table and every physical leaf partition (`relkind IN ('r', 'm')`)
+/// Snapshot of a Postgres table's root identity `(oid, relkind)` plus all physical leaf
+/// relations (`relkind IN ('r', 'm')`) reachable from it. Distinguishes "relation did not
+/// exist in the snapshot" (`root: None`) from views (`root: Some((_, "v"))`) and empty
+/// partitioned tables (`root: Some((_, "p")), leaves: []`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PgRelSnapshot {
+    pub(crate) root: Option<(i64, String)>,
+    pub(crate) leaves: Vec<PgRelFilenode>,
+}
+
+/// Read root `(oid, relkind)` and physical leaf `(oid, relfilenode)` entries (`relkind IN ('r', 'm')`)
 /// using pure SQL MVCC catalog scans (`pg_namespace`, `pg_class`, recursive `pg_inherits`).
 /// Never uses `::regclass` or `pg_partition_tree()` so the query honors `REPEATABLE READ` +
 /// `SET TRANSACTION SNAPSHOT`, and takes no lock on the user table.
@@ -980,50 +989,57 @@ async fn fetch_pg_relfilenodes<'e, E>(
     exec: E,
     schema: &str,
     table: &str,
-) -> Result<Vec<PgRelFilenode>>
+) -> Result<PgRelSnapshot>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
-        "WITH RECURSIVE tree(oid, relfilenode, relkind, nspname, relname) AS ( \
-             SELECT c.oid, c.relfilenode, c.relkind, n.nspname, c.relname \
+    let rows: Vec<(i64, i64, String, String, bool)> = sqlx::query_as(
+        "WITH RECURSIVE tree(oid, relfilenode, relkind, nspname, relname, is_root) AS ( \
+             SELECT c.oid, c.relfilenode, c.relkind::text, n.nspname, c.relname, true \
              FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relname = $2 \
              UNION ALL \
-             SELECT child.oid, child.relfilenode, child.relkind, cn.nspname, child.relname \
+             SELECT child.oid, child.relfilenode, child.relkind::text, cn.nspname, child.relname, false \
              FROM tree t \
              JOIN pg_inherits i ON i.inhparent = t.oid \
              JOIN pg_class child ON child.oid = i.inhrelid \
              JOIN pg_namespace cn ON cn.oid = child.relnamespace \
          ) \
-         SELECT oid::int8, relfilenode::int8, nspname || '.' || relname \
+         SELECT oid::int8, relfilenode::int8, relkind, nspname || '.' || relname, is_root \
          FROM tree \
-         WHERE relkind IN ('r', 'm') \
-         ORDER BY oid",
+         WHERE is_root OR relkind IN ('r', 'm') \
+         ORDER BY is_root DESC, oid",
     )
     .bind(schema)
     .bind(table)
     .fetch_all(exec)
     .await
     .map_err(|e| Error::Transfer(format!("reading relfilenode for {schema}.{table}: {e}")))?;
-    Ok(rows
-        .into_iter()
-        .map(|(oid, relfilenode, qualified)| PgRelFilenode {
-            oid,
-            relfilenode,
-            qualified,
-        })
-        .collect())
+    let mut root: Option<(i64, String)> = None;
+    let mut leaves: Vec<PgRelFilenode> = Vec::new();
+    for (oid, relfilenode, relkind, qualified, is_root) in rows {
+        if is_root {
+            root = Some((oid, relkind.clone()));
+        }
+        if relkind == "r" || relkind == "m" {
+            leaves.push(PgRelFilenode {
+                oid,
+                relfilenode,
+                qualified,
+            });
+        }
+    }
+    Ok(PgRelSnapshot { root, leaves })
 }
 
-/// Read `(oid, relfilenode)` inside an existing exported snapshot (`SET TRANSACTION SNAPSHOT`).
+/// Read root + leaf `(oid, relfilenode)` inside an existing exported snapshot (`SET TRANSACTION SNAPSHOT`).
 async fn fetch_pg_relfilenodes_in_snapshot(
     pool: &PgPool,
     snapshot: &str,
     schema: &str,
     table: &str,
-) -> Result<Vec<PgRelFilenode>> {
+) -> Result<PgRelSnapshot> {
     use sqlx::Executor as _;
     let mut c = pool
         .acquire()
@@ -1047,17 +1063,45 @@ async fn fetch_pg_relfilenodes_in_snapshot(
     res
 }
 
-/// Verify that every physical relation `(oid, relfilenode)` present at snapshot time (`before`)
-/// still exists in the live catalog (`after`) with the exact same `relfilenode`.
-/// Newly created partitions in `after` that were not in `before` (e.g. `pg_partman`) are allowed.
+/// Verify that the root relation existed in the snapshot (`before.root.is_some()`), still has
+/// the same `oid` in `after`, and every physical leaf `(oid, relfilenode)` present at snapshot
+/// time still exists in the live catalog (`after`) with the exact same `relfilenode`.
+/// - Missing in snapshot (`before.root == None`): REFUSED (table created/renamed into place
+///   after the snapshot was taken, so COPY saw 0 rows).
+/// - Views (`relkind == "v"`): allowed while root OID is unchanged.
+/// - Empty partitioned tables (`relkind == "p"`, `leaves == []`) or existing partitioned tables
+///   that gain new partitions mid-copy (`pg_partman`): allowed while root OID and snapshot leaves
+///   stay unchanged.
 pub(crate) fn check_pg_relfilenodes_unchanged(
     table_label: &str,
-    before: &[PgRelFilenode],
-    after: &[PgRelFilenode],
+    before: &PgRelSnapshot,
+    after: &PgRelSnapshot,
 ) -> Result<()> {
+    let Some((b_oid, ref b_kind)) = before.root else {
+        return Err(Error::Transfer(format!(
+            "postgres source table {table_label}: relation did not exist in the copy snapshot \
+             (was dropped, detached, or replaced during copy); refusing to commit empty/partial \
+             copy — re-run to retry"
+        )));
+    };
+    let Some((a_oid, _)) = after.root else {
+        return Err(Error::Transfer(format!(
+            "postgres source table {table_label}: relation (oid={b_oid}) was dropped, detached, \
+             or replaced during copy; refusing to commit partial copy — re-run to retry"
+        )));
+    };
+    if a_oid != b_oid {
+        return Err(Error::Transfer(format!(
+            "postgres source table {table_label}: relation was dropped, detached, or replaced \
+             during copy (oid {b_oid} -> {a_oid}); refusing to commit partial copy — re-run to retry"
+        )));
+    }
+    if b_kind == "v" {
+        return Ok(());
+    }
     let after_by_oid: std::collections::HashMap<i64, &PgRelFilenode> =
-        after.iter().map(|r| (r.oid, r)).collect();
-    for b in before {
+        after.leaves.iter().map(|r| (r.oid, r)).collect();
+    for b in &before.leaves {
         match after_by_oid.get(&b.oid) {
             None => {
                 return Err(Error::Transfer(format!(
@@ -2148,20 +2192,61 @@ mod tests {
             relfilenode: rfn,
             qualified: q.to_string(),
         };
-        // Unchanged single table & partitioned table: OK
-        let before = vec![r(101, 101, "public.t_p1"), r(102, 102, "public.t_p2")];
+        let snap = |root: Option<(i64, &str)>, leaves: Vec<PgRelFilenode>| PgRelSnapshot {
+            root: root.map(|(o, k)| (o, k.to_string())),
+            leaves,
+        };
+
+        // Unchanged partitioned table: OK
+        let before = snap(
+            Some((100, "p")),
+            vec![r(101, 101, "public.t_p1"), r(102, 102, "public.t_p2")],
+        );
         assert!(check_pg_relfilenodes_unchanged("public.t", &before, &before).is_ok());
 
         // New partition created mid-copy (pg_partman): OK
-        let with_new = vec![
-            r(101, 101, "public.t_p1"),
-            r(102, 102, "public.t_p2"),
-            r(103, 103, "public.t_p3"),
-        ];
+        let with_new = snap(
+            Some((100, "p")),
+            vec![
+                r(101, 101, "public.t_p1"),
+                r(102, 102, "public.t_p2"),
+                r(103, 103, "public.t_p3"),
+            ],
+        );
         assert!(check_pg_relfilenodes_unchanged("public.t", &before, &with_new).is_ok());
 
+        // Empty partitioned table at snapshot whose first partition is created mid-copy: OK
+        let empty_part_before = snap(Some((100, "p")), vec![]);
+        let empty_part_after = snap(Some((100, "p")), vec![r(101, 101, "public.t_p1")]);
+        assert!(
+            check_pg_relfilenodes_unchanged("public.t", &empty_part_before, &empty_part_after)
+                .is_ok()
+        );
+
+        // Table absent in snapshot (dropped/renamed before snapshot, created/renamed into place
+        // after snapshot): MUST BE REFUSED!
+        let absent_before = snap(None, vec![]);
+        let created_after = snap(Some((200, "r")), vec![r(200, 200, "public.t")]);
+        let err = check_pg_relfilenodes_unchanged("public.t", &absent_before, &created_after)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("did not exist in the copy snapshot"),
+            "unexpected error for absent root: {err}"
+        );
+
+        // Root OID replaced (e.g. DROP + CREATE empty partitioned table): MUST BE REFUSED!
+        let replaced_root = snap(Some((999, "p")), vec![]);
+        let err = check_pg_relfilenodes_unchanged("public.t", &empty_part_before, &replaced_root)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("oid 100 -> 999"), "unexpected error: {err}");
+
         // One leaf partition rewritten (relfilenode changed): ERR
-        let rewritten = vec![r(101, 101, "public.t_p1"), r(102, 999, "public.t_p2")];
+        let rewritten = snap(
+            Some((100, "p")),
+            vec![r(101, 101, "public.t_p1"), r(102, 999, "public.t_p2")],
+        );
         let err = check_pg_relfilenodes_unchanged("public.t", &before, &rewritten)
             .unwrap_err()
             .to_string();
@@ -2171,7 +2256,7 @@ mod tests {
         );
 
         // One leaf partition detached or dropped: ERR
-        let detached = vec![r(101, 101, "public.t_p1")];
+        let detached = snap(Some((100, "p")), vec![r(101, 101, "public.t_p1")]);
         let err = check_pg_relfilenodes_unchanged("public.t", &before, &detached)
             .unwrap_err()
             .to_string();
@@ -2180,8 +2265,9 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // View (empty physical relations): OK
-        assert!(check_pg_relfilenodes_unchanged("public.v", &[], &[]).is_ok());
+        // View (existed in snapshot with same OID, no physical leaves): OK
+        let view = snap(Some((300, "v")), vec![]);
+        assert!(check_pg_relfilenodes_unchanged("public.v", &view, &view).is_ok());
     }
 
     #[tokio::test]
@@ -2480,11 +2566,101 @@ mod tests {
             .expect("view copy must still pass");
         eprintln!("[b236] PASS 4: ordinary VACUUM + INSERT + view copy all passed");
 
+        // 4) Relation absent at snapshot, then created/renamed into place before copy -> MUST FAIL!
+        let t_absent = format!("b236_absent_{tag}");
+        let t_absent_dst = format!("b236_absent_dst_{tag}");
+        sqlx::query(&format!(
+            "DROP TABLE IF EXISTS public.\"{t_absent}\", public.\"{t_absent_dst}\""
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        let (snap_abs, holder_abs) = export_snapshot(&pg_pool).await.unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE public.\"{t_absent}\" (id INT PRIMARY KEY, v INT)"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO public.\"{t_absent}\" VALUES (1, 100), (2, 200)"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        let pinned_abs = format!("{pg_dsn}{sep}__apitap_snapshot={snap_abs}");
+        let mut opt_abs = crate::TransferOptions::default();
+        opt_abs.mode = crate::Mode::Replace;
+        opt_abs.dest_table = Some(t_absent_dst.clone());
+        let err_abs = Box::pin(crate::transfer(
+            &pinned_abs,
+            &pg_dsn,
+            &format!("public.{t_absent}"),
+            &opt_abs,
+        ))
+        .await
+        .expect_err("table created after snapshot must be refused, not silently copied as 0 rows")
+        .to_string();
+        {
+            use sqlx::Connection as _;
+            let _ = holder_abs.close().await;
+        }
+        assert!(
+            err_abs.contains("did not exist in the copy snapshot"),
+            "unexpected absent-root error: {err_abs}"
+        );
+        eprintln!("[b236] PASS 5: relation absent in snapshot then created after snapshot refused cleanly");
+
+        // 5) Partitioned table with 0 partitions at snapshot, then first partition created mid-copy -> MUST PASS!
+        let t_ep = format!("b236_epart_{tag}");
+        let t_ep_p1 = format!("{t_ep}_p1");
+        let t_ep_dst = format!("b236_epart_dst_{tag}");
+        sqlx::query(&format!(
+            "DROP TABLE IF EXISTS public.\"{t_ep}\", public.\"{t_ep_dst}\" CASCADE"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE public.\"{t_ep}\" (id INT NOT NULL, v INT) PARTITION BY RANGE (id)"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        let (snap_ep, holder_ep) = export_snapshot(&pg_pool).await.unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE public.\"{t_ep_p1}\" PARTITION OF public.\"{t_ep}\" FOR VALUES FROM (1) TO (100)"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        let pinned_ep = format!("{pg_dsn}{sep}__apitap_snapshot={snap_ep}");
+        let mut opt_ep = crate::TransferOptions::default();
+        opt_ep.mode = crate::Mode::Replace;
+        opt_ep.dest_table = Some(t_ep_dst.clone());
+        Box::pin(crate::transfer(
+            &pinned_ep,
+            &pg_dsn,
+            &format!("public.{t_ep}"),
+            &opt_ep,
+        ))
+        .await
+        .expect("empty partitioned table gaining its first partition mid-copy must pass");
+        {
+            use sqlx::Connection as _;
+            let _ = holder_ep.close().await;
+        }
+        eprintln!("[b236] PASS 6: empty partitioned table gaining first partition mid-copy passed");
+
         // Cleanup
+        let _ = sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{v_src}\""))
+            .execute(&pg_pool)
+            .await;
         let _ = sqlx::query(&format!(
-            "DROP VIEW IF EXISTS public.\"{v_src}\"; \
-             DROP TABLE IF EXISTS public.\"{t_src}\", public.\"{t_dst}\", public.\"{t_part}\", \
-             public.\"{p1}\", public.\"{t_part_dst}\", public.\"{v_dst}\" CASCADE"
+            "DROP TABLE IF EXISTS public.\"{t_src}\", public.\"{t_dst}\", public.\"{t_part}\", \
+             public.\"{p1}\", public.\"{t_part_dst}\", public.\"{v_dst}\", \
+             public.\"{t_absent}\", public.\"{t_absent_dst}\", \
+             public.\"{t_ep}\", public.\"{t_ep_dst}\" CASCADE"
         ))
         .execute(&pg_pool)
         .await;
