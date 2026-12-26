@@ -1721,14 +1721,14 @@ pub(crate) fn mysql_live_ram_cap(cage: Option<u64>, held_base: u64) -> Option<us
 }
 
 /// B243: Per-window `live_ram_bytes()` cut limit for `use_live_ram` MySQL CDC.
-/// Under tight cages (<= 384 MiB, e.g. 256 MB), caps each window to 56 MiB (paired
+/// Under tight cages (<= 384 MiB, e.g. 256 MB), caps each window to 68 MiB (paired
 /// with `mysql_inflight_reserve` serializing large windows and the 60% RSS valve) so
-/// backlogs that already fit in 1 window (~50 MiB) stay at 1 window (0% slowdown) while
-/// 234+ MiB backlogs catch up cleanly in ~5 windows with >100 MiB OOM headroom.
+/// backlogs that already fit in 1 window (~50 MiB wide rows or 200k × 200B small rows)
+/// stay at 1 window (0% slowdown) while 234+ MiB backlogs catch up cleanly with >80 MiB
+/// OOM headroom.
 pub(crate) fn mysql_window_ram_limit(
     dyn_cap: Option<usize>,
     inflight_now: usize,
-    _max_buf_bytes: usize,
     cage: Option<u64>,
 ) -> usize {
     let Some(cap) = dyn_cap else {
@@ -1737,11 +1737,74 @@ pub(crate) fn mysql_window_ram_limit(
     let room = cap.saturating_sub(inflight_now);
     let raw = (room * 3 / 4).max(4 << 20);
     if cage.is_some_and(|c| c <= (384 << 20)) {
-        raw.min(56 << 20)
+        raw.min(68 << 20)
     } else if cage.is_some_and(|c| c <= (512 << 20)) {
         raw.min(96 << 20)
     } else {
         raw
+    }
+}
+
+/// B243: Decide whether to read `/proc/self/status` (`RssAnon`) on this commit.
+/// Never reads on every commit even when the window is >50% full: only every 256
+/// commits or after the window has grown by at least 1 MiB since the previous check.
+pub(crate) fn mysql_should_check_rss(
+    commits_in_window: u32,
+    cur_bytes: usize,
+    last_rss_check_bytes: usize,
+) -> bool {
+    commits_in_window % 256 == 0
+        || cur_bytes.saturating_sub(last_rss_check_bytes) >= (1 << 20)
+}
+
+/// B243: Unified window-full check shared by both `QUERY COMMIT` and `XID` arms
+/// in `drain_binlog`.
+#[allow(clippy::too_many_arguments)]
+fn mysql_check_window_full(
+    use_live_ram: bool,
+    dyn_cap: Option<usize>,
+    inflight_apply_bytes: Option<&std::sync::atomic::AtomicUsize>,
+    max_buf_bytes: usize,
+    buf_bytes: usize,
+    cage: Option<u64>,
+    commits_in_window: &mut u32,
+    last_rss_check_bytes: &mut usize,
+    collapsers: &mut HashMap<String, Collapser>,
+) -> bool {
+    *commits_in_window = commits_in_window.wrapping_add(1);
+    if use_live_ram {
+        let inflight_now =
+            inflight_apply_bytes.map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
+        let limit = mysql_window_ram_limit(dyn_cap, inflight_now, cage);
+        let mut cur: usize = collapsers.values().map(|c| c.live_ram_bytes()).sum();
+        let rss_hot = if cage.is_some()
+            && cur > 0
+            && mysql_should_check_rss(*commits_in_window, cur, *last_rss_check_bytes)
+        {
+            *last_rss_check_bytes = cur;
+            mysql_anon_rss_over_limit(cage, crate::logbased::drain::anon_now_bytes())
+        } else {
+            false
+        };
+        if cur >= limit || rss_hot {
+            for c in collapsers.values_mut() {
+                c.compact_slabs();
+            }
+            cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
+            *last_rss_check_bytes = cur;
+        }
+        cur >= limit || rss_hot
+    } else {
+        let rss_hot = if cage.is_some()
+            && buf_bytes > 0
+            && mysql_should_check_rss(*commits_in_window, buf_bytes, *last_rss_check_bytes)
+        {
+            *last_rss_check_bytes = buf_bytes;
+            mysql_anon_rss_over_limit(cage, crate::logbased::drain::anon_now_bytes())
+        } else {
+            false
+        };
+        buf_bytes >= max_buf_bytes || rss_hot
     }
 }
 
@@ -1814,6 +1877,7 @@ pub(crate) async fn drain_binlog(
         None
     };
     let mut commits_in_window: u32 = 0;
+    let mut last_rss_check_bytes: usize = 0;
     // A transaction is open, tracked OR NOT (deep review 3, R18): an
     // untracked one's rows are skipped below and never enter `tx_buf`, so an
     // empty `tx_buf` on its own cannot tell "between transactions" from
@@ -2713,37 +2777,17 @@ pub(crate) async fn drain_binlog(
                         w.set_binlog_catching_up(false);
                         break;
                     }
-                    commits_in_window = commits_in_window.wrapping_add(1);
-                    let window_full = if use_live_ram {
-                        let inflight_now = inflight_apply_bytes
-                            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
-                        let limit =
-                            mysql_window_ram_limit(dyn_cap, inflight_now, max_buf_bytes, cage);
-                        let mut cur: usize =
-                            collapsers.values().map(|c| c.live_ram_bytes()).sum();
-                        let rss_hot = cage.is_some()
-                            && (commits_in_window % 256 == 0 || cur >= limit / 2)
-                            && mysql_anon_rss_over_limit(
-                                cage,
-                                crate::logbased::drain::anon_now_bytes(),
-                            );
-                        if cur >= limit || rss_hot {
-                            for c in collapsers.values_mut() {
-                                c.compact_slabs();
-                            }
-                            cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
-                        }
-                        cur >= limit || rss_hot
-                    } else {
-                        let rss_hot = cage.is_some()
-                            && commits_in_window % 256 == 0
-                            && buf_bytes > 0
-                            && mysql_anon_rss_over_limit(
-                                cage,
-                                crate::logbased::drain::anon_now_bytes(),
-                            );
-                        buf_bytes >= max_buf_bytes || rss_hot
-                    };
+                    let window_full = mysql_check_window_full(
+                        use_live_ram,
+                        dyn_cap,
+                        inflight_apply_bytes,
+                        max_buf_bytes,
+                        buf_bytes,
+                        cage,
+                        &mut commits_in_window,
+                        &mut last_rss_check_bytes,
+                        &mut collapsers,
+                    );
                     if window_full {
                         hit_budget = true;
                         break;
@@ -3257,36 +3301,17 @@ pub(crate) async fn drain_binlog(
                     w.set_binlog_catching_up(false);
                     break;
                 }
-                commits_in_window = commits_in_window.wrapping_add(1);
-                let window_full = if use_live_ram {
-                    let inflight_now = inflight_apply_bytes
-                        .map_or(0, |a| a.load(std::sync::atomic::Ordering::Acquire));
-                    let limit =
-                        mysql_window_ram_limit(dyn_cap, inflight_now, max_buf_bytes, cage);
-                    let mut cur: usize = collapsers.values().map(|c| c.live_ram_bytes()).sum();
-                    let rss_hot = cage.is_some()
-                        && (commits_in_window % 256 == 0 || cur >= limit / 2)
-                        && mysql_anon_rss_over_limit(
-                            cage,
-                            crate::logbased::drain::anon_now_bytes(),
-                        );
-                    if cur >= limit || rss_hot {
-                        for c in collapsers.values_mut() {
-                            c.compact_slabs();
-                        }
-                        cur = collapsers.values().map(|c| c.live_ram_bytes()).sum();
-                    }
-                    cur >= limit || rss_hot
-                } else {
-                    let rss_hot = cage.is_some()
-                        && commits_in_window % 256 == 0
-                        && buf_bytes > 0
-                        && mysql_anon_rss_over_limit(
-                            cage,
-                            crate::logbased::drain::anon_now_bytes(),
-                        );
-                    buf_bytes >= max_buf_bytes || rss_hot
-                };
+                let window_full = mysql_check_window_full(
+                    use_live_ram,
+                    dyn_cap,
+                    inflight_apply_bytes,
+                    max_buf_bytes,
+                    buf_bytes,
+                    cage,
+                    &mut commits_in_window,
+                    &mut last_rss_check_bytes,
+                    &mut collapsers,
+                );
                 if window_full {
                     hit_budget = true;
                     break;
@@ -9419,21 +9444,21 @@ mod tests {
 
         // Uncaged host: preserves 256 MiB window ceiling and never trips RSS valve.
         assert_eq!(mysql_live_ram_cap(None, 35 * MB), None);
-        assert_eq!(mysql_window_ram_limit(None, 0, 128 * MBU, None), 256 * MBU);
+        assert_eq!(mysql_window_ram_limit(None, 0, None), 256 * MBU);
         assert!(!mysql_anon_rss_over_limit(None, Some(500 * MB)));
 
         // 256 MiB container:
-        // total cap = 128 - 35 = 93 MiB; per-window limit = min(93 * 3/4, 56) = 56 MiB
-        // (lets ~50 MiB backlogs finish in 1 window like 0.75.14 while keeping 234 MiB
-        // catch-up safely under 256 MiB because inflight_reserve = cap/2 serializes large windows).
+        // total cap = 128 - 35 = 93 MiB; per-window limit = min(93 * 3/4, 68) = 68 MiB
+        // (lets ~50 MiB wide backlogs and 200k × 200B small-tx backlogs finish in 1 window
+        // like 0.75.14 while keeping 234 MiB catch-up safely under 256 MiB because
+        // inflight_reserve = cap/2 serializes large windows and 60% RSS valve guards spikes).
         let c256 = Some(256 * MB);
         let cap256 = mysql_live_ram_cap(c256, 35 * MB).unwrap();
         assert_eq!(cap256, 93 * MBU);
-        let max_buf_256 = (14 * MBU) + (512 << 10);
-        let lim_w1 = mysql_window_ram_limit(Some(cap256), 0, max_buf_256, c256);
-        assert_eq!(lim_w1, 56 * MBU, "256 MB window 1 must cap at 56 MiB");
-        let lim_w2 = mysql_window_ram_limit(Some(cap256), 56 * MBU, max_buf_256, c256);
-        assert!(lim_w2 <= 56 * MBU && lim_w2 >= 4 * MBU);
+        let lim_w1 = mysql_window_ram_limit(Some(cap256), 0, c256);
+        assert_eq!(lim_w1, 68 * MBU, "256 MB window 1 must cap at 68 MiB");
+        let lim_w2 = mysql_window_ram_limit(Some(cap256), 68 * MBU, c256);
+        assert!(lim_w2 <= 68 * MBU && lim_w2 >= 4 * MBU);
         assert_eq!(mysql_inflight_reserve(cap256, c256), cap256 / 2);
         assert!(!mysql_anon_rss_over_limit(c256, Some(150 * MB)));
         assert!(mysql_anon_rss_over_limit(c256, Some(154 * MB)));
@@ -9442,8 +9467,7 @@ mod tests {
         let c512 = Some(512 * MB);
         let cap512 = mysql_live_ram_cap(c512, 40 * MB).unwrap();
         assert_eq!(cap512, 216 * MBU);
-        let max_buf_512 = 30 * MBU;
-        let lim512 = mysql_window_ram_limit(Some(cap512), 0, max_buf_512, c512);
+        let lim512 = mysql_window_ram_limit(Some(cap512), 0, c512);
         assert_eq!(lim512, 96 * MBU);
 
         // 1 GiB container: total cap = 512 - 35 = 477 MiB; window 1 = 477 * 3/4 ≈ 357 MiB
@@ -9451,7 +9475,7 @@ mod tests {
         let c1g = Some(1024 * MB);
         let cap1g = mysql_live_ram_cap(c1g, 35 * MB).unwrap();
         assert_eq!(cap1g, 477 * MBU);
-        let lim1g = mysql_window_ram_limit(Some(cap1g), 0, 62 * MBU, c1g);
+        let lim1g = mysql_window_ram_limit(Some(cap1g), 0, c1g);
         assert!(lim1g > 350 * MBU, "1 GB window 1 must stay large: {lim1g}");
         assert_eq!(mysql_inflight_reserve(cap1g, c1g), 48 * MBU);
         assert!(!mysql_anon_rss_over_limit(c1g, Some(300 * MB)));
@@ -9462,6 +9486,13 @@ mod tests {
         let cap4g = mysql_live_ram_cap(c4g, 40 * MB).unwrap();
         assert_eq!(cap4g, (2048 - 40) * MBU);
         assert_eq!(mysql_inflight_reserve(cap4g, c4g), 48 * MBU);
+
+        // RSS check throttle: NOT every commit even past 50% full; only every 256 commits
+        // or after +1 MiB of growth since last check.
+        assert!(!mysql_should_check_rss(1, 40 * MBU, 40 * MBU));
+        assert!(!mysql_should_check_rss(255, 40 * MBU + 500_000, 40 * MBU));
+        assert!(mysql_should_check_rss(256, 40 * MBU + 500_000, 40 * MBU));
+        assert!(mysql_should_check_rss(1, 41 * MBU, 40 * MBU));
     }
 
     #[tokio::test]
@@ -9473,6 +9504,7 @@ mod tests {
         let dest_tbl = std::env::var("B243_DEST_TABLE").unwrap_or_else(|_| tbl.clone());
         let changelog = std::env::var("B243_MODE").ok().as_deref() == Some("changelog");
         let phase = std::env::var("B243_PHASE").unwrap_or_else(|_| "all".to_string());
+        let shape = std::env::var("B243_SHAPE").unwrap_or_else(|_| "batch100".to_string());
         let batches: usize = std::env::var("B243_BATCHES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -9485,16 +9517,129 @@ mod tests {
             ..crate::TransferOptions::default()
         };
 
+        if shape == "two_pipes" {
+            let tbl2 = format!("{tbl}_b");
+            let dest2 = format!("{dest_tbl}_b");
+            let tbl3 = format!("{tbl}_after");
+            let dest3 = format!("{dest_tbl}_after");
+            let opts2 = crate::TransferOptions {
+                mode: crate::Mode::LogBased,
+                changelog,
+                dest_table: Some(dest2.clone()),
+                ..crate::TransferOptions::default()
+            };
+            let opts3 = crate::TransferOptions {
+                mode: crate::Mode::LogBased,
+                changelog,
+                dest_table: Some(dest3.clone()),
+                ..crate::TransferOptions::default()
+            };
+            let b1: usize = 450; // ~90 MiB
+            let b2: usize = 900; // ~180 MiB
+            let b3: usize = 225; // ~45 MiB (after pressure drops: must return to window=1)
+            if phase == "prep" || phase == "all" {
+                let pool = sqlx::mysql::MySqlPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&my_dsn)
+                    .await
+                    .unwrap();
+                let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+                for (t, d, o) in [
+                    (&tbl, &dest_tbl, &opts),
+                    (&tbl2, &dest2, &opts2),
+                    (&tbl3, &dest3, &opts3),
+                ] {
+                    let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{d}`")).await;
+                    let _ = ch
+                        .exec(&format!(
+                            "ALTER TABLE `_apitap_state` DELETE WHERE dest_table = '{d}' SETTINGS mutations_sync = 1"
+                        ))
+                        .await;
+                    sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`"))
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    sqlx::query(&format!(
+                        "CREATE TABLE `{t}` (id INT PRIMARY KEY AUTO_INCREMENT, isi VARCHAR(2100))"
+                    ))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    sqlx::query(&format!("INSERT INTO `{t}` (isi) VALUES ('awal')"))
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    Box::pin(crate::transfer(&my_dsn, &ch_dsn, t, o))
+                        .await
+                        .expect("two_pipes bootstrap failed");
+                }
+                let row_vals = vec!["(REPEAT('x', 2000))"; 100].join(",");
+                for (t, b) in [(&tbl, b1), (&tbl2, b2), (&tbl3, b3)] {
+                    let sql = format!("INSERT INTO `{t}` (isi) VALUES {row_vals}");
+                    for _ in 0..b {
+                        sqlx::query(&sql).execute(&pool).await.unwrap();
+                    }
+                }
+                eprintln!(
+                    "[b243] PREP two_pipes done: {tbl}={} rows, {tbl2}={} rows, {tbl3}={} rows",
+                    b1 * 100 + 1,
+                    b2 * 100 + 1,
+                    b3 * 100 + 1
+                );
+                if phase == "prep" {
+                    return;
+                }
+            }
+            let t0 = std::time::Instant::now();
+            let (r1, r2) = tokio::join!(
+                Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts)),
+                Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl2, &opts2)),
+            );
+            let r1 = r1.expect("two_pipes pipeline 1 failed");
+            let r2 = r2.expect("two_pipes pipeline 2 failed");
+            let elapsed_concurrent = t0.elapsed().as_secs_f64();
+            // After concurrent pressure drops, run p3 (~45 MiB) in the same process
+            // to verify window sizing returns to normal (window=1).
+            let t1 = std::time::Instant::now();
+            let r3 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl3, &opts3))
+                .await
+                .expect("two_pipes post-pressure pipeline 3 failed");
+            let elapsed_after = t1.elapsed().as_secs_f64();
+            let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+            for (d, b) in [(&dest_tbl, b1), (&dest2, b2), (&dest3, b3)] {
+                let raw = ch
+                    .query_stream(&format!(
+                        "SELECT count(), sum(length(isi)) FROM `{d}` FORMAT TabSeparatedRaw"
+                    ))
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                let mut parts = raw.trim().split('\t');
+                let got: u64 = parts.next().unwrap().parse().unwrap();
+                let sum_len: u64 = parts.next().unwrap().parse().unwrap();
+                assert_eq!(got, (b as u64) * 100 + 1, "two_pipes count mismatch on {d}");
+                assert_eq!(sum_len, (b as u64) * 100 * 2000 + 4, "two_pipes len mismatch on {d}");
+            }
+            eprintln!(
+                "[b243] TWO_PIPES PASS p1_moved={} p2_moved={} concurrent_s={elapsed_concurrent:.2} p3_moved={} after_s={elapsed_after:.2} mem_limit={:?}",
+                r1.rows,
+                r2.rows,
+                r3.rows,
+                crate::pipeline::mem_limit_bytes()
+            );
+            return;
+        }
+
         if phase == "prep" || phase == "all" {
             let pool = sqlx::mysql::MySqlPoolOptions::new()
-                .max_connections(4)
+                .max_connections(16)
                 .connect(&my_dsn)
                 .await
                 .unwrap();
             let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
-            let _ = ch
-                .exec(&format!("DROP TABLE IF EXISTS `{dest_tbl}`"))
-                .await;
+            let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{dest_tbl}`")).await;
             let _ = ch
                 .exec(&format!("DROP VIEW IF EXISTS `{dest_tbl}__current`"))
                 .await;
@@ -9507,8 +9652,13 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            let col_ty = if shape == "small_1row" {
+                "VARCHAR(256)"
+            } else {
+                "VARCHAR(2100)"
+            };
             sqlx::query(&format!(
-                "CREATE TABLE `{tbl}` (id INT PRIMARY KEY AUTO_INCREMENT, isi VARCHAR(2100))"
+                "CREATE TABLE `{tbl}` (id INT PRIMARY KEY AUTO_INCREMENT, isi {col_ty})"
             ))
             .execute(&pool)
             .await
@@ -9523,17 +9673,51 @@ mod tests {
                 .await
                 .expect("b243 bootstrap failed");
 
-            // Insert `batches * 100` rows of 2000 bytes (~234 MiB binlog at 1200 batches)
-            let row_vals = vec!["(REPEAT('x', 2000))"; 100].join(",");
-            let ins_sql = format!("INSERT INTO `{tbl}` (isi) VALUES {row_vals}");
-            for _ in 0..batches {
-                sqlx::query(&ins_sql).execute(&pool).await.unwrap();
+            if shape == "small_1row" {
+                // `batches` single-row autocommit transactions (~200B each, e.g. 200,000 txs)
+                let workers = 16usize;
+                let per = batches / workers;
+                let rem = batches % workers;
+                let ins_sql = format!("INSERT INTO `{tbl}` (isi) VALUES (REPEAT('a', 180))");
+                let mut futs = Vec::with_capacity(workers);
+                for w in 0..workers {
+                    let n = per + usize::from(w < rem);
+                    let pool = pool.clone();
+                    let sql = ins_sql.clone();
+                    futs.push(tokio::spawn(async move {
+                        let mut conn = pool.acquire().await.unwrap();
+                        for _ in 0..n {
+                            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+                        }
+                    }));
+                }
+                for f in futs {
+                    f.await.unwrap();
+                }
+            } else if shape == "giant_tx" {
+                // ONE single giant transaction (~234 MiB at 1200 batches * 100 rows * 2000B)
+                let _ = sqlx::query("SET GLOBAL max_binlog_cache_size = 1073741824")
+                    .execute(&pool)
+                    .await;
+                let row_vals = vec!["(REPEAT('x', 2000))"; 100].join(",");
+                let ins_sql = format!("INSERT INTO `{tbl}` (isi) VALUES {row_vals}");
+                let mut tx = pool.begin().await.unwrap();
+                for _ in 0..batches {
+                    sqlx::query(&ins_sql).execute(&mut *tx).await.unwrap();
+                }
+                tx.commit().await.unwrap();
+            } else {
+                let row_vals = vec!["(REPEAT('x', 2000))"; 100].join(",");
+                let ins_sql = format!("INSERT INTO `{tbl}` (isi) VALUES {row_vals}");
+                for _ in 0..batches {
+                    sqlx::query(&ins_sql).execute(&pool).await.unwrap();
+                }
             }
             let (cnt,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM `{tbl}`"))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            eprintln!("[b243] PREP done table={tbl} dest={dest_tbl} changelog={changelog} rows={cnt}");
+            eprintln!("[b243] PREP done shape={shape} table={tbl} dest={dest_tbl} changelog={changelog} rows={cnt}");
             if phase == "prep" {
                 return;
             }
@@ -9557,12 +9741,15 @@ mod tests {
         let mut parts = raw_line.trim().split('\t');
         let got: u64 = parts.next().unwrap().parse().unwrap();
         let sum_len: u64 = parts.next().unwrap().parse().unwrap();
-        let expected = (batches as u64) * 100 + 1;
-        let expected_len = (batches as u64) * 100 * 2000 + 4;
+        let (expected, expected_len) = if shape == "small_1row" {
+            ((batches as u64) + 1, (batches as u64) * 180 + 4)
+        } else {
+            ((batches as u64) * 100 + 1, (batches as u64) * 100 * 2000 + 4)
+        };
         assert_eq!(got, expected, "row count mismatch after catchup");
         assert_eq!(sum_len, expected_len, "content length mismatch after catchup");
         eprintln!(
-            "[b243] CATCHUP PASS table={tbl} dest={dest_tbl} changelog={changelog} rows={got} bytes_len={sum_len} moved={} elapsed_s={elapsed:.2} mem_limit={:?}",
+            "[b243] CATCHUP PASS shape={shape} table={tbl} dest={dest_tbl} changelog={changelog} rows={got} bytes_len={sum_len} moved={} elapsed_s={elapsed:.2} mem_limit={:?}",
             rep.rows,
             crate::pipeline::mem_limit_bytes()
         );
