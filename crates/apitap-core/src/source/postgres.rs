@@ -183,9 +183,35 @@ pub(crate) struct PgSource {
     /// log_based bootstrap: exported snapshot every COPY span pins itself to
     /// (each span runs in REPEATABLE READ + SET TRANSACTION SNAPSHOT).
     snapshot: Option<std::sync::Arc<str>>,
+    /// B225: Optional SQL Studio execution deadline enforced via transaction-local
+    /// `set_config('statement_timeout', ..., true)` inside a `BEGIN READ ONLY` tx.
+    /// `None` for all bulk transfers, CDC, and Resync.
+    source_deadline: Option<std::time::Instant>,
+}
+
+/// B225: Transaction-local Postgres `statement_timeout` SQL that clamps the
+/// timeout to at most `rem_ms` milliseconds while preserving any shorter
+/// customer-configured database/role timeout (`s > 0 AND s < rem_ms`).
+/// Uses `is_local = true` (`SET LOCAL` semantics) so it automatically reverts
+/// at `COMMIT`/`ROLLBACK` and never leaks across PgBouncer transaction pooling.
+pub(crate) fn pg_local_timeout_sql(rem_ms: u64) -> String {
+    let ms = rem_ms.clamp(1, i32::MAX as u64);
+    format!(
+        "SELECT set_config(\
+            'statement_timeout', \
+            (CASE WHEN s > 0 AND s < {ms} THEN s ELSE {ms} END)::text || 'ms', \
+            true\
+         ) FROM (SELECT setting::bigint AS s FROM pg_catalog.pg_settings WHERE name = 'statement_timeout') t"
+    )
 }
 
 impl PgSource {
+    /// Attach a SQL Studio source execution deadline (B225).
+    pub(crate) fn with_source_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.source_deadline = deadline;
+        self
+    }
+
     /// The pool, for apitap.sql()'s key-range probe.
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
@@ -200,6 +226,7 @@ impl PgSource {
             pool: connect_pool(&url, max_conns as u32).await?,
             url: std::sync::Arc::from(url.as_str()),
             snapshot,
+            source_deadline: None,
         })
     }
 
@@ -224,6 +251,7 @@ impl PgSource {
                 pool,
                 url: std::sync::Arc::from(clean.as_str()),
                 snapshot,
+                source_deadline: None,
             });
         }
         let pool = connect_pool(&clean, 8).await?;
@@ -234,6 +262,7 @@ impl PgSource {
             pool,
             url: std::sync::Arc::from(clean.as_str()),
             snapshot,
+            source_deadline: None,
         })
     }
 
@@ -939,6 +968,7 @@ impl Source for PgSource {
         } else {
             crate::rcvbuf::Sockets::unplanned(pipes.len())
         };
+        let source_deadline = self.source_deadline;
         let rows = pipes
             .run(stmts, move |_| PgBody {
                 pool: self.pool.clone(),
@@ -947,6 +977,7 @@ impl Source for PgSource {
                 chunk,
                 snapshot: snapshot.clone(),
                 sockets: sockets.clone(),
+                source_deadline,
             })
             .await;
         if let Some(conn) = holder {
@@ -1209,23 +1240,41 @@ impl HeldSnapshot {
 }
 
 impl PgSource {
-    /// One row of `q`, read in the pinned snapshot when the URL carried one.
+    /// One row of `q`, read in the pinned snapshot when the URL carried one,
+    /// and guarded by transaction-local `statement_timeout` when `source_deadline` is set.
     pub(crate) async fn fetch_one_pinned<T>(&self, q: &str) -> std::result::Result<T, sqlx::Error>
     where
         T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
     {
         use sqlx::Executor as _;
-        let Some(snap) = &self.snapshot else {
+        if self.snapshot.is_none() && self.source_deadline.is_none() {
             return sqlx::query_as::<_, T>(q).fetch_one(&self.pool).await;
-        };
+        }
         let mut c = self.pool.acquire().await?;
-        c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+        if self.snapshot.is_some() {
+            c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+        } else {
+            c.execute("BEGIN READ ONLY").await?;
+        }
         let r = async {
-            c.execute(format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str()).await?;
+            if let Some(snap) = &self.snapshot {
+                c.execute(format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str()).await?;
+            }
+            if let Some(dl) = self.source_deadline {
+                let rem_ms = dl
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as u64;
+                c.execute(pg_local_timeout_sql(rem_ms).as_str()).await?;
+            }
             sqlx::query_as::<_, T>(q).fetch_one(&mut *c).await
         }
         .await;
-        c.execute("COMMIT").await?;
+        if r.is_ok() {
+            c.execute("COMMIT").await?;
+        } else {
+            let _ = c.execute("ROLLBACK").await;
+        }
         r
     }
 }
@@ -1310,6 +1359,7 @@ struct PgBody {
     /// The read's sockets: a read-lane socket's receive buffer is sized for
     /// its share of the round trip and of the room ([`crate::rcvbuf`]).
     sockets: crate::rcvbuf::Sockets,
+    source_deadline: Option<std::time::Instant>,
 }
 
 impl<L: Loader> PipeBody<L> for PgBody {
@@ -1323,6 +1373,7 @@ impl<L: Loader> PipeBody<L> for PgBody {
             self.chunk,
             self.snapshot,
             self.sockets,
+            self.source_deadline,
         )
         .await
     }
@@ -1479,6 +1530,7 @@ async fn acquire_waiting(pool: &PgPool, what: &str) -> Result<sqlx::pool::PoolCo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn copy_out_worker<L: Loader>(
     pool: PgPool,
     url: std::sync::Arc<str>,
@@ -1488,6 +1540,7 @@ async fn copy_out_worker<L: Loader>(
     chunk: usize,
     snapshot: Option<std::sync::Arc<str>>,
     sockets: crate::rcvbuf::Sockets,
+    source_deadline: Option<std::time::Instant>,
 ) -> Result<Rows> {
     let framed_ok =
         matches!(mode, PgReadMode::FrameRaw | PgReadMode::FrameStrip) && pipe.framed_capable();
@@ -1559,14 +1612,26 @@ async fn copy_out_worker<L: Loader>(
     let mut piece: Vec<u8> = Vec::new();
     let mut first_span = true;
     while let Some(sql) = spans.next()? {
+        let rem_timeout_ms = match source_deadline {
+            Some(dl) => Some(crate::read::remaining_timeout_ms(dl)?),
+            None => None,
+        };
+        let need_tx = snapshot.is_some() || rem_timeout_ms.is_some();
         if let Some(ws) = raw.as_mut() {
-            if let Some(snap) = &snapshot {
-                let pin = format!(
-                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
-                     SET TRANSACTION SNAPSHOT '{}'",
-                    snap.replace('\'', "''")
-                );
-                if let Err(e) = ws.simple_query(&pin).await {
+            if need_tx {
+                let mut begin_sql = match &snapshot {
+                    Some(snap) => format!(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+                         SET TRANSACTION SNAPSHOT '{}'",
+                        snap.replace('\'', "''")
+                    ),
+                    None => "BEGIN READ ONLY".to_string(),
+                };
+                if let Some(ms) = rem_timeout_ms {
+                    begin_sql.push_str("; ");
+                    begin_sql.push_str(&pg_local_timeout_sql(ms));
+                }
+                if let Err(e) = ws.simple_query(&begin_sql).await {
                     if first_span && from_pool {
                         // Pooled idle socket went stale; redial once seamlessly.
                         let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
@@ -1576,24 +1641,35 @@ async fn copy_out_worker<L: Loader>(
                         }
                         *ws = fresh;
                         from_pool = false;
-                        if let Err(e2) = ws.simple_query(&pin).await {
-                            return Err(Error::Transfer(format!(
-                                "SET TRANSACTION SNAPSHOT: {e2} — the session that exported it \
-                                 (a CDC slot's walsender, or a parallel read's snapshot holder) \
-                                 has ended; a server timeout or a terminated backend ends it"
-                            )));
+                        if let Err(e2) = ws.simple_query(&begin_sql).await {
+                            if snapshot.is_some() {
+                                return Err(Error::Transfer(format!(
+                                    "SET TRANSACTION SNAPSHOT: {e2} — the session that exported it \
+                                     (a CDC slot's walsender, or a parallel read's snapshot holder) \
+                                     has ended; a server timeout or a terminated backend ends it"
+                                )));
+                            }
+                            return Err(crate::read::map_source_timeout_err(
+                                Error::Transfer(format!("pg begin read tx: {e2}")),
+                                source_deadline,
+                            ));
                         }
-                    } else {
+                    } else if snapshot.is_some() {
                         return Err(Error::Transfer(format!(
                             "SET TRANSACTION SNAPSHOT: {e} — the session that exported it \
                              (a CDC slot's walsender, or a parallel read's snapshot holder) \
                              has ended; a server timeout or a terminated backend ends it"
                         )));
+                    } else {
+                        return Err(crate::read::map_source_timeout_err(
+                            Error::Transfer(format!("pg begin read tx: {e}")),
+                            source_deadline,
+                        ));
                     }
                 }
             }
             if let Err(e) = ws.copy_out_start(&sql).await {
-                if first_span && from_pool && snapshot.is_none() {
+                if first_span && from_pool && !need_tx {
                     let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
                     let _ = fresh.simple_query("SET jit = off").await;
                     if fresh.raw_fd() >= 0 {
@@ -1603,9 +1679,17 @@ async fn copy_out_worker<L: Loader>(
                     from_pool = false;
                     ws.copy_out_start(&sql)
                         .await
-                        .map_err(|e2| Error::Transfer(format!("COPY OUT: {e2}")))?;
+                        .map_err(|e2| {
+                            crate::read::map_source_timeout_err(
+                                Error::Transfer(format!("COPY OUT: {e2}")),
+                                source_deadline,
+                            )
+                        })?;
                 } else {
-                    return Err(Error::Transfer(format!("COPY OUT: {e}")));
+                    return Err(crate::read::map_source_timeout_err(
+                        Error::Transfer(format!("COPY OUT: {e}")),
+                        source_deadline,
+                    ));
                 }
             }
             first_span = false;
@@ -1620,7 +1704,10 @@ async fn copy_out_worker<L: Loader>(
                 'copy: loop {
                     if ws.co_window().is_empty() {
                         if let Err(e) = ws.co_refill().await {
-                            return Err(Error::Transfer(format!("pg read: {e}")));
+                            return Err(crate::read::map_source_timeout_err(
+                                Error::Transfer(format!("pg read: {e}")),
+                                source_deadline,
+                            ));
                         }
                     }
                     let step = pipe.send_framed(ws.co_window()).await?;
@@ -1628,13 +1715,21 @@ async fn copy_out_worker<L: Loader>(
                     match step.1 {
                         FramedPush::NeedMore => {
                             if let Err(e) = ws.co_refill().await {
-                                return Err(Error::Transfer(format!("pg read: {e}")));
+                                return Err(crate::read::map_source_timeout_err(
+                                    Error::Transfer(format!("pg read: {e}")),
+                                    source_deadline,
+                                ));
                             }
                         }
                         FramedPush::Control => match ws.co_control().await {
                             Ok(true) => break 'copy,
                             Ok(false) => {}
-                            Err(e) => return Err(Error::Transfer(format!("pg read: {e}"))),
+                            Err(e) => {
+                                return Err(crate::read::map_source_timeout_err(
+                                    Error::Transfer(format!("pg read: {e}")),
+                                    source_deadline,
+                                ));
+                            }
                         },
                         FramedPush::Straddle(mut left) => {
                             // Cross-message element (legal, never observed
@@ -1753,40 +1848,55 @@ async fn copy_out_worker<L: Loader>(
                     return Err(Error::Transfer("pg binary COPY ended mid-stream".into()));
                 }
             }
-            if snapshot.is_some() {
+            if need_tx {
                 if let Err(e) = ws.simple_query("COMMIT").await {
-                    return Err(Error::Transfer(format!("COMMIT: {e}")));
+                    return Err(crate::read::map_source_timeout_err(
+                        Error::Transfer(format!("COMMIT: {e}")),
+                        source_deadline,
+                    ));
                 }
             }
             continue;
         }
-        // With a pinned snapshot each span runs on a dedicated connection in
-        // REPEATABLE READ + SET TRANSACTION SNAPSHOT — every worker sees the
-        // exact table state of the slot's consistent point.
-        let mut pinned_conn = match &snapshot {
-            None => None,
-            Some(snap) => {
-                let mut conn = acquire_waiting(&pool, "pin acquire").await?;
-                let pin = async {
-                    use sqlx::Executor as _;
+        // With a pinned snapshot (or a B225 source deadline) each span runs on a
+        // dedicated connection inside a read-only transaction (with optional
+        // SET TRANSACTION SNAPSHOT and transaction-local statement_timeout).
+        let mut pinned_conn = if need_tx {
+            let mut conn = acquire_waiting(&pool, "pin acquire").await?;
+            let pin = async {
+                use sqlx::Executor as _;
+                if let Some(snap) = &snapshot {
                     conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                         .await?;
                     conn.execute(
                         format!("SET TRANSACTION SNAPSHOT '{}'", snap.replace('\'', "''")).as_str(),
                     )
                     .await?;
-                    Ok::<_, sqlx::Error>(())
+                } else {
+                    conn.execute("BEGIN READ ONLY").await?;
                 }
-                .await;
-                if let Err(e) = pin {
+                if let Some(ms) = rem_timeout_ms {
+                    conn.execute(pg_local_timeout_sql(ms).as_str()).await?;
+                }
+                Ok::<_, sqlx::Error>(())
+            }
+            .await;
+            if let Err(e) = pin {
+                if snapshot.is_some() {
                     return Err(Error::Transfer(format!(
                         "SET TRANSACTION SNAPSHOT: {e} — the session that exported it \
                              (a CDC slot's walsender, or a parallel read's snapshot holder) \
                              has ended; a server timeout or a terminated backend ends it"
                     )));
                 }
-                Some(conn)
+                return Err(crate::read::map_source_timeout_err(
+                    Error::Transfer(format!("pg begin read tx: {e}")),
+                    source_deadline,
+                ));
             }
+            Some(conn)
+        } else {
+            None
         };
         let mut plain_conn = match &pinned_conn {
             Some(_) => None,
@@ -1797,7 +1907,12 @@ async fn copy_out_worker<L: Loader>(
             (None, None) => unreachable!("one connection is held"),
         } {
             Ok(s) => s,
-            Err(e) => return Err(Error::Transfer(format!("COPY OUT: {e}"))),
+            Err(e) => {
+                return Err(crate::read::map_source_timeout_err(
+                    Error::Transfer(format!("COPY OUT: {e}")),
+                    source_deadline,
+                ));
+            }
         };
         if matches!(mode, PgReadMode::FrameStrip) && !strip_started {
             out.reserve(chunk + 64 * 1024);
@@ -1817,7 +1932,12 @@ async fn copy_out_worker<L: Loader>(
             let piece = match stream.try_next().await {
                 Ok(Some(b)) => b,
                 Ok(None) => break,
-                Err(e) => return Err(Error::Transfer(format!("pg read: {e}"))),
+                Err(e) => {
+                    return Err(crate::read::map_source_timeout_err(
+                        Error::Transfer(format!("pg read: {e}")),
+                        source_deadline,
+                    ));
+                }
             };
             state.push(&piece, &mut out)?;
             // mem::replace (not take): take leaves capacity 0 and the next chunk pays

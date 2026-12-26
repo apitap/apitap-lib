@@ -370,16 +370,21 @@ pub(crate) async fn start(src_url: &str, table: &str, opts: &ReadOptions) -> Res
                     PgSource::connect(src_url, parallel + 1).await?
                 } else {
                     PgSource::connect_shared(src_url).await?
-                };
+                }
+                .with_source_deadline(opts.source_deadline);
                 let rp = plan_read(&src, dialect, table, opts, parallel).await?;
                 Ok(launch_loaders(src, rp, chunk))
             }
             ReadDialect::My => {
-                let src = if crate::sql::is_serial_capped() {
+                // B225: Timed SQL Studio reads on MySQL/MariaDB MUST use a dedicated pool
+                // (never `connect_shared`) so session `max_execution_time` / `max_statement_time`
+                // can never leak to CDC, Full load, Resync, or another query even on abort/drop.
+                let src = if crate::sql::is_serial_capped() || opts.source_deadline.is_some() {
                     MySqlSource::connect(src_url, parallel + 1).await?
                 } else {
                     MySqlSource::connect_shared(src_url).await?
-                };
+                }
+                .with_source_deadline(opts.source_deadline);
                 let rp = plan_read(&src, dialect, table, opts, parallel).await?;
                 // Direct-Arrow lane by default: cells decode straight into the
                 // column builders (one dispatch, one copy). APITAP_MY_ARROW=0

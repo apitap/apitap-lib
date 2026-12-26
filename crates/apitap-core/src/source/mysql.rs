@@ -1701,6 +1701,95 @@ pub(crate) struct MySqlSource {
     /// Idle authenticated `MyWire` connections reused across canary probes and
     /// across tables in multi-table runs.
     idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
+    /// B225: Optional SQL Studio execution deadline enforced on dedicated MySQL
+    /// (`max_execution_time`) / MariaDB (`max_statement_time`) connections.
+    /// `None` for all bulk transfers, CDC, and Resync.
+    source_deadline: Option<std::time::Instant>,
+}
+
+/// B225: Session-level timeout SQL for MySQL (`max_execution_time` in ms) and
+/// MariaDB (`max_statement_time` in seconds), preserving any shorter
+/// customer-configured session/user/global timeout (`> 0 AND < limit`).
+pub(crate) fn mysql_set_timeout_sql(is_mariadb: bool, rem_ms: u64) -> String {
+    let ms = rem_ms.clamp(1, i32::MAX as u64);
+    if is_mariadb {
+        let secs = format!("{:.3}", (ms as f64 / 1000.0).max(0.001));
+        format!(
+            "SET @__apitap_prev_t = @@SESSION.max_statement_time, \
+             @@SESSION.max_statement_time = IF(@@SESSION.max_statement_time > 0 \
+             AND @@SESSION.max_statement_time < {secs}, @@SESSION.max_statement_time, {secs}) + 0e0"
+        )
+    } else {
+        format!(
+            "SET @__apitap_prev_t = @@SESSION.max_execution_time, \
+             @@SESSION.max_execution_time = CAST(IF(@@SESSION.max_execution_time > 0 \
+             AND @@SESSION.max_execution_time < {ms}, @@SESSION.max_execution_time, {ms}) AS UNSIGNED)"
+        )
+    }
+}
+
+pub(crate) fn mysql_restore_timeout_sql(is_mariadb: bool) -> &'static str {
+    if is_mariadb {
+        "SET @@SESSION.max_statement_time = @__apitap_prev_t + 0e0"
+    } else {
+        "SET @@SESSION.max_execution_time = CAST(@__apitap_prev_t AS UNSIGNED)"
+    }
+}
+
+/// Apply B225 timeout on a `MyWire` connection before executing a span SELECT.
+async fn apply_mysql_wire_timeout(
+    w: &mut MyWire,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    let Some(dl) = deadline else {
+        return Ok(());
+    };
+    let rem_ms = crate::read::remaining_timeout_ms(dl)?;
+    let sql = mysql_set_timeout_sql(w.is_mariadb(), rem_ms);
+    if let Err(e) = w.exec(&sql).await {
+        let msg = e.to_string().to_ascii_lowercase();
+        if !msg.contains("unknown system variable") {
+            return Err(crate::read::map_source_timeout_err(e, deadline));
+        }
+    }
+    Ok(())
+}
+
+/// Apply B225 timeout on a dedicated `sqlx::MySqlConnection`, returning whether
+/// it was MariaDB so the caller can restore the variable on clean completion.
+pub(crate) async fn apply_mysql_sqlx_timeout(
+    conn: &mut sqlx::MySqlConnection,
+    is_mariadb: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool> {
+    let Some(dl) = deadline else {
+        return Ok(false);
+    };
+    let rem_ms = crate::read::remaining_timeout_ms(dl)?;
+    let sql = mysql_set_timeout_sql(is_mariadb, rem_ms);
+    use sqlx::Executor as _;
+    match conn.execute(sql.as_str()).await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("unknown system variable") {
+                Ok(false)
+            } else {
+                Err(crate::read::map_source_timeout_err(
+                    Error::Transfer(format!("mysql set timeout: {e}")),
+                    deadline,
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) async fn probe_mysql_is_mariadb(conn: &mut sqlx::MySqlConnection) -> bool {
+    sqlx::query_scalar::<_, String>("SELECT CAST(VERSION() AS CHAR)")
+        .fetch_one(conn)
+        .await
+        .map(|v| v.to_ascii_lowercase().contains("mariadb"))
+        .unwrap_or(false)
 }
 
 /// Per-row fetch/decode/send timers in the read workers. Their own switch,
@@ -1773,6 +1862,12 @@ fn split_snapshot(url: &str) -> (String, Option<String>) {
 }
 
 impl MySqlSource {
+    /// Attach a SQL Studio source execution deadline (B225).
+    pub(crate) fn with_source_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.source_deadline = deadline;
+        self
+    }
+
     /// The pool, for apitap.sql()'s key-range probe.
     pub(crate) fn pool(&self) -> &MySqlPool {
         &self.pool
@@ -1801,6 +1896,7 @@ impl MySqlSource {
                 url: std::sync::Arc::from(clean.as_str()),
                 snap,
                 idle_wires: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                source_deadline: None,
             });
         }
         let s = Self::connect(url, 8).await?;
@@ -1886,6 +1982,7 @@ impl MySqlSource {
             url: url.into(),
             snap,
             idle_wires: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            source_deadline: None,
         })
     }
 }
@@ -2336,6 +2433,7 @@ impl Source for MySqlSource {
         } else {
             crate::rcvbuf::Sockets::unplanned(pipes.len())
         };
+        let source_deadline = self.source_deadline;
         pipes
             .run(stmts, |_| match &wire {
                 Some(w) => MyBody::Raw {
@@ -2345,11 +2443,13 @@ impl Source for MySqlSource {
                     chunk,
                     idle_wires: self.idle_wires.clone(),
                     sockets: sockets.clone(),
+                    source_deadline,
                 },
                 None => MyBody::Row {
                     pool: self.pool.clone(),
                     enc: enc.clone(),
                     chunk,
+                    source_deadline,
                 },
             })
             .await
@@ -2363,6 +2463,7 @@ enum MyBody {
         pool: MySqlPool,
         enc: MyEnc,
         chunk: usize,
+        source_deadline: Option<std::time::Instant>,
     },
     Raw {
         url: std::sync::Arc<str>,
@@ -2371,13 +2472,19 @@ enum MyBody {
         chunk: usize,
         idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
         sockets: crate::rcvbuf::Sockets,
+        source_deadline: Option<std::time::Instant>,
     },
 }
 
 impl<L: Loader> PipeBody<L> for MyBody {
     async fn run(self, pipe: &mut Pipe<L>, spans: Spans) -> Result<Rows> {
         match self {
-            MyBody::Row { pool, enc, chunk } => row_worker(pool, spans, enc, pipe, chunk).await,
+            MyBody::Row {
+                pool,
+                enc,
+                chunk,
+                source_deadline,
+            } => row_worker(pool, spans, enc, pipe, chunk, source_deadline).await,
             MyBody::Raw {
                 url,
                 enc,
@@ -2385,7 +2492,21 @@ impl<L: Loader> PipeBody<L> for MyBody {
                 chunk,
                 idle_wires,
                 sockets,
-            } => raw_transfer_worker(url, spans, enc, wire, pipe, chunk, idle_wires, sockets).await,
+                source_deadline,
+            } => {
+                raw_transfer_worker(
+                    url,
+                    spans,
+                    enc,
+                    wire,
+                    pipe,
+                    chunk,
+                    idle_wires,
+                    sockets,
+                    source_deadline,
+                )
+                .await
+            }
         }
     }
 }
@@ -2407,6 +2528,7 @@ async fn row_worker<L: Loader>(
     enc: MyEnc,
     pipe: &mut Pipe<L>,
     chunk: usize,
+    source_deadline: Option<std::time::Instant>,
 ) -> Result<Rows> {
     use futures::TryStreamExt;
     let dbg = row_timers();
@@ -2420,94 +2542,116 @@ async fn row_worker<L: Loader>(
     if let MyEnc::PgCopy(_) = &enc {
         pgc::header(&mut out);
     }
+    let mut is_mariadb: Option<bool> = None;
     while let Some(sql) = spans.next()? {
-        let mut rows = sqlx::query(&sql).fetch(&pool);
-        loop {
-            let tf = dbg.then(std::time::Instant::now);
-            let row = match rows.try_next().await {
-                Ok(Some(r)) => r,
-                Ok(None) => break,
-                Err(e) => return Err(Error::Transfer(format!("mysql read: {e}"))),
-            };
-            if let Some(tf) = tf {
-                t_fetch += tf.elapsed();
-            }
-            let te = dbg.then(std::time::Instant::now);
-            let step = match &enc {
-                MyEnc::RowBinary(plan) => {
-                    let mut r = Ok(());
-                    for (i, (ty, nullable)) in plan.cols.iter().enumerate() {
-                        r = raw_cell(&row, i)
-                            .and_then(|c| encode_value(c, i, *ty, *nullable, &mut out));
-                        if r.is_err() {
-                            break;
-                        }
-                    }
-                    r
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|e| Error::Transfer(format!("mysql acquire: {e}")))?;
+        let mut timeout_set = false;
+        if source_deadline.is_some() {
+            let md = match is_mariadb {
+                Some(b) => b,
+                None => {
+                    let b = probe_mysql_is_mariadb(&mut conn).await;
+                    is_mariadb = Some(b);
+                    b
                 }
-                MyEnc::Tsv(encs) => {
-                    let mut r = Ok(());
-                    for (i, enc) in encs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(b'\t');
+            };
+            timeout_set = apply_mysql_sqlx_timeout(&mut conn, md, source_deadline).await?;
+        }
+        {
+            let mut rows = sqlx::query(&sql).fetch(&mut *conn);
+            loop {
+                let tf = dbg.then(std::time::Instant::now);
+                let row = match rows.try_next().await {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break,
+                    Err(e) => {
+                        return Err(crate::read::map_source_timeout_err(
+                            Error::Transfer(format!("mysql read: {e}")),
+                            source_deadline,
+                        ));
+                    }
+                };
+                if let Some(tf) = tf {
+                    t_fetch += tf.elapsed();
+                }
+                let te = dbg.then(std::time::Instant::now);
+                let step = match &enc {
+                    MyEnc::RowBinary(plan) => {
+                        let mut r = Ok(());
+                        for (i, (ty, nullable)) in plan.cols.iter().enumerate() {
+                            r = raw_cell(&row, i)
+                                .and_then(|c| encode_value(c, i, *ty, *nullable, &mut out));
+                            if r.is_err() {
+                                break;
+                            }
                         }
-                        match raw_cell(&row, i) {
-                            Ok(None) => out.extend_from_slice(b"\\N"),
-                            Ok(Some(b)) => {
-                                if let Err(e) = tsv_write(*enc, b, &mut out) {
+                        r
+                    }
+                    MyEnc::Tsv(encs) => {
+                        let mut r = Ok(());
+                        for (i, enc) in encs.iter().enumerate() {
+                            if i > 0 {
+                                out.push(b'\t');
+                            }
+                            match raw_cell(&row, i) {
+                                Ok(None) => out.extend_from_slice(b"\\N"),
+                                Ok(Some(b)) => {
+                                    if let Err(e) = tsv_write(*enc, b, &mut out) {
+                                        r = Err(e);
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
                                     r = Err(e);
                                     break;
                                 }
                             }
-                            Err(e) => {
-                                r = Err(e);
+                        }
+                        if r.is_ok() {
+                            out.push(b'\n');
+                        }
+                        r
+                    }
+                    MyEnc::PgCopy(plan) => {
+                        pgc::tuple_start(plan.len(), &mut out);
+                        let mut r = Ok(());
+                        for (i, e) in plan.iter().enumerate() {
+                            r = raw_cell(&row, i).and_then(|c| encode_pg(c, i, *e, &mut out));
+                            if r.is_err() {
                                 break;
                             }
                         }
+                        r
                     }
-                    if r.is_ok() {
-                        out.push(b'\n');
-                    }
-                    r
+                };
+                if let Some(te) = te {
+                    t_enc += te.elapsed();
                 }
-                MyEnc::PgCopy(plan) => {
-                    pgc::tuple_start(plan.len(), &mut out);
-                    let mut r = Ok(());
-                    for (i, e) in plan.iter().enumerate() {
-                        r = raw_cell(&row, i).and_then(|c| encode_pg(c, i, *e, &mut out));
-                        if r.is_err() {
-                            break;
-                        }
+                step?;
+                pending_rows += 1;
+                if out.len() >= chunk {
+                    let full = std::mem::replace(
+                        &mut out,
+                        pipe.reclaim()
+                            .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024)),
+                    );
+                    let ts = std::time::Instant::now();
+                    crate::progress::add_rows(std::mem::take(&mut pending_rows));
+                    pipe.send(full).await?;
+                    if dbg {
+                        t_send += ts.elapsed();
                     }
-                    r
-                }
-            };
-            if let Some(te) = te {
-                t_enc += te.elapsed();
-            }
-            step?;
-            pending_rows += 1;
-            // mem::replace (not take): take leaves capacity 0 and the next chunk pays
-            // ~1 extra full copy in geometric regrowth. Recycled buffers from the
-            // sink's back-channel replace fresh allocations — the same churn fix
-            // the pg COPY worker got (benchmarks/profiling.md): a fresh multi-MB
-            // Vec per chunk was kernel page-zeroing on every allocation.
-            if out.len() >= chunk {
-                let full = std::mem::replace(
-                    &mut out,
-                    pipe.reclaim()
-                        .unwrap_or_else(|| Vec::with_capacity(chunk + 64 * 1024)),
-                );
-                let ts = std::time::Instant::now();
-                // Publish the tally per CHUNK, not per row: this lane decodes
-                // every row anyway, so the count is exact, and one relaxed add
-                // per few MB costs nothing.
-                crate::progress::add_rows(std::mem::take(&mut pending_rows));
-                pipe.send(full).await?;
-                if dbg {
-                    t_send += ts.elapsed();
                 }
             }
+        }
+        if timeout_set {
+            use sqlx::Executor as _;
+            let _ = conn
+                .execute(mysql_restore_timeout_sql(is_mariadb.unwrap_or(false)))
+                .await;
         }
     }
     if let MyEnc::PgCopy(_) = &enc {
@@ -2557,6 +2701,7 @@ async fn raw_transfer_worker<L: Loader>(
     chunk: usize,
     idle_wires: std::sync::Arc<std::sync::Mutex<Vec<MyWire>>>,
     sockets: crate::rcvbuf::Sockets,
+    source_deadline: Option<std::time::Instant>,
 ) -> Result<Rows> {
     let dbg = row_timers();
     let (mut t_fetch, t_enc, mut t_send) = (
@@ -2601,9 +2746,13 @@ async fn raw_transfer_worker<L: Loader>(
     } else {
         Vec::new()
     };
-    let mut w = match idle_wires.lock().ok().and_then(|mut g| g.pop()) {
-        Some(conn) => conn,
-        None => MyWire::connect(&url).await?,
+    let mut w = if source_deadline.is_some() {
+        MyWire::connect(&url).await?
+    } else {
+        match idle_wires.lock().ok().and_then(|mut g| g.pop()) {
+            Some(conn) => conn,
+            None => MyWire::connect(&url).await?,
+        }
     };
     let _rcv = if use_parquet_direct && sockets.pipes > 2 {
         if w.raw_fd() >= 0 {
@@ -2620,9 +2769,10 @@ async fn raw_transfer_worker<L: Loader>(
         crate::rcvbuf::Reservation::default()
     };
     while let Some(sql) = spans.next()? {
+        apply_mysql_wire_timeout(&mut w, source_deadline).await?;
         let (sid, ncols) = match w.prepare(&sql).await {
             Ok(v) => v,
-            Err(e) => return Err(e),
+            Err(e) => return Err(crate::read::map_source_timeout_err(e, source_deadline)),
         };
         if ncols != wire.len() {
             return Err(Error::Transfer(format!(
@@ -2630,7 +2780,9 @@ async fn raw_transfer_worker<L: Loader>(
                 wire.len()
             )));
         }
-        w.execute(sid).await?;
+        w.execute(sid)
+            .await
+            .map_err(|e| crate::read::map_source_timeout_err(e, source_deadline))?;
         loop {
             let tf = dbg.then(std::time::Instant::now);
             let more = match &enc {
@@ -3098,10 +3250,12 @@ async fn raw_transfer_worker<L: Loader>(
         w.stmt_close(sid).await?;
     }
     // Cleanly finished every span: park the authenticated connection for reuse
-    // by the next table in a multi-table run.
-    if let Ok(mut g) = idle_wires.lock() {
-        if g.len() < 32 {
-            g.push(w);
+    // by the next table in a multi-table run (never for B225 timed reads).
+    if source_deadline.is_none() {
+        if let Ok(mut g) = idle_wires.lock() {
+            if g.len() < 32 {
+                g.push(w);
+            }
         }
     }
     if use_parquet_direct {
@@ -3187,6 +3341,7 @@ impl MySqlSource {
         // The read's sockets planned once, before any opens (W1 review R8).
         let sockets = crate::rcvbuf::Sockets::plan(workers);
         let gates = std::sync::Arc::new(gates);
+        let source_deadline = self.source_deadline;
         let bodies: Vec<ArrowBody> = (0..workers)
             .map(|_| {
                 let mut bb = BatchBuilder::new(kinds.clone(), batch_bytes);
@@ -3202,6 +3357,7 @@ impl MySqlSource {
                         tx: tx.clone(),
                         sockets: sockets.clone(),
                         gates: gates.clone(),
+                        source_deadline,
                     }
                 } else {
                     ArrowBody::Row {
@@ -3209,6 +3365,7 @@ impl MySqlSource {
                         encs: encs.clone(),
                         bb,
                         tx: tx.clone(),
+                        source_deadline,
                     }
                 }
             })
@@ -3227,6 +3384,7 @@ enum ArrowBody {
         encs: std::sync::Arc<Vec<MyAr>>,
         bb: BatchBuilder,
         tx: crate::read::BatchTx,
+        source_deadline: Option<std::time::Instant>,
     },
     Raw {
         url: std::sync::Arc<str>,
@@ -3238,17 +3396,42 @@ enum ArrowBody {
         /// share of the round trip and of the room ([`crate::rcvbuf`]).
         sockets: crate::rcvbuf::Sockets,
         gates: std::sync::Arc<Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>>,
+        source_deadline: Option<std::time::Instant>,
     },
 }
 
 impl crate::pipe::SpanBody for ArrowBody {
     async fn run(self, spans: Spans) -> Result<u64> {
         match self {
-            ArrowBody::Row { pool, encs, bb, tx } => {
-                arrow_row_worker(pool, spans, encs, bb, tx).await
-            }
-            ArrowBody::Raw { url, snap, encs, bb, tx, sockets, gates } => {
-                raw_arrow_worker(url, snap, spans, encs, bb, tx, sockets, gates).await
+            ArrowBody::Row {
+                pool,
+                encs,
+                bb,
+                tx,
+                source_deadline,
+            } => arrow_row_worker(pool, spans, encs, bb, tx, source_deadline).await,
+            ArrowBody::Raw {
+                url,
+                snap,
+                encs,
+                bb,
+                tx,
+                sockets,
+                gates,
+                source_deadline,
+            } => {
+                raw_arrow_worker(
+                    url,
+                    snap,
+                    spans,
+                    encs,
+                    bb,
+                    tx,
+                    sockets,
+                    gates,
+                    source_deadline,
+                )
+                .await
             }
         }
     }
@@ -4836,6 +5019,7 @@ fn my_wire_gates_pass(
 
 /// One raw-plane worker: own TCP connection, prepared span SELECTs, rows
 /// walked in place from the socket buffer into the column builders.
+#[allow(clippy::too_many_arguments)]
 async fn raw_arrow_worker(
     url: std::sync::Arc<str>,
     snap: Option<String>,
@@ -4845,12 +5029,16 @@ async fn raw_arrow_worker(
     tx: crate::read::BatchTx,
     sockets: crate::rcvbuf::Sockets,
     gates: std::sync::Arc<Vec<std::sync::Arc<crate::wire::arrowcol::KeyGate>>>,
+    source_deadline: Option<std::time::Instant>,
 ) -> Result<u64> {
     let dbg = row_timers();
     let (mut t_dec, mut t_send) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     let cancelled = || Error::Transfer("read cancelled by consumer".into());
+    // B225: Timed reads dial a dedicated socket and never return it to the shared
+    // warm pool so modified `max_execution_time` / `max_statement_time` cannot leak.
     let (mut w, mut from_pool) = match &snap {
         Some(t) => (take_snapshot_conn(t)?, false),
+        None if source_deadline.is_some() => (MyWire::connect(&url).await?, false),
         None => MyWire::connect_pooled(&url).await?,
     };
     // An explicit receive buffer by the law (autotuning grew each socket to
@@ -4872,6 +5060,7 @@ async fn raw_arrow_worker(
     }
     let mut first_span = true;
     while let Some(sql) = spans.next()? {
+        apply_mysql_wire_timeout(&mut w, source_deadline).await?;
         let (sid, ncols) = match w.prepare(&sql).await {
             Ok(v) => v,
             Err(_) if first_span && from_pool && snap.is_none() => {
@@ -4885,7 +5074,7 @@ async fn raw_arrow_worker(
                 };
                 w.prepare(&sql).await?
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(crate::read::map_source_timeout_err(e, source_deadline)),
         };
         first_span = false;
         if ncols != encs.len() {
@@ -4894,7 +5083,9 @@ async fn raw_arrow_worker(
                 encs.len()
             )));
         }
-        w.execute(sid).await?;
+        w.execute(sid)
+            .await
+            .map_err(|e| crate::read::map_source_timeout_err(e, source_deadline))?;
         loop {
             // Every row the socket buffer holds, decoded in one pass; the
             // batch is sealed between passes (a pass is at most the 1 MiB
@@ -4911,7 +5102,8 @@ async fn raw_arrow_worker(
                     bb.row_done();
                     Ok(())
                 })
-                .await?;
+                .await
+                .map_err(|e| crate::read::map_source_timeout_err(e, source_deadline))?;
             if let Some(tf) = tf {
                 t_dec += tf.elapsed();
             }
@@ -4928,10 +5120,14 @@ async fn raw_arrow_worker(
         }
         w.stmt_close(sid).await?;
     }
-    if snap.is_none() {
-        w.return_pooled(&url);
-    } else if w.exec("COMMIT").await.is_ok() {
-        w.return_pooled(&url);
+    if source_deadline.is_none() {
+        if snap.is_none() {
+            w.return_pooled(&url);
+        } else if w.exec("COMMIT").await.is_ok() {
+            w.return_pooled(&url);
+        }
+    } else if snap.is_some() {
+        let _ = w.exec("COMMIT").await;
     }
     if let Some(batch) = bb.finish()? {
         tx.send(Ok(batch)).await.map_err(|_| cancelled())?;
@@ -4956,6 +5152,7 @@ async fn arrow_row_worker(
     encs: std::sync::Arc<Vec<MyAr>>,
     mut bb: BatchBuilder,
     tx: crate::read::BatchTx,
+    source_deadline: Option<std::time::Instant>,
 ) -> Result<u64> {
     use futures::TryStreamExt;
     let dbg = row_timers();
@@ -4968,40 +5165,70 @@ async fn arrow_row_worker(
     // A sqlx connection: the pipe is in the account at its unsized price.
     let _rcv = crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My);
     let mut since_seal = 0u32;
+    let mut is_mariadb: Option<bool> = None;
     while let Some(sql) = spans.next()? {
-        let mut rows = sqlx::query(&sql).fetch(&pool);
-        loop {
-            let tf = dbg.then(std::time::Instant::now);
-            let row = rows
-                .try_next()
-                .await
-                .map_err(|e| Error::Transfer(format!("mysql read: {e}")))?;
-            if let Some(tf) = tf {
-                t_fetch += tf.elapsed();
-            }
-            let Some(row) = row else { break };
-            let td = dbg.then(std::time::Instant::now);
-            for (i, enc) in encs.iter().enumerate() {
-                match raw_cell(&row, i)? {
-                    None => bb.append_cell(i, CellVal::Null),
-                    Some(b) => bb.append_cell(i, ar_cell(b, *enc)?),
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|e| Error::Transfer(format!("mysql acquire: {e}")))?;
+        let mut timeout_set = false;
+        if source_deadline.is_some() {
+            let md = match is_mariadb {
+                Some(b) => b,
+                None => {
+                    let b = probe_mysql_is_mariadb(&mut conn).await;
+                    is_mariadb = Some(b);
+                    b
                 }
-            }
-            bb.row_done();
-            if let Some(td) = td {
-                t_dec += td.elapsed();
-            }
-            since_seal += 1;
-            if since_seal >= 64 {
-                since_seal = 0;
-                if let Some(batch) = bb.take_ready()? {
-                    let ts = dbg.then(std::time::Instant::now);
-                    tx.send(Ok(batch)).await.map_err(|_| cancelled())?;
-                    if let Some(ts) = ts {
-                        t_send += ts.elapsed();
+            };
+            timeout_set = apply_mysql_sqlx_timeout(&mut conn, md, source_deadline).await?;
+        }
+        {
+            let mut rows = sqlx::query(&sql).fetch(&mut *conn);
+            loop {
+                let tf = dbg.then(std::time::Instant::now);
+                let row = rows
+                    .try_next()
+                    .await
+                    .map_err(|e| {
+                        crate::read::map_source_timeout_err(
+                            Error::Transfer(format!("mysql read: {e}")),
+                            source_deadline,
+                        )
+                    })?;
+                if let Some(tf) = tf {
+                    t_fetch += tf.elapsed();
+                }
+                let Some(row) = row else { break };
+                let td = dbg.then(std::time::Instant::now);
+                for (i, enc) in encs.iter().enumerate() {
+                    match raw_cell(&row, i)? {
+                        None => bb.append_cell(i, CellVal::Null),
+                        Some(b) => bb.append_cell(i, ar_cell(b, *enc)?),
+                    }
+                }
+                bb.row_done();
+                if let Some(td) = td {
+                    t_dec += td.elapsed();
+                }
+                since_seal += 1;
+                if since_seal >= 64 {
+                    since_seal = 0;
+                    if let Some(batch) = bb.take_ready()? {
+                        let ts = dbg.then(std::time::Instant::now);
+                        tx.send(Ok(batch)).await.map_err(|_| cancelled())?;
+                        if let Some(ts) = ts {
+                            t_send += ts.elapsed();
+                        }
                     }
                 }
             }
+        }
+        if timeout_set {
+            use sqlx::Executor as _;
+            let _ = conn
+                .execute(mysql_restore_timeout_sql(is_mariadb.unwrap_or(false)))
+                .await;
         }
     }
     if let Some(batch) = bb.finish()? {

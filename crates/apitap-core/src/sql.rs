@@ -5107,6 +5107,7 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
         t = if side.dialect == Dialect::Pg { "BIGINT" } else { "SIGNED" },
         tb = quote(side.dialect, &side.table)
     );
+    let dl = sql_deadline();
     let row: (Option<i64>, Option<i64>) = match side.dialect {
         Dialect::Pg => {
             let want = conns.clamp(1, KEY_RANGE_PARTS);
@@ -5124,7 +5125,8 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
                     Err(Error::Connect(m)) if m.contains(crate::source::postgres::NO_CONNECTION) => return Err(busy()),
                     r => r?,
                 }
-            };
+            }
+            .with_source_deadline(dl);
             let tb = quote(Dialect::Pg, &side.table);
             let probe: Option<(bool, i32, i64)> = sqlx::query_as(
                 "SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid \
@@ -5156,21 +5158,38 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
                                 ws: &mut crate::wire::walsender::Walsender,
                                 q: &str,
                                 sn: &Option<String>,
+                                dl: Option<std::time::Instant>,
                             ) -> Result<Vec<Vec<Option<String>>>> {
-                                let full_q = match sn {
-                                    Some(s) => format!(
-                                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'; {q}",
-                                        s.replace('\'', "''")
-                                    ),
-                                    None => q.to_string(),
+                                let rem_ms = match dl {
+                                    Some(d) => Some(crate::read::remaining_timeout_ms(d)?),
+                                    None => None,
+                                };
+                                let need_tx = sn.is_some() || rem_ms.is_some();
+                                let full_q = if need_tx {
+                                    let mut s = match sn {
+                                        Some(snap) => format!(
+                                            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
+                                            snap.replace('\'', "''")
+                                        ),
+                                        None => "BEGIN READ ONLY".to_string(),
+                                    };
+                                    if let Some(ms) = rem_ms {
+                                        s.push_str("; ");
+                                        s.push_str(&crate::source::postgres::pg_local_timeout_sql(ms));
+                                    }
+                                    s.push_str("; ");
+                                    s.push_str(q);
+                                    s
+                                } else {
+                                    q.to_string()
                                 };
                                 let rows = ws.simple_query(&full_q).await?;
-                                if sn.is_some() {
+                                if need_tx {
                                     let _ = ws.simple_query("COMMIT").await;
                                 }
                                 Ok(rows)
                             }
-                            let rows = match run_pg_minmax(&mut ws, &q, &sn).await {
+                            let rows = match run_pg_minmax(&mut ws, &q, &sn, dl).await {
                                 Ok(r) => r,
                                 Err(_) if from_pool => {
                                     let mut fresh = crate::wire::walsender::Walsender::connect_read(&u)
@@ -5178,7 +5197,7 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
                                         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
                                     let _ = fresh.simple_query("SET jit = off").await;
                                     ws = fresh;
-                                    run_pg_minmax(&mut ws, &q, &sn)
+                                    run_pg_minmax(&mut ws, &q, &sn, dl)
                                         .await
                                         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
                                 }
@@ -5204,7 +5223,8 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
                     let src = match crate::source::postgres::PgSource::connect(&side.url, want).await {
                         Err(Error::Connect(m)) if m.contains(crate::source::postgres::NO_CONNECTION) => return Err(busy()),
                         r => r?,
-                    };
+                    }
+                    .with_source_deadline(dl);
                     let pool = src.pool();
                     {
                         let mut held = Vec::with_capacity(want);
@@ -5241,12 +5261,31 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
             }
         }
         Dialect::My => {
-            let src = if is_serial_capped() {
-                crate::source::mysql::MySqlSource::connect(&side.url, 1).await?
+            if dl.is_some() {
+                let src = crate::source::mysql::MySqlSource::connect(&side.url, 1).await?;
+                let mut conn = src
+                    .pool()
+                    .acquire()
+                    .await
+                    .map_err(|e| Error::Transfer(format!("sql: key range of {}: {e}", side.name)))?;
+                let md = crate::source::mysql::probe_mysql_is_mariadb(&mut conn).await;
+                let set = crate::source::mysql::apply_mysql_sqlx_timeout(&mut conn, md, dl).await?;
+                let res = sqlx::query_as(&sql).fetch_one(&mut *conn).await;
+                if set {
+                    use sqlx::Executor as _;
+                    let _ = conn
+                        .execute(crate::source::mysql::mysql_restore_timeout_sql(md))
+                        .await;
+                }
+                res
             } else {
-                crate::source::mysql::MySqlSource::connect_shared(&side.url).await?
-            };
-            sqlx::query_as(&sql).fetch_one(src.pool()).await
+                let src = if is_serial_capped() {
+                    crate::source::mysql::MySqlSource::connect(&side.url, 1).await?
+                } else {
+                    crate::source::mysql::MySqlSource::connect_shared(&side.url).await?
+                };
+                sqlx::query_as(&sql).fetch_one(src.pool()).await
+            }
         }
         Dialect::Other => unreachable!("answered above"),
     }
@@ -5256,7 +5295,10 @@ async fn key_range_once(dialect: Dialect, name: String, url: String, table: Stri
         // whole wait (W1 round P, L4: concurrent statements read
         // "pool timed out while waiting for an open connection" after 30 s).
         sqlx::Error::PoolTimedOut => Error::Transfer(format!("sql: key range of {}: {KR_POOL_WAIT}", side.name)),
-        e => Error::Transfer(format!("sql: key range of {}: {e}", side.name)),
+        e => crate::read::map_source_timeout_err(
+            Error::Transfer(format!("sql: key range of {}: {e}", side.name)),
+            dl,
+        ),
     })?;
     Ok((
         match row {
@@ -5584,6 +5626,8 @@ fn fold_probe<'m>(
     star_cg_map: Option<&mut Vec<u32>>,
 ) -> Result<u64> {
     let na = p.aggs.len();
+    let deadline = sql_deadline();
+    let mut deadline_ticks: u32 = 0;
     let ps = p.agg_side;
     let pgroup = sx.is_some_and(|x| !x.0.pgroup.is_empty());
     let has_local = !p.sides[ps].local.is_empty() || !p.sides[ps].semis.is_empty();
@@ -5691,6 +5735,14 @@ fn fold_probe<'m>(
                                     vals.push(fa.at(a, b, &epool, r)?);
                                 }
                                 for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                                     let gi = g as usize;
                                     hit[gi] = true;
                                     let base = gi * na;
@@ -5719,6 +5771,14 @@ fn fold_probe<'m>(
                                     vals.push(fa.at(a, b, &epool, r)?);
                                 }
                                 for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                                     let gi = g as usize;
                                     hit[gi] = true;
                                     let base = gi * na;
@@ -5747,6 +5807,14 @@ fn fold_probe<'m>(
                                     vals.push(fa.at(a, b, &epool, r)?);
                                 }
                                 for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                                     let gi = g as usize;
                                     hit[gi] = true;
                                     let base = gi * na;
@@ -5779,6 +5847,14 @@ fn fold_probe<'m>(
                             vals.push(fa.at(a, b, &epool, r)?);
                         }
                         for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                             let gi = g as usize;
                             hit[gi] = true;
                             let base = gi * na;
@@ -6277,6 +6353,14 @@ fn fold_probe<'m>(
                                         vals.push(fa.at(a, b, &epool, r)?);
                                     }
                                     for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                                         let flat = (g as usize) * c0 + (p0 as usize);
                                         let mut cgi = flat_to_cg[flat];
                                         if cgi == u32::MAX {
@@ -6460,6 +6544,14 @@ fn fold_probe<'m>(
                                         vals.push(fa.at(a, b, &epool, r)?);
                                     }
                                     for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                                         let flat = ((g as usize) * c0 + (p0 as usize)) * c1 + (p1 as usize);
                                         let mut cgi = flat_to_cg[flat];
                                         if cgi == u32::MAX {
@@ -6532,6 +6624,14 @@ fn fold_probe<'m>(
                                     vals.push(fa.at(a, b, &epool, r)?);
                                 }
                                 for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
                                     let mut flat = g as usize;
                                     for j in 0..ndims {
                                         flat = flat * counts[j] + pids[j] as usize;
@@ -6697,6 +6797,14 @@ fn fold_probe<'m>(
             None
         };
         for &g in gs {
+            if let Some(dl) = deadline {
+                deadline_ticks = deadline_ticks.wrapping_add(1);
+                if (deadline_ticks & 4095) == 0 && std::time::Instant::now() >= dl {
+                    return Err(crate::read::sql_timeout_error(
+                        "exceeded execution time limit during join evaluation",
+                    ));
+                }
+            }
             // A branch whose build condition (bit) and probe condition both hold.
             if !p.orx.is_empty() {
                 let bm = gflags.map_or(0, |f| f[g as usize]);
@@ -7172,6 +7280,7 @@ async fn open_gated_hint_ex(
         key_range_hint,
         consumer_reserve,
         slow_start_first_file,
+        source_deadline: sql_deadline(),
         ..Default::default()
     };
     Ok(Rows::of_reordered(
@@ -7390,13 +7499,27 @@ pub async fn run_into(
     table: &str,
     opts: &crate::TransferOptions,
 ) -> Result<crate::TransferReport> {
+    run_into_with_timeout(query, sources, dst_url, table, opts, None).await
+}
+
+/// [`run_into`] with an optional execution timeout enforced on source
+/// databases (B225) and cooperatively during CPU-bound joins (B230).
+pub async fn run_into_with_timeout(
+    query: &str,
+    sources: &HashMap<String, String>,
+    dst_url: &str,
+    table: &str,
+    opts: &crate::TransferOptions,
+    timeout: Option<std::time::Duration>,
+) -> Result<crate::TransferReport> {
     if opts.mode != crate::Mode::Replace {
         return Err(bad("apitap.sql(dest=...) lands with mode='replace' (the answer is recomputed whole)"));
     }
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
     // The answer as it comes: a stage table past its budget lands a chunk at
     // a time (an answer of millions of rows held whole was OOM-killed in a
     // 256 MB cage before a destination saw a row).
-    let a = statement_scope(async {
+    let a = statement_scope_with_deadline(deadline, async {
         let (srcs, held) = pin_statement(query, sources).await?;
         let a = match dry_pass(query, &srcs).await {
             Ok(()) => stage::run_answer(query, &srcs).await,
@@ -7496,13 +7619,24 @@ fn rewrite_args(p: &mut Plan) -> bool {
 
 /// Run `query` against `sources` (name → URL).
 pub async fn run(query: &str, sources: &HashMap<String, String>) -> Result<SqlResult> {
+    run_with_timeout(query, sources, None).await
+}
+
+/// [`run`] with an optional execution timeout enforced on source databases
+/// (B225) and cooperatively during CPU-bound joins (B230).
+pub async fn run_with_timeout(
+    query: &str,
+    sources: &HashMap<String, String>,
+    timeout: Option<std::time::Duration>,
+) -> Result<SqlResult> {
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
     // One snapshot per Postgres server for the whole statement: its stages,
     // a LEFT JOIN's two halves, the parts of a GROUP BY past its budget and
     // a run again all read the same rows (each pinned its own before, so an
     // UPDATE between two of them could count a row twice or not at all).
     // `pin_snapshots` leaves a URL that carries one as it is. MySQL sources
     // have no exported snapshot: each statement there reads its own.
-    statement_scope(async {
+    statement_scope_with_deadline(deadline, async {
         let (srcs, held) = pin_statement(query, sources).await?;
         let r = match dry_pass(query, &srcs).await {
             Ok(()) => stage::run(query, &srcs).await,
@@ -7521,7 +7655,18 @@ pub async fn run(query: &str, sources: &HashMap<String, String>) -> Result<SqlRe
 /// Arrow stream). The snapshots close once the answer is computed; its rows
 /// are already the stage's.
 pub async fn run_stream(query: &str, sources: &HashMap<String, String>) -> Result<ReadHandle> {
-    let r = statement_scope(async {
+    run_stream_with_timeout(query, sources, None).await
+}
+
+/// [`run_stream`] with an optional execution timeout enforced on source
+/// databases (B225) and cooperatively during CPU-bound joins (B230).
+pub async fn run_stream_with_timeout(
+    query: &str,
+    sources: &HashMap<String, String>,
+    timeout: Option<std::time::Duration>,
+) -> Result<ReadHandle> {
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
+    let r = statement_scope_with_deadline(deadline, async {
         let (srcs, held) = pin_statement(query, sources).await?;
         let r = match dry_pass(query, &srcs).await {
             Ok(()) => stage::run_answer(query, &srcs).await,
@@ -7654,9 +7799,30 @@ struct StmtPlan {
     read: bool,
 }
 
-/// Run one statement with its own [`STMT_HEADROOM`] and [`STMT_PLAN`].
-async fn statement_scope<T>(f: impl std::future::Future<Output = T>) -> T {
-    STMT_PLAN.scope(std::cell::RefCell::new(StmtPlan::default()), STMT_HEADROOM.scope(std::cell::RefCell::new(Vec::new()), f)).await
+tokio::task_local! {
+    /// B225: Execution deadline for the active `sql_run_with_timeout` statement.
+    /// `None` for untimed queries, bulk transfers, CDC, and Resync.
+    static SQL_DEADLINE: Option<std::time::Instant>;
+}
+
+fn sql_deadline() -> Option<std::time::Instant> {
+    SQL_DEADLINE.try_with(|d| *d).ok().flatten()
+}
+
+/// Run one statement with its own [`STMT_HEADROOM`], [`STMT_PLAN`], and [`SQL_DEADLINE`].
+async fn statement_scope_with_deadline<T>(
+    deadline: Option<std::time::Instant>,
+    f: impl std::future::Future<Output = T>,
+) -> T {
+    SQL_DEADLINE
+        .scope(
+            deadline,
+            STMT_PLAN.scope(
+                std::cell::RefCell::new(StmtPlan::default()),
+                STMT_HEADROOM.scope(std::cell::RefCell::new(Vec::new()), f),
+            ),
+        )
+        .await
 }
 
 /// p21: plan every stage of `query` over empty stage answers (no row
@@ -17250,5 +17416,260 @@ mod tests {
         let c3 = parse_where("SELECT 1 FROM t WHERE id BETWEEN -5 AND 50 AND id > 60");
         assert_eq!(key_bounds_from_conj(&c3, "id"), None);
         assert!(matches!(clamp_kr(Kr::Known(1, 100), None), Kr::Empty));
+    }
+
+    #[test]
+    fn b225_unit_source_timeout_sql_and_error_mapping() {
+        // Postgres SQL uses transaction-local `set_config(..., true)` and preserves
+        // shorter customer-configured `statement_timeout` via `s > 0 AND s < ms`.
+        let pg_sql = crate::source::postgres::pg_local_timeout_sql(75_000);
+        assert!(pg_sql.contains("set_config('statement_timeout'"), "{pg_sql}");
+        assert!(pg_sql.contains("s > 0 AND s < 75000"), "{pg_sql}");
+        assert!(pg_sql.contains(", true)"), "{pg_sql}");
+
+        // MySQL SQL uses `max_execution_time` in ms and preserves shorter session limit.
+        let my_sql = crate::source::mysql::mysql_set_timeout_sql(false, 75_000);
+        assert!(my_sql.contains("@@SESSION.max_execution_time"), "{my_sql}");
+        assert!(my_sql.contains("< 75000"), "{my_sql}");
+        assert!(crate::source::mysql::mysql_restore_timeout_sql(false).contains("max_execution_time"));
+
+        // MariaDB SQL uses `max_statement_time` in seconds and preserves shorter session limit.
+        let md_sql = crate::source::mysql::mysql_set_timeout_sql(true, 1_500);
+        assert!(md_sql.contains("@@SESSION.max_statement_time"), "{md_sql}");
+        assert!(md_sql.contains("1.500"), "{md_sql}");
+        assert!(crate::source::mysql::mysql_restore_timeout_sql(true).contains("max_statement_time"));
+
+        // Source timeout messages normalize cleanly when deadline is active, and stay raw when None.
+        let dl_expired = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let dl_future = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        for raw in [
+            "pg read: ERROR: canceling statement due to statement timeout (SQLSTATE 57014)",
+            "mysql read: Query execution was interrupted, maximum statement execution time exceeded (3024)",
+            "mysql read: Query execution was interrupted (max_statement_time exceeded) (1969)",
+        ] {
+            assert!(crate::read::is_source_timeout_message(raw), "must detect: {raw}");
+            let mapped = crate::read::map_source_timeout_err(Error::Transfer(raw.into()), dl_expired);
+            assert!(mapped.to_string().contains("sql: query timed out"), "{mapped}");
+            let mapped_shorter = crate::read::map_source_timeout_err(Error::Transfer(raw.into()), dl_future);
+            assert!(
+                mapped_shorter.to_string().contains("stopped by source database statement timeout limit"),
+                "{mapped_shorter}"
+            );
+            let untouched = crate::read::map_source_timeout_err(Error::Transfer(raw.into()), None);
+            assert_eq!(untouched.to_string(), Error::Transfer(raw.into()).to_string());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres 16 + MySQL 8.4 (TEST_PG_DSN, TEST_MY_DSN)"]
+    async fn b225_real_db_source_timeouts_and_zero_leakage() {
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let pg_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&pg_dsn)
+            .await
+            .unwrap();
+        let my_pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+        let pg_tbl = format!("b225_pg_{tag}");
+        let my_tbl = format!("b225_my_{tag}");
+
+        // Setup small PG & MySQL tables with a slow view / slow predicate
+        sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{pg_tbl}_slow\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{pg_tbl}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE public.\"{pg_tbl}\" (id INT PRIMARY KEY, v INT)"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO public.\"{pg_tbl}\" SELECT g, g FROM generate_series(1, 5) g"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        // View that sleeps 2s per row (total 10s for 5 rows)
+        sqlx::query(&format!(
+            "CREATE VIEW public.\"{pg_tbl}_slow\" AS SELECT id, v FROM public.\"{pg_tbl}\" WHERE pg_sleep(2.0) IS NOT NULL"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+
+        sqlx::query(&format!("DROP VIEW IF EXISTS `{my_tbl}_slow`"))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_tbl}`"))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_tbl}` (id INT PRIMARY KEY, v INT)"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_tbl}` VALUES (1,1),(2,2),(3,3),(4,4),(5,5)"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        // View that sleeps 2s per row (total 10s for 5 rows)
+        sqlx::query(&format!(
+            "CREATE VIEW `{my_tbl}_slow` AS SELECT id, v FROM `{my_tbl}` WHERE SLEEP(2) = 0"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+
+        let mut sources = HashMap::new();
+        sources.insert("pg".to_string(), pg_dsn.clone());
+        sources.insert("my".to_string(), my_dsn.clone());
+
+        // 1. Postgres slow query with 1.5s timeout -> stops cleanly ~1.5s, 0 lingering queries on PG
+        let t0 = std::time::Instant::now();
+        let pg_err = match run_with_timeout(
+            &format!("SELECT SUM(v) FROM pg.{pg_tbl}_slow"),
+            &sources,
+            Some(std::time::Duration::from_millis(1500)),
+        )
+        .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("PG slow view must time out at 1.5s"),
+        };
+        let pg_elapsed = t0.elapsed().as_secs_f64();
+        assert!(pg_err.contains("sql: query timed out"), "unexpected PG err: {pg_err}");
+        assert!(pg_elapsed < 6.0, "PG timeout took too long: {pg_elapsed:.2}s");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (pg_active,): (i64,) = sqlx::query_as(&format!(
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%{pg_tbl}_slow%' AND pid <> pg_backend_pid()"
+        ))
+        .fetch_one(&pg_pool)
+        .await
+        .unwrap();
+        assert_eq!(pg_active, 0, "PG query must not linger after timeout");
+        eprintln!("[b225] PASS 1: Postgres timed out in {pg_elapsed:.2}s, 0 active lingering queries");
+
+        // 2. Untimed query on Postgres right after (running > 1.5s, ~2.2s with 1 row) -> succeeds (no timeout leak!)
+        sqlx::query(&format!(
+            "CREATE OR REPLACE VIEW public.\"{pg_tbl}_slow\" AS SELECT id, v FROM public.\"{pg_tbl}\" WHERE id = 1 AND pg_sleep(2.2) IS NOT NULL"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        let pg_ok = run(&format!("SELECT SUM(v) FROM pg.{pg_tbl}_slow"), &sources)
+            .await
+            .expect("untimed PG query after timed query must not inherit 1.5s timeout");
+        assert_eq!(pg_ok.batch.rows, 1);
+        eprintln!("[b225] PASS 2: Postgres untimed query (>2.2s) succeeded with zero timeout leakage");
+
+        // 3. MySQL slow query with 1.5s timeout -> stops cleanly ~1.5s, 0 lingering queries on MySQL
+        let t1 = std::time::Instant::now();
+        let my_err = match run_with_timeout(
+            &format!("SELECT SUM(v) FROM my.{my_tbl}_slow"),
+            &sources,
+            Some(std::time::Duration::from_millis(1500)),
+        )
+        .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("MySQL slow view must time out at 1.5s"),
+        };
+        let my_elapsed = t1.elapsed().as_secs_f64();
+        assert!(my_err.contains("sql: query timed out"), "unexpected MySQL err: {my_err}");
+        assert!(my_elapsed < 6.0, "MySQL timeout took too long: {my_elapsed:.2}s");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (my_active,): (i64,) = sqlx::query_as(&format!(
+            "SELECT COUNT(*) FROM information_schema.processlist WHERE INFO LIKE '%{my_tbl}_slow%' AND ID <> CONNECTION_ID()"
+        ))
+        .fetch_one(&my_pool)
+        .await
+        .unwrap();
+        assert_eq!(my_active, 0, "MySQL query must not linger after timeout");
+        eprintln!("[b225] PASS 3: MySQL timed out in {my_elapsed:.2}s, 0 active lingering queries");
+
+        // 4. Untimed query on MySQL right after (~2.2s) -> succeeds (no timeout leak!)
+        sqlx::query(&format!(
+            "CREATE OR REPLACE VIEW `{my_tbl}_slow` AS SELECT id, v FROM `{my_tbl}` WHERE id = 1 AND SLEEP(2.2) = 0"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        let my_ok = run(&format!("SELECT SUM(v) FROM my.{my_tbl}_slow"), &sources)
+            .await
+            .expect("untimed MySQL query after timed query must not inherit 1.5s timeout");
+        assert_eq!(my_ok.batch.rows, 1);
+        eprintln!("[b225] PASS 4: MySQL untimed query (>2.2s) succeeded with zero timeout leakage");
+
+        // 5. Cross-source JOIN with 1.5s timeout -> stops cleanly
+        sqlx::query(&format!(
+            "CREATE OR REPLACE VIEW public.\"{pg_tbl}_slow\" AS SELECT id, v FROM public.\"{pg_tbl}\" WHERE pg_sleep(2.0) IS NOT NULL"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        let join_err = match run_with_timeout(
+            &format!("SELECT SUM(b.v) FROM pg.{pg_tbl}_slow a JOIN my.{my_tbl} b ON a.id = b.id"),
+            &sources,
+            Some(std::time::Duration::from_millis(1500)),
+        )
+        .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("Cross-source JOIN must time out at 1.5s"),
+        };
+        assert!(join_err.contains("sql: query timed out"), "unexpected JOIN err: {join_err}");
+        eprintln!("[b225] PASS 5: Cross-source JOIN timed out cleanly");
+
+        // 6. Shorter customer PG role/session statement_timeout (1s via URL options) is
+        //    preserved even when sql_run_with_timeout asks for 10s!
+        let sep = if pg_dsn.contains('?') { '&' } else { '?' };
+        let pg_short_dsn = format!("{pg_dsn}{sep}options=-c%20statement_timeout%3D900ms");
+        let mut short_sources = HashMap::new();
+        short_sources.insert("pg".to_string(), pg_short_dsn);
+        let t2 = std::time::Instant::now();
+        let short_err = match run_with_timeout(
+            &format!("SELECT SUM(v) FROM pg.{pg_tbl}_slow"),
+            &short_sources,
+            Some(std::time::Duration::from_secs(10)),
+        )
+        .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("shorter customer PG statement_timeout (900ms) must fire before 10s"),
+        };
+        let short_elapsed = t2.elapsed().as_secs_f64();
+        assert!(
+            short_err.contains("stopped by source database statement timeout limit"),
+            "unexpected shorter-limit PG err: {short_err}"
+        );
+        assert!(short_elapsed < 4.0, "shorter customer PG limit took too long: {short_elapsed:.2}s");
+        eprintln!("[b225] PASS 6: Shorter customer PG statement_timeout (900ms vs 10s) preserved ({short_elapsed:.2}s)");
+
+        // Cleanup
+        let _ = sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{pg_tbl}_slow\"")).execute(&pg_pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{pg_tbl}\"")).execute(&pg_pool).await;
+        let _ = sqlx::query(&format!("DROP VIEW IF EXISTS `{my_tbl}_slow`")).execute(&my_pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_tbl}`")).execute(&my_pool).await;
     }
 }

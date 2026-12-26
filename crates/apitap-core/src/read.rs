@@ -71,6 +71,61 @@ pub struct ReadOptions {
     /// finish file 0 before launching `buffer_unordered(pipes)` on the remaining files.
     /// Defaults to `false` so joins, aggregations, and top-K scans launch all pipes at `t = 0`.
     pub slow_start_first_file: bool,
+    /// Optional execution deadline enforced on the source database (B225):
+    /// Postgres sets transaction-local `statement_timeout`, MySQL sets session
+    /// `max_execution_time` on a dedicated connection, MariaDB sets session
+    /// `max_statement_time` on a dedicated connection — always keeping any shorter
+    /// customer-configured database/role timeout intact. `None` for bulk transfers,
+    /// CDC, and Resync.
+    pub source_deadline: Option<std::time::Instant>,
+}
+
+/// Construct a clear timeout error for SQL Studio source-side or engine-side deadlines (B225).
+pub(crate) fn sql_timeout_error(detail: &str) -> Error {
+    Error::Transfer(format!("sql: query timed out ({detail})"))
+}
+
+/// Remaining milliseconds until `deadline`, or a timeout error if already expired.
+pub(crate) fn remaining_timeout_ms(deadline: std::time::Instant) -> Result<u64> {
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return Err(sql_timeout_error("exceeded execution time limit before reading from source"));
+    }
+    Ok(u64::try_from(rem.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, i32::MAX as u64))
+}
+
+/// True when a raw source database error string indicates Postgres `statement_timeout`,
+/// MySQL `max_execution_time` (3024), or MariaDB `max_statement_time` (1969).
+pub(crate) fn is_source_timeout_message(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("canceling statement due to statement timeout")
+        || low.contains("57014")
+        || low.contains("maximum statement execution time exceeded")
+        || low.contains("max_statement_time exceeded")
+        || (low.contains("query execution was interrupted")
+            && (low.contains("3024") || low.contains("1969") || low.contains("time")))
+}
+
+/// Normalize a raw source database timeout error into a clear `sql: query timed out`
+/// error when a `source_deadline` was active on the read (B225).
+pub(crate) fn map_source_timeout_err(e: Error, deadline: Option<std::time::Instant>) -> Error {
+    if let Some(dl) = deadline {
+        let msg = e.to_string();
+        if is_source_timeout_message(&msg) {
+            let now = std::time::Instant::now();
+            if now + std::time::Duration::from_millis(250) < dl {
+                return sql_timeout_error(
+                    "stopped by source database statement timeout limit",
+                );
+            }
+            return sql_timeout_error(
+                "stopped on source database after exceeding execution time limit",
+            );
+        }
+    }
+    e
 }
 
 /// One column of the result schema.

@@ -151,6 +151,10 @@ pub(crate) struct MyWire {
     /// The socket's descriptor (-1 off Unix, or no socket): a read-lane
     /// worker sizes its receive buffer by [`crate::rcvbuf::apply`].
     fd: i32,
+    /// Server version string advertised in the initial handshake packet
+    /// (e.g. `"8.4.3"` or `"11.4.2-MariaDB"`), used to distinguish MySQL
+    /// (`max_execution_time`) from MariaDB (`max_statement_time`) with 0 RTT.
+    server_version: String,
     /// Zero-copy framing window for the binlog stream (empty/unallocated on
     /// bulk query connections; initialized at `binlog_dump`).
     binlog_buf: bytes::BytesMut,
@@ -377,6 +381,7 @@ fn scramble(plugin: &str, password: &str, nonce: &[u8]) -> Result<Vec<u8>> {
 
 /// The server's initial handshake, parsed.
 struct Handshake {
+    server_version: String,
     caps: u32,
     nonce: Vec<u8>,
     plugin: String,
@@ -389,13 +394,12 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
     if p.first() != Some(&10) {
         return Err(desync("handshake protocol version"));
     }
-    let mut pos = 1
-        + p[1..]
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| desync("handshake server version"))?
-        + 1
-        + 4;
+    let ver_end = p[1..]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| desync("handshake server version"))?;
+    let server_version = String::from_utf8_lossy(&p[1..1 + ver_end]).into_owned();
+    let mut pos = 1 + ver_end + 1 + 4;
     if p.len() < pos + 8 + 1 + 2 {
         return Err(desync("short handshake"));
     }
@@ -438,6 +442,7 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
         plugin = "mysql_native_password".into();
     }
     Ok(Handshake {
+        server_version,
         caps,
         nonce,
         plugin,
@@ -641,6 +646,11 @@ impl MyWire {
         self.fd
     }
 
+    /// True when the server's handshake version string identifies MariaDB.
+    pub(crate) fn is_mariadb(&self) -> bool {
+        self.server_version.to_ascii_lowercase().contains("mariadb")
+    }
+
     pub(crate) async fn connect(url: &str) -> Result<Self> {
         let info = parse_my_url(url)?;
         tokio::time::timeout(
@@ -769,6 +779,7 @@ impl MyWire {
             buf: Vec::with_capacity(64 << 10),
             deprecate_eof: use_caps & CLIENT_DEPRECATE_EOF != 0,
             fd,
+            server_version: hs.server_version.clone(),
             binlog_buf: bytes::BytesMut::new(),
             binlog_cap: 0,
             binlog_short_read: false,
@@ -2316,6 +2327,7 @@ mod tests {
             buf: Vec::new(),
             deprecate_eof: true,
             fd: -1,
+            server_version: String::new(),
             binlog_buf: bytes::BytesMut::new(),
             binlog_cap: 0,
             binlog_short_read: false,
