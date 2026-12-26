@@ -1082,8 +1082,8 @@ where
              UNION ALL \
              SELECT child.oid, child.relfilenode, child.relkind::text, cn.nspname, child.relname, false, \
                     child.relpersistence::text, child.relam::int8, \
-                    (CASE WHEN t.bound_path = '' THEN coalesce(pg_get_expr(child.relpartbound, child.oid), '') \
-                          ELSE t.bound_path || ' / ' || coalesce(pg_get_expr(child.relpartbound, child.oid), '') END) COLLATE \"C\" \
+                    (CASE WHEN t.bound_path = '' THEN coalesce(pg_get_expr(child.relpartbound, 0), '') \
+                          ELSE t.bound_path || ' / ' || coalesce(pg_get_expr(child.relpartbound, 0), '') END) COLLATE \"C\" \
              FROM tree t \
              JOIN pg_inherits i ON i.inhparent = t.oid \
              JOIN pg_class child ON child.oid = i.inhrelid \
@@ -1171,7 +1171,10 @@ async fn fetch_pg_relfilenodes_in_snapshot(
 pub(crate) struct PgLeafFastObservation {
     pub(crate) oid: i64,
     pub(crate) cur_rfn: Option<i64>,
-    pub(crate) cur_part_root: Option<i64>,
+    /// For partitioned roots (`relkind == 'p'`), true iff `copied_root_oid` is in
+    /// `pg_partition_ancestors(leaf.oid)` (works for both top-level partitioned
+    /// tables and sub-partitioned tables like `orders_2024` under `orders`).
+    pub(crate) attached_to_root: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1204,9 +1207,10 @@ fn pg_sql_ident(s: &str) -> String {
 /// Build the single lightweight pre-COMMIT SQL query executed on the worker's own
 /// COPY connection while `AccessShareLock` is still held.
 /// Calls `to_regclass(format('%I.%I', schema, table))` ONLY for the copied root table
-/// (never child partitions), and `pg_relation_filenode(oid)` + `pg_partition_root(oid)`
-/// (for partitioned tables) which read live catalog state inside `REPEATABLE READ`
-/// without needing direct privileges on child partitions.
+/// (never child partitions), and `pg_relation_filenode(oid)` +
+/// `EXISTS (SELECT 1 FROM pg_partition_ancestors(oid) a WHERE a = root_oid)` (for
+/// partitioned tables, handling both top-level and sub-partitioned tables like
+/// `orders_2024`) without needing direct privileges on child partitions.
 fn build_pg_fast_guard_sql(schema: &str, table: &str, before: &PgRelSnapshot) -> String {
     let reg_expr = format!(
         "to_regclass(format('%I.%I', {}, {}))::oid::int8",
@@ -1216,11 +1220,11 @@ fn build_pg_fast_guard_sql(schema: &str, table: &str, before: &PgRelSnapshot) ->
     if before.leaves.is_empty() {
         return format!("SELECT {reg_expr}, NULL::int8, NULL::int8, NULL::int8");
     }
-    let is_partitioned = before.root.as_ref().is_some_and(|(_, k)| k == "p");
-    let part_root_expr = if is_partitioned {
-        "pg_partition_root(v.oid)::oid::int8"
-    } else {
-        "NULL::int8"
+    let part_attached_expr = match before.root.as_ref() {
+        Some((b_oid, k)) if k == "p" => format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM pg_partition_ancestors(v.oid) a WHERE a = {b_oid}::oid) THEN 1::int8 ELSE 0::int8 END"
+        ),
+        _ => "1::int8".to_string(),
     };
     let vals: Vec<String> = before
         .leaves
@@ -1228,26 +1232,27 @@ fn build_pg_fast_guard_sql(schema: &str, table: &str, before: &PgRelSnapshot) ->
         .map(|l| format!("({}::oid)", l.oid))
         .collect();
     format!(
-        "SELECT {reg_expr}, v.oid::int8, pg_relation_filenode(v.oid)::int8, {part_root_expr} \
+        "SELECT {reg_expr}, v.oid::int8, pg_relation_filenode(v.oid)::int8, {part_attached_expr} \
          FROM (VALUES {}) AS v(oid)",
         vals.join(", ")
     )
 }
 
 /// Build the in-snapshot `SELECT 1 ... LIMIT 1` probe to distinguish TRUNCATE (0 rows)
-/// from VACUUM FULL / CLUSTER (>= 1 row). Partitioned tables query through the parent
-/// with `WHERE tableoid = <oid>::oid` so no direct child-partition privilege is needed.
+/// from VACUUM FULL / CLUSTER (>= 1 row). Uses `ONLY` strictly when the leaf IS the
+/// copied root table itself (`leaf_oid == root_oid`); for ANY child (partitioned OR
+/// classic `INHERITS`), queries through the copied parent with `WHERE tableoid = <oid>::oid`.
 fn build_pg_truncate_probe_sql(
     schema: &str,
     table: &str,
-    root_is_partitioned: bool,
+    root_oid: i64,
     leaf_oid: i64,
 ) -> String {
     let fq = format!("{}.{}", pg_sql_ident(schema), pg_sql_ident(table));
-    if root_is_partitioned {
-        format!("SELECT 1 FROM {fq} WHERE tableoid = {leaf_oid}::oid LIMIT 1")
-    } else {
+    if leaf_oid == root_oid {
         format!("SELECT 1 FROM ONLY {fq} LIMIT 1")
+    } else {
+        format!("SELECT 1 FROM {fq} WHERE tableoid = {leaf_oid}::oid LIMIT 1")
     }
 }
 
@@ -1274,10 +1279,10 @@ pub(crate) fn detect_pg_fast_diff(
             None => diffs.push(PgLeafFastObservation {
                 oid: leaf.oid,
                 cur_rfn: None,
-                cur_part_root: None,
+                attached_to_root: false,
             }),
             Some(o) => {
-                let detached = is_partitioned && o.cur_part_root != Some(b_oid);
+                let detached = is_partitioned && !o.attached_to_root;
                 let rfn_changed = o.cur_rfn != Some(leaf.relfilenode);
                 if detached || rfn_changed {
                     diffs.push((*o).clone());
@@ -1340,7 +1345,7 @@ pub(crate) fn evaluate_pg_copy_diff(
             continue;
         };
         let detached_or_dropped =
-            d.cur_rfn.is_none() || (b_kind == "p" && d.cur_part_root != Some(b_oid)) || !live_by_oid.contains_key(&d.oid);
+            d.cur_rfn.is_none() || (b_kind == "p" && !d.attached_to_root) || !live_by_oid.contains_key(&d.oid);
         if detached_or_dropped {
             if b_kind != "p" {
                 return PgDiffVerdict::Refuse(format!(
@@ -1475,7 +1480,7 @@ async fn verify_pg_copy_guard_ws(
             obs.push(PgLeafFastObservation {
                 oid,
                 cur_rfn: parse_opt_i64(r, 2),
-                cur_part_root: parse_opt_i64(r, 3),
+                attached_to_root: parse_opt_i64(r, 3) == Some(1),
             });
         }
     }
@@ -1487,9 +1492,9 @@ async fn verify_pg_copy_guard_ws(
                 PgDiffVerdict::Allow => Ok(()),
                 PgDiffVerdict::Refuse(msg) => Err(Error::Transfer(msg)),
                 PgDiffVerdict::NeedTruncateEmptyProbe(probes) => {
-                    let is_part = guard.before.root.as_ref().is_some_and(|(_, k)| k == "p");
+                    let root_oid = guard.before.root.as_ref().map_or(0, |(o, _)| *o);
                     for (oid, qualified, old_rfn, new_rfn) in probes {
-                        let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, is_part, oid);
+                        let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, root_oid, oid);
                         let rows = ws.simple_query(&pq).await.map_err(|e| {
                             Error::Transfer(format!(
                                 "postgres source table {}: could not verify rewrite kind for relation {qualified} ({e}). {B236_RETRY_TAIL}",
@@ -1527,12 +1532,12 @@ async fn verify_pg_copy_guard_sqlx(
             })?;
     let cur_root = raw_rows.first().and_then(|r| r.0);
     let mut obs = Vec::with_capacity(raw_rows.len());
-    for (_, oid_opt, rfn_opt, proot_opt) in raw_rows {
+    for (_, oid_opt, rfn_opt, attached_opt) in raw_rows {
         if let Some(oid) = oid_opt {
             obs.push(PgLeafFastObservation {
                 oid,
                 cur_rfn: rfn_opt,
-                cur_part_root: proot_opt,
+                attached_to_root: attached_opt == Some(1),
             });
         }
     }
@@ -1544,9 +1549,9 @@ async fn verify_pg_copy_guard_sqlx(
                 PgDiffVerdict::Allow => Ok(()),
                 PgDiffVerdict::Refuse(msg) => Err(Error::Transfer(msg)),
                 PgDiffVerdict::NeedTruncateEmptyProbe(probes) => {
-                    let is_part = guard.before.root.as_ref().is_some_and(|(_, k)| k == "p");
+                    let root_oid = guard.before.root.as_ref().map_or(0, |(o, _)| *o);
                     for (oid, qualified, old_rfn, new_rfn) in probes {
-                        let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, is_part, oid);
+                        let pq = build_pg_truncate_probe_sql(&guard.schema, &guard.table, root_oid, oid);
                         let row: Option<(i32,)> = sqlx::query_as(&pq)
                             .fetch_optional(&mut **conn)
                             .await
@@ -2778,21 +2783,27 @@ mod tests {
         );
         let fast_q = build_pg_fast_guard_sql("My.Schema", "Weird \"Table\"", &before_part);
         assert!(fast_q.contains("to_regclass(format('%I.%I', 'My.Schema', 'Weird \"Table\"'))"));
-        assert!(fast_q.contains("pg_partition_root(v.oid)"));
+        assert!(fast_q.contains("pg_partition_ancestors(v.oid) a WHERE a = 100::oid"));
         assert!(!fast_q.contains("t_p1")); // to_regclass NEVER called on child partitions
         assert_eq!(
-            build_pg_truncate_probe_sql("My.Schema", "Weird \"Table\"", true, 102),
+            build_pg_truncate_probe_sql("My.Schema", "Weird \"Table\"", 100, 102),
             "SELECT 1 FROM \"My.Schema\".\"Weird \"\"Table\"\"\" WHERE tableoid = 102::oid LIMIT 1"
         );
+        // Classic INHERITS child (root_oid != leaf_oid) also uses WHERE tableoid, never ONLY!
         assert_eq!(
-            build_pg_truncate_probe_sql("public", "orders", false, 200),
+            build_pg_truncate_probe_sql("public", "parent_tbl", 200, 201),
+            "SELECT 1 FROM \"public\".\"parent_tbl\" WHERE tableoid = 201::oid LIMIT 1"
+        );
+        // ONLY is used strictly when leaf_oid == root_oid.
+        assert_eq!(
+            build_pg_truncate_probe_sql("public", "orders", 200, 200),
             "SELECT 1 FROM ONLY \"public\".\"orders\" LIMIT 1"
         );
 
         // Fast check: unchanged -> Clean; root changed -> RootChanged; detached -> LeafDiffs.
         let obs_ok = vec![
-            PgLeafFastObservation { oid: 101, cur_rfn: Some(101), cur_part_root: Some(100) },
-            PgLeafFastObservation { oid: 102, cur_rfn: Some(102), cur_part_root: Some(100) },
+            PgLeafFastObservation { oid: 101, cur_rfn: Some(101), attached_to_root: true },
+            PgLeafFastObservation { oid: 102, cur_rfn: Some(102), attached_to_root: true },
         ];
         assert_eq!(detect_pg_fast_diff(&before_part, Some(100), &obs_ok), PgFastCheck::Clean);
         assert_eq!(
@@ -2800,8 +2811,8 @@ mod tests {
             PgFastCheck::RootChanged(Some(999))
         );
         let obs_detached = vec![
-            PgLeafFastObservation { oid: 101, cur_rfn: Some(101), cur_part_root: None },
-            PgLeafFastObservation { oid: 102, cur_rfn: Some(102), cur_part_root: Some(100) },
+            PgLeafFastObservation { oid: 101, cur_rfn: Some(101), attached_to_root: false },
+            PgLeafFastObservation { oid: 102, cur_rfn: Some(102), attached_to_root: true },
         ];
         let diffs_det = match detect_pg_fast_diff(&before_part, Some(100), &obs_detached) {
             PgFastCheck::LeafDiffs(d) => d,
@@ -2845,7 +2856,7 @@ mod tests {
             Some((200, "r")),
             vec![leaf(200, 200, "public.orders", None, "1:id:23:-1:t:f:500|2:v:23:-1:f:f:500")],
         );
-        let diff_rfn = vec![PgLeafFastObservation { oid: 200, cur_rfn: Some(250), cur_part_root: None }];
+        let diff_rfn = vec![PgLeafFastObservation { oid: 200, cur_rfn: Some(250), attached_to_root: true }];
         // (a) ALTER COLUMN TYPE USING (same type, different pg_attribute.xmin)
         let live_xmin = snap(
             Some((200, "r")),
@@ -3374,7 +3385,7 @@ mod tests {
             let fake_diff = vec![PgLeafFastObservation {
                 oid: before_snap.leaves[0].oid,
                 cur_rfn: Some(before_snap.leaves[0].relfilenode + 1),
-                cur_part_root: None,
+                attached_to_root: true,
             }];
             let t0 = std::time::Instant::now();
             let err_tight = resolve_pg_leaf_diffs(&guard, &fake_diff)
@@ -3387,6 +3398,187 @@ mod tests {
             eprintln!("[b236] PASS 7: tight connection pool timed out cleanly in {elapsed:.2}s without deadlocking");
         }
 
+        // PASS 8: DROP partition + ATTACH replacement with same bound BEFORE table's turn
+        // (proves pg_get_expr(child.relpartbound, 0) decodes dropped partition bounds in snapshot!)
+        let t_dp = format!("b236_dp_{tag}");
+        let t_dp_c1 = format!("{t_dp}_c1");
+        let t_dp_c2 = format!("{t_dp}_c2");
+        let t_dp_c1_new = format!("{t_dp}_c1_new");
+        let t_dp_dst = format!("{t_dp}_dst");
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_dp}\", public.\"{t_dp_c1_new}\", public.\"{t_dp_dst}\" CASCADE"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_dp}\" (id INT NOT NULL, v INT) PARTITION BY RANGE (id)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_dp_c1}\" PARTITION OF public.\"{t_dp}\" FOR VALUES FROM (1) TO (50)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_dp_c2}\" PARTITION OF public.\"{t_dp}\" FOR VALUES FROM (50) TO (100)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_dp}\" VALUES (10, 100), (60, 600)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        {
+            let (snap_dp, holder_dp) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("DROP TABLE public.\"{t_dp_c1}\"")).execute(&pg_pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE public.\"{t_dp_c1_new}\" (id INT NOT NULL, v INT)"))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO public.\"{t_dp_c1_new}\" VALUES (11, 111)"))
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE public.\"{t_dp}\" ATTACH PARTITION public.\"{t_dp_c1_new}\" FOR VALUES FROM (1) TO (50)"
+            ))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+            let pinned_dp = format!("{pg_dsn}{sep}__apitap_snapshot={snap_dp}");
+            let mut opt_dp = crate::TransferOptions::default();
+            opt_dp.mode = crate::Mode::Replace;
+            opt_dp.dest_table = Some(t_dp_dst.clone());
+            let err_dp = Box::pin(crate::transfer(&pinned_dp, &pg_dsn, &format!("public.{t_dp}"), &opt_dp))
+                .await
+                .expect_err("DROP + ATTACH partition with same bound before table's turn MUST be refused")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder_dp.close().await;
+            }
+            assert!(err_dp.contains("same bounds") && err_dp.contains(B236_RETRY_TAIL), "err={err_dp}");
+            eprintln!("[b236] PASS 8: DROP + ATTACH same-bound partition refused cleanly");
+        }
+
+        // PASS 9: Copying a sub-partitioned table (orders_2024, child of orders):
+        //   (9a) unchanged copy succeeds with tight connection pool (0 extra catalog conns!)
+        //   (9b) VACUUM FULL on its leaf partition (orders_2024_q1) MUST be refused!
+        let t_top = format!("b236_orders_{tag}");
+        let t_sub = format!("{t_top}_2024");
+        let t_q1 = format!("{t_sub}_q1");
+        let t_q2 = format!("{t_sub}_q2");
+        let t_sub_dst = format!("{t_sub}_dst");
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_top}\", public.\"{t_sub_dst}\" CASCADE"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_top}\" (yr INT NOT NULL, q INT NOT NULL, v INT) PARTITION BY LIST (yr)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_sub}\" PARTITION OF public.\"{t_top}\" FOR VALUES IN (2024) PARTITION BY LIST (q)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_q1}\" PARTITION OF public.\"{t_sub}\" FOR VALUES IN (1)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_q2}\" PARTITION OF public.\"{t_sub}\" FOR VALUES IN (2)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_sub}\" VALUES (2024, 1, 10), (2024, 2, 20)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let mut opt_sub = crate::TransferOptions::default();
+        opt_sub.mode = crate::Mode::Replace;
+        opt_sub.dest_table = Some(t_sub_dst.clone());
+        // (9a) Verify clean fast-path with max_connections=1 pool (if fast-path falsely saw a diff
+        //      because pg_partition_root != orders_2024, it would try to acquire a 2nd connection and fail!).
+        {
+            let before_sub = fetch_pg_relfilenodes(&pg_pool, "public", &t_sub).await.unwrap();
+            let tight_sub_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&pg_dsn)
+                .await
+                .unwrap();
+            let mut single_conn = tight_sub_pool.acquire().await.unwrap();
+            let guard_sub = PgCopyRelGuard {
+                pool: tight_sub_pool.clone(),
+                schema: "public".to_string(),
+                table: t_sub.clone(),
+                table_label: format!("public.{t_sub}"),
+                before: before_sub,
+                cdc_bootstrap_pubtruncate: None,
+            };
+            verify_pg_copy_guard_sqlx(&mut single_conn, &guard_sub)
+                .await
+                .expect("sub-partitioned table unchanged MUST pass fast-path with 0 extra connections");
+            drop(single_conn);
+            Box::pin(crate::transfer(&pg_dsn, &pg_dsn, &format!("public.{t_sub}"), &opt_sub))
+                .await
+                .expect("copying sub-partitioned orders_2024 unchanged must succeed");
+            eprintln!("[b236] PASS 9a: sub-partitioned orders_2024 unchanged passed with 0 extra catalog connections");
+        }
+        // (9b) VACUUM FULL on leaf of sub-partitioned orders_2024 -> REFUSED!
+        {
+            let (snap_s, holder_s) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("VACUUM FULL public.\"{t_q1}\"")).execute(&pg_pool).await.unwrap();
+            let pinned_s = format!("{pg_dsn}{sep}__apitap_snapshot={snap_s}");
+            let err_s = Box::pin(crate::transfer(&pinned_s, &pg_dsn, &format!("public.{t_sub}"), &opt_sub))
+                .await
+                .expect_err("VACUUM FULL on leaf of sub-partitioned orders_2024 MUST be refused")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder_s.close().await;
+            }
+            assert!(err_s.contains(&t_q1) && err_s.contains(B236_RETRY_TAIL), "err={err_s}");
+            eprintln!("[b236] PASS 9b: VACUUM FULL on sub-partition leaf refused cleanly");
+        }
+
+        // PASS 10: Classic INHERITS with EMPTY parent + child hitting VACUUM FULL in CDC
+        // (pubtruncate=1): probe MUST query WHERE tableoid = <child_oid>, NOT ONLY <parent>,
+        // so it sees the child's rows and REFUSES VACUUM FULL!
+        let t_inh_p = format!("b236_inh_p_{tag}");
+        let t_inh_c = format!("b236_inh_c_{tag}");
+        let t_inh_dst = format!("b236_inh_dst_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_inh_p}\", public.\"{t_inh_c}\", public.\"{t_inh_dst}\" CASCADE"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_inh_p}\" (id INT, v INT)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_inh_c}\" () INHERITS (public.\"{t_inh_p}\")"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        // Parent is EMPTY; rows live ONLY in child!
+        sqlx::query(&format!("INSERT INTO public.\"{t_inh_c}\" VALUES (1, 100), (2, 200)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        {
+            let (snap_inh, holder_inh) = export_snapshot(&pg_pool).await.unwrap();
+            sqlx::query(&format!("VACUUM FULL public.\"{t_inh_c}\"")).execute(&pg_pool).await.unwrap();
+            let pinned_inh = format!("{pg_dsn}{sep}__apitap_snapshot={snap_inh}&__apitap_cdc_truncate=1");
+            let mut opt_inh = crate::TransferOptions::default();
+            opt_inh.mode = crate::Mode::Replace;
+            opt_inh.dest_table = Some(t_inh_dst.clone());
+            let err_inh = Box::pin(crate::transfer(&pinned_inh, &pg_dsn, &format!("public.{t_inh_p}"), &opt_inh))
+                .await
+                .expect_err("classic INHERITS empty parent + child VACUUM FULL in CDC MUST be refused")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder_inh.close().await;
+            }
+            assert!(err_inh.contains("VACUUM FULL or CLUSTER") && err_inh.contains(B236_RETRY_TAIL), "err={err_inh}");
+            eprintln!("[b236] PASS 10: classic INHERITS empty parent + child VACUUM FULL refused cleanly");
+        }
+
         // Cleanup
         let _ = sqlx::query(&format!("DROP VIEW IF EXISTS public.\"{v_src}\"")).execute(&pg_pool).await;
         let _ = sqlx::query(&format!("DROP MATERIALIZED VIEW IF EXISTS public.\"{mv_src}\"")).execute(&pg_pool).await;
@@ -3394,7 +3586,8 @@ mod tests {
             "DROP TABLE IF EXISTS public.\"{t_src}\", public.\"{t_dst}\", public.\"{t_part}\", \
              public.\"{p1}\", public.\"{p2}\", public.\"{t_part_dst}\", public.\"{v_dst}\", \
              public.\"{mv_dst}\", public.\"{weird_tbl}\", public.\"{weird_old}\", public.\"{weird_dst}\", \
-             public.\"{t_absent}\", public.\"{t_absent_dst}\" CASCADE"
+             public.\"{t_absent}\", public.\"{t_absent_dst}\", public.\"{t_dp}\", public.\"{t_dp_dst}\", \
+             public.\"{t_top}\", public.\"{t_sub_dst}\", public.\"{t_inh_p}\", public.\"{t_inh_dst}\" CASCADE"
         ))
         .execute(&pg_pool)
         .await;
