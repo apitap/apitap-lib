@@ -552,6 +552,11 @@ pub(crate) async fn drain_windows(
             sess.col_proofs
                 .insert(c.qualified.clone(), c.schema.names.clone());
         }
+        let init_live = match sess.col_states.get(&c.qualified) {
+            Some(st) => st.initial_live_cols(&c.schema.names),
+            None => mysource::LiveColState::LegacyFallback,
+        };
+        sess.live_cols.insert(c.qualified.clone(), init_live);
         sess.layouts.insert(c.qualified.clone(), l);
     }
 
@@ -688,6 +693,10 @@ pub(crate) async fn drain_windows(
                         let prev = sess.col_states.get(q);
                         let proof = sess.col_proofs.get(q).map(Vec::as_slice);
                         let dcols = sess.dest_user_cols.get(q).map(Vec::as_slice);
+                        if let Some(p) = proof {
+                            sess.live_cols
+                                .insert(q.clone(), mysource::LiveColState::Exact(p.to_vec()));
+                        }
                         if let Some(next) = mysource::next_mysql_col_state(
                             prev,
                             proof,
