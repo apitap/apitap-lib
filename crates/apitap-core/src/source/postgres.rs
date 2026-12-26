@@ -1049,6 +1049,9 @@ pub(crate) struct PgRelFilenode {
 pub(crate) struct PgRelSnapshot {
     pub(crate) root: Option<(i64, String)>,
     pub(crate) leaves: Vec<PgRelFilenode>,
+    /// Postgres `server_version_num` (e.g. 110022 for PG 11, 160004 for PG 16),
+    /// read in the same catalog query so PG < 12 avoids `pg_partition_ancestors` (B255).
+    pub(crate) server_version_num: i32,
 }
 
 /// Pre-COMMIT rewrite guard carried by each COPY worker in `PgSource::run_workers`.
@@ -1072,7 +1075,7 @@ async fn fetch_pg_relfilenodes<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let rows: Vec<(i64, i64, String, String, bool, String, i64, Option<String>, String)> = sqlx::query_as(
+    let rows: Vec<(i64, i64, String, String, bool, String, i64, Option<String>, String, i32)> = sqlx::query_as(
         "WITH RECURSIVE tree(oid, relfilenode, relkind, nspname, relname, is_root, relpersistence, relam, bound_path) AS ( \
              SELECT c.oid, c.relfilenode, c.relkind::text, n.nspname, c.relname, true, \
                     c.relpersistence::text, c.relam::int8, ''::text COLLATE \"C\" \
@@ -1106,7 +1109,8 @@ where
                     ), '') \
                     FROM pg_attribute a \
                     WHERE a.attrelid = t.oid AND a.attnum > 0 \
-                ) ELSE '' END \
+                ) ELSE '' END, \
+                current_setting('server_version_num')::int4 \
          FROM tree t \
          WHERE t.is_root OR t.relkind IN ('r', 'm') \
          ORDER BY t.is_root DESC, t.oid",
@@ -1118,7 +1122,9 @@ where
     .map_err(|e| Error::Transfer(format!("reading relfilenode for {schema}.{table}: {e}")))?;
     let mut root: Option<(i64, String)> = None;
     let mut leaves: Vec<PgRelFilenode> = Vec::new();
-    for (oid, relfilenode, relkind, qualified, is_root, relpersistence, relam, partbound, attr_sig) in rows {
+    let mut server_version_num: i32 = 120_000;
+    for (oid, relfilenode, relkind, qualified, is_root, relpersistence, relam, partbound, attr_sig, ver) in rows {
+        server_version_num = ver;
         if is_root {
             root = Some((oid, relkind.clone()));
         }
@@ -1134,7 +1140,11 @@ where
             });
         }
     }
-    Ok(PgRelSnapshot { root, leaves })
+    Ok(PgRelSnapshot {
+        root,
+        leaves,
+        server_version_num,
+    })
 }
 
 /// Read root + leaf snapshot inside an existing exported snapshot (`SET TRANSACTION SNAPSHOT`).
@@ -1221,9 +1231,11 @@ fn build_pg_fast_guard_sql(schema: &str, table: &str, before: &PgRelSnapshot) ->
         return format!("SELECT {reg_expr}, NULL::int8, NULL::int8, NULL::int8");
     }
     let part_attached_expr = match before.root.as_ref() {
-        Some((b_oid, k)) if k == "p" => format!(
+        Some((b_oid, k)) if k == "p" && before.server_version_num >= 120_000 => format!(
             "CASE WHEN EXISTS (SELECT 1 FROM pg_partition_ancestors(v.oid) a WHERE a = {b_oid}::oid) THEN 1::int8 ELSE 0::int8 END"
         ),
+        // B255 (Postgres < 12): `pg_partition_ancestors` was added in PG 12. Skip only the
+        // attached-to-parent check while preserving `pg_relation_filenode` and structure checks.
         _ => "1::int8".to_string(),
     };
     let vals: Vec<String> = before
@@ -2754,6 +2766,7 @@ mod tests {
         let snap = |root: Option<(i64, &str)>, leaves: Vec<PgRelFilenode>| PgRelSnapshot {
             root: root.map(|(o, k)| (o, k.to_string())),
             leaves,
+            server_version_num: 160_000,
         };
 
         // URL param stripping keeps CDC bootstrap marker strictly separate from apitap.sql() snapshots.
@@ -2780,6 +2793,21 @@ mod tests {
                 leaf(101, 101, "public.t_p1", Some("FOR VALUES FROM (1) TO (100)"), "1:id:23:-1:t:f:500"),
                 leaf(102, 102, "public.t_p2", Some("FOR VALUES FROM (100) TO (200)"), "1:id:23:-1:t:f:500"),
             ],
+        );
+        // B255: PG < 12 skips `pg_partition_ancestors` (uses 1::int8) while preserving relfilenode + structure checks.
+        let mut before_part_pg11 = before_part.clone();
+        before_part_pg11.server_version_num = 110_022;
+        let fast_pg11 = build_pg_fast_guard_sql("public", "t_part", &before_part_pg11);
+        assert!(
+            fast_pg11.contains("pg_relation_filenode(v.oid)::int8, 1::int8")
+                && !fast_pg11.contains("pg_partition_ancestors")
+                && !fast_pg11.contains("pg_get_partition_constraintdef"),
+            "PG 11 guard SQL must skip pg_partition_ancestors and use 1::int8: {fast_pg11}"
+        );
+        let fast_pg12 = build_pg_fast_guard_sql("public", "t_part", &before_part);
+        assert!(
+            fast_pg12.contains("pg_partition_ancestors(v.oid)"),
+            "PG 12+ guard SQL must keep pg_partition_ancestors: {fast_pg12}"
         );
         let fast_q = build_pg_fast_guard_sql("My.Schema", "Weird \"Table\"", &before_part);
         assert!(fast_q.contains("to_regclass(format('%I.%I', 'My.Schema', 'Weird \"Table\"'))"));
@@ -3616,5 +3644,110 @@ mod tests {
         ))
         .execute(&pg_pool)
         .await;
+    }
+
+    /// B255 real Postgres 11 integration test (`TEST_PG11_DSN`):
+    /// Verifies ALL B236 SQL works on Postgres 11 for plain table, partitioned table (including
+    /// a DEFAULT partition), sub-partitioned table, and classic INHERITS, across BOTH Full load
+    /// (Mode::Replace) and Append (Mode::Append), plus mid-copy rewrite detection on PG 11.
+    #[tokio::test]
+    #[ignore = "requires live Postgres 11 (TEST_PG11_DSN)"]
+    async fn b255_real_pg11_all_b236_sql_full_load_and_append() {
+        let pg11_dsn = std::env::var("TEST_PG11_DSN").expect("TEST_PG11_DSN required");
+        let pool = connect_pool(&pg11_dsn, 8).await.unwrap();
+        let ver: (i32,) = sqlx::query_as("SELECT current_setting('server_version_num')::int4")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(ver.0 < 120_000, "expected Postgres < 12 for TEST_PG11_DSN, got {}", ver.0);
+
+        let tag = format!("{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 100000);
+        let t_plain = format!("b255_plain_{tag}");
+        let t_part = format!("b255_part_{tag}");
+        let t_sub = format!("b255_sub_{tag}");
+        let t_inh = format!("b255_inh_{tag}");
+        let dst_plain = format!("b255_dst_plain_{tag}");
+        let dst_part = format!("b255_dst_part_{tag}");
+        let dst_sub = format!("b255_dst_sub_{tag}");
+        let dst_inh = format!("b255_dst_inh_{tag}");
+
+        // 1. Plain table
+        sqlx::query(&format!("CREATE TABLE public.\"{t_plain}\" (id INT PRIMARY KEY, v TEXT)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_plain}\" VALUES (1, 'a'), (2, 'b')")).execute(&pool).await.unwrap();
+
+        // 2. Partitioned table WITH range partition + DEFAULT partition
+        sqlx::query(&format!("CREATE TABLE public.\"{t_part}\" (id INT NOT NULL, v TEXT) PARTITION BY RANGE (id)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_part}_p1\" PARTITION OF public.\"{t_part}\" FOR VALUES FROM (1) TO (100)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_part}_def\" PARTITION OF public.\"{t_part}\" DEFAULT")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_part}\" VALUES (10, 'r1'), (500, 'def1')")).execute(&pool).await.unwrap();
+
+        // 3. Sub-partitioned table
+        sqlx::query(&format!("CREATE TABLE public.\"{t_sub}\" (id INT NOT NULL, yr INT NOT NULL, v TEXT) PARTITION BY LIST (yr)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_sub}_2024\" PARTITION OF public.\"{t_sub}\" FOR VALUES IN (2024) PARTITION BY RANGE (id)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_sub}_2024_q1\" PARTITION OF public.\"{t_sub}_2024\" FOR VALUES FROM (1) TO (1000)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_sub}\" VALUES (1, 2024, 's1'), (2, 2024, 's2')")).execute(&pool).await.unwrap();
+
+        // 4. Classic INHERITS table
+        sqlx::query(&format!("CREATE TABLE public.\"{t_inh}\" (id INT NOT NULL, v TEXT)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{t_inh}_c1\" () INHERITS (public.\"{t_inh}\")")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_inh}\" VALUES (1, 'p1')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{t_inh}_c1\" VALUES (2, 'c1')")).execute(&pool).await.unwrap();
+
+        // Full load (Mode::Replace) + Append (Mode::Append) for all 4 table kinds!
+        for (src_t, dst_t, label) in [
+            (&t_plain, &dst_plain, "plain"),
+            (&t_part, &dst_part, "partitioned+default"),
+            (&t_sub, &dst_sub, "sub-partitioned"),
+            (&t_inh, &dst_inh, "inherits"),
+        ] {
+            let mut opt_r = crate::TransferOptions::default();
+            opt_r.mode = crate::Mode::Replace;
+            opt_r.dest_table = Some(dst_t.clone());
+            let rep_r = Box::pin(crate::transfer(&pg11_dsn, &pg11_dsn, &format!("public.{src_t}"), &opt_r))
+                .await
+                .unwrap_or_else(|e| panic!("PG11 Full load failed for {label}: {e}"));
+            assert_eq!(rep_r.rows, 2, "PG11 Full load {label} row count");
+
+            let mut opt_a = crate::TransferOptions::default();
+            opt_a.mode = crate::Mode::Append;
+            opt_a.cursor = Some("id".into());
+            opt_a.dest_table = Some(dst_t.clone());
+            let rep_a = Box::pin(crate::transfer(&pg11_dsn, &pg11_dsn, &format!("public.{src_t}"), &opt_a))
+                .await
+                .unwrap_or_else(|e| panic!("PG11 Append failed for {label}: {e}"));
+            assert_eq!(rep_a.rows, 0, "PG11 Append {label} incremental 0 new rows");
+            eprintln!("[b255-pg11] PASS Full load + Append: {label}");
+        }
+
+        // Also verify mid-copy relfilenode rewrite detection STILL catches VACUUM FULL on a PG 11 partition!
+        {
+            let (snap, holder) = export_snapshot(&pool).await.unwrap();
+            sqlx::query(&format!("VACUUM FULL public.\"{t_part}_def\"")).execute(&pool).await.unwrap();
+            let sep = if pg11_dsn.contains('?') { '&' } else { '?' };
+            let pinned = format!("{pg11_dsn}{sep}__apitap_snapshot={snap}");
+            let mut opt = crate::TransferOptions::default();
+            opt.mode = crate::Mode::Replace;
+            opt.dest_table = Some(dst_part.clone());
+            let err = Box::pin(crate::transfer(&pinned, &pg11_dsn, &format!("public.{t_part}"), &opt))
+                .await
+                .expect_err("PG11 VACUUM FULL on DEFAULT partition during copy MUST be refused")
+                .to_string();
+            {
+                use sqlx::Connection as _;
+                let _ = holder.close().await;
+            }
+            assert!(err.contains(B236_RETRY_TAIL), "PG11 rewrite error: {err}");
+            eprintln!("[b255-pg11] PASS rewrite detection on DEFAULT partition");
+        }
+
+        // Cleanup
+        let _ = sqlx::query(&format!(
+            "DROP TABLE IF EXISTS public.\"{t_plain}\", public.\"{t_part}\", public.\"{t_sub}\", \
+             public.\"{t_inh}\", public.\"{dst_plain}\", public.\"{dst_part}\", \
+             public.\"{dst_sub}\", public.\"{dst_inh}\" CASCADE"
+        ))
+        .execute(&pool)
+        .await;
+        pool.close().await;
     }
 }
