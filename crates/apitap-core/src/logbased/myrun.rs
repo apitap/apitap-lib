@@ -404,7 +404,7 @@ pub(crate) async fn drain_windows(
     col_states: HashMap<String, mysource::MyColState>,
     dest_user_cols: HashMap<String, Vec<String>>,
     member_floors: HashMap<String, u64>,
-    refused_tables: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    refused_tables: Option<std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>>,
 ) -> Result<(u64, HashMap<String, String>)> {
     let (pre_res, pos_res) = tokio::join!(mysource::precheck(pool), master_position(pool));
     pre_res?;

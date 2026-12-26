@@ -64,22 +64,27 @@ pub(crate) enum ColOp {
     Add {
         name: String,
         pos: ColPos,
+        if_not_exists: bool,
     },
     Drop {
         name: String,
+        if_exists: bool,
     },
     Modify {
         name: String,
         pos: Option<ColPos>,
+        if_exists: bool,
     },
     Change {
         old_name: String,
         new_name: String,
         pos: Option<ColPos>,
+        if_exists: bool,
     },
     Rename {
         old_name: String,
         new_name: String,
+        if_exists: bool,
     },
 }
 
@@ -397,17 +402,21 @@ fn parse_col_def_position(def: &[Tok]) -> std::result::Result<Option<ColPos>, St
         return Err("column definition missing type".into());
     }
     // Fail closed on VIRTUAL/STORED generated columns: MySQL omits VIRTUAL
-    // columns from binlog row images while listing them in information_schema.
-    for &idx in &top {
-        if def[idx].is_kw("generated")
-            || def[idx].is_kw("virtual")
-            || def[idx].is_kw("stored")
-        {
-            return Err("generated column in ALTER TABLE".into());
-        }
-        if def[idx].is_kw("as") && def.get(idx + 1).is_some_and(|t| t.is_punct('(')) {
-            return Err("generated AS (...) column in ALTER TABLE".into());
-        }
+    // Generated columns: STORED / PERSISTENT generated columns ARE written in
+    // MySQL and MariaDB binlog row images just like ordinary columns, so they
+    // track cleanly. VIRTUAL generated columns (and bare `AS (...)`, which
+    // defaults to VIRTUAL) are omitted from binlog row images while appearing
+    // in information_schema, so fail closed on VIRTUAL.
+    let has_generated = top.iter().any(|&idx| {
+        def[idx].is_kw("generated")
+            || (def[idx].is_kw("as") && def.get(idx + 1).is_some_and(|t| t.is_punct('(')))
+    });
+    let has_virtual = top.iter().any(|&idx| def[idx].is_kw("virtual"));
+    let has_stored = top
+        .iter()
+        .any(|&idx| def[idx].is_kw("stored") || def[idx].is_kw("persistent"));
+    if has_virtual || (has_generated && !has_stored) {
+        return Err("virtual generated column in ALTER TABLE".into());
     }
 
     let last_pos = top.len() - 1;
@@ -467,6 +476,26 @@ fn skip_parens(toks: &[Tok], i: usize) -> std::result::Result<usize, String> {
     Err("unterminated '('".into())
 }
 
+fn strip_if_not_exists(toks: &[Tok]) -> (bool, &[Tok]) {
+    if toks.len() >= 3
+        && toks[0].is_kw("if")
+        && toks[1].is_kw("not")
+        && toks[2].is_kw("exists")
+    {
+        (true, &toks[3..])
+    } else {
+        (false, toks)
+    }
+}
+
+fn strip_if_exists(toks: &[Tok]) -> (bool, &[Tok]) {
+    if toks.len() >= 2 && toks[0].is_kw("if") && toks[1].is_kw("exists") {
+        (true, &toks[2..])
+    } else {
+        (false, toks)
+    }
+}
+
 /// Parse a `ADD [COLUMN] (col1 def1, col2 def2, ...)` parenthesized spec.
 fn parse_add_paren_list(inner: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
     let items = split_top_level_commas(inner)?;
@@ -478,25 +507,30 @@ fn parse_add_paren_list(inner: &[Tok]) -> std::result::Result<Vec<ColOp>, String
         if item.is_empty() {
             return Err("empty item in ADD (...)".into());
         }
-        if is_non_col_add_head(&item[0]) {
+        if is_non_col_add_head(item) {
             continue;
         }
-        let Some(col_name) = item[0].as_ident() else {
+        let (if_not_exists, rest) = strip_if_not_exists(item);
+        let Some(col_name) = rest.first().and_then(Tok::as_ident) else {
             return Err("expected column name in ADD (...)".into());
         };
-        let pos = parse_col_def_position(&item[1..])?;
+        let pos = parse_col_def_position(&rest[1..])?;
         if pos.is_some() {
             return Err("unexpected FIRST/AFTER inside ADD (...)".into());
         }
         ops.push(ColOp::Add {
             name: col_name.to_string(),
             pos: ColPos::End,
+            if_not_exists,
         });
     }
     Ok(ops)
 }
 
-fn is_non_col_add_head(tok: &Tok) -> bool {
+fn is_non_col_add_head(rest: &[Tok]) -> bool {
+    let Some(tok) = rest.first() else {
+        return false;
+    };
     tok.is_kw("index")
         || tok.is_kw("key")
         || tok.is_kw("primary")
@@ -507,9 +541,16 @@ fn is_non_col_add_head(tok: &Tok) -> bool {
         || tok.is_kw("constraint")
         || tok.is_kw("check")
         || tok.is_kw("partition")
+        || (tok.is_kw("vector")
+            && rest
+                .get(1)
+                .is_some_and(|t| t.is_kw("index") || t.is_kw("key")))
 }
 
-fn is_non_col_drop_head(tok: &Tok) -> bool {
+fn is_non_col_drop_head(rest: &[Tok]) -> bool {
+    let Some(tok) = rest.first() else {
+        return false;
+    };
     tok.is_kw("primary")
         || tok.is_kw("index")
         || tok.is_kw("key")
@@ -517,6 +558,10 @@ fn is_non_col_drop_head(tok: &Tok) -> bool {
         || tok.is_kw("constraint")
         || tok.is_kw("check")
         || tok.is_kw("partition")
+        || (tok.is_kw("vector")
+            && rest
+                .get(1)
+                .is_some_and(|t| t.is_kw("index") || t.is_kw("key")))
 }
 
 /// Verify a non-column spec (like `ADD INDEX ...`, `PARTITION BY ...`, etc.)
@@ -697,13 +742,15 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
                 }
                 return parse_add_paren_list(&after_col[1..end_p - 1]);
             }
-            let Some(name) = after_col[0].as_ident() else {
+            let (if_not_exists, after_if) = strip_if_not_exists(after_col);
+            let Some(name) = after_if.first().and_then(Tok::as_ident) else {
                 return Err("expected column name after ADD COLUMN".into());
             };
-            let pos = parse_col_def_position(&after_col[1..])?.unwrap_or(ColPos::End);
+            let pos = parse_col_def_position(&after_if[1..])?.unwrap_or(ColPos::End);
             return Ok(vec![ColOp::Add {
                 name: name.to_string(),
                 pos,
+                if_not_exists,
             }]);
         }
         // `ADD (col1 def1, col2 def2)` without COLUMN keyword
@@ -714,19 +761,21 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
             }
             return parse_add_paren_list(&rest[1..end_p - 1]);
         }
-        // Non-column ADD: INDEX / KEY / PRIMARY KEY / UNIQUE / FULLTEXT / SPATIAL / FOREIGN KEY / CONSTRAINT / CHECK / PARTITION
-        if is_non_col_add_head(&rest[0]) {
+        // Non-column ADD: INDEX / KEY / PRIMARY KEY / UNIQUE / FULLTEXT / SPATIAL / VECTOR INDEX / FOREIGN KEY / CONSTRAINT / CHECK / PARTITION
+        if is_non_col_add_head(rest) {
             validate_non_col_clause(spec)?;
             return Ok(Vec::new());
         }
-        // Bare `ADD <col_name> <col_def> [FIRST | AFTER <ref>]`
-        let Some(name) = rest[0].as_ident() else {
+        // Bare `ADD [IF NOT EXISTS] <col_name> <col_def> [FIRST | AFTER <ref>]`
+        let (if_not_exists, after_if) = strip_if_not_exists(rest);
+        let Some(name) = after_if.first().and_then(Tok::as_ident) else {
             return Err("expected column name after ADD".into());
         };
-        let pos = parse_col_def_position(&rest[1..])?.unwrap_or(ColPos::End);
+        let pos = parse_col_def_position(&after_if[1..])?.unwrap_or(ColPos::End);
         return Ok(vec![ColOp::Add {
             name: name.to_string(),
             pos,
+            if_not_exists,
         }]);
     }
 
@@ -737,7 +786,7 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
             return Err("bare DROP".into());
         }
         if rest[0].is_kw("column") {
-            let after_col = &rest[1..];
+            let (if_exists, after_col) = strip_if_exists(&rest[1..]);
             let Some(name) = after_col.first().and_then(Tok::as_ident) else {
                 return Err("expected column name after DROP COLUMN".into());
             };
@@ -749,31 +798,35 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
             }
             return Ok(vec![ColOp::Drop {
                 name: name.to_string(),
+                if_exists,
             }]);
         }
-        if is_non_col_drop_head(&rest[0]) {
+        if is_non_col_drop_head(rest) {
             validate_non_col_clause(spec)?;
             return Ok(Vec::new());
         }
-        let Some(name) = rest[0].as_ident() else {
+        let (if_exists, after_if) = strip_if_exists(rest);
+        let Some(name) = after_if.first().and_then(Tok::as_ident) else {
             return Err("expected column name after DROP".into());
         };
-        for extra in &rest[1..] {
+        for extra in &after_if[1..] {
             if !extra.is_kw("restrict") && !extra.is_kw("cascade") {
                 return Err(format!("unexpected token after DROP {name}: {extra:?}"));
             }
         }
         return Ok(vec![ColOp::Drop {
             name: name.to_string(),
+            if_exists,
         }]);
     }
 
-    // 3. MODIFY [COLUMN] <name> <def> [FIRST | AFTER <ref>]
+    // 3. MODIFY [COLUMN] [IF EXISTS] <name> <def> [FIRST | AFTER <ref>]
     if first.is_kw("modify") {
         let mut rest = &spec[1..];
         if rest.first().is_some_and(|t| t.is_kw("column")) {
             rest = &rest[1..];
         }
+        let (if_exists, rest) = strip_if_exists(rest);
         let Some(name) = rest.first().and_then(Tok::as_ident) else {
             return Err("expected column name after MODIFY".into());
         };
@@ -781,15 +834,17 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
         return Ok(vec![ColOp::Modify {
             name: name.to_string(),
             pos,
+            if_exists,
         }]);
     }
 
-    // 4. CHANGE [COLUMN] <old> <new> <def> [FIRST | AFTER <ref>]
+    // 4. CHANGE [COLUMN] [IF EXISTS] <old> <new> <def> [FIRST | AFTER <ref>]
     if first.is_kw("change") {
         let mut rest = &spec[1..];
         if rest.first().is_some_and(|t| t.is_kw("column")) {
             rest = &rest[1..];
         }
+        let (if_exists, rest) = strip_if_exists(rest);
         let Some(old_name) = rest.first().and_then(Tok::as_ident) else {
             return Err("expected old column name after CHANGE".into());
         };
@@ -801,28 +856,31 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
             old_name: old_name.to_string(),
             new_name: new_name.to_string(),
             pos,
+            if_exists,
         }]);
     }
 
-    // 5. RENAME COLUMN / RENAME INDEX / RENAME KEY
+    // 5. RENAME COLUMN [IF EXISTS] <old> TO <new> / RENAME INDEX / RENAME KEY
     if first.is_kw("rename") {
         let rest = &spec[1..];
         if rest.first().is_some_and(|t| t.is_kw("column")) {
-            let Some(old_name) = rest.get(1).and_then(Tok::as_ident) else {
+            let (if_exists, after_col) = strip_if_exists(&rest[1..]);
+            let Some(old_name) = after_col.first().and_then(Tok::as_ident) else {
                 return Err("expected old column name in RENAME COLUMN".into());
             };
-            if !rest.get(2).is_some_and(|t| t.is_kw("to")) {
+            if !after_col.get(1).is_some_and(|t| t.is_kw("to")) {
                 return Err("expected TO in RENAME COLUMN".into());
             }
-            let Some(new_name) = rest.get(3).and_then(Tok::as_ident) else {
+            let Some(new_name) = after_col.get(2).and_then(Tok::as_ident) else {
                 return Err("expected new column name in RENAME COLUMN".into());
             };
-            if rest.len() != 4 {
+            if after_col.len() != 3 {
                 return Err("trailing tokens in RENAME COLUMN".into());
             }
             return Ok(vec![ColOp::Rename {
                 old_name: old_name.to_string(),
                 new_name: new_name.to_string(),
+                if_exists,
             }]);
         }
         if rest
@@ -1007,8 +1065,15 @@ pub(crate) fn apply_col_ops(
     };
     for op in ops {
         match op {
-            ColOp::Add { name, pos } => {
+            ColOp::Add {
+                name,
+                pos,
+                if_not_exists,
+            } => {
                 if find_ci(cols, name).is_some() {
+                    if *if_not_exists {
+                        continue;
+                    }
                     return Err(format!("ADD column '{name}' already exists"));
                 }
                 match pos {
@@ -1022,14 +1087,24 @@ pub(crate) fn apply_col_ops(
                     }
                 }
             }
-            ColOp::Drop { name } => {
+            ColOp::Drop { name, if_exists } => {
                 let Some(idx) = find_ci(cols, name) else {
+                    if *if_exists {
+                        continue;
+                    }
                     return Err(format!("DROP column '{name}' not found"));
                 };
                 cols.remove(idx);
             }
-            ColOp::Modify { name, pos } => {
+            ColOp::Modify {
+                name,
+                pos,
+                if_exists,
+            } => {
                 let Some(idx) = find_ci(cols, name) else {
+                    if *if_exists {
+                        continue;
+                    }
                     return Err(format!("MODIFY column '{name}' not found"));
                 };
                 if let Some(p) = pos {
@@ -1055,8 +1130,12 @@ pub(crate) fn apply_col_ops(
                 old_name,
                 new_name,
                 pos,
+                if_exists,
             } => {
                 let Some(idx) = find_ci(cols, old_name) else {
+                    if *if_exists {
+                        continue;
+                    }
                     return Err(format!("CHANGE column '{old_name}' not found"));
                 };
                 if !new_name.eq_ignore_ascii_case(old_name) && find_ci(cols, new_name).is_some() {
@@ -1082,8 +1161,15 @@ pub(crate) fn apply_col_ops(
                     }
                 }
             }
-            ColOp::Rename { old_name, new_name } => {
+            ColOp::Rename {
+                old_name,
+                new_name,
+                if_exists,
+            } => {
                 let Some(idx) = find_ci(cols, old_name) else {
+                    if *if_exists {
+                        continue;
+                    }
                     return Err(format!("RENAME COLUMN '{old_name}' not found"));
                 };
                 if !new_name.eq_ignore_ascii_case(old_name) && find_ci(cols, new_name).is_some() {
@@ -1202,10 +1288,40 @@ mod tests {
     }
 
     #[test]
+    fn mariadb_if_exists_if_not_exists_vector_index_and_stored_generated() {
+        // Point 1: MariaDB IF NOT EXISTS / IF EXISTS on ADD, DROP, MODIFY, CHANGE, RENAME COLUMN
+        // and ADD/DROP VECTOR INDEX!
+        let r = replay(
+            &["id", "v"],
+            &[
+                "ALTER TABLE t ADD COLUMN IF NOT EXISTS x INT",
+                "ALTER TABLE t ADD COLUMN IF NOT EXISTS x INT", // already exists -> no-op!
+                "ALTER TABLE t ADD IF NOT EXISTS y VARCHAR(16)",
+                "ALTER TABLE t DROP COLUMN IF EXISTS ghost",     // absent -> no-op!
+                "ALTER TABLE t MODIFY COLUMN IF EXISTS ghost BIGINT", // absent -> no-op!
+                "ALTER TABLE t CHANGE COLUMN IF EXISTS ghost g2 INT", // absent -> no-op!
+                "ALTER TABLE t RENAME COLUMN IF EXISTS ghost TO g3",  // absent -> no-op!
+                "ALTER TABLE t ADD VECTOR INDEX idx_emb (v) M=6 DISTANCE=cosine",
+                "ALTER TABLE t DROP VECTOR INDEX idx_emb",
+                "ALTER TABLE t ADD COLUMN IF NOT EXISTS g_stored INT GENERATED ALWAYS AS (id + 1) STORED",
+                "ALTER TABLE t ADD COLUMN g_pers INT AS (id + 2) PERSISTENT",
+                "ALTER TABLE t MODIFY COLUMN IF EXISTS x BIGINT",
+                "ALTER TABLE t DROP COLUMN IF EXISTS y",
+            ],
+        )
+        .unwrap();
+        assert_eq!(r, vec!["id", "v", "x", "g_stored", "g_pers"]);
+
+        // `ADD VECTOR INT` (a column literally named `vector`, NOT `VECTOR INDEX`) is still a column!
+        let vcol = replay(&["id"], &["ALTER TABLE t ADD vector INT"]).unwrap();
+        assert_eq!(vcol, vec!["id", "vector"]);
+    }
+
+    #[test]
     fn fail_closed_on_generated_columns_versioned_add_and_tablespace() {
         for bad in [
             "ALTER TABLE t ADD COLUMN g INT GENERATED ALWAYS AS (id + 1) VIRTUAL",
-            "ALTER TABLE t ADD COLUMN g INT AS (id + 1) STORED",
+            "ALTER TABLE t ADD COLUMN g INT AS (id + 1)",
             "ALTER TABLE t /*!99999 ADD COLUMN x INT */",
             "ALTER TABLE t DISCARD TABLESPACE",
             "ALTER TABLE t IMPORT TABLESPACE",

@@ -693,6 +693,12 @@ pub(crate) struct MyColState {
     pub ddl_pending: bool,
     #[serde(default)]
     pub refused: bool,
+    /// When refusal was caused by a column rename on non-changelog CDC, persist
+    /// `(old_name, new_name)` so subsequent latched attempts repeat the exact
+    /// rename message naming both columns (preventing accidental Resync before
+    /// adding a PII rule for `new_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<(String, String)>,
 }
 
 impl MyColState {
@@ -713,6 +719,7 @@ impl MyColState {
                 h: None,
                 ddl_pending,
                 refused,
+                renamed: None,
             };
         }
         if !force_digest {
@@ -722,6 +729,7 @@ impl MyColState {
                 h: None,
                 ddl_pending,
                 refused,
+                renamed: None,
             };
             if inline.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT {
                 return inline;
@@ -733,6 +741,7 @@ impl MyColState {
             h: Some(mysql_cols_digest(cols)),
             ddl_pending,
             refused,
+            renamed: None,
         }
     }
 
@@ -743,11 +752,12 @@ impl MyColState {
             h: None,
             ddl_pending: false,
             refused: true,
+            renamed: None,
         }
     }
 
     pub(crate) fn with_ddl_pending(&self, ddl_pending: bool) -> Self {
-        if !self.cols.is_empty() {
+        let mut out = if !self.cols.is_empty() {
             Self::from_cols(&self.cols, ddl_pending, self.refused)
         } else {
             Self {
@@ -756,12 +766,19 @@ impl MyColState {
                 h: self.h.clone(),
                 ddl_pending,
                 refused: self.refused,
+                renamed: None,
             }
-        }
+        };
+        out.renamed = self.renamed.clone();
+        out
     }
 
     pub(crate) fn with_refused(&self) -> Self {
-        if !self.cols.is_empty() {
+        self.with_refused_rename(None)
+    }
+
+    pub(crate) fn with_refused_rename(&self, renamed: Option<(String, String)>) -> Self {
+        let mut out = if !self.cols.is_empty() {
             Self::from_cols(&self.cols, self.ddl_pending, true)
         } else {
             Self {
@@ -770,8 +787,11 @@ impl MyColState {
                 h: self.h.clone(),
                 ddl_pending: self.ddl_pending,
                 refused: true,
+                renamed: None,
             }
-        }
+        };
+        out.renamed = renamed.or_else(|| self.renamed.clone());
+        out
     }
 
     pub(crate) fn validate(&self) -> std::result::Result<(), String> {
@@ -879,6 +899,17 @@ fn format_col_preview(cols: &[String]) -> String {
     }
 }
 
+/// Error message when a non-changelog CDC table renamed a column in MySQL.
+pub(crate) fn mysql_renamed_error(q: &str, old_n: &str, new_n: &str) -> String {
+    format!(
+        "log_based: {q} renamed column `{old_n}` to `{new_n}` in the binlog — existing \
+         destination rows keep values under `{old_n}` and would be NULL under `{new_n}`, \
+         so changing columns again will not recover it. Recovery: run Resync for this \
+         table (or Resync all, or clear this table's apitap state) to re-bootstrap from \
+         its current schema."
+    )
+}
+
 /// Error message when a table is already latched as refused after an unsafe
 /// concurrent schema change.
 pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize) -> String {
@@ -889,6 +920,18 @@ pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize) -> String {
          not recover it. Recovery: run Resync for this table (or Resync all, or clear this \
          table's apitap state) to re-bootstrap from its current schema."
     )
+}
+
+pub(crate) fn mysql_refused_error_for_state(
+    q: &str,
+    catalog_len: usize,
+    st: &MyColState,
+) -> String {
+    if let Some((ref old_n, ref new_n)) = st.renamed {
+        mysql_renamed_error(q, old_n, new_n)
+    } else {
+        mysql_refused_error(q, catalog_len)
+    }
 }
 
 /// Validate a MySQL `TABLE_MAP` column count against the live source catalog and
@@ -902,8 +945,8 @@ pub(crate) fn check_mysql_table_map_cols(
     dest_user_cols: Option<&[String]>,
     ddl_seen_in_stream: bool,
 ) -> std::result::Result<(), String> {
-    if stored.is_some_and(|st| st.refused) {
-        return Err(mysql_refused_error(q, sc_names.len()));
+    if let Some(st) = stored.filter(|st| st.refused) {
+        return Err(mysql_refused_error_for_state(q, sc_names.len(), st));
     }
     if map_ncols > sc_names.len() {
         return Err(format!(
@@ -1383,9 +1426,15 @@ pub(crate) struct MySession {
     /// B204: live per-table binlog column layout replayed left-to-right across
     /// `ALTER TABLE` events (or updated directly from `binlog_row_metadata=FULL`).
     pub live_cols: HashMap<String, LiveColState>,
+    /// B204: cached `(reordered_schema, layout, force_named_decode)` keyed by
+    /// `(qualified_table, binlog_full_col_names)` so `binlog_row_metadata=FULL`
+    /// avoids rebuilding `reorder_by_names` and `Layout::from_mysql` on every
+    /// `TABLE_MAP` when `table_id` rotates. Cleared together with `st.schemas` on DDL.
+    pub full_meta_cache: HashMap<(String, Vec<String>), (Arc<TableSchema>, Arc<Layout>, bool)>,
     /// Shared sink recording any table refused for a positional schema mismatch
+    /// (with optional `(old_col, new_col)` when refused due to a column rename)
     /// so the caller can persist `"refused": true` without advancing watermarks.
-    pub refused_tables: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    pub refused_tables: Option<Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>>,
 }
 
 impl MySession {
@@ -1403,10 +1452,18 @@ impl MySession {
     }
 
     fn note_refused(&self, q: &str) {
+        self.note_refused_rename(q, None);
+    }
+
+    fn note_refused_rename(&self, q: &str, renamed: Option<(String, String)>) {
         if let Some(ref sink) = self.refused_tables {
             if let Ok(mut guard) = sink.lock() {
-                if !guard.iter().any(|t| t == q) {
-                    guard.push(q.to_string());
+                if let Some(existing) = guard.iter_mut().find(|(t, _)| t == q) {
+                    if existing.1.is_none() && renamed.is_some() {
+                        existing.1 = renamed;
+                    }
+                } else {
+                    guard.push((q.to_string(), renamed));
                 }
             }
         }
@@ -1799,28 +1856,68 @@ pub(crate) async fn drain_binlog(
                     let mut custom_layout: Option<Arc<Layout>> = None;
                     let mut force_named_decode = false;
                     if let Some(sc) = sess.st.schemas.get(&q).cloned() {
-                        if sess.col_states.get(&q).is_some_and(|st| st.refused) {
-                            sess.note_refused(&q);
-                            return Err(Error::InvalidInput(mysql_refused_error(
+                        if let Some(st) = sess.col_states.get(&q).filter(|st| st.refused) {
+                            sess.note_refused_rename(&q, st.renamed.clone());
+                            return Err(Error::InvalidInput(mysql_refused_error_for_state(
                                 &q,
                                 sc.names.len(),
+                                st,
                             )));
                         }
                         if let Some(ref full_names) = map.col_names {
                             // B204 Proposal 1: `binlog_row_metadata=FULL` gives
                             // authoritative column names directly from MySQL.
-                            let reordered = sc.reorder_by_names(full_names).map_err(|missing| {
-                                sess.note_refused(&q);
-                                Error::InvalidInput(format!(
-                                    "log_based: {q} has {} columns in the source catalog \
-                                     but the binlog events in this window include a column \
-                                     ({missing}) that no longer exists in the source catalog — \
-                                     changing columns again will not recover it. Recovery: run \
-                                     Resync for this table (or Resync all, or clear this table's \
-                                     apitap state) to re-bootstrap from its current schema.",
-                                    sc.names.len()
-                                ))
-                            })?;
+                            // Reuse cached `(reordered_schema, layout, force_named_decode)`
+                            // per `(table, full_names)` so repeated TABLE_MAPs with new
+                            // `table_id`s do not rebuild `Layout::from_mysql` on every tx.
+                            let cache_key = (q.clone(), full_names.clone());
+                            let (reordered, fl, needs_named) = if let Some(hit) =
+                                sess.full_meta_cache.get(&cache_key)
+                            {
+                                (Arc::clone(&hit.0), Arc::clone(&hit.1), hit.2)
+                            } else {
+                                let (reordered_arc, needs_named) = if *full_names == sc.names {
+                                    (Arc::new(sc.clone()), false)
+                                } else {
+                                    let r = sc.reorder_by_names(full_names).map_err(|missing| {
+                                        sess.note_refused(&q);
+                                        Error::InvalidInput(format!(
+                                            "log_based: {q} has {} columns in the source catalog \
+                                             but the binlog events in this window include a column \
+                                             ({missing}) that no longer exists in the source catalog — \
+                                             changing columns again will not recover it. Recovery: run \
+                                             Resync for this table (or Resync all, or clear this table's \
+                                             apitap state) to re-bootstrap from its current schema.",
+                                            sc.names.len()
+                                        ))
+                                    })?;
+                                    (Arc::new(r), true)
+                                };
+                                let keys = sess.tracked.get(&q).ok_or_else(|| {
+                                    Error::Transfer(format!("log_based: {q} is not tracked"))
+                                })?;
+                                let fl = Arc::new(Layout::from_mysql(&q, &reordered_arc, keys).map_err(
+                                    |_| {
+                                        sess.note_refused(&q);
+                                        Error::InvalidInput(format!(
+                                            "log_based: {q} has {} columns in the source catalog \
+                                             but the binlog events in this window describe {} and do not \
+                                             cover the primary key ({}) — changing columns again will not \
+                                             recover it. Recovery: run Resync for this table (or Resync \
+                                             all, or clear this table's apitap state) to re-bootstrap \
+                                             from its current schema.",
+                                            sc.names.len(),
+                                            map.cols.len(),
+                                            keys.join(", ")
+                                        ))
+                                    },
+                                )?);
+                                sess.full_meta_cache.insert(
+                                    cache_key,
+                                    (Arc::clone(&reordered_arc), Arc::clone(&fl), needs_named),
+                                );
+                                (reordered_arc, fl, needs_named)
+                            };
                             for (i, c) in map.cols.iter().enumerate() {
                                 if let Some((expected, real)) =
                                     reordered.kinds.get(i).copied().flatten()
@@ -1852,29 +1949,11 @@ pub(crate) async fn drain_binlog(
                                 c.binary = reordered.binaries.get(i).copied().unwrap_or(false);
                                 c.labels = reordered.labels.get(i).cloned().flatten();
                             }
-                            let keys = sess.tracked.get(&q).ok_or_else(|| {
-                                Error::Transfer(format!("log_based: {q} is not tracked"))
-                            })?;
-                            let fl =
-                                Arc::new(Layout::from_mysql(&q, &reordered, keys).map_err(|_| {
-                                    sess.note_refused(&q);
-                                    Error::InvalidInput(format!(
-                                        "log_based: {q} has {} columns in the source catalog \
-                                         but the binlog events in this window describe {} and do not \
-                                         cover the primary key ({}) — changing columns again will not \
-                                         recover it. Recovery: run Resync for this table (or Resync \
-                                         all, or clear this table's apitap state) to re-bootstrap \
-                                         from its current schema.",
-                                        sc.names.len(),
-                                        map.cols.len(),
-                                        keys.join(", ")
-                                    ))
-                                })?);
-                            if reordered.names != sc.names {
+                            if needs_named {
                                 force_named_decode = true;
                             }
                             sess.live_cols
-                                .insert(q.clone(), LiveColState::Exact(reordered.names));
+                                .insert(q.clone(), LiveColState::Exact(reordered.names.clone()));
                             custom_layout = Some(fl);
                         } else {
                             // B204 Proposal 2 (`binlog_row_metadata=MINIMAL`):
@@ -2552,90 +2631,109 @@ pub(crate) async fn drain_binlog(
                                             // Non-column ALTER: keep col_proofs and live_cols intact.
                                         }
                                         crate::logbased::myalter::AlterActions::ColumnOps(ops) => {
-                                            // Catch column renames (`RENAME COLUMN old TO new` or
-                                            // `CHANGE COLUMN old new ...` with a different name):
-                                            // the destination does not rename existing columns, so
-                                            // previously copied rows would stay under `old` and read
-                                            // NULL under `new` (and PII rules keyed on `old` would
-                                            // not mask `new`). Fail closed and require Resync.
-                                            if let Some((old_n, new_n)) = ops.iter().find_map(|op| match op {
-                                                crate::logbased::myalter::ColOp::Rename {
-                                                    old_name,
-                                                    new_name,
-                                                }
-                                                | crate::logbased::myalter::ColOp::Change {
-                                                    old_name,
-                                                    new_name,
-                                                    ..
-                                                } if !old_name.eq_ignore_ascii_case(new_name) => {
-                                                    Some((old_name.as_str(), new_name.as_str()))
-                                                }
-                                                _ => None,
-                                            }) {
-                                                sess.note_refused(&q);
-                                                return Err(Error::InvalidInput(format!(
-                                                    "log_based: {q} renamed column `{old_n}` to \
-                                                     `{new_n}` in the binlog — existing destination \
-                                                     rows keep values under `{old_n}` and would be \
-                                                     NULL under `{new_n}`, so changing columns again \
-                                                     will not recover it. Recovery: run Resync for \
-                                                     this table (or Resync all, or clear this table's \
-                                                     apitap state) to re-bootstrap from its current \
-                                                     schema."
-                                                )));
-                                            }
-                                            // Catch DROP COLUMN of a column that still exists in
-                                            // the live catalog (dropped and later re-added/renamed
-                                            // back in the same gap): DROP wiped the column on all
-                                            // existing rows without binlog row events, so applying
-                                            // pre-DROP rows or keeping prior destination values
-                                            // would corrupt that column.
-                                            let dropped_names: Vec<&str> = ops
-                                                .iter()
-                                                .filter_map(|op| match op {
-                                                    crate::logbased::myalter::ColOp::Drop {
-                                                        name,
-                                                    } => Some(name.as_str()),
-                                                    _ => None,
-                                                })
-                                                .collect();
-                                            if !dropped_names.is_empty() {
-                                                if !sess.st.schemas.contains_key(&q) {
-                                                    if let Some((db_n, bare_n)) = q.split_once('.')
-                                                    {
-                                                        let sc = fetch_schema(pool, db_n, bare_n)
-                                                            .await?;
-                                                        sess.st.schemas.insert(q.clone(), sc);
+                                            // On non-changelog CDC pipelines, refuse column renames
+                                            // and DROP+readd so previously copied destination rows
+                                            // do not silently read NULL under the renamed column or
+                                            // retain stale pre-DROP values. On `changelog` pipelines
+                                            // historical rows keeping the old column name (and NULL
+                                            // in the new column) is accurate history — let `live_cols`
+                                            // replay and verify column order without forcing Resync all.
+                                            if !changelog {
+                                                let exact_before: Option<&[String]> =
+                                                    match sess.live_cols.get(&q) {
+                                                        Some(LiveColState::Exact(c)) => Some(c.as_slice()),
+                                                        _ => None,
+                                                    };
+                                                if let Some((old_n, new_n)) = ops.iter().find_map(|op| match op {
+                                                    crate::logbased::myalter::ColOp::Rename {
+                                                        old_name,
+                                                        new_name,
+                                                        if_exists,
                                                     }
-                                                }
-                                                if let Some(sc) = sess.st.schemas.get(&q) {
-                                                    for dname in dropped_names {
-                                                        if sc
-                                                            .names
-                                                            .iter()
-                                                            .any(|c| c.eq_ignore_ascii_case(dname))
+                                                    | crate::logbased::myalter::ColOp::Change {
+                                                        old_name,
+                                                        new_name,
+                                                        if_exists,
+                                                        ..
+                                                    } if !old_name.eq_ignore_ascii_case(new_name) => {
+                                                        if *if_exists
+                                                            && exact_before.is_some_and(|cols| {
+                                                                !cols.iter().any(|c| c.eq_ignore_ascii_case(old_name))
+                                                            })
                                                         {
-                                                            sess.note_refused(&q);
-                                                            return Err(Error::InvalidInput(
-                                                                format!(
-                                                                    "log_based: {q} has {} \
-                                                                     columns in the source \
-                                                                     catalog but the binlog \
-                                                                     events in this window \
-                                                                     include DROP COLUMN {dname} \
-                                                                     followed by re-adding that \
-                                                                     column — applying rows across \
-                                                                     a drop-and-readd would corrupt \
-                                                                     the table, so changing columns \
-                                                                     again will not recover it. \
-                                                                     Recovery: run Resync for this \
-                                                                     table (or Resync all, or clear \
-                                                                     this table's apitap state) to \
-                                                                     re-bootstrap from its current \
-                                                                     schema.",
-                                                                    sc.names.len()
-                                                                ),
-                                                            ));
+                                                            None
+                                                        } else {
+                                                            Some((old_name.as_str(), new_name.as_str()))
+                                                        }
+                                                    }
+                                                    _ => None,
+                                                }) {
+                                                    sess.note_refused_rename(
+                                                        &q,
+                                                        Some((old_n.to_string(), new_n.to_string())),
+                                                    );
+                                                    return Err(Error::InvalidInput(
+                                                        mysql_renamed_error(&q, old_n, new_n),
+                                                    ));
+                                                }
+                                                let dropped_names: Vec<&str> = ops
+                                                    .iter()
+                                                    .filter_map(|op| match op {
+                                                        crate::logbased::myalter::ColOp::Drop {
+                                                            name,
+                                                            if_exists,
+                                                        } => {
+                                                            if *if_exists
+                                                                && exact_before.is_some_and(|cols| {
+                                                                    !cols.iter().any(|c| c.eq_ignore_ascii_case(name))
+                                                                })
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(name.as_str())
+                                                            }
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                    .collect();
+                                                if !dropped_names.is_empty() {
+                                                    if !sess.st.schemas.contains_key(&q) {
+                                                        if let Some((db_n, bare_n)) = q.split_once('.')
+                                                        {
+                                                            let sc = fetch_schema(pool, db_n, bare_n)
+                                                                .await?;
+                                                            sess.st.schemas.insert(q.clone(), sc);
+                                                        }
+                                                    }
+                                                    if let Some(sc) = sess.st.schemas.get(&q) {
+                                                        for dname in dropped_names {
+                                                            if sc
+                                                                .names
+                                                                .iter()
+                                                                .any(|c| c.eq_ignore_ascii_case(dname))
+                                                            {
+                                                                sess.note_refused(&q);
+                                                                return Err(Error::InvalidInput(
+                                                                    format!(
+                                                                        "log_based: {q} has {} \
+                                                                         columns in the source \
+                                                                         catalog but the binlog \
+                                                                         events in this window \
+                                                                         include DROP COLUMN {dname} \
+                                                                         followed by re-adding that \
+                                                                         column — applying rows across \
+                                                                         a drop-and-readd would corrupt \
+                                                                         the table, so changing columns \
+                                                                         again will not recover it. \
+                                                                         Recovery: run Resync for this \
+                                                                         table (or Resync all, or clear \
+                                                                         this table's apitap state) to \
+                                                                         re-bootstrap from its current \
+                                                                         schema.",
+                                                                        sc.names.len()
+                                                                    ),
+                                                                ));
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -2643,11 +2741,14 @@ pub(crate) async fn drain_binlog(
                                             sess.col_proofs.remove(&q);
                                             sess.ddl_seen_in_stream.insert(q.clone());
                                             window_ddl_passed.insert(q.clone());
-                                            let all_end_adds = ops.iter().all(|op| {
+                                            let all_pos_preserving = ops.iter().all(|op| {
                                                 matches!(
                                                     op,
                                                     crate::logbased::myalter::ColOp::Add {
                                                         pos: crate::logbased::myalter::ColPos::End,
+                                                        ..
+                                                    } | crate::logbased::myalter::ColOp::Modify {
+                                                        pos: None,
                                                         ..
                                                     }
                                                 )
@@ -2667,7 +2768,7 @@ pub(crate) async fn drain_binlog(
                                                 }
                                                 Some(LiveColState::Uncertain(_)) => {}
                                                 Some(LiveColState::LegacyFallback) | None => {
-                                                    if !all_end_adds {
+                                                    if !all_pos_preserving {
                                                         sess.live_cols.insert(
                                                             q,
                                                             LiveColState::Uncertain(
@@ -2692,17 +2793,48 @@ pub(crate) async fn drain_binlog(
                             }
                         }
                         crate::logbased::myalter::AlterParseResult::UnparseableTarget(why) => {
-                            sess.col_proofs.clear();
-                            for q in &tracked_keys {
-                                if !should_skip_by_member_floor(
-                                    &sess.member_floors,
-                                    q,
-                                    ddl_pos_opt,
-                                ) {
-                                    sess.ddl_seen_in_stream.insert(q.clone());
-                                    window_ddl_passed.insert(q.clone());
-                                    sess.live_cols
-                                        .insert(q.clone(), LiveColState::Uncertain(why.clone()));
+                            // First try the existing lightweight `alter_target()` extractor:
+                            // if it names a specific table, only touch that table (and ignore
+                            // completely if it is NOT a tracked table!). Mark all tracked
+                            // tables Uncertain only when the target table itself is unreadable.
+                            let owned = strip_comments(head);
+                            let stmt = strip_leading_noise(&owned);
+                            if let Some(target) = alter_target(stmt, &db) {
+                                let matched = tracked_keys
+                                    .iter()
+                                    .find(|k| *k == &target)
+                                    .or_else(|| {
+                                        tracked_keys
+                                            .iter()
+                                            .find(|k| k.eq_ignore_ascii_case(&target))
+                                    })
+                                    .cloned();
+                                if let Some(q) = matched {
+                                    if !should_skip_by_member_floor(
+                                        &sess.member_floors,
+                                        &q,
+                                        ddl_pos_opt,
+                                    ) {
+                                        sess.col_proofs.remove(&q);
+                                        sess.ddl_seen_in_stream.insert(q.clone());
+                                        window_ddl_passed.insert(q.clone());
+                                        sess.live_cols
+                                            .insert(q, LiveColState::Uncertain(why));
+                                    }
+                                }
+                            } else {
+                                sess.col_proofs.clear();
+                                for q in &tracked_keys {
+                                    if !should_skip_by_member_floor(
+                                        &sess.member_floors,
+                                        q,
+                                        ddl_pos_opt,
+                                    ) {
+                                        sess.ddl_seen_in_stream.insert(q.clone());
+                                        window_ddl_passed.insert(q.clone());
+                                        sess.live_cols
+                                            .insert(q.clone(), LiveColState::Uncertain(why.clone()));
+                                    }
                                 }
                             }
                         }
@@ -2728,6 +2860,7 @@ pub(crate) async fn drain_binlog(
                     // outlive the catalog read it came from. `col_proofs` is
                     // kept separate above so an unrelated table keeps its proof.
                     sess.st.schemas.clear();
+                    sess.full_meta_cache.clear();
                     sess.layouts.clear();
                     sess.st.maps.clear();
                     sess.map_cache.clear();
@@ -6622,6 +6755,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn b204_refused_rename_persists_old_and_new_names_across_retries() {
+        let base = MyColState::from_cols(&["id".into(), "email".into()], false, false);
+        let latched = base.with_refused_rename(Some(("email".into(), "email2".into())));
+        let json = latched.to_json();
+        let parsed = MyColState::parse_json(&json).expect("valid MyColState JSON");
+        assert!(parsed.refused);
+        assert_eq!(parsed.renamed, Some(("email".into(), "email2".into())));
+        let err = check_mysql_table_map_cols(
+            "app.users",
+            2,
+            &["id".into(), "email2".into()],
+            Some(&parsed),
+            None,
+            false,
+        )
+        .expect_err("latched rename must keep refusing");
+        assert!(
+            err.contains("log_based: app.users renamed column `email` to `email2` in the binlog")
+                && err.contains("changing columns again will not recover it"),
+            "unexpected latched rename error: {err}"
+        );
+        // Non-rename refusal keeps legacy `"previously refused"` text and omits `renamed` in JSON.
+        let plain = base.with_refused();
+        assert!(!plain.to_json().contains("renamed"));
+        let plain_err = mysql_refused_error_for_state("app.users", 2, &plain);
+        assert!(plain_err.contains("previously refused"));
+    }
+
     /// B204 exhaustive real-DB oracle against live MySQL (5.7, 8.0, 8.4) -> ClickHouse:
     /// - Part A: ALL 2-ALTER combinations (7x7 = 49 column ops + 15 non-column pairs = 64 sequences)
     /// - Part B: ALL 3-ALTER combinations across 5 core column ops (5x5x5 = 125 sequences)
@@ -6956,6 +7118,7 @@ mod tests {
             .await;
             total_checked += 1;
 
+            let compare_mode = std::env::var("TEST_COMPARE_MODE").is_ok_and(|v| v == "1");
             let is_pure_healthy = ops.iter().all(|o| matches!(o, Op::AddEnd | Op::NonCol));
             match res {
                 Ok(_) => {
@@ -6988,13 +7151,29 @@ mod tests {
                         .filter(|l| !l.is_empty())
                         .map(|l| l.split('\t').map(String::from).collect())
                         .collect();
-                    assert_eq!(
-                        ch_rows, gt,
-                        "SILENT CORRUPTION on MySQL {my_ver} sequence {label} (cols={cols:?})!\nMySQL: {gt:?}\nCH:    {ch_rows:?}"
-                    );
+                    if ch_rows == gt {
+                        eprintln!("MATRIX_RES {label} OK_EXACT");
+                    } else if compare_mode {
+                        eprintln!("MATRIX_RES {label} OK_WRONG");
+                    } else {
+                        assert_eq!(
+                            ch_rows, gt,
+                            "SILENT CORRUPTION on MySQL {my_ver} sequence {label} (cols={cols:?})!\nMySQL: {gt:?}\nCH:    {ch_rows:?}"
+                        );
+                    }
                 }
                 Err(e) => {
                     total_refused += 1;
+                    eprintln!("MATRIX_RES {label} REFUSED");
+                    if compare_mode {
+                        let _ = ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{dest_t}`")).await;
+                        let _ = ch_q(
+                            &ch_db,
+                            &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{dest_t}' SETTINGS mutations_sync = 1"),
+                        )
+                        .await;
+                        continue;
+                    }
                     let msg = e.to_string();
                     assert!(
                         !is_pure_healthy,
@@ -7506,6 +7685,170 @@ mod tests {
             let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`"))
                 .execute(&pool)
                 .await;
+        }
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+    }
+
+    /// Lead review points 1–7 real-DB verification:
+    /// - Point 1: MariaDB `IF NOT EXISTS` / `IF EXISTS` (ADD/DROP/MODIFY/CHANGE/RENAME) + `ADD VECTOR INDEX`
+    /// - Point 2: ALTER on untracked sibling table (including VIRTUAL / unparseable syntax) never stops tracked table
+    /// - Point 3: `changelog=true` allows RENAME COLUMN and DROP+ADD when layout matches (no forced Resync all)
+    /// - Point 4: STORED generated column at end of table with continuous writes succeeds with exact values
+    /// - Point 5: Everyday continuous-write operations (ADD end, multi-ADD, MODIFY type no-pos, ADD INDEX, COMMENT)
+    /// - Point 6: `binlog_row_metadata=FULL` wide-table (50 cols, 300 small txs) catch-up benchmark
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b204_lead_review_points_1_to_7() {
+        use crate::{Mode, TransferOptions};
+
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let is_mariadb = std::env::var("TEST_IS_MARIADB").is_ok_and(|v| v == "1");
+        let run_full_bench = std::env::var("TEST_RUN_FULL_BENCH").is_ok_and(|v| v == "1");
+        let tag = std::process::id();
+        let my_db = my_dsn.rsplit('/').next().unwrap_or("app").split('?').next().unwrap_or("app").to_string();
+        let ch_db = format!("b204_rev_{tag}");
+        let ch_dsn = format!("{}/{ch_db}", ch_dsn_base.rsplit_once('/').unwrap().0);
+
+        let ch_http_base = ch_dsn_base.replace("clickhouse://", "http://").rsplit_once('/').unwrap().0.to_string();
+        let (ch_user, ch_pass, ch_hp) = {
+            let s = ch_http_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = s.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), s.to_string())
+            }
+        };
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let u = ch_user.clone();
+            let p = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !u.is_empty() {
+                    req = req.basic_auth(u, Some(p));
+                }
+                let resp = req.send().await.expect("CH HTTP");
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(st.is_success(), "CH HTTP {st}: {body}");
+                body
+            }
+        };
+
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{ch_db}`")).await;
+        let pool = crate::logbased::myrun::control_pool(&my_dsn).await.unwrap();
+        let ver: String = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)").fetch_one(&pool).await.unwrap();
+        eprintln!("[b204-rev] running on {ver} (is_mariadb={is_mariadb})");
+
+        let make_opts = |dest_t: &str, changelog: bool| TransferOptions {
+            mode: Mode::LogBased,
+            changelog,
+            dest_table: Some(dest_t.to_string()),
+            ..TransferOptions::default()
+        };
+
+        // 1) Everyday continuous-write operations + Point 2 (untracked ALTER) + Point 4 (STORED generated col at end)
+        let t_daily = format!("b204_daily_{tag}");
+        let t_untracked = format!("b204_untracked_{tag}");
+        for t in [&t_daily, &t_untracked] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t}` VALUES (1, 'init')")).execute(&pool).await.unwrap();
+        }
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_daily}"), &make_opts(&t_daily, false))).await.unwrap();
+
+        // Untracked table gets VIRTUAL generated column (would be Uncertain if tracked) -> MUST NOT affect t_daily!
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_untracked}` ADD COLUMN vgen BIGINT GENERATED ALWAYS AS (id * 2) VIRTUAL"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Continuous writes + everyday ALTERs on t_daily:
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (2, 'r2')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD INDEX idx_v (v), COMMENT='everyday comment'")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (3, 'r3')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` MODIFY COLUMN v VARCHAR(64)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (4, 'longer_value_4')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN c1 VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (5, 'r5', 'a5')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN c2 VARCHAR(32), ADD COLUMN c3 VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (6, 'r6', 'a6', 'b6', 'd6')")).execute(&pool).await.unwrap();
+        // Point 4: STORED generated column at end of table!
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN doubled BIGINT GENERATED ALWAYS AS (id * 2) STORED")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` (id, v, c1, c2, c3) VALUES (7, 'r7', 'a7', 'b7', 'd7')")).execute(&pool).await.unwrap();
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS c1 Nullable(String), ADD COLUMN IF NOT EXISTS c2 Nullable(String), ADD COLUMN IF NOT EXISTS c3 Nullable(String), ADD COLUMN IF NOT EXISTS doubled Nullable(Int64)")).await;
+        if is_mariadb {
+            // Point 1 on real MariaDB 11.4 / 11.8: IF NOT EXISTS (new + existing no-op) & IF EXISTS (missing no-op)
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS m_opt VARCHAR(16)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS m_opt VARCHAR(16)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` DROP COLUMN IF EXISTS no_such_col")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` MODIFY COLUMN IF EXISTS no_such_col VARCHAR(32)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` CHANGE COLUMN IF EXISTS no_such_col ghost2 VARCHAR(32)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` (id, v, c1, c2, c3, m_opt) VALUES (8, 'r8', 'a8', 'b8', 'd8', 'ok8')")).execute(&pool).await.unwrap();
+            ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS m_opt Nullable(String)")).await;
+        }
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_daily}"), &make_opts(&t_daily, false)))
+            .await
+            .expect("everyday continuous-write ALTERs + STORED generated + untracked VIRTUAL + MariaDB IF NOT EXISTS must succeed");
+        let row7 = ch_q(&ch_db, &format!("SELECT id, v, c1, c2, c3, doubled FROM `{ch_db}`.`{t_daily}` WHERE id = 7 FORMAT TabSeparatedRaw")).await;
+        assert_eq!(row7.trim(), "7\tr7\ta7\tb7\td7\t14", "row 7 with STORED generated col mismatch: {row7:?}");
+        if is_mariadb {
+            let row8 = ch_q(&ch_db, &format!("SELECT id, m_opt, doubled FROM `{ch_db}`.`{t_daily}` WHERE id = 8 FORMAT TabSeparatedRaw")).await;
+            assert_eq!(row8.trim(), "8\tok8\t16", "MariaDB IF NOT EXISTS row 8 mismatch: {row8:?}");
+        }
+        eprintln!("[b204-rev] PASS Points 1, 2, 4, 5 everyday ops on {ver}");
+
+        // 2) Point 3: Changelog pipeline allows RENAME/CHANGE COLUMN and DROP+ADD when layout matches!
+        let t_cl = format!("b204_cl_ren_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_cl}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_cl}` VALUES (1, 'old1')")).execute(&pool).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_cl}"), &make_opts(&t_cl, true))).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_cl}` CHANGE COLUMN v v_renamed VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_cl}` VALUES (2, 'new2')")).execute(&pool).await.unwrap();
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_cl}` ADD COLUMN IF NOT EXISTS v_renamed Nullable(String)")).await;
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_cl}"), &make_opts(&t_cl, true)))
+            .await
+            .expect("changelog RENAME/CHANGE COLUMN must succeed without forcing Resync all");
+        let cl_r2 = ch_q(&ch_db, &format!("SELECT id, v_renamed FROM `{ch_db}`.`{t_cl}` WHERE id = 2 FORMAT TabSeparatedRaw")).await;
+        assert_eq!(cl_r2.trim(), "2\tnew2", "changelog renamed col row 2 mismatch: {cl_r2:?}");
+        eprintln!("[b204-rev] PASS Point 3 changelog RENAME on {ver}");
+
+        // 3) Point 6: `binlog_row_metadata=FULL` wide-table (50 cols, 300 small txs) benchmark
+        if run_full_bench {
+            let orig_meta: String = sqlx::query_scalar("SELECT CAST(@@global.binlog_row_metadata AS CHAR)").fetch_one(&pool).await.unwrap();
+            sqlx::query("SET GLOBAL binlog_row_metadata = 'FULL'").execute(&pool).await.unwrap();
+            let t_wide = format!("b204_wide50_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_wide}`")).execute(&pool).await.unwrap();
+            let col_defs: String = (1..=49).map(|i| format!("c{i} VARCHAR(24)")).collect::<Vec<_>>().join(", ");
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_wide}` (id BIGINT PRIMARY KEY, {col_defs})")).execute(&pool).await.unwrap();
+            let init_vals: String = (1..=49).map(|i| format!("'v0_{i}'")).collect::<Vec<_>>().join(", ");
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_wide}` VALUES (0, {init_vals})")).execute(&pool).await.unwrap();
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_wide}"), &make_opts(&t_wide, false))).await.unwrap();
+
+            // Write 300 separate single-row autocommit transactions (300 TABLE_MAP + ROWS + XID events)
+            for k in 1..=300i64 {
+                let vals: String = (1..=49).map(|i| format!("'r{k}_{i}'")).collect::<Vec<_>>().join(", ");
+                sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_wide}` VALUES ({k}, {vals})")).execute(&pool).await.unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            let res_wide = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_wide}"), &make_opts(&t_wide, false))).await;
+            let elapsed_ms = t0.elapsed().as_millis();
+            let _ = sqlx::query(&format!("SET GLOBAL binlog_row_metadata = '{orig_meta}'")).execute(&pool).await;
+            res_wide.expect("wide 50-col FULL benchmark must succeed");
+            let cnt: usize = ch_q(&ch_db, &format!("SELECT count() FROM `{ch_db}`.`{t_wide}` FORMAT TabSeparatedRaw")).await.trim().parse().unwrap();
+            assert_eq!(cnt, 301);
+            eprintln!("[b204-rev] BENCH_FULL_WIDE50_300TX elapsed_ms={elapsed_ms} rows={cnt}");
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_wide}`")).execute(&pool).await;
+        }
+
+        for t in [&t_daily, &t_untracked, &t_cl] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
         }
         let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
     }

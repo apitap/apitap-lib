@@ -1914,7 +1914,8 @@ async fn run_group_mysql(
                     Arc::new(tokio::sync::Notify::new()),
                 )
             });
-            let refused_tables = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let refused_tables =
+                Arc::new(std::sync::Mutex::new(Vec::<(String, Option<(String, String)>)>::new()));
             let final_col_updates_cell =
                 Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
             if let Dest::Ice(ice) = tenure.dest() {
@@ -1969,11 +1970,11 @@ async fn run_group_mysql(
                 }
             }
             if drained.is_err() {
-                let refused_list: Vec<String> = refused_tables
+                let refused_list: Vec<(String, Option<(String, String)>)> = refused_tables
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                for rq in refused_list {
+                for (rq, renamed_pair) in refused_list {
                     if let Some(c) = pass_ctxs.iter().find(|c| c.qualified == rq) {
                         let sid = mysource::mysql_cols_source_id(&c.source_id);
                         let cur = dest
@@ -1983,7 +1984,7 @@ async fn run_group_mysql(
                             .flatten()
                             .and_then(|s| mysource::MyColState::parse_json(s.trim()).ok())
                             .unwrap_or_else(mysource::MyColState::refused_only);
-                        let latched = cur.with_refused();
+                        let latched = cur.with_refused_rename(renamed_pair);
                         let json = latched.to_json();
                         {
                             let save_res: Result<()> = async {
