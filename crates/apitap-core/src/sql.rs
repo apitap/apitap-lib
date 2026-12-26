@@ -5628,7 +5628,6 @@ fn fold_probe<'m>(
     let na = p.aggs.len();
     let deadline = sql_deadline();
     let mut deadline_ticks: u32 = 0;
-    let mut last_cg_bytes: u64 = cg.as_deref().map_or(0, |g| g.bytes);
     let ps = p.agg_side;
     let pgroup = sx.is_some_and(|x| !x.0.pgroup.is_empty());
     let has_local = !p.sides[ps].local.is_empty() || !p.sides[ps].semis.is_empty();
@@ -5951,6 +5950,7 @@ fn fold_probe<'m>(
                         }
                     }
                     let prev_len = cg_ref.keys.len();
+                    let prev_mb = cg_ref.bytes >> 20;
                     let id = cg_ref.id(tmp_ck)?;
                     flat_to_cg[flat] = id;
                     let c = id as usize;
@@ -5960,7 +5960,11 @@ fn fold_probe<'m>(
                     if hit.len() <= c {
                         hit.resize(c + 1, false);
                     }
-                    if cg_ref.keys.len() > prev_len && (cg_ref.keys.len() & 1023) == 0 {
+                    // B231: Check group memory budget mid-probe on either count (every 1024 new
+                    // groups) or bytes (every +1 MiB), whichever comes first.
+                    if cg_ref.keys.len() > prev_len
+                        && ((cg_ref.keys.len() & 1023) == 0 || (cg_ref.bytes >> 20) > prev_mb)
+                    {
                         groups_check(cg_ref, accs.len(), hit.len())?;
                     }
                     Ok(id)
@@ -6840,6 +6844,7 @@ fn fold_probe<'m>(
                         }
                     }
                     let prev_len = cg.keys.len();
+                    let prev_mb = cg.bytes >> 20;
                     let tail = &ck[4..];
                     let c = if tail.len() <= 24 {
                         let slot = ((g as usize).wrapping_mul(31)
@@ -6873,13 +6878,12 @@ fn fold_probe<'m>(
                         hit.resize(c + 1, false);
                     }
                     // B231: Check group memory budget mid-probe whenever new groups
-                    // accumulate (every 1024 new groups or +1 MiB of key bytes) so a
-                    // many-to-many join cannot blow past a 256 MB cage within a single batch.
+                    // accumulate (every 1024 new groups or every +1 MiB of key bytes,
+                    // whichever comes first) so large text/JSON keys or many-to-many joins
+                    // cannot blow past a 256 MB cage within a single batch.
                     if cg.keys.len() > prev_len
-                        && ((cg.keys.len() & 1023) == 0
-                            || cg.bytes.saturating_sub(last_cg_bytes) >= (1 << 20))
+                        && ((cg.keys.len() & 1023) == 0 || (cg.bytes >> 20) > prev_mb)
                     {
-                        last_cg_bytes = cg.bytes;
                         groups_check(cg, accs.len(), hit.len())?;
                     }
                     c
@@ -6922,6 +6926,7 @@ fn fold_probe<'m>(
         if held > group_budget() {
             return Err(bad(format!("text MIN/MAX of {} groups ({held} B): {GROUPS_OVER} ({} B)", hit.len(), group_budget())));
         }
+        shared_sql_track_group(held)?;
     }
     Ok(matched)
 }
@@ -7825,38 +7830,182 @@ fn sql_deadline() -> Option<std::time::Instant> {
     SQL_DEADLINE.try_with(|d| *d).ok().flatten()
 }
 
-/// B231: Number of active `sql::run*` statements running concurrently in this process,
-/// used to divide the per-statement `group_budget` under memory-limited cages.
-static ACTIVE_SQL_STATEMENTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// B231: Process-wide shared SQL memory budget across concurrent `sql::run*`
+/// statements. Disabled (`0`) by default in `apitap-lib` so `apitap.sql()` Python
+/// callers keep unchanged per-statement limits; the VPC agent enables it on startup.
+static SHARED_SQL_BUDGET_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SHARED_SQL_USED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
-struct ActiveSqlGuard;
+/// Enable (`Some(bytes)` with `bytes > 0`) or disable (`None` / `Some(0)`) the
+/// process-wide shared SQL memory budget across concurrent `sql::run*` statements.
+/// Disabled by default in `apitap-lib`.
+pub fn set_sql_shared_budget_bytes(bytes: Option<u64>) {
+    SHARED_SQL_BUDGET_BYTES.store(bytes.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
 
-impl ActiveSqlGuard {
-    fn enter() -> Self {
-        ACTIVE_SQL_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self
+/// Effective shared SQL memory budget, if enabled (`None` = disabled by default).
+pub fn sql_shared_budget_bytes() -> Option<u64> {
+    let v = SHARED_SQL_BUDGET_BYTES.load(std::sync::atomic::Ordering::Acquire);
+    if v > 0 {
+        return Some(v);
+    }
+    std::env::var("APITAP_SQL_SHARED_BUDGET_BYTES")
+        .ok()
+        .and_then(|s| crate::logbased::run::parse_size(&s))
+        .filter(|b| *b > 0)
+}
+
+/// Current live bytes accounted across active `sql::run*` statements while the
+/// shared SQL memory budget is enabled. Always returns to 0 once queries finish,
+/// error, cancel, or unwind on panic.
+pub fn sql_shared_used_bytes() -> u64 {
+    SHARED_SQL_USED_BYTES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct SharedSqlLease {
+    build: std::sync::atomic::AtomicU64,
+    group: std::sync::atomic::AtomicU64,
+}
+
+impl SharedSqlLease {
+    fn new() -> Self {
+        Self {
+            build: std::sync::atomic::AtomicU64::new(0),
+            group: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn held(&self) -> u64 {
+        self.build
+            .load(std::sync::atomic::Ordering::Acquire)
+            .saturating_add(self.group.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn update_slot(&self, slot: &std::sync::atomic::AtomicU64, new_val: u64, cap: u64) -> Result<()> {
+        let old = slot.load(std::sync::atomic::Ordering::Acquire);
+        if new_val == old {
+            return Ok(());
+        }
+        if new_val > old {
+            let delta = new_val - old;
+            let prev = SHARED_SQL_USED_BYTES.fetch_add(delta, std::sync::atomic::Ordering::AcqRel);
+            let total = prev.saturating_add(delta).saturating_add(mem::stage_held());
+            if total > cap {
+                let _ = SHARED_SQL_USED_BYTES.fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |v| Some(v.saturating_sub(delta)),
+                );
+                return Err(bad(format!(
+                    "concurrent SQL queries exceeded shared memory budget ({total} B > {cap} B)"
+                )));
+            }
+            slot.store(new_val, std::sync::atomic::Ordering::Release);
+        } else {
+            let delta = old - new_val;
+            let _ = SHARED_SQL_USED_BYTES.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| Some(v.saturating_sub(delta)),
+            );
+            slot.store(new_val, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn release_slot(&self, slot: &std::sync::atomic::AtomicU64) {
+        let old = slot.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if old > 0 {
+            let _ = SHARED_SQL_USED_BYTES.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| Some(v.saturating_sub(old)),
+            );
+        }
     }
 }
 
-impl Drop for ActiveSqlGuard {
+impl Drop for SharedSqlLease {
     fn drop(&mut self) {
-        ACTIVE_SQL_STATEMENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        let held = self.held();
+        if held > 0 {
+            let _ = SHARED_SQL_USED_BYTES.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| Some(v.saturating_sub(held)),
+            );
+        }
     }
 }
 
-/// Run one statement with its own [`STMT_HEADROOM`], [`STMT_PLAN`], and [`SQL_DEADLINE`].
+tokio::task_local! {
+    static SQL_LEASE: SharedSqlLease;
+}
+
+fn shared_sql_track_group(bytes: u64) -> Result<()> {
+    let Some(cap) = sql_shared_budget_bytes() else {
+        return Ok(());
+    };
+    match SQL_LEASE.try_with(|lease| lease.update_slot(&lease.group, bytes, cap)) {
+        Ok(res) => res,
+        Err(_) => {
+            let total = bytes.saturating_add(sql_shared_used_bytes()).saturating_add(mem::stage_held());
+            if total > cap {
+                return Err(bad(format!(
+                    "concurrent SQL queries exceeded shared memory budget ({total} B > {cap} B)"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn shared_sql_track_build(bytes: u64) -> Result<()> {
+    let Some(cap) = sql_shared_budget_bytes() else {
+        return Ok(());
+    };
+    match SQL_LEASE.try_with(|lease| lease.update_slot(&lease.build, bytes, cap)) {
+        Ok(res) => res,
+        Err(_) => {
+            let total = bytes.saturating_add(sql_shared_used_bytes()).saturating_add(mem::stage_held());
+            if total > cap {
+                return Err(bad(format!(
+                    "concurrent SQL queries exceeded shared memory budget ({total} B > {cap} B)"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn shared_sql_release_build() {
+    let _ = SQL_LEASE.try_with(|lease| lease.release_slot(&lease.build));
+}
+
+fn shared_sql_other_used() -> u64 {
+    let own = SQL_LEASE.try_with(|lease| lease.held()).unwrap_or(0);
+    sql_shared_used_bytes()
+        .saturating_sub(own)
+        .saturating_add(mem::stage_held())
+}
+
+/// Run one statement with its own [`STMT_HEADROOM`], [`STMT_PLAN`], [`SQL_DEADLINE`],
+/// and RAII [`SQL_LEASE`] (B231).
 async fn statement_scope_with_deadline<T>(
     deadline: Option<std::time::Instant>,
     f: impl std::future::Future<Output = T>,
 ) -> T {
-    let _active = ActiveSqlGuard::enter();
-    SQL_DEADLINE
+    SQL_LEASE
         .scope(
-            deadline,
-            STMT_PLAN.scope(
-                std::cell::RefCell::new(StmtPlan::default()),
-                STMT_HEADROOM.scope(std::cell::RefCell::new(Vec::new()), f),
+            SharedSqlLease::new(),
+            SQL_DEADLINE.scope(
+                deadline,
+                STMT_PLAN.scope(
+                    std::cell::RefCell::new(StmtPlan::default()),
+                    STMT_HEADROOM.scope(std::cell::RefCell::new(Vec::new()), f),
+                ),
             ),
         )
         .await
@@ -8329,23 +8478,20 @@ fn topn_cut(p: &Plan, groups: &mut Groups, accs: &mut Vec<Acc>, spare: &mut Grou
     Ok(())
 }
 
-/// Compute per-statement group memory budget from `mem_limit` and concurrent
-/// active SQL statements (B231): single query keeps `m / 8` (32 MiB at 256 MiB),
-/// concurrent queries share `m / 8` down to an 8 MiB floor.
-fn group_budget_for(mem_limit: Option<u64>, active: usize) -> u64 {
-    match mem_limit {
-        None => 512 << 20,
-        Some(m) => {
-            let base = m / 8;
-            let div = active.max(1) as u64;
-            (base / div).max(8 << 20).min(base)
-        }
+/// Compute per-statement group memory budget from `mem_limit` and optional
+/// shared SQL budget cap (B231). When `shared_cap` is `None` (default in
+/// `apitap-lib`), per-statement `group_budget` is completely unchanged.
+fn group_budget_for(mem_limit: Option<u64>, shared_cap: Option<u64>) -> u64 {
+    let base = mem_limit.map_or(512 << 20, |m| m / 8);
+    match shared_cap {
+        None => base,
+        Some(cap) => base.min(cap),
     }
 }
 
 /// The bytes a GROUP BY's groups may hold (keys, index, accumulators):
 /// `APITAP_SQL_GROUP_BYTES` (a test lever), else an eighth of the memory
-/// limit shared across active concurrent SQL statements (B231), else 512 MiB.
+/// limit (unchanged by default in `apitap-lib`), else 512 MiB.
 fn group_budget() -> u64 {
     if let Some(b) = std::env::var("APITAP_SQL_GROUP_BYTES")
         .ok()
@@ -8354,8 +8500,7 @@ fn group_budget() -> u64 {
     {
         return b;
     }
-    let active = ACTIVE_SQL_STATEMENTS.load(std::sync::atomic::Ordering::Acquire);
-    group_budget_for(crate::pipeline::mem_limit_bytes(), active)
+    group_budget_for(crate::pipeline::mem_limit_bytes(), sql_shared_budget_bytes())
 }
 
 fn groups_bytes(g: &Groups, accs: usize, hit: usize) -> u64 {
@@ -8368,6 +8513,7 @@ fn groups_check(g: &Groups, accs: usize, hit: usize) -> Result<()> {
     if b > budget {
         return Err(bad(format!("{} groups ({b} B): {GROUPS_OVER} ({budget} B)", g.keys.len())));
     }
+    shared_sql_track_group(b)?;
     Ok(())
 }
 
@@ -9979,7 +10125,13 @@ fn build_budget() -> u64 {
     {
         return b;
     }
-    crate::pipeline::mem_limit_bytes().map_or(4 << 30, |m| m / 5 * 2)
+    let base = crate::pipeline::mem_limit_bytes().map_or(4 << 30, |m| m / 5 * 2);
+    if let Some(cap) = sql_shared_budget_bytes() {
+        let other = shared_sql_other_used();
+        let avail = cap.saturating_sub(other).max(8 << 20).min(cap);
+        return base.min(avail);
+    }
+    base
 }
 
 /// What one join pass reads: the plan, the two keyed sides, the key column
@@ -10648,6 +10800,39 @@ enum FusedPgAggPlan {
 /// checks positive semi-join bitmaps at wire col 0 before decoding payload columns,
 /// evaluates CSE `FlatExactTape` in `i64` registers, and folds directly into flat
 /// worker-local accumulators with `rcvbuf` socket reservations and exact `eval` parity.
+/// Start a Postgres binary COPY on a fused `Walsender` socket, wrapping it in a
+/// read-only transaction with transaction-local `statement_timeout` when `dl` is set (B225).
+async fn fused_pg_copy_start(
+    ws: &mut crate::wire::walsender::Walsender,
+    snap: Option<&str>,
+    dl: Option<std::time::Instant>,
+    sql: &str,
+) -> Result<()> {
+    let rem_ms = match dl {
+        Some(d) => Some(crate::read::remaining_timeout_ms(d)?),
+        None => None,
+    };
+    if snap.is_some() || rem_ms.is_some() {
+        let mut tx = match snap {
+            Some(sn) => format!(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
+                sn.replace('\'', "''")
+            ),
+            None => "BEGIN READ ONLY".to_string(),
+        };
+        if let Some(ms) = rem_ms {
+            tx.push_str("; ");
+            tx.push_str(&crate::source::postgres::pg_local_timeout_sql(ms));
+        }
+        ws.simple_query(&tx)
+            .await
+            .map_err(|e| crate::read::map_source_timeout_err(e, dl))?;
+    }
+    ws.copy_out_start(sql)
+        .await
+        .map_err(|e| crate::read::map_source_timeout_err(e, dl))
+}
+
 async fn try_fused_pg_agg(
     p: &Plan,
     t0: std::time::Instant,
@@ -10923,6 +11108,7 @@ async fn try_fused_pg_agg(
         && matches!(sel_encs[grp_pg_idx[0]], FusedPgSelCol::Utf8 { .. })
         && matches!(sel_encs[grp_pg_idx[1]], FusedPgSelCol::Utf8 { .. });
 
+    let dl = sql_deadline();
     let mut handles = Vec::with_capacity(pg_sqls.len());
     for sql in pg_sqls {
         let url = clean_url.clone();
@@ -10942,18 +11128,9 @@ async fn try_fused_pg_agg(
             } else {
                 crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
             };
-            let start_res = async {
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await
-            }
-            .await;
-            if start_res.is_err() && from_pool {
+            let start_res = fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await;
+            let timed_out = dl.is_some_and(|d| d <= std::time::Instant::now());
+            if start_res.is_err() && from_pool && !timed_out {
                 let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
                 let _ = fresh.simple_query("SET jit = off").await;
                 _rcv = if fresh.raw_fd() >= 0 {
@@ -10962,14 +11139,7 @@ async fn try_fused_pg_agg(
                     crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
                 };
                 ws = fresh;
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await?;
+                fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await?;
             } else {
                 start_res?;
             }
@@ -10994,7 +11164,10 @@ async fn try_fused_pg_agg(
 
             while !eof_trailer
                 && !abort.load(std::sync::atomic::Ordering::Relaxed)
-                && ws.copy_out_next(&mut piece, 256 << 10).await?
+                && ws
+                    .copy_out_next(&mut piece, 256 << 10)
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?
             {
                 let use_carry = !carry.is_empty();
                 if use_carry {
@@ -11441,7 +11614,7 @@ async fn try_fused_pg_agg(
                     carry.clear();
                 }
             }
-            if snap.is_some() {
+            if snap.is_some() || dl.is_some() {
                 let _ = ws.simple_query("COMMIT").await;
             }
             if !abort.load(std::sync::atomic::Ordering::Acquire) {
@@ -11838,6 +12011,7 @@ async fn try_fused_join(
     let my_sockets = crate::rcvbuf::Sockets::plan(n_my_tasks.max(1));
     let mut my_handles: futures::stream::FuturesUnordered<tokio::task::JoinHandle<Result<u64>>> =
         futures::stream::FuturesUnordered::new();
+    let dl = sql_deadline();
     let my_url_arc: Arc<str> = Arc::from(bside.url.as_str());
     for (rlo, rhi, sql) in my_sqls {
         let url = Arc::clone(&my_url_arc);
@@ -11846,12 +12020,24 @@ async fn try_fused_join(
         let sgroups = Arc::clone(&shared_groups);
         let abort = Arc::clone(&fallback_flag);
         my_handles.push(tokio::spawn(async move {
-            let (mut w, from_pool) = crate::wire::mywire::MyWire::connect_pooled(&url).await?;
+            // B225: Timed SQL Studio reads on MySQL/MariaDB MUST use a dedicated non-pooled
+            // socket so session timeout settings can never leak back to the pool.
+            let (mut w, from_pool) = if dl.is_some() {
+                (crate::wire::mywire::MyWire::connect(&url).await?, false)
+            } else {
+                crate::wire::mywire::MyWire::connect_pooled(&url).await?
+            };
             let mut _rcv = if w.raw_fd() >= 0 {
                 crate::rcvbuf::apply(w.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
             } else {
                 crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
             };
+            if let Some(d) = dl {
+                let rem_ms = crate::read::remaining_timeout_ms(d)?;
+                w.exec(&crate::source::mysql::mysql_set_timeout_sql(w.is_mariadb(), rem_ms))
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?;
+            }
             let (sid, ncols) = match w.prepare(&sql).await {
                 Ok(v) => v,
                 Err(_) if from_pool => {
@@ -11865,9 +12051,11 @@ async fn try_fused_join(
                     w = fresh;
                     v
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(crate::read::map_source_timeout_err(e, dl)),
             };
-            w.execute(sid).await?;
+            w.execute(sid)
+                .await
+                .map_err(|e| crate::read::map_source_timeout_err(e, dl))?;
             let nbm = (ncols + 7 + 2) / 8;
             let map_slice = map.as_slice();
             let map_len = map_slice.len();
@@ -12054,13 +12242,16 @@ async fn try_fused_join(
                         count += 1;
                         Ok(())
                     })
-                    .await?;
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?;
                 if !more {
                     break;
                 }
             }
             w.stmt_close(sid).await?;
-            w.return_pooled(&url);
+            if dl.is_none() {
+                w.return_pooled(&url);
+            }
             Ok::<u64, Error>(count)
         }));
     }
@@ -12089,18 +12280,9 @@ async fn try_fused_join(
             } else {
                 crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
             };
-            let start_res = async {
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await
-            }
-            .await;
-            if start_res.is_err() && from_pool {
+            let start_res = fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await;
+            let timed_out = dl.is_some_and(|d| d <= std::time::Instant::now());
+            if start_res.is_err() && from_pool && !timed_out {
                 from_pool = false;
                 let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
                 let _ = fresh.simple_query("SET jit = off").await;
@@ -12110,14 +12292,7 @@ async fn try_fused_join(
                     crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::Pg)
                 };
                 ws = fresh;
-                if let Some(sn) = &snap {
-                    ws.simple_query(&format!(
-                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '{}'",
-                        sn.replace('\'', "''")
-                    ))
-                    .await?;
-                }
-                ws.copy_out_start(&sql).await?;
+                fused_pg_copy_start(&mut ws, snap.as_deref(), dl, &sql).await?;
             } else {
                 start_res?;
             }
@@ -12141,7 +12316,11 @@ async fn try_fused_join(
                 // Pre-drain up to 4 × 256 KiB (1 MiB) while MySQL finishes its tail.
                 while pre_chunks.len() < 4 && *rx.borrow() == 0 {
                     let mut buf = Vec::with_capacity(264 << 10);
-                    if !ws.copy_out_next(&mut buf, 256 << 10).await? {
+                    if !ws
+                        .copy_out_next(&mut buf, 256 << 10)
+                        .await
+                        .map_err(|e| crate::read::map_source_timeout_err(e, dl))?
+                    {
                         pre_eof = true;
                         break;
                     }
@@ -12347,10 +12526,15 @@ async fn try_fused_join(
                 eof_trailer = true;
             }
             let mut piece: Vec<u8> = Vec::with_capacity(264 << 10);
-            while !eof_trailer && ws.copy_out_next(&mut piece, 256 << 10).await? {
+            while !eof_trailer
+                && ws
+                    .copy_out_next(&mut piece, 256 << 10)
+                    .await
+                    .map_err(|e| crate::read::map_source_timeout_err(e, dl))?
+            {
                 process_piece(&piece, &mut eof_trailer)?;
             }
-            if snap.is_some() {
+            if snap.is_some() || dl.is_some() {
                 ws.simple_query("COMMIT").await?;
             }
             ws.return_read_pooled(&url);
@@ -13607,6 +13791,7 @@ async fn join_pass(
                 0
             };
             if cost > c.budget {
+                shared_sql_release_build();
                 if dbg() {
                     ledger::mark(
                         "build over its budget",
@@ -13634,6 +13819,7 @@ async fn join_pass(
                 }
                 return Ok(false);
             }
+            shared_sql_track_build(cost)?;
             if let (Some(e), Some(a)) = (early.as_mut(), direct.as_ref()) {
                 let ng = groups.keys.len();
                 e.drain(p, &ptys, pkey, &|k| direct_look(a, k), ng, accs, hit, false).await?;
@@ -14373,6 +14559,7 @@ async fn join_pass(
             }
         }
     }
+    shared_sql_release_build();
     if c.rest.is_empty() || c.direct_slab.borrow().is_empty() {
         crate::trim_heap();
     }
@@ -17723,20 +17910,332 @@ mod tests {
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_tbl}`")).execute(&my_pool).await;
     }
 
-    #[test]
-    fn b231_unit_shared_group_budget_scales_with_active_statements() {
+    #[tokio::test]
+    async fn b231_unit_shared_budget_off_by_default_and_raii_cleanup_all_exits() {
         const MB: u64 = 1 << 20;
-        assert_eq!(group_budget_for(None, 1), 512 * MB);
-        assert_eq!(group_budget_for(None, 4), 512 * MB);
-        // 256 MiB cage: 1 active = 32 MiB (unchanged), 2 active = 16 MiB each, 4+ = 8 MiB floor
-        assert_eq!(group_budget_for(Some(256 * MB), 0), 32 * MB);
-        assert_eq!(group_budget_for(Some(256 * MB), 1), 32 * MB);
-        assert_eq!(group_budget_for(Some(256 * MB), 2), 16 * MB);
-        assert_eq!(group_budget_for(Some(256 * MB), 4), 8 * MB);
-        assert_eq!(group_budget_for(Some(256 * MB), 8), 8 * MB);
-        // 1 GiB cage: 1 active = 128 MiB, 2 active = 64 MiB
-        assert_eq!(group_budget_for(Some(1024 * MB), 1), 128 * MB);
-        assert_eq!(group_budget_for(Some(1024 * MB), 2), 64 * MB);
+        // Condition 2: Disabled by default in apitap-lib; per-statement group_budget unchanged.
+        set_sql_shared_budget_bytes(None);
+        assert_eq!(sql_shared_budget_bytes(), None);
+        assert_eq!(group_budget_for(None, None), 512 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), None), 32 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), Some(80 * MB)), 32 * MB);
+        assert_eq!(group_budget_for(Some(256 * MB), Some(16 * MB)), 16 * MB);
+
+        // When disabled, tracking is a no-op and counter stays 0.
+        statement_scope_with_deadline(None, async {
+            shared_sql_track_build(200 * MB).unwrap();
+            shared_sql_track_group(200 * MB).unwrap();
+            assert_eq!(sql_shared_used_bytes(), 0);
+        })
+        .await;
+        assert_eq!(sql_shared_used_bytes(), 0);
+
+        // Condition 4: Enabled (e.g. 80 MiB by agent): counter ALWAYS returns to 0 after
+        // normal completion, shared-budget error, cancellation/drop, AND panic unwind.
+        set_sql_shared_budget_bytes(Some(80 * MB));
+
+        // 4a. Normal completion + concurrent refusal when combined > 80 MiB
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let t1 = tokio::spawn(statement_scope_with_deadline(None, async move {
+            shared_sql_track_build(30 * MB).unwrap();
+            shared_sql_track_group(25 * MB).unwrap();
+            assert_eq!(sql_shared_used_bytes(), 55 * MB);
+            let _ = held_tx.send(());
+            let _ = done_rx.await;
+        }));
+        held_rx.await.unwrap();
+        let err = statement_scope_with_deadline(None, async {
+            shared_sql_track_build(10 * MB).unwrap();
+            assert_eq!(sql_shared_used_bytes(), 65 * MB);
+            // 65 + 20 = 85 MiB > 80 MiB -> refused cleanly!
+            shared_sql_track_group(20 * MB)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exceeded shared memory budget"), "unexpected err: {err}");
+        // Second statement's 10 MiB build was released on drop; only t1's 55 MiB remains.
+        assert_eq!(sql_shared_used_bytes(), 55 * MB);
+        let _ = done_tx.send(());
+        t1.await.unwrap();
+        assert_eq!(sql_shared_used_bytes(), 0);
+
+        // 4b. Cancellation / abort
+        let (c_tx, c_rx) = tokio::sync::oneshot::channel::<()>();
+        let t_cancel = tokio::spawn(statement_scope_with_deadline(None, async move {
+            shared_sql_track_build(20 * MB).unwrap();
+            shared_sql_track_group(15 * MB).unwrap();
+            let _ = c_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        c_rx.await.unwrap();
+        assert_eq!(sql_shared_used_bytes(), 35 * MB);
+        t_cancel.abort();
+        let _ = t_cancel.await;
+        assert_eq!(sql_shared_used_bytes(), 0);
+
+        // 4c. Panic unwind
+        let t_panic = tokio::spawn(statement_scope_with_deadline(None, async move {
+            shared_sql_track_build(12 * MB).unwrap();
+            shared_sql_track_group(18 * MB).unwrap();
+            assert_eq!(sql_shared_used_bytes(), 30 * MB);
+            panic!("simulated panic during SQL execution");
+        }));
+        assert!(t_panic.await.is_err());
+        assert_eq!(sql_shared_used_bytes(), 0);
+
+        // Leave disabled for other unit tests.
+        set_sql_shared_budget_bytes(None);
+    }
+
+    #[test]
+    fn b231_unit_large_text_keys_trigger_by_bytes_before_1024_groups() {
+        // Condition 3: Rows with large text/JSON payloads (~256 KiB each) cross a 1 MiB
+        // boundary after only 4 groups, so byte-based checking triggers well before 1024 groups.
+        let mut g = Groups::default();
+        let big = vec![b'x'; 256 << 10];
+        let mut checks_triggered = 0usize;
+        for i in 0..20u32 {
+            let mut key = Vec::with_capacity(4 + big.len());
+            key.extend_from_slice(&i.to_le_bytes());
+            key.extend_from_slice(&big);
+            let prev_len = g.keys.len();
+            let prev_mb = g.bytes >> 20;
+            let _ = g.id(&key).unwrap();
+            if g.keys.len() > prev_len && ((g.keys.len() & 1023) == 0 || (g.bytes >> 20) > prev_mb) {
+                checks_triggered += 1;
+            }
+        }
+        assert!(g.keys.len() < 1024);
+        assert!(
+            checks_triggered >= 4,
+            "expected byte-threshold checks every +1 MiB well before 1024 groups, got {checks_triggered}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires live Postgres 16 + MySQL 8.4 + ClickHouse 24.8 (TEST_PG_DSN, TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b231_real_db_concurrent_joins_with_cdc_and_full_load() {
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let budget_mib: u64 = std::env::var("B231_SHARED_BUDGET_MIB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(80);
+        let phase = std::env::var("B231_PHASE").unwrap_or_else(|_| "run".to_string());
+        let tbl = std::env::var("B231_TABLE").unwrap_or_else(|_| "b231_berat".to_string());
+
+        if phase == "prep" || phase == "all" {
+            let pg_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&pg_dsn)
+                .await
+                .unwrap();
+            let my_pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(4)
+                .connect(&my_dsn)
+                .await
+                .unwrap();
+            sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\"")).execute(&pg_pool).await.unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE public.\"{tbl}\" (id INT PRIMARY KEY, k INT NOT NULL, isi TEXT NOT NULL)"
+            ))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO public.\"{tbl}\" SELECT g, (g % 20) + 1, 'pg_' || lpad(g::text, 10, '0') || '_' || repeat('x', 40) FROM generate_series(1, 60000) g"
+            ))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+            sqlx::query("DROP TABLE IF EXISTS public.b231_copy_src").execute(&pg_pool).await.unwrap();
+            sqlx::query("CREATE TABLE public.b231_copy_src (id INT PRIMARY KEY, payload TEXT NOT NULL)")
+                .execute(&pg_pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO public.b231_copy_src SELECT g, repeat('c', 120) || '_' || g::text FROM generate_series(1, 100000) g",
+            )
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`")).execute(&my_pool).await.unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{tbl}` (id INT PRIMARY KEY, k INT NOT NULL, isi VARCHAR(80) NOT NULL)"
+            ))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+            let mut vals = Vec::with_capacity(1000);
+            for start in (1..=60000).step_by(1000) {
+                vals.clear();
+                for g in start..start + 1000 {
+                    vals.push(format!("({g},{},'my_{g:010}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')", (g % 20) + 1));
+                }
+                let q = format!("INSERT INTO `{tbl}` VALUES {}", vals.join(","));
+                sqlx::query(&q).execute(&my_pool).await.unwrap();
+            }
+
+            sqlx::query("DROP TABLE IF EXISTS b231_cdc_live").execute(&my_pool).await.unwrap();
+            sqlx::query("CREATE TABLE b231_cdc_live (id INT PRIMARY KEY, v INT NOT NULL, note VARCHAR(100) NOT NULL)")
+                .execute(&my_pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO b231_cdc_live VALUES (1,1,'seed'),(2,2,'seed'),(3,3,'seed')")
+                .execute(&my_pool)
+                .await
+                .unwrap();
+            eprintln!("[b231-c5] PREP done");
+            if phase == "prep" {
+                return;
+            }
+        }
+
+        // Enable shared SQL memory budget just like the VPC agent does.
+        set_sql_shared_budget_bytes(Some(budget_mib << 20));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut sources = HashMap::new();
+        sources.insert("pg".to_string(), pg_dsn.clone());
+        sources.insert("my".to_string(), my_dsn.clone());
+
+        // Seed CDC initial copy first so CDC loop is actively streaming binlog deltas
+        let cdc_opts = crate::TransferOptions {
+            mode: crate::Mode::LogBased,
+            ..Default::default()
+        };
+        let _ = crate::transfer(&my_dsn, &ch_dsn, "b231_cdc_live", &cdc_opts)
+            .await
+            .expect("CDC seed transfer must succeed");
+
+        // Continuous MySQL writer feeding CDC
+        let my_writer_dsn = my_dsn.clone();
+        let stop_w = Arc::clone(&stop);
+        let writer = tokio::spawn(async move {
+            let pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(2)
+                .connect(&my_writer_dsn)
+                .await
+                .unwrap();
+            let mut next_id = 100i32;
+            while !stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = sqlx::query("INSERT INTO b231_cdc_live VALUES (?, ?, 'live_write') ON DUPLICATE KEY UPDATE v = v + 1")
+                    .bind(next_id)
+                    .bind(next_id)
+                    .execute(&pool)
+                    .await;
+                next_id += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            next_id - 100
+        });
+
+        // Workload A: Continuous CDC loop on its own blocking worker sharing the SAME tokio runtime
+        let rt_handle = tokio::runtime::Handle::current();
+        let cdc_my = my_dsn.clone();
+        let cdc_ch = ch_dsn.clone();
+        let stop_c = Arc::clone(&stop);
+        let h_cdc = rt_handle.clone();
+        let cdc_thread = tokio::task::spawn_blocking(move || {
+            h_cdc.block_on(async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    ..Default::default()
+                };
+                let mut cycles = 0u64;
+                let mut total_rows = 0u64;
+                while !stop_c.load(std::sync::atomic::Ordering::Acquire) {
+                    let rep = crate::transfer(&cdc_my, &cdc_ch, "b231_cdc_live", &opts)
+                        .await
+                        .expect("CDC must NEVER fail due to SQL Studio shared budget");
+                    cycles += 1;
+                    total_rows += rep.rows;
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+                (cycles, total_rows)
+            })
+        });
+
+        // Workload B: Concurrent initial Full load (100k rows PG -> CH)
+        let copy_pg = pg_dsn.clone();
+        let copy_ch = ch_dsn.clone();
+        let h_copy = rt_handle.clone();
+        let copy_thread = tokio::task::spawn_blocking(move || {
+            h_copy.block_on(async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::Replace,
+                    ..Default::default()
+                };
+                crate::transfer(&copy_pg, &copy_ch, "public.b231_copy_src", &opts)
+                    .await
+                    .expect("Initial Full load must NEVER fail due to SQL Studio shared budget")
+            })
+        });
+
+        // Workloads C & D: TWO concurrent heavy many-to-many JOINs on blocking workers
+        // sharing the same tokio runtime (exact match for agent-rs `run_sql_blocking_with_outer_timeout`)
+        let heavy_sql = format!(
+            "SELECT a.isi, b.isi AS isi2 FROM pg.{tbl} a JOIN my.{tbl} b ON a.k = b.k ORDER BY a.isi DESC, b.isi LIMIT 5"
+        );
+        let s1 = sources.clone();
+        let q1 = heavy_sql.clone();
+        let h1 = rt_handle.clone();
+        let j1 = tokio::task::spawn_blocking(move || {
+            h1.block_on(run_with_timeout(&q1, &s1, Some(std::time::Duration::from_secs(30))))
+        });
+        let s2 = sources.clone();
+        let q2 = heavy_sql.clone();
+        let h2 = rt_handle.clone();
+        let j2 = tokio::task::spawn_blocking(move || {
+            h2.block_on(run_with_timeout(&q2, &s2, Some(std::time::Duration::from_secs(30))))
+        });
+
+        let (r1, r2, copy_rep) = tokio::join!(j1, j2, copy_thread);
+        let e1 = match r1.unwrap() {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("heavy JOIN #1 must be refused cleanly"),
+        };
+        let e2 = match r2.unwrap() {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("heavy JOIN #2 must be refused cleanly"),
+        };
+        let copy_rep = copy_rep.unwrap();
+        assert_eq!(copy_rep.rows, 100_000, "Full load must copy all 100,000 rows");
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let (cdc_cycles, cdc_rows) = cdc_thread.await.unwrap();
+        let written = writer.await.unwrap();
+        assert!(cdc_cycles >= 1, "CDC must complete at least one cycle concurrently");
+        assert_eq!(sql_shared_used_bytes(), 0, "shared SQL counter must return to 0");
+
+        // Normal queries that succeeded before at 256 MB MUST still succeed!
+        let normal_join = run_with_timeout(
+            &format!(
+                "SELECT a.k, COUNT(*) AS cnt FROM pg.{tbl} a JOIN my.{tbl} b ON a.k = b.k WHERE a.id <= 4000 AND b.id <= 4000 GROUP BY a.k ORDER BY a.k"
+            ),
+            &sources,
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect("normal filtered cross-source JOIN must still succeed at 256 MB");
+        assert_eq!(normal_join.batch.rows, 20);
+        let normal_agg = run_with_timeout(
+            &format!("SELECT k, COUNT(*) AS cnt, MAX(id) AS mx FROM pg.{tbl} GROUP BY k ORDER BY k"),
+            &sources,
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .expect("normal single-table 60k-row aggregate must still succeed at 256 MB");
+        assert_eq!(normal_agg.batch.rows, 20);
+        assert_eq!(sql_shared_used_bytes(), 0);
+        set_sql_shared_budget_bytes(None);
+
+        eprintln!(
+            "[b231-c5] PASS ({budget_mib} MiB cap): J1='{e1}' | J2='{e2}' | FullLoad={} rows | CDC={} cycles ({} rows, {} written) | normal_join=20 normal_agg=20 | used_after=0",
+            copy_rep.rows, cdc_cycles, cdc_rows, written
+        );
     }
 
     #[tokio::test]
