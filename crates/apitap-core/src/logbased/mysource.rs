@@ -2635,16 +2635,20 @@ pub(crate) async fn drain_binlog(
                                             // and DROP+readd so previously copied destination rows
                                             // do not silently read NULL under the renamed column or
                                             // retain stale pre-DROP values. On `changelog` pipelines
-                                            // historical rows keeping the old column name (and NULL
-                                            // in the new column) is accurate history — let `live_cols`
-                                            // replay and verify column order without forcing Resync all.
-                                            if !changelog {
-                                                let exact_before: Option<&[String]> =
-                                                    match sess.live_cols.get(&q) {
-                                                        Some(LiveColState::Exact(c)) => Some(c.as_slice()),
-                                                        _ => None,
-                                                    };
-                                                if let Some((old_n, new_n)) = ops.iter().find_map(|op| match op {
+                                            // normal renames keep historical rows intact without
+                                            // forcing Resync all, EXCEPT when `old_name` still
+                                            // exists in the live source catalog (column swap or
+                                            // RENAME a TO b followed by ADD COLUMN a), which agent
+                                            // B233 PII checks cannot detect because `a` is not
+                                            // missing from the source schema.
+                                            let exact_before: Option<&[String]> =
+                                                match sess.live_cols.get(&q) {
+                                                    Some(LiveColState::Exact(c)) => Some(c.as_slice()),
+                                                    _ => None,
+                                                };
+                                            let renamed_pairs: Vec<(&str, &str)> = ops
+                                                .iter()
+                                                .filter_map(|op| match op {
                                                     crate::logbased::myalter::ColOp::Rename {
                                                         old_name,
                                                         new_name,
@@ -2667,7 +2671,10 @@ pub(crate) async fn drain_binlog(
                                                         }
                                                     }
                                                     _ => None,
-                                                }) {
+                                                })
+                                                .collect();
+                                            if !changelog {
+                                                if let Some(&(old_n, new_n)) = renamed_pairs.first() {
                                                     sess.note_refused_rename(
                                                         &q,
                                                         Some((old_n.to_string(), new_n.to_string())),
@@ -2697,15 +2704,16 @@ pub(crate) async fn drain_binlog(
                                                     })
                                                     .collect();
                                                 if !dropped_names.is_empty() {
-                                                    if !sess.st.schemas.contains_key(&q) {
-                                                        if let Some((db_n, bare_n)) = q.split_once('.')
-                                                        {
-                                                            let sc = fetch_schema(pool, db_n, bare_n)
-                                                                .await?;
-                                                            sess.st.schemas.insert(q.clone(), sc);
-                                                        }
-                                                    }
-                                                    if let Some(sc) = sess.st.schemas.get(&q) {
+                                                    if let Some((db_n, bare_n)) = q.split_once('.')
+                                                    {
+                                                        // Always read the live source catalog here:
+                                                        // `sess.st.schemas` was seeded during
+                                                        // `resolve()` before `master_position`, so
+                                                        // a plain `DROP COLUMN` in that gap still
+                                                        // appears in the cached schema and would be
+                                                        // falsely rejected as drop-and-readd.
+                                                        let sc = fetch_schema(pool, db_n, bare_n)
+                                                            .await?;
                                                         for dname in dropped_names {
                                                             if sc
                                                                 .names
@@ -2734,6 +2742,31 @@ pub(crate) async fn drain_binlog(
                                                                     ),
                                                                 ));
                                                             }
+                                                        }
+                                                    }
+                                                }
+                                            } else if !renamed_pairs.is_empty() {
+                                                // Changelog mode: refuse RENAME a TO b when `a`
+                                                // still exists in the live source catalog (column
+                                                // swap or RENAME a TO b followed by ADD COLUMN a).
+                                                if let Some((db_n, bare_n)) = q.split_once('.') {
+                                                    let sc = fetch_schema(pool, db_n, bare_n).await?;
+                                                    for &(old_n, new_n) in &renamed_pairs {
+                                                        if sc
+                                                            .names
+                                                            .iter()
+                                                            .any(|c| c.eq_ignore_ascii_case(old_n))
+                                                        {
+                                                            sess.note_refused_rename(
+                                                                &q,
+                                                                Some((
+                                                                    old_n.to_string(),
+                                                                    new_n.to_string(),
+                                                                )),
+                                                            );
+                                                            return Err(Error::InvalidInput(
+                                                                mysql_renamed_error(&q, old_n, new_n),
+                                                            ));
                                                         }
                                                     }
                                                 }
@@ -7819,6 +7852,31 @@ mod tests {
         assert_eq!(cl_r2.trim(), "2\tnew2", "changelog renamed col row 2 mismatch: {cl_r2:?}");
         eprintln!("[b204-rev] PASS Point 3 changelog RENAME on {ver}");
 
+        // 2b) Non-changelog CDC rename: BOTH first refusal AND second latched retry via `run.rs`
+        //     must repeat `renamed column \`v\` to \`v_renamed\` in the binlog` + recovery guidance.
+        let t_ren_latch = format!("b204_cdc_ren_latch_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_latch}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_ren_latch}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_ren_latch}` VALUES (1, 'old1')")).execute(&pool).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren_latch}"), &make_opts(&t_ren_latch, false))).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_ren_latch}` CHANGE COLUMN v v_renamed VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_ren_latch}` VALUES (2, 'new2')")).execute(&pool).await.unwrap();
+        let err1 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren_latch}"), &make_opts(&t_ren_latch, false)))
+            .await
+            .expect_err("first transfer after CDC rename must refuse")
+            .to_string();
+        let expected_rename = format!("log_based: {my_db}.{t_ren_latch} renamed column `v` to `v_renamed` in the binlog");
+        assert!(err1.contains(&expected_rename), "first refusal missing rename detail: {err1}");
+        assert!(err1.contains("changing columns again will not recover it"), "first refusal missing recovery detail: {err1}");
+        let err2 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren_latch}"), &make_opts(&t_ren_latch, false)))
+            .await
+            .expect_err("second transfer after CDC rename must stay latched")
+            .to_string();
+        assert!(err2.contains(&expected_rename), "second latched refusal (run.rs) missing rename detail: {err2}");
+        assert!(err2.contains("changing columns again will not recover it"), "second latched refusal missing recovery detail: {err2}");
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_latch}`")).execute(&pool).await;
+        eprintln!("[b204-rev] PASS latched CDC rename retry message on {ver}");
+
         // 3) Point 6: `binlog_row_metadata=FULL` wide-table (50 cols, 300 small txs) benchmark
         if run_full_bench {
             let orig_meta: String = sqlx::query_scalar("SELECT CAST(@@global.binlog_row_metadata AS CHAR)").fetch_one(&pool).await.unwrap();
@@ -7851,5 +7909,357 @@ mod tests {
             let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
         }
         let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+    }
+
+    /// QA regression test: a plain `DROP COLUMN` executed after `resolve()` read
+    /// `c.schema` and before `master_position` captured the window end must NOT
+    /// be falsely refused as drop-and-readd, whereas a real `DROP COLUMN`
+    /// followed by `ADD COLUMN` in the same window must still be refused.
+    #[tokio::test]
+    #[ignore = "requires live MySQL via TEST_MY_DSN"]
+    async fn real_db_b204_drop_column_between_resolve_and_master_position() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let my_db = my_dsn
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        let tag = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 100_000
+        );
+        let wire_url = crate::dialect::mysql::secure_url(&my_dsn);
+        let global_checksum: String =
+            sqlx::query_scalar("SELECT CAST(@@global.binlog_checksum AS CHAR)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let no_checksum = global_checksum.eq_ignore_ascii_case("NONE");
+
+        // Case A: plain DROP COLUMN happens AFTER `resolve()` cached pre-DROP schema
+        // and BEFORE `master_position` captures `stop_line`.
+        let t_plain = format!("b204_drop_gap_{tag}");
+        let q_plain = format!("{my_db}.{t_plain}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_plain}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_plain}` (id BIGINT PRIMARY KEY, v VARCHAR(32), extra VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_plain}` VALUES (1, 'before', 'e1')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (start_file, start_pos) = master_position(&pool).await.unwrap();
+        let pre_drop_schema = fetch_schema(&pool, &my_db, &t_plain).await.unwrap();
+        assert!(
+            pre_drop_schema.names.iter().any(|c| c == "extra"),
+            "pre-DROP schema must still contain extra"
+        );
+
+        // Execute plain DROP COLUMN + post-DROP insert in the gap before master_position.
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_plain}` DROP COLUMN extra"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_plain}` VALUES (2, 'after_drop')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (end_file, end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(start_file, end_file, "binlog rotated mid-test");
+        let start_u = pack_pos(&start_file, start_pos);
+        let stop_u = pack_pos(&end_file, end_pos);
+
+        let mut w = MyWire::connect(&wire_url).await.unwrap();
+        w.binlog_dump(910_001, &start_file, start_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let refused1: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>> =
+            Default::default();
+        let mut sess = MySession {
+            no_checksum,
+            file: start_file.clone(),
+            tracked: [(q_plain.clone(), vec!["id".to_string()])].into_iter().collect(),
+            refused_tables: Some(std::sync::Arc::clone(&refused1)),
+            ..Default::default()
+        };
+        // Seed stale pre-DROP schema just like `myrun.rs::drain_windows` does from `c.schema`.
+        sess.st.schemas.insert(q_plain.clone(), pre_drop_schema);
+        sess.live_cols.insert(
+            q_plain.clone(),
+            LiveColState::Exact(vec!["id".into(), "v".into(), "extra".into()]),
+        );
+
+        let out = drain_binlog(&mut w, &pool, &mut sess, start_u, stop_u, 15, 4 << 20, false, None)
+            .await
+            .expect("plain DROP COLUMN between resolve() and master_position must NOT be refused");
+        assert!(
+            refused1.lock().unwrap().is_empty(),
+            "plain DROP COLUMN must not latch refusal: {:?}",
+            *refused1.lock().unwrap()
+        );
+        assert!(
+            out.events() >= 1,
+            "post-DROP row must be captured in drain outcome"
+        );
+        eprintln!("[b204-drop-gap] PASS Case A: plain DROP between resolve() and master_position succeeded");
+
+        // Case B: real DROP COLUMN followed by ADD COLUMN of same name in the same window -> MUST refuse.
+        let t_readd = format!("b204_drop_readd_{tag}");
+        let q_readd = format!("{my_db}.{t_readd}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_readd}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_readd}` (id BIGINT PRIMARY KEY, v VARCHAR(32), extra VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_readd}` VALUES (1, 'before', 'e1')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (start_file2, start_pos2) = master_position(&pool).await.unwrap();
+        let pre_schema2 = fetch_schema(&pool, &my_db, &t_readd).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_readd}` DROP COLUMN extra"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_readd}` ADD COLUMN extra VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_readd}` VALUES (2, 'readded', 'e2')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (end_file2, end_pos2) = master_position(&pool).await.unwrap();
+        assert_eq!(start_file2, end_file2, "binlog rotated mid-test");
+        let start_u2 = pack_pos(&start_file2, start_pos2);
+        let stop_u2 = pack_pos(&end_file2, end_pos2);
+
+        let mut w2 = MyWire::connect(&wire_url).await.unwrap();
+        w2.binlog_dump(910_002, &start_file2, start_pos2, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let refused2: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>> =
+            Default::default();
+        let mut sess2 = MySession {
+            no_checksum,
+            file: start_file2.clone(),
+            tracked: [(q_readd.clone(), vec!["id".to_string()])].into_iter().collect(),
+            refused_tables: Some(std::sync::Arc::clone(&refused2)),
+            ..Default::default()
+        };
+        sess2.st.schemas.insert(q_readd.clone(), pre_schema2);
+        sess2.live_cols.insert(
+            q_readd.clone(),
+            LiveColState::Exact(vec!["id".into(), "v".into(), "extra".into()]),
+        );
+
+        let err_readd = match drain_binlog(&mut w2, &pool, &mut sess2, start_u2, stop_u2, 15, 4 << 20, false, None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("DROP COLUMN followed by ADD COLUMN must still be refused"),
+        };
+        assert!(
+            err_readd.contains("followed by re-adding"),
+            "unexpected error for DROP+ADD: {err_readd}"
+        );
+        assert!(
+            refused2.lock().unwrap().iter().any(|(t, _)| t == &q_readd),
+            "DROP+ADD must latch refusal"
+        );
+        eprintln!("[b204-drop-gap] PASS Case B: DROP+ADD in same window still refused");
+
+        // Case C: Changelog RENAME a TO b followed by ADD COLUMN a -> MUST refuse
+        // because `a` still exists in live source catalog (B233 cannot detect it).
+        let t_cl_readd = format!("b204_cl_ren_readd_{tag}");
+        let q_cl_readd = format!("{my_db}.{t_cl_readd}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_readd}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_cl_readd}` (id BIGINT PRIMARY KEY, email VARCHAR(64))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_readd}` VALUES (1, 'a@example.com')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (sf3, sp3) = master_position(&pool).await.unwrap();
+        let pre_sc3 = fetch_schema(&pool, &my_db, &t_cl_readd).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_readd}` CHANGE COLUMN email email_bak VARCHAR(64)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_readd}` ADD COLUMN email VARCHAR(64)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_readd}` VALUES (2, 'leak@example.com', 'new@example.com')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (ef3, ep3) = master_position(&pool).await.unwrap();
+        assert_eq!(sf3, ef3);
+        let su3 = pack_pos(&sf3, sp3);
+        let eu3 = pack_pos(&ef3, ep3);
+        let mut w3 = MyWire::connect(&wire_url).await.unwrap();
+        w3.binlog_dump(910_003, &sf3, sp3, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let refused3: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>> =
+            Default::default();
+        let mut sess3 = MySession {
+            no_checksum,
+            file: sf3.clone(),
+            tracked: [(q_cl_readd.clone(), vec!["id".to_string()])].into_iter().collect(),
+            refused_tables: Some(std::sync::Arc::clone(&refused3)),
+            ..Default::default()
+        };
+        sess3.st.schemas.insert(q_cl_readd.clone(), pre_sc3);
+        sess3.live_cols.insert(
+            q_cl_readd.clone(),
+            LiveColState::Exact(vec!["id".into(), "email".into()]),
+        );
+        let err_cl_readd = match drain_binlog(&mut w3, &pool, &mut sess3, su3, eu3, 15, 4 << 20, true, None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("changelog RENAME email->email_bak + ADD email must be refused"),
+        };
+        assert!(
+            err_cl_readd.contains("renamed column `email` to `email_bak` in the binlog"),
+            "unexpected changelog rename+add error: {err_cl_readd}"
+        );
+        assert!(
+            refused3.lock().unwrap().iter().any(|(t, r)| t == &q_cl_readd && r.as_ref() == Some(&("email".into(), "email_bak".into()))),
+            "changelog rename+add must latch rename pair: {:?}",
+            *refused3.lock().unwrap()
+        );
+        eprintln!("[b204-drop-gap] PASS Case C: changelog RENAME a->b + ADD a refused");
+
+        // Case D: Changelog column swap (a <-> b) -> MUST refuse because `a` still exists.
+        let t_cl_swap = format!("b204_cl_swap_{tag}");
+        let q_cl_swap = format!("{my_db}.{t_cl_swap}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_swap}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_cl_swap}` (id BIGINT PRIMARY KEY, a VARCHAR(32), b VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_swap}` VALUES (1, 'secret', 'public')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (sf4, sp4) = master_position(&pool).await.unwrap();
+        let pre_sc4 = fetch_schema(&pool, &my_db, &t_cl_swap).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_swap}` CHANGE COLUMN a tmp_col VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_swap}` CHANGE COLUMN b a VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_swap}` CHANGE COLUMN tmp_col b VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_swap}` VALUES (2, 'pub2', 'sec2')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (ef4, ep4) = master_position(&pool).await.unwrap();
+        assert_eq!(sf4, ef4);
+        let su4 = pack_pos(&sf4, sp4);
+        let eu4 = pack_pos(&ef4, ep4);
+        let mut w4 = MyWire::connect(&wire_url).await.unwrap();
+        w4.binlog_dump(910_004, &sf4, sp4, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess4 = MySession {
+            no_checksum,
+            file: sf4.clone(),
+            tracked: [(q_cl_swap.clone(), vec!["id".to_string()])].into_iter().collect(),
+            ..Default::default()
+        };
+        sess4.st.schemas.insert(q_cl_swap.clone(), pre_sc4);
+        sess4.live_cols.insert(
+            q_cl_swap.clone(),
+            LiveColState::Exact(vec!["id".into(), "a".into(), "b".into()]),
+        );
+        let err_cl_swap = match drain_binlog(&mut w4, &pool, &mut sess4, su4, eu4, 15, 4 << 20, true, None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("changelog column swap a<->b must be refused"),
+        };
+        assert!(
+            err_cl_swap.contains("renamed column `a` to `tmp_col` in the binlog")
+                || err_cl_swap.contains("renamed column `b` to `a` in the binlog"),
+            "unexpected changelog swap error: {err_cl_swap}"
+        );
+        eprintln!("[b204-drop-gap] PASS Case D: changelog column swap a<->b refused");
+
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_plain}`")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_readd}`")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_readd}`")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_swap}`")).execute(&pool).await;
     }
 }

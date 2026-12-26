@@ -1793,9 +1793,10 @@ async fn run_group_mysql(
                         ))
                     })?;
                     if st.refused {
-                        return Err(Error::InvalidInput(mysource::mysql_refused_error(
+                        return Err(Error::InvalidInput(mysource::mysql_refused_error_for_state(
                             &c.qualified,
                             c.schema.names.len(),
+                            &st,
                         )));
                     }
                     col_states.insert(c.qualified.clone(), st);
