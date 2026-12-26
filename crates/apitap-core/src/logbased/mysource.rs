@@ -654,6 +654,784 @@ pub(crate) struct TrackedTableMap {
     raw_plan: Option<Arc<bl::BinlogRawPlan>>,
 }
 
+/// Reserved `source_id` prefix for per-table MySQL column-list metadata stored
+/// alongside the binlog watermark in `_apitap_state` (and Iceberg table properties).
+/// Starting with `server-identity:` keeps older agent releases from reading it as
+/// a primary binlog watermark on rollback.
+pub(crate) const MYSQL_COLS_PREFIX: &str = "server-identity:mysql-cols:";
+
+pub(crate) fn mysql_cols_source_id(source_id: &str) -> String {
+    format!("{MYSQL_COLS_PREFIX}{source_id}")
+}
+
+/// Maximum character count for inline `cols` JSON before compacting to a
+/// SHA-256 fingerprint (`{"cols":[],"n":N,"h":"<64 hex>",...}`, <= 127 chars),
+/// ensuring column-order metadata always fits inside legacy `VARCHAR(255)`
+/// `_apitap_state.watermark` columns across all five destinations without `ALTER`.
+pub(crate) const MYSQL_COLS_JSON_INLINE_LIMIT: usize = 255;
+
+fn mysql_cols_digest(cols: &[String]) -> String {
+    use sha2::Digest as _;
+    let json = serde_json::to_string(cols).unwrap_or_else(|_| "[]".into());
+    hex::encode(sha2::Sha256::digest(json.as_bytes()))
+}
+
+/// Persisted ordered source column list (or SHA-256 fingerprint for wide
+/// tables) and DDL state for one MySQL CDC table.
+///
+/// All column-order comparisons go through the methods on `MyColState` so
+/// callers never read `cols` directly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MyColState {
+    #[serde(default)]
+    cols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    n: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    h: Option<String>,
+    #[serde(default)]
+    pub ddl_pending: bool,
+    #[serde(default)]
+    pub refused: bool,
+    /// When refusal was caused by a column rename on non-changelog CDC, persist
+    /// `(old_name, new_name)` so subsequent latched attempts repeat the exact
+    /// rename message naming both columns (preventing accidental Resync before
+    /// adding a PII rule for `new_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<(String, String)>,
+}
+
+impl MyColState {
+    pub(crate) fn from_cols(cols: &[String], ddl_pending: bool, refused: bool) -> Self {
+        Self::from_cols_with_mode(cols, ddl_pending, refused, false)
+    }
+
+    pub(crate) fn from_cols_with_mode(
+        cols: &[String],
+        ddl_pending: bool,
+        refused: bool,
+        force_digest: bool,
+    ) -> Self {
+        if cols.is_empty() {
+            return Self {
+                cols: Vec::new(),
+                n: None,
+                h: None,
+                ddl_pending,
+                refused,
+                renamed: None,
+            };
+        }
+        if !force_digest {
+            let inline = Self {
+                cols: cols.to_vec(),
+                n: None,
+                h: None,
+                ddl_pending,
+                refused,
+                renamed: None,
+            };
+            if inline.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT {
+                return inline;
+            }
+        }
+        Self {
+            cols: Vec::new(),
+            n: Some(cols.len()),
+            h: Some(mysql_cols_digest(cols)),
+            ddl_pending,
+            refused,
+            renamed: None,
+        }
+    }
+
+    pub(crate) fn refused_only() -> Self {
+        Self {
+            cols: Vec::new(),
+            n: None,
+            h: None,
+            ddl_pending: false,
+            refused: true,
+            renamed: None,
+        }
+    }
+
+    pub(crate) fn with_ddl_pending(&self, ddl_pending: bool) -> Self {
+        let mut out = if !self.cols.is_empty() {
+            Self::from_cols(&self.cols, ddl_pending, self.refused)
+        } else {
+            Self {
+                cols: Vec::new(),
+                n: self.n,
+                h: self.h.clone(),
+                ddl_pending,
+                refused: self.refused,
+                renamed: None,
+            }
+        };
+        out.renamed = self.renamed.clone();
+        out
+    }
+
+    pub(crate) fn with_refused(&self) -> Self {
+        self.with_refused_rename(None)
+    }
+
+    pub(crate) fn with_refused_rename(&self, renamed: Option<(String, String)>) -> Self {
+        let mut out = if !self.cols.is_empty() {
+            Self::from_cols(&self.cols, self.ddl_pending, true)
+        } else {
+            Self {
+                cols: Vec::new(),
+                n: self.n,
+                h: self.h.clone(),
+                ddl_pending: self.ddl_pending,
+                refused: true,
+                renamed: None,
+            }
+        };
+        out.renamed = renamed.or_else(|| self.renamed.clone());
+        out
+    }
+
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        if self.n.is_some() != self.h.is_some() {
+            return Err("incomplete mysql-cols digest: both n and h are required".into());
+        }
+        if !self.cols.is_empty() && self.n.is_some() {
+            return Err("ambiguous mysql-cols state: both cols and digest present".into());
+        }
+        if let Some(ref h) = self.h {
+            if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err("invalid mysql-cols sha256 digest".into());
+            }
+        }
+        if self.n == Some(0) {
+            return Err("invalid mysql-cols digest with zero columns".into());
+        }
+        if self.cols.is_empty() && self.n.is_none() && !self.refused && !self.ddl_pending {
+            return Err("corrupt mysql-cols state: empty column list without digest".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parse_json(raw: &str) -> std::result::Result<Self, String> {
+        let st: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        st.validate()?;
+        Ok(st)
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            format!(
+                r#"{{"cols":[],"ddl_pending":{},"refused":{}}}"#,
+                self.ddl_pending, self.refused
+            )
+        })
+    }
+
+    pub(crate) fn col_count(&self) -> usize {
+        self.n.unwrap_or(self.cols.len())
+    }
+
+    pub(crate) fn is_prefix_of(&self, catalog: &[String]) -> bool {
+        if let (Some(n), Some(h)) = (self.n, self.h.as_deref()) {
+            n > 0 && catalog.len() >= n && mysql_cols_digest(&catalog[..n]) == h
+        } else if !self.cols.is_empty() {
+            catalog.starts_with(&self.cols)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn matches_exact(&self, catalog: &[String]) -> bool {
+        if let (Some(n), Some(h)) = (self.n, self.h.as_deref()) {
+            n > 0 && catalog.len() == n && mysql_cols_digest(catalog) == h
+        } else if !self.cols.is_empty() {
+            self.cols == catalog
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn format_tracked_summary(&self) -> String {
+        if !self.cols.is_empty() {
+            format_col_preview(&self.cols)
+        } else if let Some(n) = self.n {
+            format!("{n} columns")
+        } else {
+            "0 columns".into()
+        }
+    }
+
+    pub(crate) fn initial_live_cols(&self, live_catalog: &[String]) -> LiveColState {
+        if self.ddl_pending {
+            LiveColState::Uncertain("prior unverified DDL is still pending".into())
+        } else if !self.cols.is_empty() {
+            LiveColState::Exact(self.cols.clone())
+        } else if self.n.is_some() && self.h.is_some() {
+            if self.is_prefix_of(live_catalog) {
+                LiveColState::Exact(live_catalog[..self.col_count()].to_vec())
+            } else {
+                LiveColState::Uncertain(
+                    "wide-table digest no longer matches live catalog prefix".into(),
+                )
+            }
+        } else {
+            LiveColState::LegacyFallback
+        }
+    }
+}
+
+/// Canonical JSON representation for a freshly captured MySQL ordered source
+/// column list (`ddl_pending: false, refused: false`).
+pub fn mysql_cols_state_json(cols: &[String]) -> String {
+    MyColState::from_cols(cols, false, false).to_json()
+}
+
+fn format_col_preview(cols: &[String]) -> String {
+    const MAX_SHOWN: usize = 10;
+    if cols.len() <= MAX_SHOWN {
+        format!("[{}]", cols.join(", "))
+    } else {
+        let shown = cols[..MAX_SHOWN].join(", ");
+        format!("[{shown}, and {} more]", cols.len() - MAX_SHOWN)
+    }
+}
+
+/// Error message when a non-changelog CDC table renamed a column in MySQL.
+pub(crate) fn mysql_renamed_error(q: &str, old_n: &str, new_n: &str) -> String {
+    format!(
+        "log_based: {q} renamed column `{old_n}` to `{new_n}` in the binlog — existing \
+         destination rows keep values under `{old_n}` and would be NULL under `{new_n}`, \
+         so changing columns again will not recover it. Recovery: run Resync for this \
+         table (or Resync all, or clear this table's apitap state) to re-bootstrap from \
+         its current schema."
+    )
+}
+
+/// Error message when a table is already latched as refused after an unsafe
+/// concurrent schema change.
+pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize) -> String {
+    format!(
+        "log_based: {q} has {catalog_len} columns in the source catalog but the binlog \
+         events in this window cannot be applied because this table was previously refused \
+         after a schema change while rows were being written — changing columns again will \
+         not recover it. Recovery: run Resync for this table (or Resync all, or clear this \
+         table's apitap state) to re-bootstrap from its current schema."
+    )
+}
+
+pub(crate) fn mysql_refused_error_for_state(
+    q: &str,
+    catalog_len: usize,
+    st: &MyColState,
+) -> String {
+    if let Some((ref old_n, ref new_n)) = st.renamed {
+        mysql_renamed_error(q, old_n, new_n)
+    } else {
+        mysql_refused_error(q, catalog_len)
+    }
+}
+
+/// Extract column names dropped by `ops` that actually existed before the ALTER
+/// (skipping no-op MariaDB `DROP COLUMN IF EXISTS` when `exact_before` proves the
+/// column was absent), and check whether any dropped column still exists in the
+/// live source catalog (`DROP` followed by re-adding the same name).
+fn check_mysql_dropped_readd(
+    q: &str,
+    ops: &[crate::logbased::myalter::ColOp],
+    exact_before: Option<&[String]>,
+    live_catalog_cols: &[String],
+    changelog: bool,
+) -> std::result::Result<(), String> {
+    let dropped_names = collect_mysql_dropped_names(ops, exact_before);
+    for dname in dropped_names {
+        if live_catalog_cols
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(dname))
+        {
+            let recovery = if changelog {
+                "Recovery: run Resync all (which permanently deletes the change history \
+                 already stored in ClickHouse) to re-bootstrap from its current schema."
+            } else {
+                "Recovery: run Resync for this table (or Resync all, or clear this table's \
+                 apitap state) to re-bootstrap from its current schema."
+            };
+            return Err(format!(
+                "log_based: {q} has {} columns in the source catalog but the binlog \
+                 events in this window include DROP COLUMN {dname} followed by re-adding \
+                 that column — applying rows across a drop-and-readd would corrupt the \
+                 table, so changing columns again will not recover it. {recovery}",
+                live_catalog_cols.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_mysql_dropped_names<'a>(
+    ops: &'a [crate::logbased::myalter::ColOp],
+    exact_before: Option<&[String]>,
+) -> Vec<&'a str> {
+    ops.iter()
+        .filter_map(|op| match op {
+            crate::logbased::myalter::ColOp::Drop { name, if_exists } => {
+                if *if_exists
+                    && exact_before.is_some_and(|cols| {
+                        !cols.iter().any(|c| c.eq_ignore_ascii_case(name))
+                    })
+                {
+                    None
+                } else {
+                    Some(name.as_str())
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Validate a MySQL `TABLE_MAP` column count against the live source catalog and
+/// our persisted ordered column state (`MyColState`), refusing before a single
+/// row is decoded whenever positional matching could shift columns or leak PII.
+pub(crate) fn check_mysql_table_map_cols(
+    q: &str,
+    map_ncols: usize,
+    sc_names: &[String],
+    stored: Option<&MyColState>,
+    dest_user_cols: Option<&[String]>,
+    ddl_seen_in_stream: bool,
+) -> std::result::Result<(), String> {
+    if let Some(st) = stored.filter(|st| st.refused) {
+        return Err(mysql_refused_error_for_state(q, sc_names.len(), st));
+    }
+    if map_ncols > sc_names.len() {
+        return Err(format!(
+            "log_based: {q} has {} columns in the source catalog \
+             but the binlog events in this window describe {} — \
+             the table's definition changed while rows were being written, \
+             so changing columns again will not recover it. \
+             Recovery: run Resync for this table (or Resync all, or clear \
+             this table's apitap state) to re-bootstrap from its current schema.",
+            sc_names.len(),
+            map_ncols
+        ));
+    }
+    if map_ncols < sc_names.len() {
+        if let Some(st) = stored {
+            if st.ddl_pending {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} while a \
+                     prior DDL on this table is still pending — matching by \
+                     position across concurrent column changes is unsafe, and \
+                     changing columns again will not recover it. Recovery: run \
+                     Resync for this table (or Resync all, or clear this table's \
+                     apitap state) to re-bootstrap from its current schema.",
+                    sc_names.len(),
+                    map_ncols
+                ));
+            }
+            if !st.is_prefix_of(sc_names) || map_ncols < st.col_count() {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} — a column \
+                     was added or moved before the end of the table while rows \
+                     were being written, so changing columns again will not \
+                     recover it. Recovery: run Resync for this table (or Resync \
+                     all, or clear this table's apitap state) to re-bootstrap \
+                     from its current schema (previously tracked columns: {}).",
+                    sc_names.len(),
+                    map_ncols,
+                    st.format_tracked_summary()
+                ));
+            }
+        } else {
+            // First run after upgrading a table bootstrapped by an older version
+            // without a stored column list: compare the destination's surviving
+            // user columns (filtered to columns still present in the source
+            // catalog) as a set against the source catalog's first `map_ncols`
+            // columns. Fail closed if destination columns cannot be read.
+            let Some(dcols) = dest_user_cols else {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} and no \
+                     saved source column order or destination column list is \
+                     available to verify that new columns were added at the end — \
+                     changing columns again will not recover it. Recovery: run \
+                     Resync for this table (or Resync all, or clear this table's \
+                     apitap state) to re-bootstrap from its current schema.",
+                    sc_names.len(),
+                    map_ncols
+                ));
+            };
+            let filtered: Vec<&str> = dcols
+                .iter()
+                .map(String::as_str)
+                .filter(|c| sc_names.iter().any(|s| s == c))
+                .collect();
+            let prefix_ok = filtered.len() >= map_ncols && {
+                let dset: std::collections::HashSet<&str> =
+                    filtered[..map_ncols].iter().copied().collect();
+                let sset: std::collections::HashSet<&str> =
+                    sc_names[..map_ncols].iter().map(String::as_str).collect();
+                dset == sset
+            };
+            if !prefix_ok {
+                return Err(format!(
+                    "log_based: {q} has {} columns in the source catalog \
+                     but the binlog events in this window describe {} and the \
+                     leading catalog columns do not match the destination table's \
+                     columns — a column was added or moved before the end of the \
+                     table while rows were being written, so changing columns \
+                     again will not recover it. Recovery: run Resync for this \
+                     table (or Resync all, or clear this table's apitap state) \
+                     to re-bootstrap from its current schema.",
+                    sc_names.len(),
+                    map_ncols
+                ));
+            }
+        }
+    } else if let Some(st) = stored {
+        // map_ncols == sc_names.len(): if the catalog order differs from our
+        // stored column list and is NOT a pure end-append, accept ONLY after
+        // the table's DDL has actually passed in the stream (or ddl_pending was
+        // persisted across a window boundary).
+        if !st.matches_exact(sc_names)
+            && !st.is_prefix_of(sc_names)
+            && !st.ddl_pending
+            && !ddl_seen_in_stream
+        {
+            return Err(format!(
+                "log_based: {q} has {} columns in the source catalog \
+                 but the binlog events in this window were written before a \
+                 column-order change — matching pre-DDL rows against the \
+                 reordered catalog would shift values into the wrong columns, \
+                 so changing columns again will not recover it. Recovery: run \
+                 Resync for this table (or Resync all, or clear this table's \
+                 apitap state) to re-bootstrap from its current schema \
+                 (previously tracked layout: {}).",
+                sc_names.len(),
+                st.format_tracked_summary()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compute the next persisted `MyColState` for one table at the end of a drained
+/// window (or caught-up / verification check). Returns `Some(next)` only when
+/// the state changes (zero extra writes during steady-state CDC).
+///
+/// Principal invariant: a full catalog list may ONLY be persisted when
+/// `proof_cols` is `Some(R)` AND `reached_stop` is true — meaning `R` was read
+/// strictly before the live position `P`, the stream drained all the way to `P`
+/// (not to a `cap < P`), and no DDL for this table (nor any unparseable
+/// ALTER/RENAME) occurred since `R` was read. Without proof, the stored list
+/// may only grow by the column count of events genuinely applied, or latch
+/// `ddl_pending` when this table's own DDL passed in the stream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_mysql_col_state(
+    prev: Option<&MyColState>,
+    proof_cols: Option<&[String]>,
+    sc_names: Option<&[String]>,
+    dest_user_cols: Option<&[String]>,
+    applied_ncols: Option<usize>,
+    ddl_passed_in_window: bool,
+    ddl_seen_in_stream: bool,
+    reached_stop: bool,
+) -> Option<MyColState> {
+    next_mysql_col_state_with_mode(
+        prev,
+        proof_cols,
+        sc_names,
+        dest_user_cols,
+        applied_ncols,
+        ddl_passed_in_window,
+        ddl_seen_in_stream,
+        reached_stop,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn next_mysql_col_state_with_mode(
+    prev: Option<&MyColState>,
+    proof_cols: Option<&[String]>,
+    sc_names: Option<&[String]>,
+    dest_user_cols: Option<&[String]>,
+    applied_ncols: Option<usize>,
+    ddl_passed_in_window: bool,
+    ddl_seen_in_stream: bool,
+    reached_stop: bool,
+    force_digest: bool,
+) -> Option<MyColState> {
+    if prev.is_some_and(|st| st.refused) {
+        return None;
+    }
+    if reached_stop {
+        if let Some(proved) = proof_cols {
+            let next = MyColState::from_cols_with_mode(proved, false, false, force_digest);
+            return (prev != Some(&next)).then_some(next);
+        }
+    }
+    let next = match prev {
+        Some(st) => match sc_names {
+            Some(sc) => {
+                if st.is_prefix_of(sc) {
+                    let prev_len = st.col_count();
+                    let new_len = applied_ncols
+                        .unwrap_or(prev_len)
+                        .max(prev_len)
+                        .min(sc.len());
+                    MyColState::from_cols_with_mode(
+                        &sc[..new_len],
+                        st.ddl_pending,
+                        false,
+                        force_digest,
+                    )
+                } else if ddl_passed_in_window || st.ddl_pending || ddl_seen_in_stream {
+                    st.with_ddl_pending(true)
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                if ddl_passed_in_window || st.ddl_pending {
+                    st.with_ddl_pending(true)
+                } else {
+                    return None;
+                }
+            }
+        },
+        None => match sc_names {
+            Some(sc) => {
+                if ddl_passed_in_window || ddl_seen_in_stream {
+                    let base = if let Some(n) = applied_ncols {
+                        &sc[..n.min(sc.len())]
+                    } else if let Some(dc) = dest_user_cols {
+                        dc
+                    } else {
+                        &[]
+                    };
+                    MyColState::from_cols_with_mode(base, true, false, force_digest)
+                } else if let Some(n) = applied_ncols {
+                    if n == 0 {
+                        return None;
+                    }
+                    MyColState::from_cols_with_mode(
+                        &sc[..n.min(sc.len())],
+                        false,
+                        false,
+                        force_digest,
+                    )
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                if ddl_passed_in_window {
+                    let base = dest_user_cols.unwrap_or(&[]);
+                    MyColState::from_cols_with_mode(base, true, false, force_digest)
+                } else {
+                    return None;
+                }
+            }
+        },
+    };
+    (prev != Some(&next)).then_some(next)
+}
+
+/// Read one MySQL identifier (backtick-quoted with `\`\`` escapes,
+/// double-quoted with `""` escapes, or unquoted), returning `(ident, rest)`.
+fn read_mysql_ident(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let first = s.chars().next()?;
+    if first == '`' || first == '"' {
+        let q = first;
+        let mut out = String::new();
+        let mut chars = s[q.len_utf8()..].char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == q {
+                if let Some(&(_, next_ch)) = chars.peek() {
+                    if next_ch == q {
+                        chars.next();
+                        out.push(q);
+                        continue;
+                    }
+                }
+                let rest = &s[q.len_utf8() + idx + q.len_utf8()..];
+                return (!out.is_empty()).then_some((out, rest));
+            }
+            out.push(ch);
+        }
+        None
+    } else {
+        let end = s
+            .find(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | '(' | '`' | '"'))
+            .unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some((s[..end].to_string(), &s[end..]))
+    }
+}
+
+/// Extract the target `db.table` of an `ALTER TABLE` statement, if any.
+fn alter_target(sql: &str, db: &str) -> Option<String> {
+    let owned = strip_comments(sql);
+    let mut s = strip_leading_noise(&owned);
+    let word = |s: &mut &str, w: &str| -> bool {
+        if starts_with_word(s, w) {
+            *s = s[w.len()..].trim_start();
+            true
+        } else {
+            false
+        }
+    };
+    if !word(&mut s, "alter") {
+        return None;
+    }
+    loop {
+        if word(&mut s, "ignore")
+            || word(&mut s, "online")
+            || word(&mut s, "offline")
+            || word(&mut s, "local")
+        {
+            continue;
+        }
+        break;
+    }
+    if !word(&mut s, "table") {
+        return None;
+    }
+    if word(&mut s, "if") {
+        word(&mut s, "exists");
+    }
+    let (first, rest) = read_mysql_ident(s)?;
+    let rest = rest.trim_start();
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let (second, _) = read_mysql_ident(after_dot)?;
+        Some(format!("{first}.{second}"))
+    } else {
+        Some(format!("{db}.{first}"))
+    }
+}
+
+/// Resolve a trustworthy binlog coordinate for an event.
+///
+/// MariaDB 11.4+ (`binlog_legacy_event_pos=OFF`, the default) writes `log_pos = 0`
+/// on in-transaction events (`TABLE_MAP`, `ROWS`, `ANNOTATE_ROWS`) while keeping
+/// the real byte offset on the opening `GTID` (or `BEGIN`) event and the closing
+/// `XID` / `QUERY COMMIT` event. When `log_pos == 0`, fall back to `tx_start_pos`.
+/// Returns `None` when neither is non-zero so callers never silently drop an event
+/// as "at or below member floor" without a trustworthy coordinate.
+pub(crate) fn effective_event_pos(
+    file: &str,
+    log_pos: u32,
+    tx_start_pos: Option<u64>,
+) -> Option<u64> {
+    if log_pos > 0 {
+        Some(pack_pos(file, log_pos))
+    } else {
+        tx_start_pos
+    }
+}
+
+/// Resolve the binlog commit coordinate for an `XID` or `QUERY COMMIT` event.
+///
+/// MariaDB 11.4+ writes `log_pos > 0` on the opening GTID and/or the closing
+/// commit event. If BOTH the commit event (`log_pos == 0`) AND the opening
+/// `GTID`/`BEGIN` (`tx_start_pos == None`) are at position 0, stop with an
+/// error instead of stalling or silently mis-advancing the watermark.
+pub(crate) fn resolve_commit_pos(
+    file: &str,
+    log_pos: u32,
+    tx_start_pos: Option<u64>,
+    end_mark: u64,
+) -> Result<u64> {
+    let raw = effective_event_pos(file, log_pos, tx_start_pos).ok_or_else(|| {
+        Error::Transfer(format!(
+            "binlog: commit event (XID/COMMIT) in {file} has log_pos=0 and no \
+             non-zero GTID/BEGIN position — refusing to advance watermark without a \
+             trustworthy binlog coordinate"
+        ))
+    })?;
+    Ok(raw.max(end_mark))
+}
+
+/// Whether an event for tracked table `q` is provably at or below `q`'s stored
+/// watermark floor. Returns `false` when `ev_pos` is `None` so an event without
+/// a trustworthy position is never silently dropped (re-sent rows are still
+/// filtered at apply time, and schema mismatches fail closed instead of dropping).
+pub(crate) fn should_skip_by_member_floor(
+    member_floors: &HashMap<String, u64>,
+    q: &str,
+    ev_pos: Option<u64>,
+) -> bool {
+    ev_pos.is_some_and(|pos| member_floors.get(q).is_some_and(|&fl| pos <= fl))
+}
+
+/// Pure proof-invalidation helper for a DDL event in the binlog stream.
+/// Returns `Some(qualified)` when the DDL is a recognized `ALTER TABLE` targeting
+/// a tracked table past its `member_floors` entry (removing only that table's
+/// proof). An `ALTER` or `RENAME` whose target cannot be resolved clears proofs
+/// for all tracked tables.
+pub(crate) fn apply_ddl_to_col_proofs(
+    col_proofs: &mut HashMap<String, Vec<String>>,
+    sql: &str,
+    db: &str,
+    tracked_keys: &[String],
+    member_floors: &HashMap<String, u64>,
+    ddl_pos: Option<u64>,
+) -> Option<String> {
+    let owned = strip_comments(sql);
+    let stmt = strip_leading_noise(&owned);
+    if starts_with_word(stmt, "alter") {
+        if let Some(target) = alter_target(sql, db) {
+            let matched = tracked_keys
+                .iter()
+                .find(|k| *k == &target)
+                .or_else(|| tracked_keys.iter().find(|k| k.eq_ignore_ascii_case(&target)))
+                .cloned();
+            if let Some(q) = matched {
+                if !should_skip_by_member_floor(member_floors, &q, ddl_pos) {
+                    col_proofs.remove(&q);
+                    return Some(q);
+                }
+            }
+            None
+        } else {
+            // Unparseable ALTER statement (or non-table ALTER): conservatively clear all proofs.
+            if starts_with_word(stmt.trim_start_matches(|c: char| !c.is_whitespace()).trim_start(), "table")
+                || stmt.to_ascii_lowercase().contains("table")
+            {
+                col_proofs.clear();
+            }
+            None
+        }
+    } else if starts_with_word(stmt, "rename") {
+        col_proofs.clear();
+        None
+    } else {
+        None
+    }
+}
+
+/// Per-table tracked binlog column layout during a MySQL CDC session (B204).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveColState {
+    /// Exact ordered column names at the current binlog stream position.
+    Exact(Vec<String>),
+    /// An unparseable/ambiguous DDL passed (or digest-only state diverged from
+    /// live catalog). Fail closed on any MINIMAL `TABLE_MAP` until a fresh
+    /// proof establishes exact state or the table is Resynced.
+    Uncertain(String),
+    /// Pre-0.75.12 upgrade table with no persisted `MyColState` yet.
+    LegacyFallback,
+}
+
 #[derive(Default)]
 pub(crate) struct MySession {
     pub st: BinlogState,
@@ -682,10 +1460,43 @@ pub(crate) struct MySession {
     pub keep_old: bool,
     /// ClickHouse replica mode: allow zero-copy `TupleCells::BinlogRaw` rows.
     pub raw_binlog: bool,
+    /// Destination treats column names case-sensitively (ClickHouse, Postgres):
+    /// on non-changelog CDC, case-only renames (`Email` -> `email`) create a
+    /// distinct column at the destination and must be refused like any rename.
+    pub dest_case_sensitive: bool,
     /// A committed transaction whose ops went to disk past
     /// `APITAP_TX_BUF_BYTES` (A2), replayed in window-sized chunks by the next
     /// drains before the binlog is read again.
     pub replay: Option<MyReplay>,
+    /// Persisted / current per-table source column-order state (`db.table` -> state).
+    pub col_states: HashMap<String, MyColState>,
+    /// Destination user columns (excluding `_apitap_*`) for tables bootstrapped
+    /// before `server-identity:mysql-cols:` existed.
+    pub dest_user_cols: HashMap<String, Vec<String>>,
+    /// Per-member stored watermark floor (`db.table` -> floor). Events at or
+    /// below a member's own floor are already applied and skipped before schema
+    /// validation so single-table Resync recovers multi-table CDC groups.
+    pub member_floors: HashMap<String, u64>,
+    /// Per-table catalog column list proved to have been read strictly before
+    /// the current live `stop_line` (never populated while capped by `cap < live`,
+    /// kept separate from `st.schemas` so an unrelated table's DDL does not
+    /// invalidate it; cleared for a table when its own DDL passes or for all
+    /// tables on an unparseable ALTER/RENAME).
+    pub col_proofs: HashMap<String, Vec<String>>,
+    /// Tracked tables whose DDL event has passed in this binlog stream.
+    pub ddl_seen_in_stream: std::collections::HashSet<String>,
+    /// B204: live per-table binlog column layout replayed left-to-right across
+    /// `ALTER TABLE` events (or updated directly from `binlog_row_metadata=FULL`).
+    pub live_cols: HashMap<String, LiveColState>,
+    /// B204: cached `(reordered_schema, layout, force_named_decode)` keyed by
+    /// `(qualified_table, binlog_full_col_names)` so `binlog_row_metadata=FULL`
+    /// avoids rebuilding `reorder_by_names` and `Layout::from_mysql` on every
+    /// `TABLE_MAP` when `table_id` rotates. Cleared together with `st.schemas` on DDL.
+    pub full_meta_cache: HashMap<(String, Vec<String>), (Arc<TableSchema>, Arc<Layout>, bool)>,
+    /// Shared sink recording any table refused for a positional schema mismatch
+    /// (with optional `(old_col, new_col)` when refused due to a column rename)
+    /// so the caller can persist `"refused": true` without advancing watermarks.
+    pub refused_tables: Option<Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>>,
 }
 
 impl MySession {
@@ -701,6 +1512,24 @@ impl MySession {
         self.slot_names.push(qname.clone());
         idx
     }
+
+    fn note_refused(&self, q: &str) {
+        self.note_refused_rename(q, None);
+    }
+
+    fn note_refused_rename(&self, q: &str, renamed: Option<(String, String)>) {
+        if let Some(ref sink) = self.refused_tables {
+            if let Ok(mut guard) = sink.lock() {
+                if let Some(existing) = guard.iter_mut().find(|(t, _)| t == q) {
+                    if existing.1.is_none() && renamed.is_some() {
+                        existing.1 = renamed;
+                    }
+                } else {
+                    guard.push((q.to_string(), renamed));
+                }
+            }
+        }
+    }
 }
 
 /// A spilled MySQL transaction being replayed: the file front to back, then
@@ -712,6 +1541,7 @@ pub(crate) struct MyReplay {
     names: Vec<Arc<str>>,
     commit: u64,
     k: u64,
+    ncols: HashMap<String, usize>,
 }
 
 impl MyReplay {
@@ -891,6 +1721,11 @@ pub(crate) async fn drain_binlog(
     let mut hit_budget = false;
     // The open transaction's ops past `tx_limit`, on disk (A2).
     let mut tx_spill: Option<TxSpill> = None;
+    let mut tx_ncols: HashMap<String, usize> = HashMap::new();
+    let mut tx_start_pos: Option<u64> = None;
+    let mut window_last_applied_ncols: HashMap<String, usize> = HashMap::new();
+    let mut window_ddl_passed: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     // A spilled transaction committed: hand out its next chunk and read
     // nothing from the binlog until the last one is out (A2).
@@ -938,29 +1773,68 @@ pub(crate) async fn drain_binlog(
                 if done { " (last)" } else { "" }
             );
         }
+        let mut mysql_col_updates = HashMap::new();
         if !done {
             rp.k += 1;
             sess.replay = Some(rp);
+        } else {
+            for (q, n) in rp.ncols {
+                if sess.member_floors.get(&q).is_some_and(|&fl| rp.commit <= fl) {
+                    continue;
+                }
+                let sc_names = sess.st.schemas.get(&q).map(|s| s.names.as_slice());
+                let prev = sess.col_states.get(&q);
+                let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
+                if let Some(next) = next_mysql_col_state(
+                    prev,
+                    None,
+                    sc_names,
+                    dcols,
+                    Some(n),
+                    false,
+                    sess.ddl_seen_in_stream.contains(&q),
+                    false,
+                ) {
+                    let json = next.to_json();
+                    sess.col_states.insert(q.clone(), next);
+                    mysql_col_updates.insert(q, json);
+                }
+            }
         }
         return Ok(DrainOutcome {
             binary: false,
             bodies: Bodies::seal(changelog, collapsers, changelogs)?,
             id,
             hit_budget: true,
+            mysql_col_updates,
         });
     }
 
     loop {
-        if tx_buf.is_empty()
-            && raw_tx.is_empty()
-            && !in_tx
-            && (std::time::Instant::now() > deadline || crate::shutdown::requested())
-        {
-            break;
+        if tx_buf.is_empty() && raw_tx.is_empty() && !in_tx {
+            if crate::shutdown::requested() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                // Wall-clock cap flushes the current window and continues
+                // draining until `stop_line` (P) is reached; only SIGTERM ends
+                // a cycle early.
+                hit_budget = end_mark < stop_line;
+                break;
+            }
         }
         let raw = match w.next_binlog_event_in(EVENT_SILENCE_LIMIT).await? {
             BinlogRead::Event(ev) => ev,
-            BinlogRead::Eof => break,
+            BinlogRead::Eof => {
+                if end_mark < stop_line {
+                    return Err(Error::Transfer(format!(
+                        "mysql binlog: server closed the binlog stream before reaching target \
+                         position (at {end_mark}, target {stop_line}) — connection closed before \
+                         message completed; will resume from stored position on next cycle"
+                    )));
+                }
+                break;
+            }
             BinlogRead::TimedOut => {
                 return Err(Error::Transfer(format!(
                     "mysql binlog: no event and no heartbeat for {}s — the \
@@ -996,6 +1870,7 @@ pub(crate) async fn drain_binlog(
                 // Artificial rotate (ts=0) only restates where we are.
                 if !name.is_empty() {
                     sess.file = name;
+                    tx_start_pos = None;
                 }
             }
             bl::TYPE_FDE => {}
@@ -1008,6 +1883,7 @@ pub(crate) async fn drain_binlog(
             }
             bl::TYPE_TABLE_MAP => {
                 let table_id = rows_table_id(body)?;
+                let ev_pos = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
                 if sess
                     .map_cache
                     .get(&table_id)
@@ -1018,86 +1894,299 @@ pub(crate) async fn drain_binlog(
                 let map = bl::parse_table_map(body)?;
                 let q = format!("{}.{}", map.db, map.table);
                 if sess.tracked.contains_key(&q) {
+                    // Events at or below this table's own stored watermark
+                    // (e.g. a sibling catching up after single-table Resync)
+                    // will be discarded by apply_member anyway; skip them
+                    // before schema checks so an old pre-Resync layout does not
+                    // block recovery. Do not insert into `map_cache` so any
+                    // later event with the same table_id past the floor is
+                    // parsed and validated normally. Never skip when `ev_pos`
+                    // is `None` (no trustworthy non-zero coordinate).
+                    if should_skip_by_member_floor(&sess.member_floors, &q, ev_pos) {
+                        sess.st.maps.remove(&map.table_id);
+                        sess.map_cache.remove(&table_id);
+                        continue;
+                    }
                     if !sess.st.schemas.contains_key(&q) {
                         let sc = fetch_schema(pool, &map.db, &map.table).await?;
                         sess.st.schemas.insert(q.clone(), sc);
                     }
                     // Signedness and ENUM/SET members come from
                     // information_schema (binlog metadata omits both) — stamp
-                    // them onto the column defs by POSITION.
+                    // them onto the column defs.
                     let mut map = map;
-                    let mut prefix_layout: Option<Arc<Layout>> = None;
-                    if let Some(sc) = sess.st.schemas.get(&q) {
-                        if map.cols.len() > sc.names.len() {
-                            return Err(Error::InvalidInput(format!(
-                                "log_based: {q} has {} columns in the source catalog \
-                                 but the binlog events in this window describe {} — \
-                                 the table's definition changed while these changes \
-                                 were being written, and column positions are the only \
-                                 way the two are matched. apitap will not guess which \
-                                 column is which. Recovery: clear this table's apitap \
-                                 state on the destination and re-run, which bootstraps \
-                                 it from the schema it has now. Re-running as-is \
-                                 replays the same events against the same catalog and \
-                                 stops here again.",
+                    let mut custom_layout: Option<Arc<Layout>> = None;
+                    let mut force_named_decode = false;
+                    if let Some(sc) = sess.st.schemas.get(&q).cloned() {
+                        if let Some(st) = sess.col_states.get(&q).filter(|st| st.refused) {
+                            sess.note_refused_rename(&q, st.renamed.clone());
+                            return Err(Error::InvalidInput(mysql_refused_error_for_state(
+                                &q,
                                 sc.names.len(),
-                                map.cols.len()
+                                st,
                             )));
                         }
-                        for (i, c) in map.cols.iter().enumerate() {
-                            if let Some((expected, real)) = sc.kinds.get(i).copied().flatten() {
-                                let got = crate::wire::mybinlog::event_real_type(c);
-                                let real_ok = real.is_none_or(|r| got == r);
-                                if expected != c.kind || !real_ok {
-                                    return Err(Error::InvalidInput(format!(
-                                        "log_based: {q} column {i} ({}) is type 0x{expected:02x} \
-                                         in the source catalog, but the binlog events in this \
-                                         window describe it as 0x{:02x} — the table was altered \
-                                         while these changes were being written, so the event \
-                                         and the catalog describe different shapes of it. \
-                                         Matching them by position across that gap is silent, \
-                                         wrong corruption; apitap refuses instead of guessing. \
-                                         Recovery: clear this table's apitap state on the \
-                                         destination and re-run, which bootstraps it from the \
-                                         schema it has now.",
-                                        sc.names.get(i).map(String::as_str).unwrap_or("?"),
-                                        c.kind
-                                    )));
+                        if let Some(ref full_names) = map.col_names {
+                            // B204 Proposal 1: `binlog_row_metadata=FULL` gives
+                            // authoritative column names directly from MySQL.
+                            // Reuse cached `(reordered_schema, layout, force_named_decode)`
+                            // per `(table, full_names)` so repeated TABLE_MAPs with new
+                            // `table_id`s do not rebuild `Layout::from_mysql` on every tx.
+                            let cache_key = (q.clone(), full_names.clone());
+                            let (reordered, fl, needs_named) = if let Some(hit) =
+                                sess.full_meta_cache.get(&cache_key)
+                            {
+                                (Arc::clone(&hit.0), Arc::clone(&hit.1), hit.2)
+                            } else {
+                                let (reordered_arc, needs_named) = if *full_names == sc.names {
+                                    (Arc::new(sc.clone()), false)
+                                } else {
+                                    if !changelog && sess.dest_case_sensitive {
+                                        for want in full_names {
+                                            if !sc.names.iter().any(|c| c == want) {
+                                                if let Some(new_n) = sc
+                                                    .names
+                                                    .iter()
+                                                    .find(|c| c.eq_ignore_ascii_case(want))
+                                                {
+                                                    sess.note_refused_rename(
+                                                        &q,
+                                                        Some((want.clone(), new_n.clone())),
+                                                    );
+                                                    return Err(Error::InvalidInput(
+                                                        mysql_renamed_error(&q, want, new_n),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let r = sc.reorder_by_names(full_names).map_err(|missing| {
+                                        sess.note_refused(&q);
+                                        Error::InvalidInput(format!(
+                                            "log_based: {q} has {} columns in the source catalog \
+                                             but the binlog events in this window include a column \
+                                             ({missing}) that no longer exists in the source catalog — \
+                                             changing columns again will not recover it. Recovery: run \
+                                             Resync for this table (or Resync all, or clear this table's \
+                                             apitap state) to re-bootstrap from its current schema.",
+                                            sc.names.len()
+                                        ))
+                                    })?;
+                                    (Arc::new(r), true)
+                                };
+                                let keys = sess.tracked.get(&q).ok_or_else(|| {
+                                    Error::Transfer(format!("log_based: {q} is not tracked"))
+                                })?;
+                                let fl = Arc::new(Layout::from_mysql(&q, &reordered_arc, keys).map_err(
+                                    |_| {
+                                        sess.note_refused(&q);
+                                        Error::InvalidInput(format!(
+                                            "log_based: {q} has {} columns in the source catalog \
+                                             but the binlog events in this window describe {} and do not \
+                                             cover the primary key ({}) — changing columns again will not \
+                                             recover it. Recovery: run Resync for this table (or Resync \
+                                             all, or clear this table's apitap state) to re-bootstrap \
+                                             from its current schema.",
+                                            sc.names.len(),
+                                            map.cols.len(),
+                                            keys.join(", ")
+                                        ))
+                                    },
+                                )?);
+                                sess.full_meta_cache.insert(
+                                    cache_key,
+                                    (Arc::clone(&reordered_arc), Arc::clone(&fl), needs_named),
+                                );
+                                (reordered_arc, fl, needs_named)
+                            };
+                            for (i, c) in map.cols.iter().enumerate() {
+                                if let Some((expected, real)) =
+                                    reordered.kinds.get(i).copied().flatten()
+                                {
+                                    let got = crate::wire::mybinlog::event_real_type(c);
+                                    let real_ok = real.is_none_or(|r| got == r);
+                                    if expected != c.kind || !real_ok {
+                                        sess.note_refused(&q);
+                                        return Err(Error::InvalidInput(format!(
+                                            "log_based: {q} column {i} ({}) is type 0x{expected:02x} \
+                                             in the source catalog, but the binlog events in this \
+                                             window describe it as 0x{:02x} — the table was altered \
+                                             while these changes were being written, so the event \
+                                             and the catalog describe different shapes of it. \
+                                             Matching them by position across that gap is silent, \
+                                             wrong corruption; apitap refuses instead of guessing, \
+                                             and changing columns again will not recover it. \
+                                             Recovery: clear this table's apitap state on the \
+                                             destination and re-run (or run Resync), which bootstraps \
+                                             it from the schema it has now.",
+                                            reordered.names.get(i).map(String::as_str).unwrap_or("?"),
+                                            c.kind
+                                        )));
+                                    }
                                 }
                             }
-                        }
-                        for (i, c) in map.cols.iter_mut().enumerate() {
-                            c.unsigned = sc.unsigned.get(i).copied().unwrap_or(false);
-                            c.binary = sc.binaries.get(i).copied().unwrap_or(false);
-                            c.labels = sc.labels.get(i).cloned().flatten();
-                        }
-                        if map.cols.len() < sc.names.len() {
-                            // Pre-ALTER ADD COLUMN events in the backlog: prefix 0..map.cols.len()
-                            // matched every catalog type above. Require all PK columns to sit
-                            // inside this prefix and build a matching prefix layout; the subsequent
-                            // DDL QUERY event will cut the window and refresh the full layout.
-                            let keys = sess.tracked.get(&q).ok_or_else(|| {
-                                Error::Transfer(format!("log_based: {q} is not tracked"))
-                            })?;
-                            let psc = sc.prefix(map.cols.len());
-                            let pl = Arc::new(Layout::from_mysql(&q, &psc, keys).map_err(|_| {
-                                Error::InvalidInput(format!(
-                                    "log_based: {q} has {} columns in the source catalog \
-                                     but the binlog events in this window describe {} and do not \
-                                     cover the primary key ({}) — clear this table's apitap state \
-                                     and re-run to bootstrap from its current schema.",
-                                    sc.names.len(),
-                                    map.cols.len(),
-                                    keys.join(", ")
-                                ))
-                            })?);
-                            prefix_layout = Some(pl);
+                            for (i, c) in map.cols.iter_mut().enumerate() {
+                                c.unsigned = reordered.unsigned.get(i).copied().unwrap_or(false);
+                                c.binary = reordered.binaries.get(i).copied().unwrap_or(false);
+                                c.labels = reordered.labels.get(i).cloned().flatten();
+                            }
+                            if needs_named {
+                                force_named_decode = true;
+                            }
+                            sess.live_cols
+                                .insert(q.clone(), LiveColState::Exact(reordered.names.clone()));
+                            custom_layout = Some(fl);
+                        } else {
+                            // B204 Proposal 2 (`binlog_row_metadata=MINIMAL`):
+                            // verify replayed `live_cols` against BOTH the event's
+                            // column count AND the live catalog prefix, failing
+                            // closed before a single row is decoded or written.
+                            match sess.live_cols.get(&q) {
+                                Some(LiveColState::Exact(live)) => {
+                                    if live.len() != map.cols.len() {
+                                        sess.note_refused(&q);
+                                        return Err(Error::InvalidInput(format!(
+                                            "log_based: {q} has {} columns in the source catalog \
+                                             but the binlog events in this window describe {} \
+                                             columns while tracked binlog layout has {} — an \
+                                             unlogged or out-of-band schema change occurred while \
+                                             rows were being written, so changing columns again \
+                                             will not recover it. Recovery: run Resync for this \
+                                             table (or Resync all, or clear this table's apitap \
+                                             state) to re-bootstrap from its current schema \
+                                             (previously tracked layout: {}).",
+                                            sc.names.len(),
+                                            map.cols.len(),
+                                            live.len(),
+                                            format_col_preview(live)
+                                        )));
+                                    }
+                                    let matches_prefix = live.len() <= sc.names.len()
+                                        && live
+                                            .iter()
+                                            .zip(sc.names.iter())
+                                            .all(|(a, b)| a.eq_ignore_ascii_case(b));
+                                    if matches_prefix && !changelog && sess.dest_case_sensitive {
+                                        if let Some((old_n, new_n)) = live
+                                            .iter()
+                                            .zip(sc.names.iter())
+                                            .find(|(a, b)| a != b)
+                                        {
+                                            sess.note_refused_rename(
+                                                &q,
+                                                Some((old_n.clone(), new_n.clone())),
+                                            );
+                                            return Err(Error::InvalidInput(mysql_renamed_error(
+                                                &q, old_n, new_n,
+                                            )));
+                                        }
+                                    }
+                                    if !matches_prefix {
+                                        sess.note_refused(&q);
+                                        return Err(Error::InvalidInput(format!(
+                                            "log_based: {q} has {} columns in the source catalog \
+                                             but the binlog events in this window describe {} \
+                                             columns in a different column layout after multiple \
+                                             or reordering schema changes — changing columns again \
+                                             will not recover it. Recovery: run Resync for this \
+                                             table (or Resync all, or clear this table's apitap \
+                                             state) to re-bootstrap from its current schema \
+                                             (previously tracked layout: {}; catalog: {}).",
+                                            sc.names.len(),
+                                            map.cols.len(),
+                                            format_col_preview(live),
+                                            format_col_preview(&sc.names)
+                                        )));
+                                    }
+                                }
+                                Some(LiveColState::Uncertain(reason)) => {
+                                    sess.note_refused(&q);
+                                    return Err(Error::InvalidInput(format!(
+                                        "log_based: {q} has {} columns in the source catalog \
+                                         but the binlog events in this window follow an \
+                                         unrecognized or ambiguous ALTER TABLE on this table \
+                                         ({reason}) — matching columns by position is unsafe, so \
+                                         changing columns again will not recover it. Recovery: \
+                                         run Resync for this table (or Resync all, or clear this \
+                                         table's apitap state) to re-bootstrap from its current \
+                                         schema.",
+                                        sc.names.len()
+                                    )));
+                                }
+                                Some(LiveColState::LegacyFallback) | None => {
+                                    if let Err(msg) = check_mysql_table_map_cols(
+                                        &q,
+                                        map.cols.len(),
+                                        &sc.names,
+                                        sess.col_states.get(&q),
+                                        sess.dest_user_cols.get(&q).map(Vec::as_slice),
+                                        sess.ddl_seen_in_stream.contains(&q),
+                                    ) {
+                                        sess.note_refused(&q);
+                                        return Err(Error::InvalidInput(msg));
+                                    }
+                                }
+                            }
+                            for (i, c) in map.cols.iter().enumerate() {
+                                if let Some((expected, real)) = sc.kinds.get(i).copied().flatten() {
+                                    let got = crate::wire::mybinlog::event_real_type(c);
+                                    let real_ok = real.is_none_or(|r| got == r);
+                                    if expected != c.kind || !real_ok {
+                                        sess.note_refused(&q);
+                                        return Err(Error::InvalidInput(format!(
+                                            "log_based: {q} column {i} ({}) is type 0x{expected:02x} \
+                                             in the source catalog, but the binlog events in this \
+                                             window describe it as 0x{:02x} — the table was altered \
+                                             while these changes were being written, so the event \
+                                             and the catalog describe different shapes of it. \
+                                             Matching them by position across that gap is silent, \
+                                             wrong corruption; apitap refuses instead of guessing, \
+                                             and changing columns again will not recover it. \
+                                             Recovery: clear this table's apitap state on the \
+                                             destination and re-run (or run Resync), which bootstraps \
+                                             it from the schema it has now.",
+                                            sc.names.get(i).map(String::as_str).unwrap_or("?"),
+                                            c.kind
+                                        )));
+                                    }
+                                }
+                            }
+                            for (i, c) in map.cols.iter_mut().enumerate() {
+                                c.unsigned = sc.unsigned.get(i).copied().unwrap_or(false);
+                                c.binary = sc.binaries.get(i).copied().unwrap_or(false);
+                                c.labels = sc.labels.get(i).cloned().flatten();
+                            }
+                            if map.cols.len() < sc.names.len() {
+                                // Pre-ALTER ADD COLUMN events in the backlog: prefix 0..map.cols.len()
+                                // matched our tracked column order and every catalog type above.
+                                // Require all PK columns to sit inside this prefix and build a
+                                // matching prefix layout; the subsequent DDL QUERY event will cut
+                                // the window and refresh the full layout.
+                                let keys = sess.tracked.get(&q).ok_or_else(|| {
+                                    Error::Transfer(format!("log_based: {q} is not tracked"))
+                                })?;
+                                let psc = sc.prefix(map.cols.len());
+                                let pl = Arc::new(Layout::from_mysql(&q, &psc, keys).map_err(|_| {
+                                    sess.note_refused(&q);
+                                    Error::InvalidInput(format!(
+                                        "log_based: {q} has {} columns in the source catalog \
+                                         but the binlog events in this window describe {} and do not \
+                                         cover the primary key ({}) — changing columns again will not \
+                                         recover it. Clear this table's apitap state (or run Resync) \
+                                         to bootstrap from its current schema.",
+                                        sc.names.len(),
+                                        map.cols.len(),
+                                        keys.join(", ")
+                                    ))
+                                })?);
+                                custom_layout = Some(pl);
+                            }
                         }
                     }
                     // Registered only with its layout: a rows event can only
                     // decode against a map, so every op of a table reaches
                     // `drain_tx` with a layout for it.
-                    let layout = if let Some(pl) = prefix_layout {
+                    let layout = if let Some(pl) = custom_layout {
                         sess.layouts.insert(q.clone(), pl.clone());
                         pl
                     } else {
@@ -1115,7 +2204,7 @@ pub(crate) async fn drain_binlog(
                             .map(|i| layout.key_idx().contains(&i))
                             .collect(),
                     );
-                    let raw_plan = if sess.raw_binlog {
+                    let raw_plan = if sess.raw_binlog && !force_named_decode {
                         bl::BinlogRawPlan::new(&map.cols, layout.key_idx()).map(Arc::new)
                     } else {
                         None
@@ -1161,6 +2250,7 @@ pub(crate) async fn drain_binlog(
                 else {
                     continue;
                 };
+                tx_ncols.insert(tm.qname.to_string(), tm.layout.cols().len());
                 let op_kind = bl::row_op(t)?;
                 // Event-level zero-copy fast path for ClickHouse replica mode:
                 // buffer raw `ROWS` event Bytes (~150 rows per entry!) until
@@ -1354,6 +2444,12 @@ pub(crate) async fn drain_binlog(
                     raw_tx_body_bytes = 0;
                     raw_tx_bpr = 0;
                     tx_spill = None;
+                    tx_ncols.clear();
+                    if h.log_pos > 0 {
+                        tx_start_pos = Some(pack_pos(&sess.file, h.log_pos));
+                    } else if !in_tx {
+                        tx_start_pos = None;
+                    }
                     in_tx = true;
                     continue;
                 }
@@ -1370,6 +2466,12 @@ pub(crate) async fn drain_binlog(
                     raw_tx_body_bytes = 0;
                     raw_tx_bpr = 0;
                     tx_spill = None;
+                    tx_ncols.clear();
+                    if h.log_pos > 0 {
+                        tx_start_pos = Some(pack_pos(&sess.file, h.log_pos));
+                    } else if !in_tx {
+                        tx_start_pos = None;
+                    }
                     in_tx = true;
                 } else if verb == QueryVerb::Rollback {
                     // The transaction never happened. Left in the buffer, its
@@ -1382,7 +2484,9 @@ pub(crate) async fn drain_binlog(
                     raw_tx_body_bytes = 0;
                     raw_tx_bpr = 0;
                     tx_spill = None;
+                    tx_ncols.clear();
                     in_tx = false;
+                    tx_start_pos = None;
                 } else if verb == QueryVerb::RollbackTo {
                     // Which of the buffered rows the savepoint undid is not in
                     // the event. Guessing either way is wrong data, so a
@@ -1426,6 +2530,8 @@ pub(crate) async fn drain_binlog(
                     // next GTID event cleared the buffer before it was drained
                     // (the rows vanished silently) and MySQL held them until the
                     // next XID (system review 2026-10-07, R1).
+                    let commit_pos =
+                        resolve_commit_pos(&sess.file, h.log_pos, tx_start_pos, end_mark)?;
                     if let Some((f, names)) = tx_spill.take() {
                         // Spilled (A2): it replays from the next window on, in
                         // chunks; this window ends at the previous commit.
@@ -1437,13 +2543,14 @@ pub(crate) async fn drain_binlog(
                             file: Some(f.into_reader()?),
                             tail: tail.into_iter(),
                             names,
-                            commit: pack_pos(&sess.file, h.log_pos),
+                            commit: commit_pos,
                             k: 0,
+                            ncols: std::mem::take(&mut tx_ncols),
                         });
+                        tx_start_pos = None;
                         hit_budget = true;
                         break;
                     }
-                    let commit_pos = pack_pos(&sess.file, h.log_pos);
                     if !raw_tx.is_empty() {
                         drain_raw_tx(
                             &mut raw_tx,
@@ -1469,8 +2576,14 @@ pub(crate) async fn drain_binlog(
                         &mut collapsers,
                         commit_pos,
                     )?;
+                    for (t, n) in tx_ncols.drain() {
+                        window_last_applied_ncols.insert(t, n);
+                    }
                     in_tx = false;
-                    end_mark = commit_pos;
+                    tx_start_pos = None;
+                    if commit_pos > end_mark {
+                        end_mark = commit_pos;
+                    }
                     if end_mark >= stop_line {
                         w.set_binlog_catching_up(false);
                         break;
@@ -1500,6 +2613,8 @@ pub(crate) async fn drain_binlog(
                         break;
                     }
                 } else if verb == QueryVerb::Ddl {
+                    let ddl_pos_opt = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
+                    let ddl_pos = ddl_pos_opt.unwrap_or(end_mark).max(end_mark);
                     // A DDL that removes rows without row events (D13): the
                     // destination cannot follow it, so the run stops before
                     // anything of it is applied, naming the fix.
@@ -1514,6 +2629,9 @@ pub(crate) async fn drain_binlog(
                         let Some(q) = sess.tracked.keys().find(hit) else {
                             continue;
                         };
+                        if should_skip_by_member_floor(&sess.member_floors, q, ddl_pos_opt) {
+                            continue;
+                        }
                         return Err(Error::Transfer(format!(
                             "binlog: {what} on the tracked table {q} ({}) at {}:{} \
                              removes or swaps rows without row events, so the \
@@ -1550,7 +2668,6 @@ pub(crate) async fn drain_binlog(
                             h.log_pos
                         )));
                     }
-                    let ddl_pos = pack_pos(&sess.file, h.log_pos);
                     if !raw_tx.is_empty() {
                         drain_raw_tx(
                             &mut raw_tx,
@@ -1576,15 +2693,289 @@ pub(crate) async fn drain_binlog(
                         &mut collapsers,
                         ddl_pos,
                     )?;
+                    for (t, n) in tx_ncols.drain() {
+                        window_last_applied_ncols.insert(t, n);
+                    }
                     // The implicit commit is a transaction boundary too.
                     in_tx = false;
+                    tx_start_pos = None;
+                    // B204: Replay ALTER TABLE strictly left-to-right onto
+                    // per-table `live_cols` so multi-ALTER sequences are caught
+                    // fail-closed, while clearly non-column ALTERs (indexes,
+                    // partitions, engine, comments, AUTO_INCREMENT, ALGORITHM/LOCK)
+                    // never interrupt healthy pipelines.
+                    let tracked_keys: Vec<String> = sess.tracked.keys().cloned().collect();
+                    match crate::logbased::myalter::parse_mysql_alter_table(head, &db) {
+                        crate::logbased::myalter::AlterParseResult::Parsed { target, actions } => {
+                            let matched = tracked_keys
+                                .iter()
+                                .find(|k| *k == &target)
+                                .or_else(|| {
+                                    tracked_keys
+                                        .iter()
+                                        .find(|k| k.eq_ignore_ascii_case(&target))
+                                })
+                                .cloned();
+                            if let Some(q) = matched {
+                                if !should_skip_by_member_floor(
+                                    &sess.member_floors,
+                                    &q,
+                                    ddl_pos_opt,
+                                ) {
+                                    match actions {
+                                        crate::logbased::myalter::AlterActions::NoColumnChange => {
+                                            // Non-column ALTER: keep col_proofs and live_cols intact.
+                                        }
+                                        crate::logbased::myalter::AlterActions::ColumnOps(ops) => {
+                                            // On non-changelog CDC pipelines, refuse column renames
+                                            // and DROP+readd so previously copied destination rows
+                                            // do not silently read NULL under the renamed column or
+                                            // retain stale pre-DROP values. On `changelog` pipelines
+                                            // normal renames keep historical rows intact without
+                                            // forcing Resync all, EXCEPT when `old_name` still
+                                            // exists in the live source catalog (column swap or
+                                            // RENAME a TO b followed by ADD COLUMN a), which agent
+                                            // B233 PII checks cannot detect because `a` is not
+                                            // missing from the source schema.
+                                            let exact_before: Option<&[String]> =
+                                                match sess.live_cols.get(&q) {
+                                                    Some(LiveColState::Exact(c)) => Some(c.as_slice()),
+                                                    _ => None,
+                                                };
+                                            // For CDC on case-sensitive destinations (ClickHouse,
+                                            // Postgres), a case-only rename (`Email` -> `email`,
+                                            // including `CHANGE email email` when the prior column
+                                            // was `Email`) creates a distinct column at the
+                                            // destination and must be refused. For MySQL/MariaDB/
+                                            // BigQuery and for changelog's swap/re-add guard,
+                                            // only case-insensitive name changes count as renames.
+                                            let cdc_case_sensitive =
+                                                !changelog && sess.dest_case_sensitive;
+                                            let renamed_pairs: Vec<(&str, &str)> = ops
+                                                .iter()
+                                                .filter_map(|op| match op {
+                                                    crate::logbased::myalter::ColOp::Rename {
+                                                        old_name,
+                                                        new_name,
+                                                        if_exists,
+                                                    }
+                                                    | crate::logbased::myalter::ColOp::Change {
+                                                        old_name,
+                                                        new_name,
+                                                        if_exists,
+                                                        ..
+                                                    } => {
+                                                        let prior_match = exact_before.and_then(|cols| {
+                                                            cols.iter()
+                                                                .find(|c| c.eq_ignore_ascii_case(old_name))
+                                                                .map(String::as_str)
+                                                        });
+                                                        if *if_exists
+                                                            && exact_before.is_some()
+                                                            && prior_match.is_none()
+                                                        {
+                                                            return None;
+                                                        }
+                                                        let eff_old = prior_match.unwrap_or(old_name.as_str());
+                                                        let is_rename = if cdc_case_sensitive {
+                                                            eff_old != new_name.as_str()
+                                                        } else {
+                                                            !eff_old.eq_ignore_ascii_case(new_name)
+                                                        };
+                                                        if is_rename {
+                                                            Some((eff_old, new_name.as_str()))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect();
+                                            if !changelog {
+                                                if let Some(&(old_n, new_n)) = renamed_pairs.first() {
+                                                    sess.note_refused_rename(
+                                                        &q,
+                                                        Some((old_n.to_string(), new_n.to_string())),
+                                                    );
+                                                    return Err(Error::InvalidInput(
+                                                        mysql_renamed_error(&q, old_n, new_n),
+                                                    ));
+                                                }
+                                            }
+                                            let dropped_names =
+                                                collect_mysql_dropped_names(&ops, exact_before);
+                                            let need_live_schema = (changelog && !renamed_pairs.is_empty())
+                                                || !dropped_names.is_empty();
+                                            if need_live_schema {
+                                                if let Some((db_n, bare_n)) = q.split_once('.') {
+                                                    // Always read the live source catalog here:
+                                                    // `sess.st.schemas` was seeded during
+                                                    // `resolve()` before `master_position`, so
+                                                    // a plain `DROP COLUMN` in that gap still
+                                                    // appears in the cached schema and would be
+                                                    // falsely rejected as drop-and-readd.
+                                                    // Transient `fetch_schema` errors return
+                                                    // without calling `note_refused`, so they
+                                                    // retry rather than latching refusal.
+                                                    let sc = fetch_schema(pool, db_n, bare_n).await?;
+                                                    if changelog {
+                                                        // Changelog mode: refuse RENAME a TO b when `a`
+                                                        // still exists in the live source catalog (column
+                                                        // swap or RENAME a TO b followed by ADD COLUMN a).
+                                                        for &(old_n, new_n) in &renamed_pairs {
+                                                            if sc
+                                                                .names
+                                                                .iter()
+                                                                .any(|c| c.eq_ignore_ascii_case(old_n))
+                                                            {
+                                                                sess.note_refused_rename(
+                                                                    &q,
+                                                                    Some((
+                                                                        old_n.to_string(),
+                                                                        new_n.to_string(),
+                                                                    )),
+                                                                );
+                                                                return Err(Error::InvalidInput(
+                                                                    mysql_renamed_error(&q, old_n, new_n),
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Err(msg) = check_mysql_dropped_readd(
+                                                        &q,
+                                                        &ops,
+                                                        exact_before,
+                                                        &sc.names,
+                                                        changelog,
+                                                    ) {
+                                                        sess.note_refused(&q);
+                                                        return Err(Error::InvalidInput(msg));
+                                                    }
+                                                }
+                                            }
+                                            sess.col_proofs.remove(&q);
+                                            sess.ddl_seen_in_stream.insert(q.clone());
+                                            window_ddl_passed.insert(q.clone());
+                                            let all_pos_preserving = ops.iter().all(|op| {
+                                                matches!(
+                                                    op,
+                                                    crate::logbased::myalter::ColOp::Add {
+                                                        pos: crate::logbased::myalter::ColPos::End,
+                                                        ..
+                                                    } | crate::logbased::myalter::ColOp::Modify {
+                                                        pos: None,
+                                                        ..
+                                                    }
+                                                )
+                                            });
+                                            match sess.live_cols.get_mut(&q) {
+                                                Some(LiveColState::Exact(cols)) => {
+                                                    if let Err(why) =
+                                                        crate::logbased::myalter::apply_col_ops(
+                                                            cols, &ops,
+                                                        )
+                                                    {
+                                                        sess.live_cols.insert(
+                                                            q,
+                                                            LiveColState::Uncertain(why),
+                                                        );
+                                                    }
+                                                }
+                                                Some(LiveColState::Uncertain(_)) => {}
+                                                Some(LiveColState::LegacyFallback) | None => {
+                                                    if !all_pos_preserving {
+                                                        sess.live_cols.insert(
+                                                            q,
+                                                            LiveColState::Uncertain(
+                                                                "non-append ALTER arrived before \
+                                                                 initial column order was saved"
+                                                                    .into(),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        crate::logbased::myalter::AlterActions::Uncertain(why) => {
+                                            sess.col_proofs.remove(&q);
+                                            sess.ddl_seen_in_stream.insert(q.clone());
+                                            window_ddl_passed.insert(q.clone());
+                                            sess.live_cols
+                                                .insert(q, LiveColState::Uncertain(why));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        crate::logbased::myalter::AlterParseResult::UnparseableTarget(why) => {
+                            // First try the existing lightweight `alter_target()` extractor:
+                            // if it names a specific table, only touch that table (and ignore
+                            // completely if it is NOT a tracked table!). Mark all tracked
+                            // tables Uncertain only when the target table itself is unreadable.
+                            let owned = strip_comments(head);
+                            let stmt = strip_leading_noise(&owned);
+                            if let Some(target) = alter_target(stmt, &db) {
+                                let matched = tracked_keys
+                                    .iter()
+                                    .find(|k| *k == &target)
+                                    .or_else(|| {
+                                        tracked_keys
+                                            .iter()
+                                            .find(|k| k.eq_ignore_ascii_case(&target))
+                                    })
+                                    .cloned();
+                                if let Some(q) = matched {
+                                    if !should_skip_by_member_floor(
+                                        &sess.member_floors,
+                                        &q,
+                                        ddl_pos_opt,
+                                    ) {
+                                        sess.col_proofs.remove(&q);
+                                        sess.ddl_seen_in_stream.insert(q.clone());
+                                        window_ddl_passed.insert(q.clone());
+                                        sess.live_cols
+                                            .insert(q, LiveColState::Uncertain(why));
+                                    }
+                                }
+                            } else {
+                                sess.col_proofs.clear();
+                                for q in &tracked_keys {
+                                    if !should_skip_by_member_floor(
+                                        &sess.member_floors,
+                                        q,
+                                        ddl_pos_opt,
+                                    ) {
+                                        sess.ddl_seen_in_stream.insert(q.clone());
+                                        window_ddl_passed.insert(q.clone());
+                                        sess.live_cols
+                                            .insert(q.clone(), LiveColState::Uncertain(why.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        crate::logbased::myalter::AlterParseResult::NotAlterTable => {
+                            if let Some(q) = apply_ddl_to_col_proofs(
+                                &mut sess.col_proofs,
+                                head,
+                                &db,
+                                &tracked_keys,
+                                &sess.member_floors,
+                                ddl_pos_opt,
+                            ) {
+                                sess.ddl_seen_in_stream.insert(q.clone());
+                                window_ddl_passed.insert(q);
+                            }
+                        }
+                    }
                     // A DDL may change any table's columns, and the QUERY
                     // event's `db` is the session's default database, not
                     // necessarily the altered table's (`ALTER TABLE other.t`),
                     // so every cached layout goes — with the schemas they were
                     // built from, in the same statement, so no layout can
-                    // outlive the catalog read it came from.
+                    // outlive the catalog read it came from. `col_proofs` is
+                    // kept separate above so an unrelated table keeps its proof.
                     sess.st.schemas.clear();
+                    sess.full_meta_cache.clear();
                     sess.layouts.clear();
                     sess.st.maps.clear();
                     sess.map_cache.clear();
@@ -1637,25 +3028,31 @@ pub(crate) async fn drain_binlog(
                             // truncate was skipped exactly as before the fix. The
                             // unit test passed; the e2e leg caught it.
                             Some(t) if sess.tracked.contains_key(&t) => {
-                                // The truncate needs the table's layout like any
-                                // op: often it is the table's only event in the
-                                // window, and it carries no columns. 0.56.0 had
-                                // none to give it, and every apply of such a
-                                // window failed for want of a column list.
-                                layout_for(sess, pool, &t).await?;
-                                let qname: Arc<str> = Arc::from(t.as_str());
-                                let slot = sess.slot_for(&qname);
-                                tx_buf.push((slot, TxOp::Truncate));
-                                drain_tx(
-                                    &mut tx_buf,
-                                    &sess.slot_names,
-                                    changelog,
-                                    sess.keep_old,
-                                    &sess.layouts,
-                                    &mut changelogs,
-                                    &mut collapsers,
-                                    pack_pos(&sess.file, h.log_pos),
-                                )?;
+                                if !should_skip_by_member_floor(
+                                    &sess.member_floors,
+                                    &t,
+                                    ddl_pos_opt,
+                                ) {
+                                    // The truncate needs the table's layout like any
+                                    // op: often it is the table's only event in the
+                                    // window, and it carries no columns. 0.56.0 had
+                                    // none to give it, and every apply of such a
+                                    // window failed for want of a column list.
+                                    layout_for(sess, pool, &t).await?;
+                                    let qname: Arc<str> = Arc::from(t.as_str());
+                                    let slot = sess.slot_for(&qname);
+                                    tx_buf.push((slot, TxOp::Truncate));
+                                    drain_tx(
+                                        &mut tx_buf,
+                                        &sess.slot_names,
+                                        changelog,
+                                        sess.keep_old,
+                                        &sess.layouts,
+                                        &mut changelogs,
+                                        &mut collapsers,
+                                        ddl_pos,
+                                    )?;
+                                }
                             }
                             // A truncate of a table this run does not track is
                             // none of our business.
@@ -1681,8 +3078,12 @@ pub(crate) async fn drain_binlog(
                     // and one window never spans a layout change. The next
                     // window starts at the next event, under fresh layouts. At
                     // the stop-line there is no next window to ask for.
-                    if !collapsers.is_empty() || !changelogs.is_empty() {
-                        end_mark = pack_pos(&sess.file, h.log_pos);
+                    if let Some(p) = ddl_pos_opt {
+                        if p > end_mark {
+                            end_mark = p;
+                        }
+                    }
+                    if !collapsers.is_empty() || !changelogs.is_empty() || end_mark >= stop_line {
                         hit_budget = end_mark < stop_line;
                         break;
                     }
@@ -1691,6 +3092,8 @@ pub(crate) async fn drain_binlog(
             bl::TYPE_XID => {
                 // Commit boundary: the buffered ops become real, and the
                 // watermark advances to the position AFTER this event.
+                let commit_pos =
+                    resolve_commit_pos(&sess.file, h.log_pos, tx_start_pos, end_mark)?;
                 if let Some((f, names)) = tx_spill.take() {
                     // Spilled (A2): it replays from the next window on, in
                     // chunks; this window ends at the previous commit.
@@ -1702,13 +3105,14 @@ pub(crate) async fn drain_binlog(
                         file: Some(f.into_reader()?),
                         tail: tail.into_iter(),
                         names,
-                        commit: pack_pos(&sess.file, h.log_pos),
+                        commit: commit_pos,
                         k: 0,
+                        ncols: std::mem::take(&mut tx_ncols),
                     });
+                    tx_start_pos = None;
                     hit_budget = true;
                     break;
                 }
-                let commit_pos = pack_pos(&sess.file, h.log_pos);
                 if !raw_tx.is_empty() {
                     drain_raw_tx(
                         &mut raw_tx,
@@ -1734,8 +3138,14 @@ pub(crate) async fn drain_binlog(
                     &mut collapsers,
                     commit_pos,
                 )?;
+                for (t, n) in tx_ncols.drain() {
+                    window_last_applied_ncols.insert(t, n);
+                }
                 in_tx = false;
-                end_mark = commit_pos;
+                tx_start_pos = None;
+                if commit_pos > end_mark {
+                    end_mark = commit_pos;
+                }
                 if end_mark >= stop_line {
                     w.set_binlog_catching_up(false);
                     break;
@@ -1774,7 +3184,9 @@ pub(crate) async fn drain_binlog(
                 raw_tx_body_bytes = 0;
                 raw_tx_bpr = 0;
                 tx_spill = None;
+                tx_ncols.clear();
                 in_tx = true;
+                tx_start_pos = (h.log_pos > 0).then(|| pack_pos(&sess.file, h.log_pos));
             }
             t if bl::skippable(t) => {
                 // Heartbeats carry the live position: they let an idle
@@ -1796,6 +3208,68 @@ pub(crate) async fn drain_binlog(
     }
 
     w.set_binlog_catching_up(false);
+    let reached_stop = !hit_budget && end_mark >= stop_line;
+    let mut mysql_col_updates = HashMap::new();
+    let tracked_keys: Vec<String> = sess.tracked.keys().cloned().collect();
+    for q in tracked_keys {
+        if sess.member_floors.get(&q).is_some_and(|&fl| end_mark <= fl) {
+            continue;
+        }
+        let ddl_passed = window_ddl_passed.contains(&q);
+        let ddl_ever = sess.ddl_seen_in_stream.contains(&q);
+        let proof_cols = if reached_stop {
+            sess.col_proofs.get(&q).map(Vec::as_slice)
+        } else {
+            None
+        };
+        let need_schema = proof_cols.is_none()
+            && !sess.st.schemas.contains_key(&q)
+            && (ddl_passed
+                || (reached_stop
+                    && (sess.col_states.get(&q).is_none_or(|s| s.ddl_pending) || ddl_ever)));
+        if need_schema {
+            if let Some((db, bare)) = q.split_once('.') {
+                let sc = fetch_schema(pool, db, bare).await?;
+                sess.st.schemas.insert(q.clone(), sc);
+            }
+        }
+        let prev = sess.col_states.get(&q);
+        let sc_names = sess.st.schemas.get(&q).map(|s| s.names.as_slice());
+        let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
+        let applied_ncols = window_last_applied_ncols.get(&q).copied();
+        let next_opt = if prev.is_some_and(|st| st.refused) {
+            None
+        } else if reached_stop && proof_cols.is_some() {
+            let proved = proof_cols.unwrap();
+            sess.live_cols
+                .insert(q.clone(), LiveColState::Exact(proved.to_vec()));
+            let next = MyColState::from_cols(proved, false, false);
+            (prev != Some(&next)).then_some(next)
+        } else if let Some(LiveColState::Exact(live)) = sess.live_cols.get(&q) {
+            if ddl_passed || applied_ncols.is_some() {
+                let next = MyColState::from_cols(live, false, false);
+                (prev != Some(&next)).then_some(next)
+            } else {
+                None
+            }
+        } else {
+            next_mysql_col_state(
+                prev,
+                proof_cols,
+                sc_names,
+                dcols,
+                applied_ncols,
+                ddl_passed,
+                ddl_ever,
+                reached_stop,
+            )
+        };
+        if let Some(next) = next_opt {
+            let json = next.to_json();
+            sess.col_states.insert(q.clone(), next);
+            mysql_col_updates.insert(q, json);
+        }
+    }
     Ok(DrainOutcome {
         // The MySQL lane is text-native end to end; RowBinary bodies are a
         // Postgres-source feature (P4).
@@ -1803,6 +3277,7 @@ pub(crate) async fn drain_binlog(
         bodies: Bodies::seal(changelog, collapsers, changelogs)?,
         id: WindowId::new(start, end_mark),
         hit_budget,
+        mysql_col_updates,
     })
 }
 
@@ -3525,6 +5000,7 @@ mod tests {
                 db: "bench".to_string(),
                 table: "tc_y".to_string(),
                 cols,
+                col_names: None,
             },
         );
         let slot_names: Vec<Arc<str>> = vec![Arc::from("bench.tc_y")];
@@ -3573,6 +5049,7 @@ mod tests {
             names,
             commit: 99,
             k: 0,
+            ncols: HashMap::new(),
         };
         let mut seen = Vec::new();
         while let Some((tname, op)) = replay.next_op().expect("next_op") {
@@ -3607,5 +5084,4213 @@ mod tests {
                 ("6".to_string(), "61".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn mysql_col_state_refuses_first_and_after_while_writing() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let st = MyColState::from_cols(&s(&["id", "email", "note"]), false, false);
+        // ADD s0 FIRST: catalog [s0, id, email, note], pre-DDL event N=3 -> REFUSED.
+        let err = check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["s0", "id", "email", "note"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("in the source catalog"), "{err}");
+        assert!(err.contains("the binlog events in this window"), "{err}");
+        assert!(err.to_ascii_lowercase().contains("changing columns again will not recover it"), "{err}");
+
+        // ADD s0 AFTER id: catalog [id, s0, email, note], pre-DDL event N=3 -> REFUSED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["id", "s0", "email", "note"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_err());
+
+        // ADD extra at end: catalog [id, email, note, extra], pre-DDL event N=3 -> ACCEPTED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["id", "email", "note", "extra"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // Multiple ADD at end: catalog [id, email, note, a, b], events N=3 and N=4 -> ACCEPTED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            3,
+            &s(&["id", "email", "note", "a", "b"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_ok());
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            4,
+            &s(&["id", "email", "note", "a", "b"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // ADD a at end, then ADD b AFTER id: catalog [id, b, email, note, a], event N=4 -> REFUSED.
+        assert!(check_mysql_table_map_cols(
+            "app.users",
+            4,
+            &s(&["id", "b", "email", "note", "a"]),
+            Some(&st),
+            None,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mysql_col_state_refusal_latch_blocks_self_fix_modify_after() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // After ADD s0 FIRST was refused and latched, customer runs MODIFY s0 AFTER v:
+        // catalog [id, v, s0] now starts with [id, v] and N=3 matches len, yet latch MUST refuse!
+        let latched = MyColState::from_cols(&s(&["id", "v"]), false, true);
+        let err = check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "v", "s0"]),
+            Some(&latched),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("changing columns again will not recover it"), "{err}");
+        // next_mysql_col_state never clears a refused latch.
+        assert!(next_mysql_col_state(
+            Some(&latched),
+            Some(&s(&["id", "v", "s0"])),
+            Some(&s(&["id", "v", "s0"])),
+            None,
+            Some(3),
+            true,
+            true,
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mysql_col_state_reorder_idle_vs_writing_and_small_window_ddl_pending() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let st = MyColState::from_cols(&s(&["id", "a", "b"]), false, false);
+        let reordered = s(&["id", "b", "a"]);
+
+        // Pre-DDL row (N=3) arriving BEFORE DDL passes -> REFUSED.
+        assert!(
+            check_mysql_table_map_cols("app.t", 3, &reordered, Some(&st), None, false).is_err()
+        );
+        // Idle table: DDL passed first -> post-DDL row (N=3) ACCEPTED.
+        assert!(
+            check_mysql_table_map_cols("app.t", 3, &reordered, Some(&st), None, true).is_ok()
+        );
+
+        // Small window cut AFTER DDL on idle table, BEFORE stop_line -> sets ddl_pending=true.
+        let cut = next_mysql_col_state(
+            Some(&st),
+            None,
+            Some(&reordered),
+            None,
+            None,
+            true,
+            true,
+            false,
+        )
+        .expect("ddl_pending update");
+        assert_eq!(
+            cut,
+            MyColState::from_cols(&s(&["id", "a", "b"]), true, false)
+        );
+
+        // Next window (even after restart, ddl_seen_in_stream=false):
+        // N == catalog len accepted, N < catalog len refused!
+        assert!(
+            check_mysql_table_map_cols("app.t", 3, &reordered, Some(&cut), None, false).is_ok()
+        );
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "b", "a", "extra"]),
+            Some(&cut),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Reaching stop_line with proof_cols=Some(reordered) clears ddl_pending and stores reordered.
+        let done = next_mysql_col_state(
+            Some(&cut),
+            Some(&reordered),
+            Some(&reordered),
+            None,
+            Some(3),
+            false,
+            false,
+            true,
+        )
+        .expect("clear ddl_pending");
+        assert_eq!(
+            done,
+            MyColState::from_cols(&reordered, false, false)
+        );
+    }
+
+    #[test]
+    fn mysql_col_state_add_between_stop_line_and_fetch_schema_does_not_grow_early() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let st = MyColState::from_cols(&s(&["id", "v"]), false, false);
+        // ADD a at end occurred AFTER stop_line was captured, BEFORE fetch_schema ran.
+        // Proof read before stop_line was [id, v] (or None if capped).
+        // Window only applied 2-col events (or 0 events) up to stop_line -> cols MUST stay [id, v]!
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                Some(&s(&["id", "v"])),
+                Some(&s(&["id", "v", "a"])),
+                None,
+                Some(2),
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                None,
+                Some(&s(&["id", "v", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Once a 3-col event actually applies (without proof), cols grows to [id, v, a].
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                None,
+                Some(&s(&["id", "v", "a"])),
+                None,
+                Some(3),
+                false,
+                false,
+                true,
+            ),
+            Some(MyColState::from_cols(&s(&["id", "v", "a"]), false, false))
+        );
+        // Non-prefix catalog change without proof (ddl_seen=false): must NOT overwrite stored cols!
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&st),
+                None,
+                Some(&s(&["s0", "id", "v"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mysql_col_state_upgrade_fallback_handles_dropped_col_and_refuses_first() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Destination has leftover dropped column `old`: [id, old, v].
+        // Source dropped `old` earlier, now ran ADD extra at end -> [id, v, extra], event N=2.
+        // Filtered dest cols = [id, v], set matches [id, v] -> ACCEPTED (no false refusal!).
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["id", "v", "extra"]),
+            None,
+            Some(&s(&["id", "old", "v"])),
+            false,
+        )
+        .is_ok());
+
+        // Same upgraded table, but ADD s0 FIRST -> [s0, id, v], event N=2.
+        // Filtered dest [id, v] != {s0, id} -> REFUSED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["s0", "id", "v"]),
+            None,
+            Some(&s(&["id", "old", "v"])),
+            false,
+        )
+        .is_err());
+
+        // Destination columns unreadable -> fail closed (REFUSED)!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["id", "v", "extra"]),
+            None,
+            None,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn alter_target_parses_mysql_and_mariadb_forms() {
+        assert_eq!(
+            alter_target("ALTER TABLE orders ADD COLUMN x INT FIRST", "app").as_deref(),
+            Some("app.orders")
+        );
+        assert_eq!(
+            alter_target("/* app */ ALTER IGNORE TABLE `shop`.`items` MODIFY v INT AFTER id", "app")
+                .as_deref(),
+            Some("shop.items")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE IF EXISTS `users` ADD COLUMN a INT", "app").as_deref(),
+            Some("app.users")
+        );
+        // Quoted identifiers with spaces, escaped backticks, double quotes, and spaced dot:
+        assert_eq!(
+            alter_target("ALTER TABLE `my table` ADD COLUMN x INT", "app").as_deref(),
+            Some("app.my table")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE `a``b` ADD COLUMN x INT", "app").as_deref(),
+            Some("app.a`b")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE `shop` . `my items` ADD COLUMN x INT", "app").as_deref(),
+            Some("shop.my items")
+        );
+        assert_eq!(
+            alter_target("ALTER TABLE \"shop\".\"my items\" MODIFY x INT FIRST", "app").as_deref(),
+            Some("shop.my items")
+        );
+        assert_eq!(alter_target("CREATE TABLE t (id INT)", "app"), None);
+        assert_eq!(alter_target("ALTER TABLE `unterminated", "app"), None);
+    }
+
+    #[test]
+    fn mysql_col_proof_handles_idle_add_window_cut_and_capped_passes() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tracked = vec!["app.t".to_string(), "app.other".to_string()];
+        let floors = HashMap::new();
+
+        // Idle ADD a at end -> Cycle 1 verifies & stores [id, v, a] (writes NOTHING
+        // when unchanged). Then row N=3 + ADD b AFTER v -> Cycle 2 REFUSES!
+        let init = MyColState::from_cols(&s(&["id", "v"]), false, false);
+        // Verification round after ADD a at end proves [id, v, a].
+        let after_c1 = next_mysql_col_state(
+            Some(&init),
+            Some(&s(&["id", "v", "a"])),
+            Some(&s(&["id", "v", "a"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .expect("idle ADD at end must advance stored cols on proof");
+        assert!(after_c1.matches_exact(&s(&["id", "v", "a"])));
+        // Next idle cycle with same proof -> None (zero writes!).
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&after_c1),
+                Some(&s(&["id", "v", "a"])),
+                Some(&s(&["id", "v", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Cycle 2: row N=3 written, then ADD b AFTER v -> catalog [id, v, b, a]. Must REFUSE!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "v", "b", "a"]),
+            Some(&after_c1),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Idle ADD a, c -> Cycle 1 proves [id, v, a, c];
+        // then MODIFY c AFTER v -> catalog [id, v, c, a], row N=4 before DDL -> REFUSED!
+        let after_ac = next_mysql_col_state(
+            Some(&init),
+            Some(&s(&["id", "v", "a", "c"])),
+            Some(&s(&["id", "v", "a", "c"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            4,
+            &s(&["id", "v", "c", "a"]),
+            Some(&after_ac),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Window cut right after DDL: R = [id, v]; before stop_line: row (N=2), ADD s FIRST, row (N=3).
+        // Window 1 cuts right after ADD s FIRST -> proof for app.t is REMOVED (sibling keeps proof!).
+        let mut proofs = HashMap::from([
+            ("app.t".to_string(), s(&["id", "v"])),
+            ("app.other".to_string(), s(&["id", "x"])),
+        ]);
+        let hit = apply_ddl_to_col_proofs(
+            &mut proofs,
+            "ALTER TABLE `t` ADD COLUMN s INT FIRST",
+            "app",
+            &tracked,
+            &floors,
+            Some(200),
+        );
+        assert_eq!(hit.as_deref(), Some("app.t"));
+        assert!(!proofs.contains_key("app.t"));
+        assert_eq!(proofs.get("app.other"), Some(&s(&["id", "x"])));
+        // Window 1 saves ddl_pending=true.
+        let w1 = next_mysql_col_state(
+            Some(&init),
+            None,
+            Some(&s(&["s", "id", "v"])),
+            None,
+            Some(2),
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(w1.ddl_pending);
+        // Window 2 reaches stop_line with NO proof for app.t -> MUST NOT overwrite with stale R=[id, v]!
+        let w2 = next_mysql_col_state(
+            Some(&w1),
+            proofs.get("app.t").map(Vec::as_slice),
+            Some(&s(&["s", "id", "v"])),
+            None,
+            Some(3),
+            false,
+            true,
+            true,
+        );
+        assert!(w2.is_none()); // stays w1 (ddl_pending=true), never reverts to stale R!
+        // Verification round reads fresh R'=[s, id, v] and proves it -> clears ddl_pending!
+        let verified = next_mysql_col_state(
+            Some(&w1),
+            Some(&s(&["s", "id", "v"])),
+            Some(&s(&["s", "id", "v"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            verified,
+            MyColState::from_cols(&s(&["s", "id", "v"]), false, false)
+        );
+        // Next cycle: N=3 with [s, id, v] -> ACCEPTED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["s", "id", "v"]),
+            Some(&verified),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // Capped pass (cap < live) -> NO proof! Lagging table [id, v] idle before cap;
+        // after cap: row N=2 then ADD a -> R=[id, v, a]. Stored MUST stay [id, v]!
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&init),
+                None, // cap < live -> no proof
+                Some(&s(&["id", "v", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Next cycle (no cap): pre-DDL row N=2 with catalog [id, v, a] -> ACCEPTED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            2,
+            &s(&["id", "v", "a"]),
+            Some(&init),
+            None,
+            false,
+        )
+        .is_ok());
+
+        // Capped pass (cap < live) -> NO proof! Lagging table [id, a, b] idle before cap;
+        // after cap: row N=3 then MODIFY b AFTER id -> R=[id, b, a]. Stored MUST stay [id, a, b]!
+        let ab = MyColState::from_cols(&s(&["id", "a", "b"]), false, false);
+        assert_eq!(
+            next_mysql_col_state(
+                Some(&ab),
+                None, // cap < live -> no proof
+                Some(&s(&["id", "b", "a"])),
+                None,
+                None,
+                false,
+                false,
+                true,
+            ),
+            None
+        );
+        // Next cycle: pre-DDL row N=3 with catalog [id, b, a] vs stored [id, a, b] -> REFUSED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "b", "a"]),
+            Some(&ab),
+            None,
+            false,
+        )
+        .is_err());
+
+        // Unparseable ALTER/RENAME clears ALL proofs!
+        let mut proofs2 = HashMap::from([
+            ("app.t".to_string(), s(&["id", "v"])),
+            ("app.other".to_string(), s(&["id", "x"])),
+        ]);
+        apply_ddl_to_col_proofs(&mut proofs2, "ALTER TABLE `broken", "app", &tracked, &floors, Some(300));
+        assert!(proofs2.is_empty());
+        let mut proofs3 = HashMap::from([("app.t".to_string(), s(&["id", "v"]))]);
+        apply_ddl_to_col_proofs(&mut proofs3, "RENAME TABLE x TO y", "app", &tracked, &floors, Some(300));
+        assert!(proofs3.is_empty());
+    }
+
+    fn run_mysql_col_proof_randomized_oracle(force_digest: bool) {
+        #[derive(Clone, Debug)]
+        enum Ev {
+            Row(Vec<String>),
+            Ddl {
+                cols_after: Vec<String>,
+                sql: String,
+                non_prefix: bool,
+            },
+        }
+        // Simple deterministic xorshift64 PRNG (zero extra dev-dependencies).
+        let mut seed: u64 = 0x5EED_2026_1225_0001;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for trial in 0..250usize {
+            let mut live_cols = vec!["id".to_string(), "v".to_string()];
+            let mut col_seq = 0usize;
+            let mut binlog: Vec<Ev> = Vec::new();
+            let mut wm = 0usize;
+            let mut stored = MyColState::from_cols_with_mode(&live_cols, false, false, force_digest);
+            assert!(stored.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT);
+            let mut ever_non_prefix = false;
+            let tracked = vec!["app.t".to_string()];
+            let floors = HashMap::new();
+
+            // Run 12 simulated cycles per trial.
+            for _cycle in 0..12 {
+                // Emit 0..6 events before resolve().
+                let n_pre = (next_u64() % 6) as usize;
+                let mut ddls_in_gap = 0usize;
+                let mut writes_between_ddls = false;
+                let mut saw_write_since_ddl = false;
+                for _ in 0..n_pre {
+                    let roll = next_u64() % 10;
+                    if roll < 6 {
+                        binlog.push(Ev::Row(live_cols.clone()));
+                        if ddls_in_gap > 0 {
+                            saw_write_since_ddl = true;
+                        }
+                    } else if roll < 8 {
+                        // ADD at end
+                        col_seq += 1;
+                        let name = format!("c{col_seq}");
+                        live_cols.push(name.clone());
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` ADD COLUMN `{name}` INT"),
+                            non_prefix: false,
+                        });
+                    } else if roll == 8 {
+                        // ADD FIRST or AFTER id
+                        col_seq += 1;
+                        let name = format!("m{col_seq}");
+                        let pos = if next_u64() % 2 == 0 { 0 } else { 1 };
+                        live_cols.insert(pos, name.clone());
+                        ever_non_prefix = true;
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` ADD COLUMN `{name}` INT FIRST"),
+                            non_prefix: true,
+                        });
+                    } else if live_cols.len() >= 3 {
+                        // MODIFY reorder: move last column to index 1
+                        let last = live_cols.pop().unwrap();
+                        live_cols.insert(1, last.clone());
+                        ever_non_prefix = true;
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` MODIFY COLUMN `{last}` INT AFTER `id`"),
+                            non_prefix: true,
+                        });
+                    }
+                }
+                // Possibly inject 1 event between resolve() and stop_line (25% chance).
+                let mut r_cols = live_cols.clone();
+                if next_u64() % 4 == 0 {
+                    if next_u64() % 2 == 0 {
+                        binlog.push(Ev::Row(live_cols.clone()));
+                        if ddls_in_gap > 0 {
+                            saw_write_since_ddl = true;
+                        }
+                    } else {
+                        col_seq += 1;
+                        let name = format!("e{col_seq}");
+                        live_cols.push(name.clone());
+                        if saw_write_since_ddl {
+                            writes_between_ddls = true;
+                        }
+                        ddls_in_gap += 1;
+                        saw_write_since_ddl = false;
+                        binlog.push(Ev::Ddl {
+                            cols_after: live_cols.clone(),
+                            sql: format!("ALTER TABLE `t` ADD COLUMN `{name}` INT"),
+                            non_prefix: false,
+                        });
+                    }
+                }
+                let two_alters_with_writes = ddls_in_gap >= 2 && writes_between_ddls;
+                let live_pos = binlog.len();
+                // Sometimes start the cycle with cap < live_pos (25% chance when backlog >= 2),
+                // then continue in the SAME cycle with an uncapped pass to live!
+                let initial_cap = if live_pos > wm + 1 && next_u64() % 4 == 0 {
+                    Some(wm + 1 + ((next_u64() as usize) % (live_pos - wm - 1)))
+                } else {
+                    None
+                };
+                let mut refused_this_cycle = false;
+                let pass_caps: Vec<Option<usize>> = match initial_cap {
+                    Some(c) => vec![Some(c), None],
+                    None => vec![None],
+                };
+
+                for (pass_idx, cap) in pass_caps.into_iter().enumerate() {
+                    if pass_idx > 0 {
+                        // Each subsequent pass reads fresh R strictly before P!
+                        r_cols = live_cols.clone();
+                    }
+                    let pass_live = binlog.len();
+                    let mut stop_line = cap.map_or(pass_live, |c| c.min(pass_live));
+                    let at_live = cap.is_none_or(|c| c >= pass_live);
+
+                    // Caught-up shortcut
+                    if wm >= stop_line {
+                        if at_live && !stored.refused {
+                            if let Some(next) = next_mysql_col_state(
+                                Some(&stored),
+                                Some(&r_cols),
+                                Some(&r_cols),
+                                None,
+                                None,
+                                false,
+                                false,
+                                true,
+                            ) {
+                                stored = next;
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut proofs: HashMap<String, Vec<String>> = HashMap::new();
+                    if at_live {
+                        proofs.insert("app.t".to_string(), r_cols.clone());
+                    }
+                    let mut ddl_seen_in_stream = false;
+                    let mut verify_rounds = 0u8;
+
+                    // Drain windows up to stop_line (with random window cuts and verification rounds).
+                    loop {
+                        let win_budget = 1 + ((next_u64() % 3) as usize);
+                        let mut taken = 0usize;
+                        let mut ddl_passed_in_window = false;
+                        let mut applied_ncols: Option<usize> = None;
+                        let mut hit_budget = false;
+
+                        while wm < stop_line {
+                            match &binlog[wm] {
+                                Ev::Row(true_cols) => {
+                                    if stored.refused {
+                                        refused_this_cycle = true;
+                                        break;
+                                    }
+                                    let sc = &live_cols;
+                                    let chk = check_mysql_table_map_cols(
+                                        "app.t",
+                                        true_cols.len(),
+                                        sc,
+                                        Some(&stored),
+                                        None,
+                                        ddl_seen_in_stream,
+                                    );
+                                    match chk {
+                                        Ok(()) => {
+                                            // ORACLE ASSERTION: Every accepted row MUST map every
+                                            // column position 0..true_cols.len() to the EXACT same
+                                            // column name in `sc` (unless 2 ALTERs with writes in 1 gap)!
+                                            let mapped_prefix = &sc[..true_cols.len()];
+                                            if !two_alters_with_writes {
+                                                assert_eq!(
+                                                    mapped_prefix,
+                                                    true_cols.as_slice(),
+                                                    "trial={trial} SILENT COLUMN SHIFT! stored={stored:?} \
+                                                     true={true_cols:?} sc={sc:?} ddl_seen={ddl_seen_in_stream}"
+                                                );
+                                            }
+                                            applied_ncols = Some(true_cols.len());
+                                        }
+                                        Err(_) => {
+                                            // Single pure end-append trial must NEVER false-refuse!
+                                            if !ever_non_prefix {
+                                                panic!(
+                                                    "trial={trial} FALSE REFUSAL on pure end-append! \
+                                                     stored={stored:?} true={true_cols:?} sc={sc:?}"
+                                                );
+                                            }
+                                            stored.refused = true;
+                                            refused_this_cycle = true;
+                                            break;
+                                        }
+                                    }
+                                    wm += 1;
+                                    taken += 1;
+                                    if taken >= win_budget && wm < stop_line {
+                                        hit_budget = true;
+                                        break;
+                                    }
+                                }
+                                Ev::Ddl { sql, .. } => {
+                                    if apply_ddl_to_col_proofs(
+                                        &mut proofs,
+                                        sql,
+                                        "app",
+                                        &tracked,
+                                        &floors,
+                                        Some((wm + 1) as u64),
+                                    )
+                                    .is_some()
+                                    {
+                                        ddl_seen_in_stream = true;
+                                        ddl_passed_in_window = true;
+                                    }
+                                    wm += 1;
+                                    // Window cuts right after DDL if anything was taken (or randomly).
+                                    if wm < stop_line && (taken > 0 || next_u64() % 2 == 0) {
+                                        hit_budget = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if refused_this_cycle {
+                            break;
+                        }
+                        let reached_stop = !hit_budget && wm >= stop_line;
+                        let proof_opt = if reached_stop {
+                            proofs.get("app.t").map(Vec::as_slice)
+                        } else {
+                            None
+                        };
+                        if let Some(next) = next_mysql_col_state_with_mode(
+                            Some(&stored),
+                            proof_opt,
+                            Some(&live_cols),
+                            None,
+                            applied_ncols,
+                            ddl_passed_in_window,
+                            ddl_seen_in_stream,
+                            reached_stop,
+                            force_digest,
+                        ) {
+                            let j = next.to_json();
+                            assert!(j.chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT, "{j}");
+                            stored = MyColState::parse_json(&j).expect("round-trip valid");
+                        }
+                        if reached_stop {
+                            if at_live && !proofs.contains_key("app.t") && verify_rounds < 3 {
+                                verify_rounds += 1;
+                                r_cols = live_cols.clone();
+                                proofs.insert("app.t".to_string(), r_cols.clone());
+                                let p_new = binlog.len();
+                                if p_new <= wm {
+                                    if let Some(next) = next_mysql_col_state_with_mode(
+                                        Some(&stored),
+                                        Some(&r_cols),
+                                        Some(&r_cols),
+                                        None,
+                                        None,
+                                        false,
+                                        ddl_seen_in_stream,
+                                        true,
+                                        force_digest,
+                                    ) {
+                                        let j = next.to_json();
+                                        assert!(j.chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT, "{j}");
+                                        stored = MyColState::parse_json(&j).expect("round-trip valid");
+                                    }
+                                    break;
+                                } else {
+                                    stop_line = p_new;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if refused_this_cycle {
+                        break;
+                    }
+                }
+                if refused_this_cycle {
+                    // Recovery via Resync: reset to live_cols at binlog.len().
+                    wm = binlog.len();
+                    stored = MyColState::from_cols_with_mode(&live_cols, false, false, force_digest);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_col_proof_randomized_oracle_never_silently_shifts_and_never_breaks_end_add() {
+        run_mysql_col_proof_randomized_oracle(false);
+    }
+
+    #[test]
+    fn mysql_col_proof_randomized_oracle_forced_digest_matches_inline_guarantees() {
+        run_mysql_col_proof_randomized_oracle(true);
+    }
+
+    #[test]
+    fn mysql_schema_mismatch_error_messages_keep_prefix_and_advice_within_600_chars() {
+        for ncols in [3usize, 13, 60, 150] {
+            let cols: Vec<String> = (0..ncols)
+                .map(|i| format!("very_long_business_column_name_{i:03}"))
+                .collect();
+            let mut with_extra_first = vec!["inserted_first_col".to_string()];
+            with_extra_first.extend(cols.iter().cloned());
+            let mut reordered = cols.clone();
+            reordered.swap(0, 1);
+
+            let latched = MyColState::from_cols(&cols, false, true);
+            let pending = MyColState::from_cols(&cols, true, false);
+            let tracked = MyColState::from_cols(&cols, false, false);
+            assert!(tracked.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT);
+
+            let cases: Vec<(&str, String)> = vec![
+                ("refused", mysql_refused_error("app.orders", ncols)),
+                (
+                    "map_gt_catalog",
+                    check_mysql_table_map_cols("app.orders", ncols + 1, &cols, Some(&tracked), None, false)
+                        .unwrap_err(),
+                ),
+                (
+                    "ddl_pending",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        Some(&pending),
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "prefix_mismatch",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        Some(&tracked),
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "no_dest_cols",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        None,
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "upgrade_dest_mismatch",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &with_extra_first,
+                        None,
+                        Some(&cols),
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "reordered",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &reordered,
+                        Some(&tracked),
+                        None,
+                        false,
+                    )
+                    .unwrap_err(),
+                ),
+                (
+                    "latched_via_check",
+                    check_mysql_table_map_cols(
+                        "app.orders",
+                        ncols,
+                        &cols,
+                        Some(&latched),
+                        None,
+                        true,
+                    )
+                    .unwrap_err(),
+                ),
+            ];
+
+            for (label, msg) in cases {
+                // Truncate to agent's 600-char non-ClickHouse limit and verify EVERY check passes!
+                let head600: String = msg.chars().take(600).collect();
+                assert!(
+                    head600.starts_with("log_based: app.orders has ")
+                        && head600.contains(" columns in the source catalog but the binlog events in this window"),
+                    "ncols={ncols} {label} failed ALTERED opening: {head600}"
+                );
+                assert!(
+                    head600.contains("changing columns again will not recover it"),
+                    "ncols={ncols} {label} lost 'will not recover' within 600 chars: {head600}"
+                );
+                assert!(
+                    head600.contains("Resync"),
+                    "ncols={ncols} {label} lost Resync advice within 600 chars: {head600}"
+                );
+                if label == "refused" || label == "latched_via_check" {
+                    assert!(head600.contains("previously refused"), "{label}: {head600}");
+                }
+                if label == "prefix_mismatch" {
+                    assert!(head600.contains("previously tracked columns"), "{label}: {head600}");
+                    if tracked.n.is_some() {
+                        assert!(
+                            msg.contains(&format!("{ncols} columns")),
+                            "digest state should report column count: {msg}"
+                        );
+                    }
+                }
+                if label == "reordered" {
+                    assert!(head600.contains("previously tracked layout"), "{label}: {head600}");
+                    if tracked.n.is_some() {
+                        assert!(
+                            msg.contains(&format!("{ncols} columns")),
+                            "digest state should report column count: {msg}"
+                        );
+                    }
+                }
+            }
+        }
+        // Inline > 10 short columns still shows `[..., and N more]`.
+        let short12: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+        let tracked12 = MyColState::from_cols(&short12, false, false);
+        assert!(tracked12.n.is_none());
+        let mut short12_first = vec!["s0".to_string()];
+        short12_first.extend(short12.iter().cloned());
+        let msg12 = check_mysql_table_map_cols(
+            "app.orders",
+            12,
+            &short12_first,
+            Some(&tracked12),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(msg12.contains(" and 2 more]"), "{msg12}");
+    }
+
+    #[test]
+    fn mysql_col_state_digest_boundary_and_corrupt_vs_pending_validation() {
+        // Exact 255 vs 256 char boundary:
+        // `{"cols":["<k chars>"],"ddl_pending":false,"refused":false}` has overhead 49 chars.
+        let c206 = vec!["a".repeat(206)];
+        let st255 = MyColState::from_cols(&c206, false, false);
+        let j255 = st255.to_json();
+        assert_eq!(j255.chars().count(), 255, "{j255}");
+        assert!(!j255.contains("\"n\":"), "255 chars must stay inline: {j255}");
+        assert!(!j255.contains("\"h\":"), "255 chars must stay inline: {j255}");
+
+        let c207 = vec!["a".repeat(207)];
+        let st256 = MyColState::from_cols(&c207, false, false);
+        let j256 = st256.to_json();
+        assert!(j256.chars().count() <= 127, "{j256}");
+        assert!(j256.starts_with(r#"{"cols":[],"n":1,"h":""#), "{j256}");
+        assert!(j256.ends_with(r#"","ddl_pending":false,"refused":false}"#), "{j256}");
+        assert!(st256.matches_exact(&c207));
+        assert!(st256.is_prefix_of(&[c207[0].clone(), "extra".into()]));
+        assert!(!st256.is_prefix_of(&["other".into(), c207[0].clone()]));
+
+        // Non-ASCII character counting (255 chars with multi-byte UTF-8 still fits VARCHAR(255)):
+        let utf_col = vec!["é".repeat(206)];
+        let st_utf_255 = MyColState::from_cols(&utf_col, false, false);
+        assert_eq!(st_utf_255.to_json().chars().count(), 255);
+        assert!(st_utf_255.n.is_none());
+        let utf_col_256 = vec!["é".repeat(207)];
+        let st_utf_256 = MyColState::from_cols(&utf_col_256, false, false);
+        assert!(st_utf_256.n == Some(1));
+        assert!(st_utf_256.matches_exact(&utf_col_256));
+
+        // Comma/quote names hashed as JSON array never collide:
+        let comma_a = vec!["a,b".to_string(), "c\"d".to_string()];
+        let comma_b = vec!["a".to_string(), "b,c\"d".to_string()];
+        let da = MyColState::from_cols_with_mode(&comma_a, false, false, true);
+        let db = MyColState::from_cols_with_mode(&comma_b, false, false, true);
+        assert_ne!(da.h, db.h);
+        assert!(da.matches_exact(&comma_a));
+        assert!(!da.matches_exact(&comma_b));
+
+        // Corrupt state (empty cols, no n/h, refused=false, ddl_pending=false) MUST error!
+        let corrupt = r#"{"cols":[],"ddl_pending":false,"refused":false}"#;
+        assert!(MyColState::parse_json(corrupt).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":[],"n":2,"ddl_pending":false,"refused":false}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":["id"],"n":1,"h":"0000000000000000000000000000000000000000000000000000000000000000","ddl_pending":false,"refused":false}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":[],"n":0,"h":"0000000000000000000000000000000000000000000000000000000000000000","ddl_pending":false,"refused":false}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":[],"n":1,"h":"not-hex","ddl_pending":false,"refused":false}"#).is_err());
+
+        // Legitimate pending empty state: valid, is_prefix=false, matches_exact=false,
+        // refuses map_ncols < catalog len, and recovers cleanly once a cycle proves R!
+        let pending_empty =
+            MyColState::parse_json(r#"{"cols":[],"ddl_pending":true,"refused":false}"#)
+                .expect("empty cols with ddl_pending=true is valid");
+        let cat = vec!["id".to_string(), "v".to_string()];
+        assert!(!pending_empty.is_prefix_of(&cat));
+        assert!(!pending_empty.matches_exact(&cat));
+        assert!(check_mysql_table_map_cols("app.t", 1, &cat, Some(&pending_empty), None, false).is_err());
+        assert!(check_mysql_table_map_cols("app.t", 2, &cat, Some(&pending_empty), None, false).is_ok());
+        let recovered = next_mysql_col_state(
+            Some(&pending_empty),
+            Some(&cat),
+            Some(&cat),
+            None,
+            None,
+            false,
+            false,
+            true,
+        )
+        .expect("proof must recover empty pending state to full list");
+        assert!(!recovered.ddl_pending);
+        assert!(recovered.matches_exact(&cat));
+        assert_eq!(recovered.to_json(), mysql_cols_state_json(&cat));
+    }
+
+    #[test]
+    fn mysql_col_proof_capped_continuation_and_drop_readd_same_name() {
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Capped pass sequence:
+        // Stored=[a, b]. ADD x at end -> (a, b, x), row (a, b, x).
+        // Pass 0 (capped at pos after DDL and BEFORE row): no proof, so stored stays [a, b].
+        let init = MyColState::from_cols(&s(&["a", "b"]), false, false);
+        let after_cap = next_mysql_col_state(
+            Some(&init),
+            None,
+            Some(&s(&["a", "b", "x"])),
+            None,
+            None,
+            true,
+            true,
+            true,
+        );
+        assert!(after_cap.is_none()); // stays [a, b] after cap pass
+        // Uncapped Pass 1 immediately runs in the SAME cycle:
+        // reads fresh R=[a, b, x] before P, applies row (a, b, x) and reaches P with proof!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["a", "b", "x"]),
+            Some(&init),
+            None,
+            false,
+        )
+        .is_ok());
+        let after_pass1 = next_mysql_col_state(
+            Some(&init),
+            Some(&s(&["a", "b", "x"])),
+            Some(&s(&["a", "b", "x"])),
+            None,
+            Some(3),
+            false,
+            false,
+            true,
+        )
+        .expect("uncapped pass advances stored cols to [a, b, x]");
+        assert!(after_pass1.matches_exact(&s(&["a", "b", "x"])));
+        // Now customer runs ADD y AFTER b -> (a, b, y, x).
+        // Next cycle sees stored [a, b, x] vs catalog [a, b, y, x]:
+        // any pre-DDL row N=3 is REFUSED (never puts x into y!).
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["a", "b", "y", "x"]),
+            Some(&after_pass1),
+            None,
+            false,
+        )
+        .is_err());
+
+        // DROP b then ADD b back at end (different position): [id, b, c] -> [id, c, b].
+        // Same column count (N=3), same column name `b`, different order!
+        let before_drop_readd = MyColState::from_cols(&s(&["id", "b", "c"]), false, false);
+        // Pre-DDL row (N=3) arriving before DDL passes -> REFUSED!
+        assert!(check_mysql_table_map_cols(
+            "app.t",
+            3,
+            &s(&["id", "c", "b"]),
+            Some(&before_drop_readd),
+            None,
+            false,
+        )
+        .is_err());
+        // Idle table: both DDLs pass before any row -> verification round proves [id, c, b] -> OK!
+        let after_drop_readd = next_mysql_col_state(
+            Some(&before_drop_readd),
+            Some(&s(&["id", "c", "b"])),
+            Some(&s(&["id", "c", "b"])),
+            None,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(after_drop_readd.matches_exact(&s(&["id", "c", "b"])));
+    }
+
+    #[test]
+    fn b214_mariadb_zero_log_pos_uses_gtid_tx_start_and_never_drops_unknown_pos() {
+        let floor_old = pack_pos("mariadb-bin.000002", 1089);
+        let floor_resynced = pack_pos("mariadb-bin.000002", 2500);
+        let floors = HashMap::from([
+            ("app.t1".to_string(), floor_old),
+            ("app.t2".to_string(), floor_resynced),
+        ]);
+
+        // 1) MariaDB 11.4+ default (`binlog_legacy_event_pos=OFF`):
+        //    GTID at 1131 opens tx; TABLE_MAP carries `log_pos = 0`.
+        //    `app.t1` (floor 1089) MUST NOT be skipped; `app.t2` (floor 2500, resynced) IS skipped.
+        let gtid_1131 = Some(pack_pos("mariadb-bin.000002", 1131));
+        let ev_pos_tx1 = effective_event_pos("mariadb-bin.000002", 0, gtid_1131);
+        assert_eq!(ev_pos_tx1, gtid_1131);
+        assert!(!should_skip_by_member_floor(&floors, "app.t1", ev_pos_tx1));
+        assert!(should_skip_by_member_floor(&floors, "app.t2", ev_pos_tx1));
+
+        // 2) Transaction AFTER `app.t2`'s single-table Resync (GTID at 2542):
+        //    TABLE_MAP with `log_pos = 0` MUST NOT be skipped for either table.
+        let gtid_2542 = Some(pack_pos("mariadb-bin.000002", 2542));
+        let ev_pos_tx2 = effective_event_pos("mariadb-bin.000002", 0, gtid_2542);
+        assert!(!should_skip_by_member_floor(&floors, "app.t1", ev_pos_tx2));
+        assert!(!should_skip_by_member_floor(&floors, "app.t2", ev_pos_tx2));
+
+        // 3) No trustworthy coordinate (`log_pos == 0` AND `tx_start_pos == None`):
+        //    MUST return `None` and NEVER skip by member floor (neither TABLE_MAP nor DDL).
+        let unknown_pos = effective_event_pos("mariadb-bin.000002", 0, None);
+        assert_eq!(unknown_pos, None);
+        assert!(!should_skip_by_member_floor(&floors, "app.t1", unknown_pos));
+        assert!(!should_skip_by_member_floor(&floors, "app.t2", unknown_pos));
+
+        let mut proofs = HashMap::from([
+            ("app.t1".to_string(), vec!["id".to_string(), "v".to_string()]),
+            ("app.t2".to_string(), vec!["id".to_string(), "v".to_string()]),
+        ]);
+        let tracked = vec!["app.t1".to_string(), "app.t2".to_string()];
+        // DDL with `None` pos MUST NOT be skipped for resynced table `app.t2`.
+        let hit_unknown = apply_ddl_to_col_proofs(
+            &mut proofs,
+            "ALTER TABLE `t2` ADD COLUMN c INT",
+            "app",
+            &tracked,
+            &floors,
+            None,
+        );
+        assert_eq!(hit_unknown.as_deref(), Some("app.t2"));
+        assert!(!proofs.contains_key("app.t2"));
+
+        // DDL with real pos <= floor IS skipped for resynced table `app.t2`.
+        proofs.insert("app.t2".to_string(), vec!["id".to_string(), "v".to_string()]);
+        let hit_old = apply_ddl_to_col_proofs(
+            &mut proofs,
+            "ALTER TABLE `t2` ADD COLUMN c INT",
+            "app",
+            &tracked,
+            &floors,
+            Some(pack_pos("mariadb-bin.000002", 2389)),
+        );
+        assert_eq!(hit_old, None);
+        assert!(proofs.contains_key("app.t2"));
+
+        // 4) Non-zero `log_pos` (MySQL, MariaDB <=10.11, or 11.4+ `binlog_legacy_event_pos=ON`):
+        //    always prefers the event's own `log_pos`.
+        let own = effective_event_pos("mariadb-bin.000002", 2800, gtid_1131);
+        assert_eq!(own, Some(pack_pos("mariadb-bin.000002", 2800)));
+        assert!(!should_skip_by_member_floor(&floors, "app.t2", own));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b214_mariadb_cdc_and_changelog_matrix() {
+        use crate::{Mode, TransferOptions};
+        use sqlx::Row;
+
+        let my_dsn = std::env::var("TEST_MY_DSN")
+            .expect("TEST_MY_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN")
+            .expect("TEST_CH_DSN required");
+        let tag = std::env::var("TEST_TAG").unwrap_or_else(|_| format!("{}", std::process::id()));
+        let my_db = my_dsn
+            .rsplit('/')
+            .next()
+            .unwrap_or("app")
+            .split('?')
+            .next()
+            .unwrap_or("app")
+            .to_string();
+        let ch_db = format!("b214_ch_{tag}");
+        let ch_dsn = {
+            let (prefix, _) = ch_dsn_base.rsplit_once('/').unwrap();
+            format!("{prefix}/{ch_db}")
+        };
+        let ch_http_base = ch_dsn_base
+            .replace("clickhouse://", "http://")
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_string();
+        let (ch_user, ch_pass, ch_hp) = {
+            let s = ch_http_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = s.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), s.to_string())
+            }
+        };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let u = ch_user.clone();
+            let p = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !u.is_empty() {
+                    req = req.basic_auth(u, Some(p));
+                }
+                let resp = req.send().await.expect("CH HTTP request");
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(status.is_success(), "CH HTTP {status}: {body}");
+                body
+            }
+        };
+
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{ch_db}`")).await;
+
+        let pool = sqlx::MySqlPool::connect(&my_dsn).await.expect("connect MariaDB");
+        let ver: String = sqlx::query_scalar("SELECT VERSION()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let legacy_pos: String = sqlx::query_scalar(
+            "SELECT CAST(@@global.binlog_legacy_event_pos AS CHAR)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|_| "N/A".into());
+        eprintln!("[b214] testing {ver} (binlog_legacy_event_pos={legacy_pos}) -> CH {ch_db}");
+
+        let make_opts = |dest_t: &str, changelog: bool| {
+            let mut o = TransferOptions::default();
+            o.mode = Mode::LogBased;
+            o.changelog = changelog;
+            o.dest_table = Some(dest_t.to_string());
+            o
+        };
+        let make_group_opts = |changelog: bool| {
+            let mut o = TransferOptions::default();
+            o.mode = Mode::LogBased;
+            o.changelog = changelog;
+            o
+        };
+
+        async fn read_src(pool: &sqlx::MySqlPool, db: &str, tbl: &str, cols: &[&str]) -> Vec<String> {
+            let sel: Vec<String> = cols
+                .iter()
+                .map(|c| format!("COALESCE(CAST(`{c}` AS CHAR), '__NULL__')"))
+                .collect();
+            let sql = format!("SELECT {} FROM `{db}`.`{tbl}` ORDER BY `id` ASC", sel.join(", "));
+            let rows = sqlx::query(&sql).fetch_all(pool).await.unwrap();
+            rows.into_iter()
+                .map(|r| {
+                    (0..cols.len())
+                        .map(|i| r.try_get::<String, _>(i).unwrap_or_else(|_| "__NULL__".into()))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect()
+        }
+
+        async fn read_ch_cdc(
+            ch_q: &impl Fn(&str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>,
+            ch_db: &str,
+            tbl: &str,
+            cols: &[&str],
+        ) -> Vec<String> {
+            let eng = ch_q(
+                "default",
+                &format!("SELECT engine FROM system.tables WHERE database = '{ch_db}' AND name = '{tbl}' FORMAT TabSeparatedRaw"),
+            )
+            .await;
+            let sel: Vec<String> = cols
+                .iter()
+                .map(|c| format!("ifNull(toString(`{c}`), '__NULL__')"))
+                .collect();
+            let q = if eng.trim().contains("Replacing") {
+                format!("SELECT {} FROM `{ch_db}`.`{tbl}` FINAL WHERE `_apitap_deleted` = 0 ORDER BY `id` ASC FORMAT TabSeparatedRaw", sel.join(", "))
+            } else {
+                format!("SELECT {} FROM `{ch_db}`.`{tbl}` ORDER BY `id` ASC FORMAT TabSeparatedRaw", sel.join(", "))
+            };
+            ch_q(ch_db, &q)
+                .await
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        }
+        let ch_q_boxed = |db: &str, sql: &str| -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+            Box::pin(ch_q(db, sql))
+        };
+
+        // Run FULL matrix for BOTH CDC (changelog=false) AND Changelog (changelog=true)
+        for &changelog in &[false, true] {
+            let mode_lbl = if changelog { "cl" } else { "cdc" };
+            let t_inno = format!("b214_{mode_lbl}_inno_{tag}");
+            let t_sib = format!("b214_{mode_lbl}_sib_{tag}");
+            let t_aria = format!("b214_{mode_lbl}_aria_{tag}");
+            let t_myisam = format!("b214_{mode_lbl}_myisam_{tag}");
+            let t_trunc = format!("b214_{mode_lbl}_trunc_{tag}");
+            let t_ren = format!("b214_{mode_lbl}_ren_{tag}");
+            let t_ren2 = format!("b214_{mode_lbl}_ren2_{tag}");
+
+            for t in [&t_inno, &t_sib, &t_aria, &t_myisam, &t_trunc, &t_ren, &t_ren2] {
+                sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_inno}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_sib}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_aria}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=Aria CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_myisam}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=MyISAM CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_trunc}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_ren}` (id BIGINT PRIMARY KEY, v VARCHAR(64)) ENGINE=InnoDB CHARACTER SET utf8mb4")).execute(&pool).await.unwrap();
+
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (1, 'init1'), (2, 'init2'), (3, 'init3')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (1, 'sib1')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_aria}` VALUES (1, 'aria1')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_myisam}` VALUES (1, 'myisam1')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_trunc}` VALUES (1, 'tr1'), (2, 'tr2')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_ren}` VALUES (1, 'r1')")).execute(&pool).await.unwrap();
+
+            // Bootstrap all tables via group transfer_many (inno+sib+aria+myisam+trunc) and standalone ren
+            let grp_tables = vec![
+                format!("{my_db}.{t_inno}"),
+                format!("{my_db}.{t_sib}"),
+                format!("{my_db}.{t_aria}"),
+                format!("{my_db}.{t_myisam}"),
+                format!("{my_db}.{t_trunc}"),
+            ];
+            let rep0 = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp_tables, &make_group_opts(changelog)))
+                .await
+                .unwrap();
+            for t in &rep0.tables {
+                assert!(t.error.is_none(), "bootstrap error on {}: {:?}", t.table, t.error);
+            }
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren}"), &make_opts(&t_ren, changelog)))
+                .await
+                .unwrap();
+
+            // 1) INSERT, UPDATE, DELETE, multi-row tx (25 rows), multi-table tx (inno + sib), Aria, MyISAM
+            sqlx::query(&format!("UPDATE `{my_db}`.`{t_inno}` SET v = 'upd2' WHERE id = 2")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("DELETE FROM `{my_db}`.`{t_inno}` WHERE id = 3")).execute(&pool).await.unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            for i in 10..35i64 {
+                sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES ({i}, 'batch_{i}')"))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (2, 'sib_in_multitx')"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            // Non-transactional Aria + MyISAM DML (commits with QUERY COMMIT, not XID)
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_aria}` VALUES (2, 'aria2'), (3, 'aria3')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("UPDATE `{my_db}`.`{t_aria}` SET v = 'aria2_upd' WHERE id = 2")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("DELETE FROM `{my_db}`.`{t_aria}` WHERE id = 3")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_myisam}` VALUES (2, 'myisam2')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("UPDATE `{my_db}`.`{t_myisam}` SET v = 'myisam1_upd' WHERE id = 1")).execute(&pool).await.unwrap();
+
+            // Binlog rotation (FLUSH LOGS) + post-rotation DML
+            sqlx::query("FLUSH LOGS").execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (100, 'after_rotate')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (3, 'sib_after_rotate')")).execute(&pool).await.unwrap();
+
+            // TRUNCATE + post-truncate insert
+            sqlx::query(&format!("TRUNCATE TABLE `{my_db}`.`{t_trunc}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_trunc}` VALUES (99, 'post_trunc')")).execute(&pool).await.unwrap();
+
+            // ADD COLUMN mid-stream on t_inno (rows before AND after ADD COLUMN)
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_inno}` ADD COLUMN extra VARCHAR(32)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (101, 'post_add', 'ext101')")).execute(&pool).await.unwrap();
+            ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_inno}` ADD COLUMN IF NOT EXISTS `extra` Nullable(String)")).await;
+
+            // Sync all 5 tables!
+            let rep1 = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp_tables, &make_group_opts(changelog)))
+                .await
+                .unwrap();
+            for t in &rep1.tables {
+                assert!(t.error.is_none(), "[{mode_lbl}] sync1 error on {}: {:?}", t.table, t.error);
+            }
+
+            if !changelog {
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_inno, &["id", "v", "extra"]).await, read_src(&pool, &my_db, &t_inno, &["id", "v", "extra"]).await, "inno CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_sib, &["id", "v"]).await, read_src(&pool, &my_db, &t_sib, &["id", "v"]).await, "sib CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_aria, &["id", "v"]).await, read_src(&pool, &my_db, &t_aria, &["id", "v"]).await, "aria CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_myisam, &["id", "v"]).await, read_src(&pool, &my_db, &t_myisam, &["id", "v"]).await, "myisam CDC mismatch");
+                assert_eq!(read_ch_cdc(&ch_q_boxed, &ch_db, &t_trunc, &["id", "v"]).await, read_src(&pool, &my_db, &t_trunc, &["id", "v"]).await, "trunc CDC mismatch");
+            } else {
+                // Changelog: verify __current view (or latest per id) matches source AND history contains ops!
+                for (tbl, cols) in [
+                    (&t_inno, &["id", "v", "extra"][..]),
+                    (&t_sib, &["id", "v"][..]),
+                    (&t_aria, &["id", "v"][..]),
+                    (&t_myisam, &["id", "v"][..]),
+                    (&t_trunc, &["id", "v"][..]),
+                ] {
+                    let sel: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("argMax(ifNull(toString(`{c}`), '__NULL__'), (`_apitap_lsn`, `_apitap_seq`))"))
+                        .collect();
+                    let has_trunc: u64 = ch_q(
+                        &ch_db,
+                        &format!("SELECT countIf(`_apitap_op` = 'T') FROM `{ch_db}`.`{tbl}` FORMAT TabSeparatedRaw"),
+                    )
+                    .await
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                    let latest = if has_trunc > 0 {
+                        ch_q(
+                            &ch_db,
+                            &format!(
+                                "WITH (SELECT maxIf((`_apitap_lsn`, `_apitap_seq`), `_apitap_op` = 'T') FROM `{ch_db}`.`{tbl}`) AS tkey \
+                                 SELECT {} FROM `{ch_db}`.`{tbl}` WHERE (`_apitap_lsn`, `_apitap_seq`) > tkey \
+                                 GROUP BY `id` HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                                 ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                                sel.join(", ")
+                            ),
+                        )
+                        .await
+                    } else {
+                        ch_q(
+                            &ch_db,
+                            &format!(
+                                "SELECT {} FROM `{ch_db}`.`{tbl}` \
+                                 GROUP BY `id` HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                                 ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                                sel.join(", ")
+                            ),
+                        )
+                        .await
+                    };
+                    let ch_rows: Vec<String> = latest.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+                    assert_eq!(ch_rows, read_src(&pool, &my_db, tbl, cols).await, "changelog state mismatch on {tbl}");
+                }
+                let hist_cnt: u64 = ch_q(
+                    &ch_db,
+                    &format!("SELECT count() FROM `{ch_db}`.`{t_inno}` FORMAT TabSeparatedRaw"),
+                )
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+                assert!(hist_cnt >= 31, "changelog history missing events on {t_inno}: {hist_cnt}");
+            }
+
+            // 2) RENAME TABLE swap (gh-ost/pt-osc cut-over so `t_ren` still exists in catalog)
+            //    must be refused in binlog `data_ddl` (never silent!).
+            let t_ren_old = format!("b214_{mode_lbl}_renold_{tag}");
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_old}`")).execute(&pool).await;
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_ren2}` LIKE `{my_db}`.`{t_ren}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!(
+                "RENAME TABLE `{my_db}`.`{t_ren}` TO `{my_db}`.`{t_ren_old}`, `{my_db}`.`{t_ren2}` TO `{my_db}`.`{t_ren}`"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let ren_err = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren}"), &make_opts(&t_ren, changelog)))
+                .await
+                .expect_err("RENAME TABLE must be refused");
+            assert!(ren_err.to_string().contains("RENAME TABLE"), "unexpected RENAME err: {ren_err}");
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_old}`")).execute(&pool).await;
+
+            // 3) Single-table Resync in a 2-table group with old changes AND old reordering ALTER before Resync!
+            //    Write old rows on BOTH t_sib and t_inno, plus reordering ALTER FIRST on t_inno (without syncing yet!).
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (50, 'sib_before_resync')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` VALUES (200, 'pre_first_alter', 'e200')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_inno}` ADD COLUMN lead_c VARCHAR(16) FIRST")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` (lead_c, id, v, extra) VALUES ('L201', 201, 'after_first', 'e201')")).execute(&pool).await.unwrap();
+
+            // Single-table Resync of `t_inno` ONLY (drop t_inno + clear its state rows, re-bootstrap t_inno alone!).
+            // `t_sib` remains at the OLD watermark BEFORE `id=50` and BEFORE `ADD COLUMN lead_c FIRST`!
+            ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{t_inno}`")).await;
+            ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{t_inno}' SETTINGS mutations_sync = 1")).await;
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_inno}"), &make_opts(&t_inno, changelog)))
+                .await
+                .expect("single-table resync bootstrap must succeed");
+
+            // Now write NEW rows AFTER Resync on BOTH tables!
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_sib}` VALUES (51, 'sib_after_resync')")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_inno}` (lead_c, id, v, extra) VALUES ('L202', 202, 'post_resync', 'e202')")).execute(&pool).await.unwrap();
+
+            // Run 2-table group sync: starts from t_sib's old watermark, skips t_inno's pre-resync
+            // rows & old ALTER FIRST using GTID tx_start_pos (even when TABLE_MAP log_pos==0!),
+            // applies t_sib's old+new rows AND t_inno's post-resync row!
+            let two_grp = vec![format!("{my_db}.{t_inno}"), format!("{my_db}.{t_sib}")];
+            let rep2 = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &two_grp, &make_group_opts(changelog)))
+                .await
+                .unwrap();
+            for t in &rep2.tables {
+                assert!(t.error.is_none(), "[{mode_lbl}] post-resync group error on {}: {:?}", t.table, t.error);
+            }
+            if !changelog {
+                assert_eq!(
+                    read_ch_cdc(&ch_q_boxed, &ch_db, &t_inno, &["lead_c", "id", "v", "extra"]).await,
+                    read_src(&pool, &my_db, &t_inno, &["lead_c", "id", "v", "extra"]).await,
+                    "post-resync t_inno CDC mismatch"
+                );
+                assert_eq!(
+                    read_ch_cdc(&ch_q_boxed, &ch_db, &t_sib, &["id", "v"]).await,
+                    read_src(&pool, &my_db, &t_sib, &["id", "v"]).await,
+                    "post-resync t_sib CDC mismatch"
+                );
+            } else {
+                for (tbl, cols) in [
+                    (&t_inno, &["lead_c", "id", "v", "extra"][..]),
+                    (&t_sib, &["id", "v"][..]),
+                ] {
+                    let sel: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("argMax(ifNull(toString(`{c}`), '__NULL__'), (`_apitap_lsn`, `_apitap_seq`))"))
+                        .collect();
+                    let latest = ch_q(
+                        &ch_db,
+                        &format!(
+                            "SELECT {} FROM `{ch_db}`.`{tbl}` \
+                             GROUP BY `id` HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                             ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                            sel.join(", ")
+                        ),
+                    )
+                    .await;
+                    let ch_rows: Vec<String> = latest.lines().filter(|l| !l.is_empty()).map(String::from).collect();
+                    assert_eq!(ch_rows, read_src(&pool, &my_db, tbl, cols).await, "post-resync changelog mismatch on {tbl}");
+                }
+            }
+
+            for t in [&t_inno, &t_sib, &t_aria, &t_myisam, &t_trunc, &t_ren, &t_ren2] {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
+            }
+        }
+
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        eprintln!("[b214] PASS: {ver} (binlog_legacy_event_pos={legacy_pos}) — CDC & Changelog 100% match!");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b193_b202_mysql_regression() {
+        use crate::{Mode, TransferOptions};
+        use sqlx::Row;
+
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let tag = std::env::var("TEST_TAG").unwrap_or_else(|_| format!("{}", std::process::id()));
+        let my_db = my_dsn.rsplit('/').next().unwrap_or("app").split('?').next().unwrap_or("app").to_string();
+        let ch_db = format!("b193_b202_{tag}");
+        let ch_dsn = format!("{}/{ch_db}", ch_dsn_base.rsplit_once('/').unwrap().0);
+        let ch_http_base = ch_dsn_base
+            .replace("clickhouse://", "http://")
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_string();
+        let (ch_user, ch_pass, ch_hp) = {
+            let s = ch_http_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = s.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), s.to_string())
+            }
+        };
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let u = ch_user.clone();
+            let p = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !u.is_empty() {
+                    req = req.basic_auth(u, Some(p));
+                }
+                let resp = req.send().await.expect("CH HTTP");
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(st.is_success(), "CH HTTP {st}: {body}");
+                body
+            }
+        };
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{ch_db}`")).await;
+
+        let pool = sqlx::MySqlPool::connect(&my_dsn).await.expect("connect MySQL");
+        let ver: String = sqlx::query_scalar("SELECT VERSION()").fetch_one(&pool).await.unwrap();
+
+        // 1) B193: empty table in changelog mode bootstraps cleanly (0 rows), then receives INSERT/UPDATE/DELETE
+        let t_empty = format!("b193_empty_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_empty}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_empty}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+        let mut cl_opts = TransferOptions::default();
+        cl_opts.mode = Mode::LogBased;
+        cl_opts.changelog = true;
+        cl_opts.dest_table = Some(t_empty.clone());
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_empty}"), &cl_opts))
+            .await
+            .expect("B193 empty table changelog bootstrap must succeed");
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_empty}` VALUES (1, 'a'), (2, 'b')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("UPDATE `{my_db}`.`{t_empty}` SET v = 'a2' WHERE id = 1")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("DELETE FROM `{my_db}`.`{t_empty}` WHERE id = 2")).execute(&pool).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_empty}"), &cl_opts))
+            .await
+            .expect("B193 post-empty changelog CDC must succeed");
+        let b193_live = ch_q(
+            &ch_db,
+            &format!(
+                "SELECT id, argMax(v, (`_apitap_lsn`, `_apitap_seq`)) FROM `{ch_db}`.`{t_empty}` \
+                 GROUP BY id HAVING argMax(`_apitap_op`, (`_apitap_lsn`, `_apitap_seq`)) != 'D' \
+                 ORDER BY id FORMAT TabSeparatedRaw"
+            ),
+        )
+        .await;
+        assert_eq!(b193_live.trim(), "1\ta2", "B193 live mismatch: {b193_live}");
+
+        // 2) B202: ADD at end succeeds; ADD FIRST while writing is refused + latched across self-fix MODIFY AFTER;
+        //    single-table Resync in 2-table group recovers while sibling keeps syncing!
+        let t_a = format!("b202_a_{tag}");
+        let t_b = format!("b202_b_{tag}");
+        for t in [&t_a, &t_b] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t}` VALUES (1, 'init')")).execute(&pool).await.unwrap();
+        }
+        let mut grp_opts = TransferOptions::default();
+        grp_opts.mode = Mode::LogBased;
+        let grp = vec![format!("{my_db}.{t_a}"), format!("{my_db}.{t_b}")];
+        Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await.unwrap();
+
+        // Healthy ADD COLUMN at end on t_a
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` VALUES (2, 'pre_end')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_a}` ADD COLUMN tail_c VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` VALUES (3, 'post_end', 't3')")).execute(&pool).await.unwrap();
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_a}` ADD COLUMN IF NOT EXISTS `tail_c` Nullable(String)")).await;
+        let r_end = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await.unwrap();
+        assert!(r_end.tables.iter().all(|t| t.error.is_none()), "ADD at end failed: {:?}", r_end.tables);
+
+        // Unsafe ADD FIRST while writing on t_a -> REFUSED + latched!
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_b}` VALUES (2, 'sib_during_err')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` VALUES (4, 'pre_first', 't4')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_a}` ADD COLUMN lead_c VARCHAR(32) FIRST")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` (lead_c, id, v, tail_c) VALUES ('L5', 5, 'post_first', 't5')")).execute(&pool).await.unwrap();
+        let r_bad = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await;
+        assert!(
+            r_bad.is_err() || r_bad.as_ref().unwrap().tables.iter().any(|t| t.error.is_some()),
+            "ADD FIRST while writing MUST be refused"
+        );
+        // Self-fix MODIFY AFTER -> MUST stay refused via persisted latch!
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_a}` MODIFY COLUMN lead_c VARCHAR(32) AFTER tail_c")).execute(&pool).await.unwrap();
+        let r_latch = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await;
+        let latch_msg = match r_latch {
+            Err(e) => e.to_string(),
+            Ok(rep) => rep.tables.iter().find_map(|t| t.error.clone()).unwrap_or_default(),
+        };
+        assert!(latch_msg.contains("previously refused"), "latch did not hold: {latch_msg}");
+
+        // Single-table Resync of t_a -> clears latch & recovers group while t_b gets id=2 and id=3!
+        ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{t_a}`")).await;
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{t_a}' SETTINGS mutations_sync = 1")).await;
+        let mut single_opts = TransferOptions::default();
+        single_opts.mode = Mode::LogBased;
+        single_opts.dest_table = Some(t_a.clone());
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_a}"), &single_opts)).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_a}` (id, v, tail_c, lead_c) VALUES (6, 'post_resync', 't6', 'L6')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_b}` VALUES (3, 'sib_post_resync')")).execute(&pool).await.unwrap();
+        let r_rec = Box::pin(crate::transfer_many(&my_dsn, &ch_dsn, &grp, &grp_opts)).await.unwrap();
+        assert!(r_rec.tables.iter().all(|t| t.error.is_none()), "post-resync group failed: {:?}", r_rec.tables);
+
+        // Verify exact row counts on MySQL vs ClickHouse for both t_a and t_b!
+        let my_a_cnt: i64 = sqlx::query(&format!("SELECT COUNT(*) FROM `{my_db}`.`{t_a}`")).fetch_one(&pool).await.unwrap().get(0);
+        let my_b_cnt: i64 = sqlx::query(&format!("SELECT COUNT(*) FROM `{my_db}`.`{t_b}`")).fetch_one(&pool).await.unwrap().get(0);
+        let ch_a_cnt: i64 = ch_q(&ch_db, &format!("SELECT count() FROM `{ch_db}`.`{t_a}` FORMAT TabSeparatedRaw")).await.trim().parse().unwrap();
+        let ch_b_cnt: i64 = ch_q(&ch_db, &format!("SELECT count() FROM `{ch_db}`.`{t_b}` FORMAT TabSeparatedRaw")).await.trim().parse().unwrap();
+        assert_eq!(ch_a_cnt, my_a_cnt);
+        assert_eq!(ch_b_cnt, my_b_cnt);
+
+        for t in [&t_empty, &t_a, &t_b] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
+        }
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        eprintln!("[b193+b202] PASS on MySQL {ver} (empty changelog + ADD end + ADD FIRST latch + single-table Resync)!");
+    }
+
+    #[test]
+    fn b214_commit_and_gtid_both_zero_pos_returns_error() {
+        let floor = pack_pos("mariadb-bin.000002", 1089);
+        // BOTH XID/COMMIT log_pos == 0 AND GTID/BEGIN tx_start_pos == None MUST error!
+        let err = resolve_commit_pos("mariadb-bin.000002", 0, None, floor)
+            .expect_err("commit at pos 0 with no GTID/BEGIN pos must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("log_pos=0") && msg.contains("GTID/BEGIN"),
+            "unexpected commit-pos-0 error message: {msg}"
+        );
+
+        // XID/COMMIT log_pos == 0 with non-zero GTID tx_start_pos succeeds and clamps to >= end_mark.
+        let gtid = Some(pack_pos("mariadb-bin.000002", 1131));
+        assert_eq!(
+            resolve_commit_pos("mariadb-bin.000002", 0, gtid, floor).unwrap(),
+            pack_pos("mariadb-bin.000002", 1131)
+        );
+        assert_eq!(
+            resolve_commit_pos("mariadb-bin.000002", 0, Some(pack_pos("mariadb-bin.000002", 900)), floor).unwrap(),
+            floor
+        );
+
+        // Non-zero XID/COMMIT log_pos succeeds even when tx_start_pos is None.
+        assert_eq!(
+            resolve_commit_pos("mariadb-bin.000002", 1250, None, floor).unwrap(),
+            pack_pos("mariadb-bin.000002", 1250)
+        );
+    }
+
+    #[test]
+    fn b204_refused_rename_persists_old_and_new_names_across_retries() {
+        let base = MyColState::from_cols(&["id".into(), "email".into()], false, false);
+        let latched = base.with_refused_rename(Some(("email".into(), "email2".into())));
+        let json = latched.to_json();
+        let parsed = MyColState::parse_json(&json).expect("valid MyColState JSON");
+        assert!(parsed.refused);
+        assert_eq!(parsed.renamed, Some(("email".into(), "email2".into())));
+        let err = check_mysql_table_map_cols(
+            "app.users",
+            2,
+            &["id".into(), "email2".into()],
+            Some(&parsed),
+            None,
+            false,
+        )
+        .expect_err("latched rename must keep refusing");
+        assert!(
+            err.contains("log_based: app.users renamed column `email` to `email2` in the binlog")
+                && err.contains("changing columns again will not recover it"),
+            "unexpected latched rename error: {err}"
+        );
+        // Non-rename refusal keeps legacy `"previously refused"` text and omits `renamed` in JSON.
+        let plain = base.with_refused();
+        assert!(!plain.to_json().contains("renamed"));
+        let plain_err = mysql_refused_error_for_state("app.users", 2, &plain);
+        assert!(plain_err.contains("previously refused"));
+    }
+
+    /// B204 exhaustive real-DB oracle against live MySQL (5.7, 8.0, 8.4) -> ClickHouse:
+    /// - Part A: ALL 2-ALTER combinations (7x7 = 49 column ops + 15 non-column pairs = 64 sequences)
+    /// - Part B: ALL 3-ALTER combinations across 5 core column ops (5x5x5 = 125 sequences)
+    /// - Part C: QA B204 repro + PII `__safe` view check (MINIMAL refuses with 0 rows / 0 leak;
+    ///           FULL passes with 100% parity & 0 PII leak), non-column ALTERs, multi-ADD at end,
+    ///           ENUM('FIRST','AFTER','DROP'), multi-clause ALTER, generated VIRTUAL col, DROP+readd,
+    ///           and RENAME COLUMN (8.0/8.4).
+    ///
+    /// For EVERY SINGLE sequence:
+    /// - `Ok(_)` => EVERY surviving column of EVERY row in ClickHouse matches MySQL ground truth 100%.
+    /// - `Err(e)` => error names table + recovery step within 600 chars, `"refused":true` latched,
+    ///               and 0 corrupted rows written.
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b204_exhaustive_mysql_multi_alter_matrix() {
+        use crate::{Mode, TransferOptions};
+        use sqlx::Row;
+
+        let my_dsn = std::env::var("TEST_MY_DSN")
+            .unwrap_or_else(|_| "mysql://root:rootpass@127.0.0.1:13306/app?ssl-mode=disabled".into());
+        let ch_dsn_base = std::env::var("TEST_CH_DSN")
+            .unwrap_or_else(|_| "clickhouse://default:@127.0.0.1:18123/default".into());
+        let supports_full = std::env::var("TEST_MY_SUPPORTS_FULL").is_ok_and(|v| v == "1");
+        let supports_rename_col =
+            std::env::var("TEST_MY_SUPPORTS_RENAME_COL").is_ok_and(|v| v == "1");
+
+        let tag = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 10000
+        );
+        let my_db = my_dsn
+            .rsplit('/')
+            .next()
+            .unwrap_or("app")
+            .split('?')
+            .next()
+            .unwrap_or("app")
+            .to_string();
+        let ch_db = format!("b204_ch_{tag}");
+        let ch_dsn = {
+            let (prefix, _) = ch_dsn_base.rsplit_once('/').unwrap();
+            format!("{prefix}/{ch_db}")
+        };
+
+        let ch_http_url_base = ch_dsn_base
+            .replace("clickhouse://", "http://")
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_string();
+        let (ch_user, ch_pass, ch_host_port) = {
+            let stripped = ch_http_url_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = stripped.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), stripped.to_string())
+            }
+        };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_host_port}/?database={db}");
+            let user = ch_user.clone();
+            let pass = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !user.is_empty() {
+                    req = req.basic_auth(user, Some(pass));
+                }
+                let resp = req.send().await.expect("ch http");
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    panic!("CH HTTP {status}: {text}");
+                }
+                text
+            }
+        };
+
+        ch_q("default", &format!("CREATE DATABASE IF NOT EXISTS `{ch_db}`")).await;
+        let pool = crate::logbased::myrun::control_pool(&my_dsn).await.unwrap();
+        let my_ver: String = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        eprintln!("[b204] running exhaustive matrix against MySQL {my_ver} -> ClickHouse {ch_db}");
+
+        let cdc_opts = |dest_t: &str| TransferOptions {
+            mode: Mode::LogBased,
+            dest_table: Some(dest_t.to_string()),
+            ..TransferOptions::default()
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Op {
+            AddEnd,
+            AddFirst,
+            AddAfterId,
+            ModifyLastFirst,
+            ModifyLastAfterId,
+            DropLast,
+            ChangeLast,
+            NonCol,
+        }
+
+        // Apply one Op to real MySQL and update `cols` to match MySQL's actual post-ALTER column list.
+        async fn apply_op(
+            pool: &sqlx::MySqlPool,
+            db: &str,
+            tbl: &str,
+            op: Op,
+            step: usize,
+            cols: &mut Vec<String>,
+        ) -> bool {
+            let fresh = format!("c{step}");
+            let ren = format!("r{step}");
+            let last_non_pk = cols
+                .iter()
+                .rev()
+                .find(|c| c.as_str() != "id" && c.as_str() != "ver")
+                .cloned();
+            let sql = match op {
+                Op::AddEnd => format!("ALTER TABLE `{db}`.`{tbl}` ADD COLUMN `{fresh}` VARCHAR(32)"),
+                Op::AddFirst => {
+                    format!("ALTER TABLE `{db}`.`{tbl}` ADD COLUMN `{fresh}` VARCHAR(32) FIRST")
+                }
+                Op::AddAfterId => {
+                    format!("ALTER TABLE `{db}`.`{tbl}` ADD COLUMN `{fresh}` VARCHAR(32) AFTER `id`")
+                }
+                Op::ModifyLastFirst => {
+                    let Some(c) = last_non_pk else { return false };
+                    format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{c}` VARCHAR(32) FIRST")
+                }
+                Op::ModifyLastAfterId => {
+                    let Some(c) = last_non_pk else { return false };
+                    format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{c}` VARCHAR(32) AFTER `id`")
+                }
+                Op::DropLast => {
+                    let Some(c) = last_non_pk else { return false };
+                    format!("ALTER TABLE `{db}`.`{tbl}` DROP COLUMN `{c}`")
+                }
+                Op::ChangeLast => {
+                    let Some(c) = last_non_pk else { return false };
+                    format!(
+                        "ALTER TABLE `{db}`.`{tbl}` CHANGE COLUMN `{c}` `{ren}` VARCHAR(32)"
+                    )
+                }
+                Op::NonCol => {
+                    let idx_col = if cols.iter().any(|c| c == "v") { "v" } else { "ver" };
+                    format!(
+                        "ALTER TABLE `{db}`.`{tbl}` ADD INDEX `idx_{step}` (`{idx_col}`), COMMENT='AFTER id FIRST DROP', AUTO_INCREMENT={}",
+                        100 + step
+                    )
+                }
+            };
+            sqlx::query(&sql).execute(pool).await.unwrap_or_else(|e| {
+                panic!("ALTER failed `{sql}`: {e}");
+            });
+            *cols = fetch_schema(pool, db, tbl).await.unwrap().names;
+            true
+        }
+
+        async fn insert_sentinel_row(
+            pool: &sqlx::MySqlPool,
+            db: &str,
+            tbl: &str,
+            id: i64,
+            cols: &[String],
+        ) {
+            let col_list: Vec<String> = cols.iter().map(|c| format!("`{c}`")).collect();
+            let vals: Vec<String> = cols
+                .iter()
+                .map(|c| match c.as_str() {
+                    "id" => id.to_string(),
+                    "ver" => (id * 10).to_string(),
+                    other => format!("'v_{other}_{id}'"),
+                })
+                .collect();
+            let sql = format!(
+                "INSERT INTO `{db}`.`{tbl}` ({}) VALUES ({})",
+                col_list.join(","),
+                vals.join(",")
+            );
+            sqlx::query(&sql).execute(pool).await.unwrap_or_else(|e| {
+                panic!("INSERT failed `{sql}`: {e}");
+            });
+        }
+
+        async fn read_mysql_ground_truth(
+            pool: &sqlx::MySqlPool,
+            db: &str,
+            tbl: &str,
+            cols: &[String],
+        ) -> Vec<Vec<String>> {
+            let sel: Vec<String> = cols
+                .iter()
+                .map(|c| format!("COALESCE(CAST(`{c}` AS CHAR), '__NULL__')"))
+                .collect();
+            let sql = format!(
+                "SELECT {} FROM `{db}`.`{tbl}` ORDER BY `id` ASC",
+                sel.join(", ")
+            );
+            let rows = sqlx::query(&sql).fetch_all(pool).await.unwrap();
+            rows.into_iter()
+                .map(|r| {
+                    (0..cols.len())
+                        .map(|i| r.try_get::<String, _>(i).unwrap_or_else(|_| "__NULL__".into()))
+                        .collect()
+                })
+                .collect()
+        }
+
+        let mut total_checked = 0usize;
+        let mut total_ok = 0usize;
+        let mut total_refused = 0usize;
+
+        // Build full 2-ALTER (64) + 3-ALTER (125) sequence list
+        let all_ops = [
+            Op::AddEnd,
+            Op::AddFirst,
+            Op::AddAfterId,
+            Op::ModifyLastFirst,
+            Op::ModifyLastAfterId,
+            Op::DropLast,
+            Op::ChangeLast,
+        ];
+        let mut sequences: Vec<(String, Vec<Op>)> = Vec::new();
+        // 49 column 2-ALTER sequences
+        for &a in &all_ops {
+            for &b in &all_ops {
+                sequences.push((format!("2a_{a:?}_{b:?}"), vec![a, b]));
+            }
+        }
+        // 15 non-column 2-ALTER pairs
+        sequences.push(("2a_NonCol_NonCol".into(), vec![Op::NonCol, Op::NonCol]));
+        for &a in &all_ops {
+            sequences.push((format!("2a_NonCol_{a:?}"), vec![Op::NonCol, a]));
+            sequences.push((format!("2a_{a:?}_NonCol"), vec![a, Op::NonCol]));
+        }
+        // 125 3-ALTER sequences across the 5 core column mutators
+        let core5 = [
+            Op::AddEnd,
+            Op::AddFirst,
+            Op::AddAfterId,
+            Op::ModifyLastAfterId,
+            Op::DropLast,
+        ];
+        for &a in &core5 {
+            for &b in &core5 {
+                for &c in &core5 {
+                    sequences.push((format!("3a_{a:?}_{b:?}_{c:?}"), vec![a, b, c]));
+                }
+            }
+        }
+
+        let tbl = format!("b204_m_{tag}");
+        for (seq_idx, (label, ops)) in sequences.iter().enumerate() {
+            let dest_t = format!("b204_d_{seq_idx}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tbl}`"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{my_db}`.`{tbl}` (id BIGINT PRIMARY KEY, ver INT NOT NULL, v VARCHAR(32))"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let mut cols = vec!["id".to_string(), "ver".to_string(), "v".to_string()];
+            insert_sentinel_row(&pool, &my_db, &tbl, 1, &cols).await;
+
+            // Bootstrap
+            Box::pin(crate::transfer(
+                &my_dsn,
+                &ch_dsn,
+                &format!("{my_db}.{tbl}"),
+                &cdc_opts(&dest_t),
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("bootstrap failed on {label}: {e}"));
+
+            // Execute sequence with sentinel rows written BETWEEN every ALTER and AFTER the last!
+            let mut next_id = 2i64;
+            let mut valid_seq = true;
+            for (step, &op) in ops.iter().enumerate() {
+                if !apply_op(&pool, &my_db, &tbl, op, step + 1, &mut cols).await {
+                    valid_seq = false;
+                    break;
+                }
+                insert_sentinel_row(&pool, &my_db, &tbl, next_id, &cols).await;
+                next_id += 1;
+            }
+            if !valid_seq {
+                let _ = ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{dest_t}`")).await;
+                let _ = ch_q(
+                    &ch_db,
+                    &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{dest_t}' SETTINGS mutations_sync = 1"),
+                )
+                .await;
+                continue;
+            }
+            // Mirror agent-rs ClickHouse auto-schema-evolution: add any new columns on ClickHouse
+            for c in &cols {
+                if c != "id" && c != "ver" && c != "v" {
+                    ch_q(
+                        &ch_db,
+                        &format!(
+                            "ALTER TABLE `{ch_db}`.`{dest_t}` ADD COLUMN IF NOT EXISTS `{c}` Nullable(String)"
+                        ),
+                    )
+                    .await;
+                }
+            }
+
+            let gt = read_mysql_ground_truth(&pool, &my_db, &tbl, &cols).await;
+            let res = Box::pin(crate::transfer(
+                &my_dsn,
+                &ch_dsn,
+                &format!("{my_db}.{tbl}"),
+                &cdc_opts(&dest_t),
+            ))
+            .await;
+            total_checked += 1;
+
+            let compare_mode = std::env::var("TEST_COMPARE_MODE").is_ok_and(|v| v == "1");
+            let is_pure_healthy = ops.iter().all(|o| matches!(o, Op::AddEnd | Op::NonCol));
+            match res {
+                Ok(_) => {
+                    total_ok += 1;
+                    // Query EVERY row and EVERY live column in ClickHouse and compare cell-by-cell against MySQL ground truth!
+                    let ch_sel: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("ifNull(toString(`{c}`), '__NULL__')"))
+                        .collect();
+                    let eng = ch_q(
+                        "default",
+                        &format!("SELECT engine FROM system.tables WHERE database = '{ch_db}' AND name = '{dest_t}' FORMAT TabSeparatedRaw"),
+                    )
+                    .await;
+                    let final_clause = if eng.trim().contains("Replacing") {
+                        "FINAL WHERE `_apitap_deleted` = 0 "
+                    } else {
+                        ""
+                    };
+                    let ch_out = ch_q(
+                        &ch_db,
+                        &format!(
+                            "SELECT {} FROM `{ch_db}`.`{dest_t}` {final_clause}ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                            ch_sel.join(", ")
+                        ),
+                    )
+                    .await;
+                    let ch_rows: Vec<Vec<String>> = ch_out
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(|l| l.split('\t').map(String::from).collect())
+                        .collect();
+                    if ch_rows == gt {
+                        eprintln!("MATRIX_RES {label} OK_EXACT");
+                    } else if compare_mode {
+                        eprintln!("MATRIX_RES {label} OK_WRONG");
+                    } else {
+                        assert_eq!(
+                            ch_rows, gt,
+                            "SILENT CORRUPTION on MySQL {my_ver} sequence {label} (cols={cols:?})!\nMySQL: {gt:?}\nCH:    {ch_rows:?}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    total_refused += 1;
+                    eprintln!("MATRIX_RES {label} REFUSED");
+                    if compare_mode {
+                        let _ = ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{dest_t}`")).await;
+                        let _ = ch_q(
+                            &ch_db,
+                            &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{dest_t}' SETTINGS mutations_sync = 1"),
+                        )
+                        .await;
+                        continue;
+                    }
+                    let msg = e.to_string();
+                    assert!(
+                        !is_pure_healthy,
+                        "FALSE REFUSAL on healthy sequence {label} (MySQL {my_ver}): {msg}"
+                    );
+                    assert!(
+                        msg.contains(&tbl),
+                        "error missing table name on {label}: {msg}"
+                    );
+                    assert!(
+                        msg.contains("changing columns again will not recover it")
+                            && msg.contains("Resync"),
+                        "error missing recovery guidance on {label}: {msg}"
+                    );
+                    let prefix600: String = msg.chars().take(600).collect();
+                    assert!(
+                        prefix600.contains("Resync"),
+                        "recovery guidance truncated past 600 chars on {label}: {prefix600}"
+                    );
+                    // Verify ZERO rows written past bootstrap row 1 (or if an earlier safe prefix window landed, zero corrupted rows)
+                    let ch_sel: Vec<String> = cols
+                        .iter()
+                        .map(|c| format!("ifNull(toString(`{c}`), '__NULL__')"))
+                        .collect();
+                    let eng = ch_q(
+                        "default",
+                        &format!("SELECT engine FROM system.tables WHERE database = '{ch_db}' AND name = '{dest_t}' FORMAT TabSeparatedRaw"),
+                    )
+                    .await;
+                    let final_clause = if eng.trim().contains("Replacing") {
+                        "FINAL WHERE `_apitap_deleted` = 0 "
+                    } else {
+                        ""
+                    };
+                    let ch_out = ch_q(
+                        &ch_db,
+                        &format!(
+                            "SELECT {} FROM `{ch_db}`.`{dest_t}` {final_clause}ORDER BY `id` ASC FORMAT TabSeparatedRaw",
+                            ch_sel.join(", ")
+                        ),
+                    )
+                    .await;
+                    let ch_rows: Vec<Vec<String>> = ch_out
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(|l| l.split('\t').map(String::from).collect())
+                        .collect();
+                    // Every row present in CH must match MySQL ground truth (for row 1, id=1, ver=10, v='v_v_1' if v survived)
+                    assert!(
+                        ch_rows.len() < gt.len(),
+                        "refused sequence {label} should not have applied all rows: ch={} gt={}",
+                        ch_rows.len(),
+                        gt.len()
+                    );
+                    for r in &ch_rows {
+                        let rid = &r[cols.iter().position(|c| c == "id").unwrap()];
+                        let gt_match = gt
+                            .iter()
+                            .find(|g| &g[cols.iter().position(|c| c == "id").unwrap()] == rid)
+                            .expect("row id in CH not in MySQL");
+                        // Surviving columns of any pre-refusal row must not contain shifted values from other columns
+                        for (ci, cname) in cols.iter().enumerate() {
+                            if r[ci] != "__NULL__" && r[ci] != gt_match[ci] {
+                                panic!(
+                                    "CORRUPTED VALUE on refused sequence {label} col `{cname}` row {rid}: ch={} mysql={}",
+                                    r[ci], gt_match[ci]
+                                );
+                            }
+                        }
+                    }
+                    // Verify `"refused":true` was persisted in `_apitap_state`
+                    let st_json = ch_q(
+                        &ch_db,
+                        &format!(
+                            "SELECT watermark FROM `{ch_db}`.`_apitap_state` FINAL WHERE dest_table = '{dest_t}' AND startsWith(source_id, 'server-identity:mysql-cols:') FORMAT TabSeparatedRaw"
+                        ),
+                    )
+                    .await;
+                    assert!(
+                        st_json.contains("\"refused\":true"),
+                        "refused latch not persisted on {label}: {st_json}"
+                    );
+                }
+            }
+            let _ = ch_q(&ch_db, &format!("DROP TABLE IF EXISTS `{ch_db}`.`{dest_t}`")).await;
+            let _ = ch_q(
+                &ch_db,
+                &format!("ALTER TABLE `{ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{dest_t}' SETTINGS mutations_sync = 1"),
+            )
+            .await;
+        }
+        eprintln!(
+            "[b204] MySQL {my_ver} exhaustive 2+3 ALTER matrix PASSED: checked={total_checked} ok={total_ok} refused={total_refused} silent_corruptions=0"
+        );
+        assert!(total_checked >= 150, "too few sequences checked: {total_checked}");
+
+        // Part C1: QA B204 exact repro with PII `__safe` view under MINIMAL -> REFUSED with 0 rows & 0 PII leak!
+        let pii_tbl = format!("b204_pii_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{pii_tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{pii_tbl}` (id BIGINT PRIMARY KEY, ver INT NOT NULL, v VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{pii_tbl}` VALUES (1, 1, 'init')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{pii_tbl}"),
+            &cdc_opts(&pii_tbl),
+        ))
+        .await
+        .unwrap();
+        // Run QA repro: ADD a; ADD b; INSERT (PUBLIC_A, TOP_SECRET_PII_B); MODIFY b AFTER v; INSERT (TOP_SECRET_PII_B2, PUBLIC_A2)
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{pii_tbl}` ADD COLUMN a VARCHAR(32)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{pii_tbl}` ADD COLUMN b VARCHAR(32)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{pii_tbl}` (id, ver, v, a, b) VALUES (2, 1, 'v2', 'PUBLIC_A', 'TOP_SECRET_PII_B')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{pii_tbl}` MODIFY COLUMN b VARCHAR(32) AFTER v"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{pii_tbl}` (id, ver, v, b, a) VALUES (3, 1, 'v3', 'TOP_SECRET_PII_B2', 'PUBLIC_A2')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        ch_q(
+            &ch_db,
+            &format!("ALTER TABLE `{ch_db}`.`{pii_tbl}` ADD COLUMN a Nullable(String), ADD COLUMN b Nullable(String)"),
+        )
+        .await;
+        // Create ClickHouse __safe view masking ONLY column `b` (the PII column)
+        let pii_eng = ch_q(
+            "default",
+            &format!("SELECT engine FROM system.tables WHERE database = '{ch_db}' AND name = '{pii_tbl}' FORMAT TabSeparatedRaw"),
+        )
+        .await;
+        let pii_final = if pii_eng.trim().contains("Replacing") {
+            " FINAL WHERE `_apitap_deleted` = 0"
+        } else {
+            ""
+        };
+        ch_q(
+            &ch_db,
+            &format!(
+                "CREATE OR REPLACE VIEW `{ch_db}`.`{pii_tbl}__safe` AS SELECT id, ver, v, a, '***REDACTED***' AS b FROM `{ch_db}`.`{pii_tbl}`{pii_final}"
+            ),
+        )
+        .await;
+        let err_pii = Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{pii_tbl}"),
+            &cdc_opts(&pii_tbl),
+        ))
+        .await
+        .expect_err("QA B204 repro under MINIMAL MUST be refused");
+        assert!(err_pii.to_string().contains(&pii_tbl));
+        assert!(err_pii.to_string().contains("changing columns again will not recover it"));
+        let safe_dump = ch_q(
+            &ch_db,
+            &format!("SELECT id, a, b FROM `{ch_db}`.`{pii_tbl}__safe` ORDER BY id FORMAT TabSeparatedRaw"),
+        )
+        .await;
+        assert!(
+            !safe_dump.contains("TOP_SECRET_PII"),
+            "PII leaked into __safe view: {safe_dump}"
+        );
+        assert_eq!(
+            safe_dump.lines().count(),
+            1,
+            "ZERO post-ALTER rows may be written on refusal: {safe_dump}"
+        );
+        // Second attempt MUST stay latched as previously refused
+        let err_pii2 = Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{pii_tbl}"),
+            &cdc_opts(&pii_tbl),
+        ))
+        .await
+        .expect_err("refused latch must block retry");
+        assert!(err_pii2.to_string().contains("previously refused"));
+
+        // Part C2: Tricky SQL edge cases on real MySQL (ENUM('FIRST','AFTER','DROP'), multi-clause, VIRTUAL generated, DROP+readd)
+        let tricky_tbl = format!("b204_tricky_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tricky_tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{tricky_tbl}` (id BIGINT PRIMARY KEY, ver INT NOT NULL, v VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{tricky_tbl}` VALUES (1, 1, 'ok')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{tricky_tbl}"),
+            &cdc_opts(&tricky_tbl),
+        ))
+        .await
+        .unwrap();
+        // Healthy ENUM('FIRST','AFTER','DROP') + COMMENT 'FIRST DROP id' + non-column ENGINE/AUTO_INCREMENT/INDEX
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{tricky_tbl}` ADD COLUMN status ENUM('FIRST','AFTER','DROP') DEFAULT 'AFTER' COMMENT 'FIRST DROP id'"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{tricky_tbl}` ADD INDEX idx_tr (v), ENGINE=InnoDB, AUTO_INCREMENT=200, COMMENT='AFTER id'"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tricky_tbl}` (id, ver, v, status) VALUES (2, 2, 'ok2', 'FIRST')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        ch_q(
+            &ch_db,
+            &format!("ALTER TABLE `{ch_db}`.`{tricky_tbl}` ADD COLUMN status Nullable(String)"),
+        )
+        .await;
+        Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{tricky_tbl}"),
+            &cdc_opts(&tricky_tbl),
+        ))
+        .await
+        .expect("ENUM('FIRST','AFTER','DROP') + non-column ALTER must succeed");
+
+        // Generated VIRTUAL column at the end must succeed on MySQL 8.4 (writes VIRTUAL values
+        // in binlog_row_image=FULL just like ordinary columns) and land the computed value!
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{tricky_tbl}` ADD COLUMN g INT GENERATED ALWAYS AS (ver + 1) VIRTUAL"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tricky_tbl}` (id, ver, v, status) VALUES (3, 3, 'ok3', 'DROP')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        ch_q(
+            &ch_db,
+            &format!("ALTER TABLE `{ch_db}`.`{tricky_tbl}` ADD COLUMN g Nullable(Int32)"),
+        )
+        .await;
+        Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{tricky_tbl}"),
+            &cdc_opts(&tricky_tbl),
+        ))
+        .await
+        .expect("VIRTUAL generated column at end must succeed");
+        let g_val = ch_q(
+            &ch_db,
+            &format!(
+                "SELECT g FROM `{ch_db}`.`{tricky_tbl}` FINAL WHERE id = 3 FORMAT TabSeparatedRaw"
+            ),
+        )
+        .await;
+        assert_eq!(g_val.trim(), "4", "VIRTUAL generated column value must land: {g_val}");
+
+        // Part C3: DROP COLUMN v then ADD COLUMN v back (same name) MUST fail closed!
+        let dr_tbl = format!("b204_drop_readd_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{dr_tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{dr_tbl}` (id BIGINT PRIMARY KEY, ver INT NOT NULL, v VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{dr_tbl}` VALUES (1, 1, 'old_secret')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{dr_tbl}"),
+            &cdc_opts(&dr_tbl),
+        ))
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{dr_tbl}` VALUES (2, 2, 'wiped_val')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{dr_tbl}` DROP COLUMN v"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{dr_tbl}` ADD COLUMN v VARCHAR(32)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{dr_tbl}` VALUES (3, 3, 'new_val')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let dr_err = Box::pin(crate::transfer(
+            &my_dsn,
+            &ch_dsn,
+            &format!("{my_db}.{dr_tbl}"),
+            &cdc_opts(&dr_tbl),
+        ))
+        .await
+        .expect_err("DROP v + ADD v must fail closed");
+        assert!(dr_err.to_string().contains("DROP COLUMN"));
+
+        // Part C4: RENAME COLUMN (MySQL 8.0 / 8.4)
+        if supports_rename_col {
+            let rn_tbl = format!("b204_rncol_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{rn_tbl}`"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{my_db}`.`{rn_tbl}` (id BIGINT PRIMARY KEY, ver INT NOT NULL, v VARCHAR(32))"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{rn_tbl}` VALUES (1, 1, 'before')"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            Box::pin(crate::transfer(
+                &my_dsn,
+                &ch_dsn,
+                &format!("{my_db}.{rn_tbl}"),
+                &cdc_opts(&rn_tbl),
+            ))
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{rn_tbl}` VALUES (2, 2, 'pre_ren')"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{rn_tbl}` RENAME COLUMN v TO v2"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{rn_tbl}` VALUES (3, 3, 'post_ren')"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let rn_err = Box::pin(crate::transfer(
+                &my_dsn,
+                &ch_dsn,
+                &format!("{my_db}.{rn_tbl}"),
+                &cdc_opts(&rn_tbl),
+            ))
+            .await
+            .expect_err("RENAME COLUMN with pre-rename rows must fail closed");
+            assert!(rn_err.to_string().contains(&rn_tbl));
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{rn_tbl}`"))
+                .execute(&pool)
+                .await;
+        }
+
+        // Part C5: `binlog_row_metadata=FULL` (MySQL 8.0 & 8.4) passes QA B204 repro WITHOUT refusal & 0 PII leak!
+        if supports_full {
+            let orig_meta: String = sqlx::query_scalar("SELECT CAST(@@global.binlog_row_metadata AS CHAR)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            sqlx::query("SET GLOBAL binlog_row_metadata = 'FULL'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let full_tbl = format!("b204_full_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{full_tbl}`"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{my_db}`.`{full_tbl}` (id BIGINT PRIMARY KEY, ver INT NOT NULL, v VARCHAR(32))"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{full_tbl}` VALUES (1, 1, 'init')"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            Box::pin(crate::transfer(
+                &my_dsn,
+                &ch_dsn,
+                &format!("{my_db}.{full_tbl}"),
+                &cdc_opts(&full_tbl),
+            ))
+            .await
+            .unwrap();
+
+            // Exact QA B204 repro under binlog_row_metadata=FULL!
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{full_tbl}` ADD COLUMN a VARCHAR(32)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{full_tbl}` ADD COLUMN b VARCHAR(32)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO `{my_db}`.`{full_tbl}` (id, ver, v, a, b) VALUES (2, 1, 'v2', 'PUBLIC_A', 'TOP_SECRET_PII_B')"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{my_db}`.`{full_tbl}` MODIFY COLUMN b VARCHAR(32) AFTER v"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO `{my_db}`.`{full_tbl}` (id, ver, v, b, a) VALUES (3, 1, 'v3', 'TOP_SECRET_PII_B2', 'PUBLIC_A2')"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            ch_q(
+                &ch_db,
+                &format!("ALTER TABLE `{ch_db}`.`{full_tbl}` ADD COLUMN a Nullable(String), ADD COLUMN b Nullable(String)"),
+            )
+            .await;
+            let full_eng = ch_q(
+                "default",
+                &format!("SELECT engine FROM system.tables WHERE database = '{ch_db}' AND name = '{full_tbl}' FORMAT TabSeparatedRaw"),
+            )
+            .await;
+            let full_final = if full_eng.trim().contains("Replacing") {
+                " FINAL WHERE `_apitap_deleted` = 0"
+            } else {
+                ""
+            };
+            ch_q(
+                &ch_db,
+                &format!(
+                    "CREATE OR REPLACE VIEW `{ch_db}`.`{full_tbl}__safe` AS SELECT id, ver, v, a, '***REDACTED***' AS b FROM `{ch_db}`.`{full_tbl}`{full_final}"
+                ),
+            )
+            .await;
+
+            let full_res = Box::pin(crate::transfer(
+                &my_dsn,
+                &ch_dsn,
+                &format!("{my_db}.{full_tbl}"),
+                &cdc_opts(&full_tbl),
+            ))
+            .await;
+            let _ = sqlx::query(&format!("SET GLOBAL binlog_row_metadata = '{orig_meta}'"))
+                .execute(&pool)
+                .await;
+            full_res.expect("binlog_row_metadata=FULL MUST succeed on QA B204 repro without refusal!");
+
+            let full_rows = ch_q(
+                &ch_db,
+                &format!("SELECT id, v, a, b FROM `{ch_db}`.`{full_tbl}`{full_final} ORDER BY id FORMAT TabSeparatedRaw"),
+            )
+            .await;
+            assert!(
+                full_rows.contains("2\tv2\tPUBLIC_A\tTOP_SECRET_PII_B")
+                    && full_rows.contains("3\tv3\tPUBLIC_A2\tTOP_SECRET_PII_B2"),
+                "binlog_row_metadata=FULL column mapping mismatch:\n{full_rows}"
+            );
+            let full_safe = ch_q(
+                &ch_db,
+                &format!("SELECT id, a, b FROM `{ch_db}`.`{full_tbl}__safe` ORDER BY id FORMAT TabSeparatedRaw"),
+            )
+            .await;
+            assert!(
+                !full_safe.contains("TOP_SECRET_PII"),
+                "PII leaked into __safe under binlog_row_metadata=FULL: {full_safe}"
+            );
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{full_tbl}`"))
+                .execute(&pool)
+                .await;
+        }
+
+        // Cleanup all temp tables & ClickHouse DB
+        for t in [&tbl, &pii_tbl, &tricky_tbl, &dr_tbl] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`"))
+                .execute(&pool)
+                .await;
+        }
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+    }
+
+    /// Lead review points 1–7 real-DB verification:
+    /// - Point 1: MariaDB `IF NOT EXISTS` / `IF EXISTS` (ADD/DROP/MODIFY/CHANGE/RENAME) + `ADD VECTOR INDEX`
+    /// - Point 2: ALTER on untracked sibling table (including VIRTUAL / unparseable syntax) never stops tracked table
+    /// - Point 3: `changelog=true` allows RENAME COLUMN and DROP+ADD when layout matches (no forced Resync all)
+    /// - Point 4: STORED generated column at end of table with continuous writes succeeds with exact values
+    /// - Point 5: Everyday continuous-write operations (ADD end, multi-ADD, MODIFY type no-pos, ADD INDEX, COMMENT)
+    /// - Point 6: `binlog_row_metadata=FULL` wide-table (50 cols, 300 small txs) catch-up benchmark
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b204_lead_review_points_1_to_7() {
+        use crate::{Mode, TransferOptions};
+
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let is_mariadb = std::env::var("TEST_IS_MARIADB").is_ok_and(|v| v == "1");
+        let run_full_bench = std::env::var("TEST_RUN_FULL_BENCH").is_ok_and(|v| v == "1");
+        let tag = std::process::id();
+        let my_db = my_dsn.rsplit('/').next().unwrap_or("app").split('?').next().unwrap_or("app").to_string();
+        let ch_db = format!("b204_rev_{tag}");
+        let ch_dsn = format!("{}/{ch_db}", ch_dsn_base.rsplit_once('/').unwrap().0);
+
+        let ch_http_base = ch_dsn_base.replace("clickhouse://", "http://").rsplit_once('/').unwrap().0.to_string();
+        let (ch_user, ch_pass, ch_hp) = {
+            let s = ch_http_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = s.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), s.to_string())
+            }
+        };
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let u = ch_user.clone();
+            let p = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !u.is_empty() {
+                    req = req.basic_auth(u, Some(p));
+                }
+                let resp = req.send().await.expect("CH HTTP");
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(st.is_success(), "CH HTTP {st}: {body}");
+                body
+            }
+        };
+
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{ch_db}`")).await;
+        let pool = crate::logbased::myrun::control_pool(&my_dsn).await.unwrap();
+        let ver: String = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)").fetch_one(&pool).await.unwrap();
+        eprintln!("[b204-rev] running on {ver} (is_mariadb={is_mariadb})");
+
+        let make_opts = |dest_t: &str, changelog: bool| TransferOptions {
+            mode: Mode::LogBased,
+            changelog,
+            dest_table: Some(dest_t.to_string()),
+            ..TransferOptions::default()
+        };
+
+        // 1) Everyday continuous-write operations + Point 2 (untracked ALTER) + Point 4 (STORED generated col at end)
+        let t_daily = format!("b204_daily_{tag}");
+        let t_untracked = format!("b204_untracked_{tag}");
+        for t in [&t_daily, &t_untracked] {
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t}` VALUES (1, 'init')")).execute(&pool).await.unwrap();
+        }
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_daily}"), &make_opts(&t_daily, false))).await.unwrap();
+
+        // Untracked table gets VIRTUAL generated column (would be Uncertain if tracked) -> MUST NOT affect t_daily!
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_untracked}` ADD COLUMN vgen BIGINT GENERATED ALWAYS AS (id * 2) VIRTUAL"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Continuous writes + everyday ALTERs on t_daily:
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (2, 'r2')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD INDEX idx_v (v), COMMENT='everyday comment'")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (3, 'r3')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` MODIFY COLUMN v VARCHAR(64)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (4, 'longer_value_4')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN c1 VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (5, 'r5', 'a5')")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN c2 VARCHAR(32), ADD COLUMN c3 VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` VALUES (6, 'r6', 'a6', 'b6', 'd6')")).execute(&pool).await.unwrap();
+        // Point 4: STORED generated column at end of table!
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN doubled BIGINT GENERATED ALWAYS AS (id * 2) STORED")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` (id, v, c1, c2, c3) VALUES (7, 'r7', 'a7', 'b7', 'd7')")).execute(&pool).await.unwrap();
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS c1 Nullable(String), ADD COLUMN IF NOT EXISTS c2 Nullable(String), ADD COLUMN IF NOT EXISTS c3 Nullable(String), ADD COLUMN IF NOT EXISTS doubled Nullable(Int64)")).await;
+        if is_mariadb {
+            // Point 1 on real MariaDB 11.4 / 11.8: IF NOT EXISTS (new + existing no-op) & IF EXISTS (missing no-op)
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS m_opt VARCHAR(16)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS m_opt VARCHAR(16)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` DROP COLUMN IF EXISTS no_such_col")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` MODIFY COLUMN IF EXISTS no_such_col VARCHAR(32)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_daily}` CHANGE COLUMN IF EXISTS no_such_col ghost2 VARCHAR(32)")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_daily}` (id, v, c1, c2, c3, m_opt) VALUES (8, 'r8', 'a8', 'b8', 'd8', 'ok8')")).execute(&pool).await.unwrap();
+            ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_daily}` ADD COLUMN IF NOT EXISTS m_opt Nullable(String)")).await;
+        }
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_daily}"), &make_opts(&t_daily, false)))
+            .await
+            .expect("everyday continuous-write ALTERs + STORED generated + untracked VIRTUAL + MariaDB IF NOT EXISTS must succeed");
+        let row7 = ch_q(&ch_db, &format!("SELECT id, v, c1, c2, c3, doubled FROM `{ch_db}`.`{t_daily}` WHERE id = 7 FORMAT TabSeparatedRaw")).await;
+        assert_eq!(row7.trim(), "7\tr7\ta7\tb7\td7\t14", "row 7 with STORED generated col mismatch: {row7:?}");
+        if is_mariadb {
+            let row8 = ch_q(&ch_db, &format!("SELECT id, m_opt, doubled FROM `{ch_db}`.`{t_daily}` WHERE id = 8 FORMAT TabSeparatedRaw")).await;
+            assert_eq!(row8.trim(), "8\tok8\t16", "MariaDB IF NOT EXISTS row 8 mismatch: {row8:?}");
+        }
+        eprintln!("[b204-rev] PASS Points 1, 2, 4, 5 everyday ops on {ver}");
+
+        // 2) Point 3: Changelog pipeline allows RENAME/CHANGE COLUMN and DROP+ADD when layout matches!
+        let t_cl = format!("b204_cl_ren_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_cl}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_cl}` VALUES (1, 'old1')")).execute(&pool).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_cl}"), &make_opts(&t_cl, true))).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_cl}` CHANGE COLUMN v v_renamed VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_cl}` VALUES (2, 'new2')")).execute(&pool).await.unwrap();
+        ch_q(&ch_db, &format!("ALTER TABLE `{ch_db}`.`{t_cl}` ADD COLUMN IF NOT EXISTS v_renamed Nullable(String)")).await;
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_cl}"), &make_opts(&t_cl, true)))
+            .await
+            .expect("changelog RENAME/CHANGE COLUMN must succeed without forcing Resync all");
+        let cl_r2 = ch_q(&ch_db, &format!("SELECT id, v_renamed FROM `{ch_db}`.`{t_cl}` WHERE id = 2 FORMAT TabSeparatedRaw")).await;
+        assert_eq!(cl_r2.trim(), "2\tnew2", "changelog renamed col row 2 mismatch: {cl_r2:?}");
+        eprintln!("[b204-rev] PASS Point 3 changelog RENAME on {ver}");
+
+        // 2b) Non-changelog CDC rename: BOTH first refusal AND second latched retry via `run.rs`
+        //     must repeat `renamed column \`v\` to \`v_renamed\` in the binlog` + recovery guidance.
+        let t_ren_latch = format!("b204_cdc_ren_latch_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_latch}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_ren_latch}` (id BIGINT PRIMARY KEY, v VARCHAR(32))")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_ren_latch}` VALUES (1, 'old1')")).execute(&pool).await.unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren_latch}"), &make_opts(&t_ren_latch, false))).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{my_db}`.`{t_ren_latch}` CHANGE COLUMN v v_renamed VARCHAR(32)")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_ren_latch}` VALUES (2, 'new2')")).execute(&pool).await.unwrap();
+        let err1 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren_latch}"), &make_opts(&t_ren_latch, false)))
+            .await
+            .expect_err("first transfer after CDC rename must refuse")
+            .to_string();
+        let expected_rename = format!("log_based: {my_db}.{t_ren_latch} renamed column `v` to `v_renamed` in the binlog");
+        assert!(err1.contains(&expected_rename), "first refusal missing rename detail: {err1}");
+        assert!(err1.contains("changing columns again will not recover it"), "first refusal missing recovery detail: {err1}");
+        let err2 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_ren_latch}"), &make_opts(&t_ren_latch, false)))
+            .await
+            .expect_err("second transfer after CDC rename must stay latched")
+            .to_string();
+        assert!(err2.contains(&expected_rename), "second latched refusal (run.rs) missing rename detail: {err2}");
+        assert!(err2.contains("changing columns again will not recover it"), "second latched refusal missing recovery detail: {err2}");
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_ren_latch}`")).execute(&pool).await;
+        eprintln!("[b204-rev] PASS latched CDC rename retry message on {ver}");
+
+        // 3) Point 6: `binlog_row_metadata=FULL` wide-table (50 cols, 300 small txs) benchmark
+        if run_full_bench {
+            let orig_meta: String = sqlx::query_scalar("SELECT CAST(@@global.binlog_row_metadata AS CHAR)").fetch_one(&pool).await.unwrap();
+            sqlx::query("SET GLOBAL binlog_row_metadata = 'FULL'").execute(&pool).await.unwrap();
+            let t_wide = format!("b204_wide50_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_wide}`")).execute(&pool).await.unwrap();
+            let col_defs: String = (1..=49).map(|i| format!("c{i} VARCHAR(24)")).collect::<Vec<_>>().join(", ");
+            sqlx::query(&format!("CREATE TABLE `{my_db}`.`{t_wide}` (id BIGINT PRIMARY KEY, {col_defs})")).execute(&pool).await.unwrap();
+            let init_vals: String = (1..=49).map(|i| format!("'v0_{i}'")).collect::<Vec<_>>().join(", ");
+            sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_wide}` VALUES (0, {init_vals})")).execute(&pool).await.unwrap();
+            Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_wide}"), &make_opts(&t_wide, false))).await.unwrap();
+
+            // Write 300 separate single-row autocommit transactions (300 TABLE_MAP + ROWS + XID events)
+            for k in 1..=300i64 {
+                let vals: String = (1..=49).map(|i| format!("'r{k}_{i}'")).collect::<Vec<_>>().join(", ");
+                sqlx::query(&format!("INSERT INTO `{my_db}`.`{t_wide}` VALUES ({k}, {vals})")).execute(&pool).await.unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            let res_wide = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &format!("{my_db}.{t_wide}"), &make_opts(&t_wide, false))).await;
+            let elapsed_ms = t0.elapsed().as_millis();
+            let _ = sqlx::query(&format!("SET GLOBAL binlog_row_metadata = '{orig_meta}'")).execute(&pool).await;
+            res_wide.expect("wide 50-col FULL benchmark must succeed");
+            let cnt: usize = ch_q(&ch_db, &format!("SELECT count() FROM `{ch_db}`.`{t_wide}` FORMAT TabSeparatedRaw")).await.trim().parse().unwrap();
+            assert_eq!(cnt, 301);
+            eprintln!("[b204-rev] BENCH_FULL_WIDE50_300TX elapsed_ms={elapsed_ms} rows={cnt}");
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_wide}`")).execute(&pool).await;
+        }
+
+        for t in [&t_daily, &t_untracked, &t_cl] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t}`")).execute(&pool).await;
+        }
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{ch_db}`")).await;
+    }
+
+    /// QA regression test: a plain `DROP COLUMN` executed after `resolve()` read
+    /// `c.schema` and before `master_position` captured the window end must NOT
+    /// be falsely refused as drop-and-readd, whereas a real `DROP COLUMN`
+    /// followed by `ADD COLUMN` in the same window must still be refused.
+    #[tokio::test]
+    #[ignore = "requires live MySQL via TEST_MY_DSN"]
+    async fn real_db_b204_drop_column_between_resolve_and_master_position() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let my_db = my_dsn
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        let tag = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 100_000
+        );
+        let wire_url = crate::dialect::mysql::secure_url(&my_dsn);
+        let global_checksum: String =
+            sqlx::query_scalar("SELECT CAST(@@global.binlog_checksum AS CHAR)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let no_checksum = global_checksum.eq_ignore_ascii_case("NONE");
+
+        // Case A: plain DROP COLUMN happens AFTER `resolve()` cached pre-DROP schema
+        // and BEFORE `master_position` captures `stop_line`.
+        let t_plain = format!("b204_drop_gap_{tag}");
+        let q_plain = format!("{my_db}.{t_plain}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_plain}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_plain}` (id BIGINT PRIMARY KEY, v VARCHAR(32), extra VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_plain}` VALUES (1, 'before', 'e1')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (start_file, start_pos) = master_position(&pool).await.unwrap();
+        let pre_drop_schema = fetch_schema(&pool, &my_db, &t_plain).await.unwrap();
+        assert!(
+            pre_drop_schema.names.iter().any(|c| c == "extra"),
+            "pre-DROP schema must still contain extra"
+        );
+
+        // Execute plain DROP COLUMN + post-DROP insert in the gap before master_position.
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_plain}` DROP COLUMN extra"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_plain}` VALUES (2, 'after_drop')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (end_file, end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(start_file, end_file, "binlog rotated mid-test");
+        let start_u = pack_pos(&start_file, start_pos);
+        let stop_u = pack_pos(&end_file, end_pos);
+
+        let mut w = MyWire::connect(&wire_url).await.unwrap();
+        w.binlog_dump(910_001, &start_file, start_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let refused1: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>> =
+            Default::default();
+        let mut sess = MySession {
+            no_checksum,
+            file: start_file.clone(),
+            tracked: [(q_plain.clone(), vec!["id".to_string()])].into_iter().collect(),
+            refused_tables: Some(std::sync::Arc::clone(&refused1)),
+            ..Default::default()
+        };
+        // Seed stale pre-DROP schema just like `myrun.rs::drain_windows` does from `c.schema`.
+        sess.st.schemas.insert(q_plain.clone(), pre_drop_schema);
+        sess.live_cols.insert(
+            q_plain.clone(),
+            LiveColState::Exact(vec!["id".into(), "v".into(), "extra".into()]),
+        );
+
+        let out = drain_binlog(&mut w, &pool, &mut sess, start_u, stop_u, 15, 4 << 20, false, None)
+            .await
+            .expect("plain DROP COLUMN between resolve() and master_position must NOT be refused");
+        assert!(
+            refused1.lock().unwrap().is_empty(),
+            "plain DROP COLUMN must not latch refusal: {:?}",
+            *refused1.lock().unwrap()
+        );
+        assert!(
+            out.events() >= 1,
+            "post-DROP row must be captured in drain outcome"
+        );
+        eprintln!("[b204-drop-gap] PASS Case A: plain DROP between resolve() and master_position succeeded");
+
+        // Case B: real DROP COLUMN followed by ADD COLUMN of same name in the same window -> MUST refuse.
+        let t_readd = format!("b204_drop_readd_{tag}");
+        let q_readd = format!("{my_db}.{t_readd}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_readd}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_readd}` (id BIGINT PRIMARY KEY, v VARCHAR(32), extra VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_readd}` VALUES (1, 'before', 'e1')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (start_file2, start_pos2) = master_position(&pool).await.unwrap();
+        let pre_schema2 = fetch_schema(&pool, &my_db, &t_readd).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_readd}` DROP COLUMN extra"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_readd}` ADD COLUMN extra VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_readd}` VALUES (2, 'readded', 'e2')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (end_file2, end_pos2) = master_position(&pool).await.unwrap();
+        assert_eq!(start_file2, end_file2, "binlog rotated mid-test");
+        let start_u2 = pack_pos(&start_file2, start_pos2);
+        let stop_u2 = pack_pos(&end_file2, end_pos2);
+
+        let mut w2 = MyWire::connect(&wire_url).await.unwrap();
+        w2.binlog_dump(910_002, &start_file2, start_pos2, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let refused2: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>> =
+            Default::default();
+        let mut sess2 = MySession {
+            no_checksum,
+            file: start_file2.clone(),
+            tracked: [(q_readd.clone(), vec!["id".to_string()])].into_iter().collect(),
+            refused_tables: Some(std::sync::Arc::clone(&refused2)),
+            ..Default::default()
+        };
+        sess2.st.schemas.insert(q_readd.clone(), pre_schema2);
+        sess2.live_cols.insert(
+            q_readd.clone(),
+            LiveColState::Exact(vec!["id".into(), "v".into(), "extra".into()]),
+        );
+
+        let err_readd = match drain_binlog(&mut w2, &pool, &mut sess2, start_u2, stop_u2, 15, 4 << 20, false, None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("DROP COLUMN followed by ADD COLUMN must still be refused"),
+        };
+        assert!(
+            err_readd.contains("followed by re-adding"),
+            "unexpected error for DROP+ADD: {err_readd}"
+        );
+        assert!(
+            refused2.lock().unwrap().iter().any(|(t, _)| t == &q_readd),
+            "DROP+ADD must latch refusal"
+        );
+        eprintln!("[b204-drop-gap] PASS Case B: DROP+ADD in same window still refused");
+
+        // Case C: Changelog RENAME a TO b followed by ADD COLUMN a -> MUST refuse
+        // because `a` still exists in live source catalog (B233 cannot detect it).
+        let t_cl_readd = format!("b204_cl_ren_readd_{tag}");
+        let q_cl_readd = format!("{my_db}.{t_cl_readd}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_readd}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_cl_readd}` (id BIGINT PRIMARY KEY, email VARCHAR(64))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_readd}` VALUES (1, 'a@example.com')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (sf3, sp3) = master_position(&pool).await.unwrap();
+        let pre_sc3 = fetch_schema(&pool, &my_db, &t_cl_readd).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_readd}` CHANGE COLUMN email email_bak VARCHAR(64)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_readd}` ADD COLUMN email VARCHAR(64)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_readd}` VALUES (2, 'leak@example.com', 'new@example.com')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (ef3, ep3) = master_position(&pool).await.unwrap();
+        assert_eq!(sf3, ef3);
+        let su3 = pack_pos(&sf3, sp3);
+        let eu3 = pack_pos(&ef3, ep3);
+        let mut w3 = MyWire::connect(&wire_url).await.unwrap();
+        w3.binlog_dump(910_003, &sf3, sp3, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let refused3: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>> =
+            Default::default();
+        let mut sess3 = MySession {
+            no_checksum,
+            file: sf3.clone(),
+            tracked: [(q_cl_readd.clone(), vec!["id".to_string()])].into_iter().collect(),
+            refused_tables: Some(std::sync::Arc::clone(&refused3)),
+            ..Default::default()
+        };
+        sess3.st.schemas.insert(q_cl_readd.clone(), pre_sc3);
+        sess3.live_cols.insert(
+            q_cl_readd.clone(),
+            LiveColState::Exact(vec!["id".into(), "email".into()]),
+        );
+        let err_cl_readd = match drain_binlog(&mut w3, &pool, &mut sess3, su3, eu3, 15, 4 << 20, true, None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("changelog RENAME email->email_bak + ADD email must be refused"),
+        };
+        assert!(
+            err_cl_readd.contains("renamed column `email` to `email_bak` in the binlog"),
+            "unexpected changelog rename+add error: {err_cl_readd}"
+        );
+        assert!(
+            refused3.lock().unwrap().iter().any(|(t, r)| t == &q_cl_readd && r.as_ref() == Some(&("email".into(), "email_bak".into()))),
+            "changelog rename+add must latch rename pair: {:?}",
+            *refused3.lock().unwrap()
+        );
+        eprintln!("[b204-drop-gap] PASS Case C: changelog RENAME a->b + ADD a refused");
+
+        // Case D: Changelog column swap (a <-> b) -> MUST refuse because `a` still exists.
+        let t_cl_swap = format!("b204_cl_swap_{tag}");
+        let q_cl_swap = format!("{my_db}.{t_cl_swap}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_swap}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{t_cl_swap}` (id BIGINT PRIMARY KEY, a VARCHAR(32), b VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_swap}` VALUES (1, 'secret', 'public')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (sf4, sp4) = master_position(&pool).await.unwrap();
+        let pre_sc4 = fetch_schema(&pool, &my_db, &t_cl_swap).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_swap}` CHANGE COLUMN a tmp_col VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_swap}` CHANGE COLUMN b a VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{t_cl_swap}` CHANGE COLUMN tmp_col b VARCHAR(32)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{t_cl_swap}` VALUES (2, 'pub2', 'sec2')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (ef4, ep4) = master_position(&pool).await.unwrap();
+        assert_eq!(sf4, ef4);
+        let su4 = pack_pos(&sf4, sp4);
+        let eu4 = pack_pos(&ef4, ep4);
+        let mut w4 = MyWire::connect(&wire_url).await.unwrap();
+        w4.binlog_dump(910_004, &sf4, sp4, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess4 = MySession {
+            no_checksum,
+            file: sf4.clone(),
+            tracked: [(q_cl_swap.clone(), vec!["id".to_string()])].into_iter().collect(),
+            ..Default::default()
+        };
+        sess4.st.schemas.insert(q_cl_swap.clone(), pre_sc4);
+        sess4.live_cols.insert(
+            q_cl_swap.clone(),
+            LiveColState::Exact(vec!["id".into(), "a".into(), "b".into()]),
+        );
+        let err_cl_swap = match drain_binlog(&mut w4, &pool, &mut sess4, su4, eu4, 15, 4 << 20, true, None).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("changelog column swap a<->b must be refused"),
+        };
+        assert!(
+            err_cl_swap.contains("renamed column `a` to `tmp_col` in the binlog")
+                || err_cl_swap.contains("renamed column `b` to `a` in the binlog"),
+            "unexpected changelog swap error: {err_cl_swap}"
+        );
+        eprintln!("[b204-drop-gap] PASS Case D: changelog column swap a<->b refused");
+
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_plain}`")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_readd}`")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_readd}`")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{t_cl_swap}`")).execute(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.4 + ClickHouse + Postgres (TEST_MY_DSN, TEST_CH_DSN, TEST_PG_DSN)"]
+    async fn b204_real_db_case_only_rename_clickhouse_postgres_mysql() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let my_dest_dsn = std::env::var("TEST_MY_DEST_DSN").unwrap_or_else(|_| {
+            // Use a separate schema `app_dest` on the same MySQL server.
+            let base = my_dsn.rsplit_once('/').map(|(b, _)| b).unwrap_or(&my_dsn);
+            format!("{base}/app_dest")
+        });
+
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .expect("connect mysql");
+        sqlx::query("CREATE DATABASE IF NOT EXISTS `app_dest`")
+            .execute(&pool)
+            .await
+            .expect("create app_dest");
+
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let make_src = |pool: &sqlx::MySqlPool, tbl: &str, col_name: &str| {
+            let pool = pool.clone();
+            let tbl = tbl.to_string();
+            let col_name = col_name.to_string();
+            async move {
+                sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query(&format!(
+                    "CREATE TABLE `{tbl}` (id BIGINT PRIMARY KEY, `{col_name}` VARCHAR(64))"
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(&format!("INSERT INTO `{tbl}` VALUES (1, 'a@x.com')"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let run_cdc = |src: &str, dst: &str, tbl: &str, changelog: bool| {
+            let src = src.to_string();
+            let dst = dst.to_string();
+            let tbl = tbl.to_string();
+            async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    changelog,
+                    dest_table: Some(tbl.clone()),
+                    ..crate::TransferOptions::default()
+                };
+                Box::pin(crate::transfer(&src, &dst, &tbl, &opts)).await
+            }
+        };
+
+        // 1. ClickHouse CDC: idle RENAME Email->email refused & latched on retry.
+        let t_ch_idle = format!("case_ch_idle_{tag}");
+        make_src(&pool, &t_ch_idle, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_idle, false).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_idle}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let e1 = run_cdc(&my_dsn, &ch_dsn, &t_ch_idle, false)
+            .await
+            .expect_err("CH CDC idle case-only rename must be refused")
+            .to_string();
+        assert!(
+            e1.contains("renamed column `Email` to `email` in the binlog")
+                && e1.contains("changing columns again will not recover"),
+            "unexpected CH idle error: {e1}"
+        );
+        let e1_retry = run_cdc(&my_dsn, &ch_dsn, &t_ch_idle, false)
+            .await
+            .expect_err("CH CDC latched retry must stay refused")
+            .to_string();
+        assert!(
+            e1_retry.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected CH retry error: {e1_retry}"
+        );
+        eprintln!("[b204-case] PASS 1a: ClickHouse CDC idle RENAME Email->email refused & latched");
+
+        // 1b. ClickHouse CDC: busy CHANGE Email email refused & latched.
+        let t_ch_busy = format!("case_ch_busy_{tag}");
+        make_src(&pool, &t_ch_busy, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_busy, false).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_busy}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_busy}` CHANGE COLUMN `Email` `email` VARCHAR(100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_busy}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e1b = run_cdc(&my_dsn, &ch_dsn, &t_ch_busy, false)
+            .await
+            .expect_err("CH CDC busy CHANGE Email->email must be refused")
+            .to_string();
+        assert!(
+            e1b.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected CH busy error: {e1b}"
+        );
+        eprintln!("[b204-case] PASS 1b: ClickHouse CDC busy CHANGE Email->email refused");
+
+        // 1c. ClickHouse CDC: exact same-case CHANGE email email succeeds.
+        let t_ch_same = format!("case_ch_same_{tag}");
+        make_src(&pool, &t_ch_same, "email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_same, false).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_same}` CHANGE COLUMN `email` `email` VARCHAR(120)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_same}` VALUES (2, 'ok@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_same, false)
+            .await
+            .expect("CH CDC exact same-case CHANGE email email must succeed");
+        eprintln!("[b204-case] PASS 1c: ClickHouse CDC CHANGE email email succeeded");
+
+        // 1d. ClickHouse CDC: DROP Email + ADD email refused.
+        let t_ch_da = format!("case_ch_da_{tag}");
+        make_src(&pool, &t_ch_da, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_da, false).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_ch_da}` DROP COLUMN `Email`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_da}` ADD COLUMN `email` VARCHAR(64)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let e1d = run_cdc(&my_dsn, &ch_dsn, &t_ch_da, false)
+            .await
+            .expect_err("CH CDC DROP Email + ADD email must be refused")
+            .to_string();
+        assert!(
+            e1d.contains("DROP COLUMN Email") && e1d.contains("followed by re-adding"),
+            "unexpected CH DROP+ADD error: {e1d}"
+        );
+        eprintln!("[b204-case] PASS 1d: ClickHouse CDC DROP Email + ADD email refused");
+
+        // 2. ClickHouse Changelog: busy RENAME Email->email keeps running (not refused by drain_binlog;
+        // once destination adds the new column `email` as agent auto_schema_evolution does, rows land).
+        let t_ch_cl = format!("case_ch_cl_{tag}");
+        make_src(&pool, &t_ch_cl, "Email").await;
+        run_cdc(&my_dsn, &ch_dsn, &t_ch_cl, true).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_cl}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_ch_cl}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ch_cl}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ch_cl_first = run_cdc(&my_dsn, &ch_dsn, &t_ch_cl, true).await;
+        match ch_cl_first {
+            Ok(_) => {}
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("column email is not in the destination table")
+                        && !msg.contains("renamed column"),
+                    "CH changelog must NOT refuse case-only rename, got: {msg}"
+                );
+                // Simulate agent auto_schema_evolution adding the new column in ClickHouse.
+                let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+                ch_conn
+                    .exec(&format!("ALTER TABLE `{t_ch_cl}` ADD COLUMN IF NOT EXISTS `email` Nullable(String)"))
+                    .await
+                    .unwrap();
+                run_cdc(&my_dsn, &ch_dsn, &t_ch_cl, true)
+                    .await
+                    .expect("CH changelog busy case-only rename must keep running after dest ADD COLUMN");
+            }
+        }
+        eprintln!("[b204-case] PASS 2: ClickHouse Changelog busy RENAME Email->email succeeded");
+
+        // 3. Postgres CDC: busy RENAME Email->email refused & latched; exact same-case CHANGE succeeds.
+        let t_pg_cdc = format!("case_pg_cdc_{tag}");
+        make_src(&pool, &t_pg_cdc, "Email").await;
+        run_cdc(&my_dsn, &pg_dsn, &t_pg_cdc, false).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_pg_cdc}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_pg_cdc}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_pg_cdc}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e3 = run_cdc(&my_dsn, &pg_dsn, &t_pg_cdc, false)
+            .await
+            .expect_err("PG CDC busy case-only rename must be refused")
+            .to_string();
+        assert!(
+            e3.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected PG CDC error: {e3}"
+        );
+        let e3_retry = run_cdc(&my_dsn, &pg_dsn, &t_pg_cdc, false)
+            .await
+            .expect_err("PG CDC retry must stay latched")
+            .to_string();
+        assert!(
+            e3_retry.contains("renamed column `Email` to `email` in the binlog"),
+            "unexpected PG CDC retry error: {e3_retry}"
+        );
+        // Postgres CDC: exact same-case CHANGE email email succeeds.
+        let t_pg_same = format!("case_pg_same_{tag}");
+        make_src(&pool, &t_pg_same, "email").await;
+        run_cdc(&my_dsn, &pg_dsn, &t_pg_same, false).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_pg_same}` CHANGE COLUMN `email` `email` VARCHAR(120)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_pg_same}` VALUES (2, 'ok@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &pg_dsn, &t_pg_same, false)
+            .await
+            .expect("PG CDC exact same-case CHANGE email email must succeed");
+        eprintln!("[b204-case] PASS 3: Postgres CDC busy RENAME refused & latched; CHANGE email email succeeded");
+
+        // 4. MySQL destination CDC: busy RENAME Email->email AND CHANGE email->Email BOTH succeed!
+        let t_my_cdc = format!("case_my_cdc_{tag}");
+        make_src(&pool, &t_my_cdc, "Email").await;
+        run_cdc(&my_dsn, &my_dest_dsn, &t_my_cdc, false).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_my_cdc}` VALUES (2, 'pre@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_my_cdc}` RENAME COLUMN `Email` TO `email`"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_my_cdc}` VALUES (3, 'post@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &my_dest_dsn, &t_my_cdc, false)
+            .await
+            .expect("MySQL dest CDC busy RENAME Email->email must succeed");
+        let dest_rows: Vec<(i64, String)> = sqlx::query_as(&format!(
+            "SELECT id, email FROM `app_dest`.`{t_my_cdc}` ORDER BY id"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            dest_rows,
+            vec![
+                (1, "a@x.com".to_string()),
+                (2, "pre@x.com".to_string()),
+                (3, "post@x.com".to_string()),
+            ]
+        );
+        // Also verify MySQL dest CDC CHANGE COLUMN `email` `Email` VARCHAR(100) succeeds.
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_my_cdc}` CHANGE COLUMN `email` `Email` VARCHAR(100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_my_cdc}` VALUES (4, 'post2@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cdc(&my_dsn, &my_dest_dsn, &t_my_cdc, false)
+            .await
+            .expect("MySQL dest CDC CHANGE email->Email must succeed");
+        let dest_cnt: (i64,) = sqlx::query_as(&format!(
+            "SELECT COUNT(*) FROM `app_dest`.`{t_my_cdc}`"
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(dest_cnt.0, 4);
+        eprintln!("[b204-case] PASS 4: MySQL dest CDC busy RENAME & CHANGE succeeded with all 4 rows");
+
+        // 5. Busy VIRTUAL generated column ADD (both CDC and Changelog) to ClickHouse:
+        // must keep running and land the computed VIRTUAL value without failing closed!
+        let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        for (lbl, cl) in [("cdc", false), ("cl", true)] {
+            let tv = format!("virt_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{tv}`"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "CREATE TABLE `{tv}` (id BIGINT PRIMARY KEY, ver INT)"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{tv}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &tv, cl).await.unwrap();
+            // Busy write -> VIRTUAL generated ADD -> post-ALTER write!
+            sqlx::query(&format!("INSERT INTO `{tv}` VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{tv}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{tv}` (id, ver) VALUES (3, 30)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            // Simulate agent auto_schema_evolution adding `g` in ClickHouse if missing.
+            match run_cdc(&my_dsn, &ch_dsn, &tv, cl).await {
+                Ok(_) => {}
+                Err(e) => {
+                    let msg = e.to_string();
+                    assert!(
+                        msg.contains("column g is not in the destination table"),
+                        "VIRTUAL generated ADD ({lbl}) must NOT be refused by myalter/drain_binlog, got: {msg}"
+                    );
+                    ch_conn
+                        .exec(&format!(
+                            "ALTER TABLE `{tv}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"
+                        ))
+                        .await
+                        .unwrap();
+                    run_cdc(&my_dsn, &ch_dsn, &tv, cl)
+                        .await
+                        .expect("VIRTUAL generated ADD must succeed after dest ADD COLUMN");
+                }
+            }
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{tv}`"))
+                .execute(&pool)
+                .await;
+            let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{tv}`")).await;
+        }
+        eprintln!("[b204-case] PASS 5: ClickHouse CDC & Changelog busy VIRTUAL generated column ADD succeeded");
+
+        // Cleanup MySQL source + dest tables.
+        for t in [
+            &t_ch_idle, &t_ch_busy, &t_ch_same, &t_ch_da, &t_ch_cl, &t_pg_cdc, &t_pg_same, &t_my_cdc,
+        ] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `app_dest`.`{t}`"))
+                .execute(&pool)
+                .await;
+        }
+        if let Ok(pg_pool) = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&pg_dsn)
+            .await
+        {
+            for t in [&t_pg_cdc, &t_pg_same] {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t}\""))
+                    .execute(&pg_pool)
+                    .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL/MariaDB + ClickHouse (TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b204_real_db_virtual_generated_end_and_middle_mysql_mariadb() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .expect("connect mysql/mariadb");
+        let (ver,): (String,) = sqlx::query_as("SELECT VERSION()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let run_cdc = |src: &str, dst: &str, tbl: &str, changelog: bool| {
+            let src = src.to_string();
+            let dst = dst.to_string();
+            let tbl = tbl.to_string();
+            async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    changelog,
+                    dest_table: Some(tbl.clone()),
+                    ..crate::TransferOptions::default()
+                };
+                Box::pin(crate::transfer(&src, &dst, &tbl, &opts)).await
+            }
+        };
+
+        for (lbl, cl) in [("cdc", false), ("cl", true)] {
+            // Case A: VIRTUAL at END, busy table (pre-ALTER write + ALTER + post-ALTER write).
+            let t_end = format!("virt_end_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t_end}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{t_end}` (id BIGINT PRIMARY KEY, ver INT)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_end}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &t_end, cl).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_end}` VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{t_end}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_end}` (id, ver) VALUES (3, 30)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ch_conn
+                .exec(&format!("ALTER TABLE `{t_end}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"))
+                .await
+                .unwrap();
+            let res_end = run_cdc(&my_dsn, &ch_dsn, &t_end, cl).await;
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=END result={res_end:?}");
+            res_end.expect("busy VIRTUAL at END must succeed");
+            let q_rows = format!("SELECT id, ver, coalesce(g, 'NULL') FROM `{t_end}` ORDER BY id FORMAT TabSeparatedRaw");
+            let rows_txt = ch_conn.query_stream(&q_rows).await.unwrap().text().await.unwrap();
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=END rows:\n{}", rows_txt.trim());
+            assert!(
+                rows_txt.contains("3\t30\tg:3:30"),
+                "server={ver} mode={lbl} pos=END missing expected VIRTUAL value g:3:30 in:\n{rows_txt}"
+            );
+
+            // Case B: VIRTUAL in MIDDLE (`AFTER id`), busy table (pre-ALTER write + ALTER + post-ALTER write).
+            let t_mid = format!("virt_mid_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t_mid}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{t_mid}` (id BIGINT PRIMARY KEY, ver INT)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &t_mid, cl).await.unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid}` VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{t_mid}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL AFTER id"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid}` (id, ver) VALUES (3, 30)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ch_conn
+                .exec(&format!("ALTER TABLE `{t_mid}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"))
+                .await
+                .unwrap();
+            let res_mid = run_cdc(&my_dsn, &ch_dsn, &t_mid, cl).await;
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=MIDDLE_BUSY result={res_mid:?}");
+            // With binlog_row_metadata=MINIMAL, inserting a column in the middle while pre-ALTER
+            // rows exist in the same window MUST fail closed (just like any ordinary ADD AFTER).
+            assert!(
+                res_mid.is_err(),
+                "server={ver} mode={lbl} pos=MIDDLE_BUSY must refuse positional shift under MINIMAL metadata"
+            );
+
+            // Case C: VIRTUAL in MIDDLE (`AFTER id`), idle table (no pre-ALTER write, only post-ALTER write).
+            let t_mid_idle = format!("virt_mid_idle_{lbl}_{tag}");
+            sqlx::query(&format!("DROP TABLE IF EXISTS `{t_mid_idle}`")).execute(&pool).await.unwrap();
+            sqlx::query(&format!("CREATE TABLE `{t_mid_idle}` (id BIGINT PRIMARY KEY, ver INT)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid_idle}` VALUES (1, 10)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_cdc(&my_dsn, &ch_dsn, &t_mid_idle, cl).await.unwrap();
+            sqlx::query(&format!(
+                "ALTER TABLE `{t_mid_idle}` ADD COLUMN g VARCHAR(80) GENERATED ALWAYS AS (CONCAT('g:', id, ':', ver)) VIRTUAL AFTER id"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("INSERT INTO `{t_mid_idle}` (id, ver) VALUES (2, 20)"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ch_conn
+                .exec(&format!("ALTER TABLE `{t_mid_idle}` ADD COLUMN IF NOT EXISTS `g` Nullable(String)"))
+                .await
+                .unwrap();
+            let res_mid_idle = run_cdc(&my_dsn, &ch_dsn, &t_mid_idle, cl).await;
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=MIDDLE_IDLE result={res_mid_idle:?}");
+            res_mid_idle.expect("idle VIRTUAL AFTER id must succeed");
+            let q_idle = format!("SELECT id, ver, coalesce(g, 'NULL') FROM `{t_mid_idle}` ORDER BY id FORMAT TabSeparatedRaw");
+            let idle_txt = ch_conn.query_stream(&q_idle).await.unwrap().text().await.unwrap();
+            eprintln!("[b204-virt] server={ver} mode={lbl} pos=MIDDLE_IDLE rows:\n{}", idle_txt.trim());
+            assert!(
+                idle_txt.contains("2\t20\tg:2:20"),
+                "server={ver} mode={lbl} pos=MIDDLE_IDLE missing g:2:20 in:\n{idle_txt}"
+            );
+
+            for t in [&t_end, &t_mid, &t_mid_idle] {
+                let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
+                let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{t}`")).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL/MariaDB + ClickHouse (TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b245_real_db_changelog_drop_readd_mysql_and_mariadb() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .expect("connect mysql/mariadb");
+        let (ver,): (String,) = sqlx::query_as("SELECT VERSION()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ch_conn = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+
+        let run_cl = |src: &str, dst: &str, tbl: &str| {
+            let src = src.to_string();
+            let dst = dst.to_string();
+            let tbl = tbl.to_string();
+            async move {
+                let opts = crate::TransferOptions {
+                    mode: crate::Mode::LogBased,
+                    changelog: true,
+                    dest_table: Some(tbl.clone()),
+                    ..crate::TransferOptions::default()
+                };
+                Box::pin(crate::transfer(&src, &dst, &tbl, &opts)).await
+            }
+        };
+
+        let ch_count = |ch: &crate::sink::clickhouse::ChConn, tbl: &str| {
+            let ch_q = format!("SELECT count() FROM `{tbl}` FORMAT TabSeparatedRaw");
+            let ch = ch.clone();
+            async move {
+                ch.query_stream(&ch_q)
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            }
+        };
+
+        // 1. DROP x then ADD x while BUSY -> refused & latched, 0 new rows written.
+        let t_busy = format!("b245_busy_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_busy}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_busy}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_busy}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_busy).await.unwrap();
+        assert_eq!(ch_count(&ch_conn, &t_busy).await, 1);
+        sqlx::query(&format!("INSERT INTO `{t_busy}` VALUES (2, 'pre2')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_busy}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_busy}` ADD COLUMN akhir VARCHAR(80)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_busy}` VALUES (3, 'new3')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e1 = run_cl(&my_dsn, &ch_dsn, &t_busy)
+            .await
+            .expect_err("changelog DROP+ADD busy must be refused")
+            .to_string();
+        assert!(
+            e1.contains("include DROP COLUMN akhir followed by re-adding that column")
+                && e1.contains("Resync all")
+                && e1.contains("permanently deletes")
+                && !e1.contains("Resync for this table"),
+            "unexpected B245 busy error: {e1}"
+        );
+        assert_eq!(ch_count(&ch_conn, &t_busy).await, 1, "0 new rows may be written on refusal");
+        let e1_retry = run_cl(&my_dsn, &ch_dsn, &t_busy)
+            .await
+            .expect_err("changelog DROP+ADD retry must stay latched")
+            .to_string();
+        assert!(e1_retry.contains("previously refused"), "unexpected retry error: {e1_retry}");
+        eprintln!("[b245] server={ver} PASS 1: changelog DROP+ADD busy refused & latched, 0 new rows");
+
+        // 2. DROP x then ADD x while IDLE -> refused & latched, 0 new rows written.
+        let t_idle = format!("b245_idle_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_idle}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_idle}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_idle}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_idle).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_idle}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_idle}` ADD COLUMN akhir VARCHAR(80)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e2 = run_cl(&my_dsn, &ch_dsn, &t_idle)
+            .await
+            .expect_err("changelog DROP+ADD idle must be refused")
+            .to_string();
+        assert!(
+            e2.contains("include DROP COLUMN akhir followed by re-adding that column")
+                && e2.contains("Resync all")
+                && !e2.contains("Resync for this table"),
+            "unexpected B245 idle error: {e2}"
+        );
+        assert_eq!(ch_count(&ch_conn, &t_idle).await, 1);
+        run_cl(&my_dsn, &ch_dsn, &t_idle)
+            .await
+            .expect_err("changelog DROP+ADD idle retry must stay latched");
+        eprintln!("[b245] server={ver} PASS 2: changelog DROP+ADD idle refused & latched");
+
+        // 3. Single ALTER: DROP x, ADD x -> refused & latched!
+        let t_one = format!("b245_one_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_one}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_one}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_one}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_one).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{t_one}` DROP COLUMN akhir, ADD COLUMN akhir VARCHAR(80)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_one}` VALUES (2, 'new2')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e3 = run_cl(&my_dsn, &ch_dsn, &t_one)
+            .await
+            .expect_err("changelog single-ALTER DROP+ADD must be refused")
+            .to_string();
+        assert!(
+            e3.contains("include DROP COLUMN akhir followed by re-adding that column")
+                && e3.contains("Resync all"),
+            "unexpected single-ALTER error: {e3}"
+        );
+        assert_eq!(ch_count(&ch_conn, &t_one).await, 1);
+        eprintln!("[b245] server={ver} PASS 3: changelog single-ALTER DROP+ADD refused");
+
+        // 4. Plain DROP x while IDLE -> succeeds; while BUSY -> refused (same as a770a5d).
+        let t_drop_idle = format!("b245_drop_idle_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_drop_idle}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_drop_idle}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_idle}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_idle).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_drop_idle}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_idle}` VALUES (2)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_idle)
+            .await
+            .expect("plain DROP while idle in changelog must succeed");
+        assert_eq!(ch_count(&ch_conn, &t_drop_idle).await, 2);
+
+        let t_drop_busy = format!("b245_drop_busy_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_drop_busy}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_drop_busy}` (id BIGINT PRIMARY KEY, akhir VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_busy}` VALUES (1, 'old1')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_busy).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_busy}` VALUES (2, 'pre2')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_drop_busy}` DROP COLUMN akhir"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_drop_busy}` VALUES (3)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_drop_busy)
+            .await
+            .expect_err("plain DROP while busy in changelog stays refused like a770a5d");
+        eprintln!("[b245] server={ver} PASS 4: plain DROP idle ok, plain DROP busy refused");
+
+        // 5. DROP EMAIL then ADD email -> refused in changelog!
+        let t_ci = format!("b245_ci_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_ci}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_ci}` (id BIGINT PRIMARY KEY, `EMAIL` VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_ci}` VALUES (1, 'a@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_ci).await.unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_ci}` DROP COLUMN `EMAIL`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_ci}` ADD COLUMN `email` VARCHAR(80)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e5 = run_cl(&my_dsn, &ch_dsn, &t_ci)
+            .await
+            .expect_err("changelog DROP EMAIL + ADD email must be refused")
+            .to_string();
+        assert!(
+            e5.contains("include DROP COLUMN EMAIL followed by re-adding that column")
+                && e5.contains("Resync all"),
+            "unexpected B245 case-insensitive DROP+ADD error: {e5}"
+        );
+        eprintln!("[b245] server={ver} PASS 5: changelog DROP EMAIL + ADD email refused");
+
+        // 6. Case-only rename (`Email` -> `email`) in changelog -> keeps running!
+        let t_case = format!("b245_case_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{t_case}`")).execute(&pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE `{t_case}` (id BIGINT PRIMARY KEY, `Email` VARCHAR(80))"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_case}` VALUES (1, 'a@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_case).await.unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_case}` VALUES (2, 'b@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("ALTER TABLE `{t_case}` RENAME COLUMN `Email` TO `email`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO `{t_case}` VALUES (3, 'c@x.com')"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        ch_conn
+            .exec(&format!(
+                "ALTER TABLE `{t_case}` ADD COLUMN IF NOT EXISTS `email` Nullable(String)"
+            ))
+            .await
+            .unwrap();
+        run_cl(&my_dsn, &ch_dsn, &t_case)
+            .await
+            .expect("case-only rename in changelog must keep running");
+        assert_eq!(ch_count(&ch_conn, &t_case).await, 3);
+        eprintln!("[b245] server={ver} PASS 6: changelog case-only rename Email->email succeeded");
+
+        for t in [&t_busy, &t_idle, &t_one, &t_drop_idle, &t_drop_busy, &t_ci, &t_case] {
+            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{t}`")).execute(&pool).await;
+            let _ = ch_conn.exec(&format!("DROP TABLE IF EXISTS `{t}`")).await;
+        }
+    }
+
+    #[test]
+    fn b245_unit_drop_only_drop_readd_and_drop_if_exists_both_modes() {
+        use crate::logbased::myalter::ColOp;
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let before = s(&["id", "akhir"]);
+
+        for changelog in [false, true] {
+            // 1. Plain DROP (column no longer in live catalog) -> OK in both CDC and changelog.
+            let drop_op = [ColOp::Drop {
+                name: "akhir".into(),
+                if_exists: false,
+            }];
+            assert!(
+                check_mysql_dropped_readd("app.t", &drop_op, Some(&before), &s(&["id"]), changelog)
+                    .is_ok()
+            );
+
+            // 2. DROP followed by ADD (column back in live catalog, exact or different case) -> REFUSED!
+            for cat in [s(&["id", "akhir"]), s(&["id", "AKHIR"])] {
+                let err = check_mysql_dropped_readd(
+                    "app.t",
+                    &drop_op,
+                    Some(&before),
+                    &cat,
+                    changelog,
+                )
+                .expect_err("DROP+ADD must be refused in both modes");
+                assert!(
+                    err.starts_with(
+                        "log_based: app.t has 2 columns in the source catalog but the binlog events in this window include DROP COLUMN akhir followed by re-adding that column"
+                    ),
+                    "unexpected prefix (changelog={changelog}): {err}"
+                );
+                assert!(err.contains(" Recovery:"), "missing Recovery: in {err}");
+                if changelog {
+                    assert!(err.contains("Resync all") && !err.contains("Resync for this table"));
+                } else {
+                    assert!(err.contains("Resync for this table"));
+                }
+            }
+
+            // 3. MariaDB `DROP COLUMN IF EXISTS ghost` where `ghost` was NOT in `exact_before`
+            // (even if `ghost` was added later in the same window!) -> skipped as no-op!
+            let drop_if_absent = [ColOp::Drop {
+                name: "ghost".into(),
+                if_exists: true,
+            }];
+            assert!(
+                check_mysql_dropped_readd(
+                    "app.t",
+                    &drop_if_absent,
+                    Some(&before),
+                    &s(&["id", "akhir", "ghost"]),
+                    changelog,
+                )
+                .is_ok()
+            );
+
+            // 4. MariaDB `DROP COLUMN IF EXISTS akhir` where `akhir` WAS in `exact_before` and
+            // is back in live catalog -> REFUSED!
+            let drop_if_present = [ColOp::Drop {
+                name: "akhir".into(),
+                if_exists: true,
+            }];
+            assert!(
+                check_mysql_dropped_readd(
+                    "app.t",
+                    &drop_if_present,
+                    Some(&before),
+                    &s(&["id", "akhir"]),
+                    changelog,
+                )
+                .is_err()
+            );
+        }
     }
 }

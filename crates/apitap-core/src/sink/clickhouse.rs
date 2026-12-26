@@ -1993,6 +1993,10 @@ pub(crate) struct ChSink {
     /// This run's announcement on this table, from `prepare` until the staging
     /// it protects exists (or the run ends first). See `crate::guard`.
     announced: std::sync::Mutex<Option<crate::guard::Announced>>,
+    /// Publish an empty staging table on `Mode::Replace` when the destination
+    /// does not yet exist (`TransferOptions::publish_empty`, set only by
+    /// `log_based` bootstrap).
+    pub(crate) publish_empty: bool,
 }
 
 impl ChSink {
@@ -2047,6 +2051,7 @@ impl ChSink {
             staging_order_by: String::new(),
             run: run.clone(),
             announced: std::sync::Mutex::new(None),
+            publish_empty: false,
         })
     }
 }
@@ -2782,8 +2787,29 @@ impl crate::sink::Sink for ChSink {
 
 impl ChSink {
     async fn finalize_inner(&self, rows: u64, mode: Mode) -> Result<()> {
-        // 0-row guard, every mode.
-        if rows == 0 {
+        // 0-row guard, every mode — except `log_based` bootstrap (`publish_empty`)
+        // on `Mode::Replace` when the destination table is PROVEN absent. An
+        // existing destination or an uncertain lookup keeps the 0-row guard so a
+        // sudden empty source never wipes existing ClickHouse data.
+        let publish_empty_missing = if rows == 0 {
+            if self.publish_empty && mode == Mode::Replace {
+                let exists = self
+                    .ch
+                    .exec(&format!(
+                        "SELECT count() FROM system.tables WHERE \
+                         database = currentDatabase() AND name = '{}'",
+                        ch_str(&self.final_bare)
+                    ))
+                    .await
+                    .and_then(|b| parse_num::<u64>(&b, "destination lookup"));
+                matches!(exists, Ok(0))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if rows == 0 && !publish_empty_missing {
             let oc = self.ddl.on_cluster_clause();
             let _ = drop_own(
                 &self.ch,
@@ -2806,19 +2832,23 @@ impl ChSink {
         // cluster this read MUST be sequentially consistent — a max() from a
         // lagging replica writes a watermark behind the data, and the next
         // incremental run then skips everything in between without a word.
-        let staged_wm = match &self.cursor_col {
-            Some(c) => Some(
-                self.ch
-                    .exec(&format!(
-                        "SELECT toString(max({})) FROM {}{} FORMAT TabSeparatedRaw",
-                        ch_ident(c),
-                        self.staging_t,
-                        self.consistent_read()
-                    ))
-                    .await
-                    .map(|b| raw_scalar(&b))?,
-            ),
-            None => None,
+        let staged_wm = if rows == 0 {
+            None
+        } else {
+            match &self.cursor_col {
+                Some(c) => Some(
+                    self.ch
+                        .exec(&format!(
+                            "SELECT toString(max({})) FROM {}{} FORMAT TabSeparatedRaw",
+                            ch_ident(c),
+                            self.staging_t,
+                            self.consistent_read()
+                        ))
+                        .await
+                        .map(|b| raw_scalar(&b))?,
+                ),
+                None => None,
+            }
         };
         match mode {
             Mode::Replace => {
@@ -2872,39 +2902,53 @@ impl ChSink {
                     let eng = self.ddl.engine.as_deref().unwrap_or("ReplicatedMergeTree");
                     let create_cols = &self.plan_ddl;
                     let order_by = &self.staging_order_by;
-                    if flipped {
+                    if flipped || publish_empty_missing {
                         // The probe above is check-then-act: a peer publishing
                         // between it and an EXCHANGE would be swapped into
                         // staging and dropped (MASTER review M-11). A RENAME
                         // fails atomically where the target exists, on every
                         // host (`throw` surfaces any host's failure).
-                        self.ch
+                        if let Err(e) = self
+                            .ch
                             .exec_with(
                                 &format!("RENAME TABLE {} TO {}{oc}", self.staging_t, self.final_t),
                                 &[("distributed_ddl_output_mode", "throw")],
                             )
                             .await
-                            .map_err(|e| flipped_lost(&self.final_bare, e))?;
-                        return self.publish_state_flipped(staged_wm.as_deref(), rows).await;
+                        {
+                            if publish_empty_missing && !flipped {
+                                let _ = drop_own(
+                                    &self.ch,
+                                    &format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t),
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                            return Err(flipped_lost(&self.final_bare, e));
+                        }
+                        if flipped {
+                            return self.publish_state_flipped(staged_wm.as_deref(), rows).await;
+                        }
+                    } else {
+                        self.ch
+                            .exec(&format!(
+                                "CREATE TABLE IF NOT EXISTS {}{oc} ({create_cols}) \
+                                 ENGINE = {eng} ORDER BY {order_by}",
+                                self.final_t
+                            ))
+                            .await?;
+                        self.ch
+                            .exec(&format!(
+                                "EXCHANGE TABLES {} AND {}{oc}",
+                                self.staging_t, self.final_t
+                            ))
+                            .await?;
+                        let _ = drop_own(
+                            &self.ch,
+                            &format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t),
+                        )
+                        .await;
                     }
-                    self.ch
-                        .exec(&format!(
-                            "CREATE TABLE IF NOT EXISTS {}{oc} ({create_cols}) \
-                             ENGINE = {eng} ORDER BY {order_by}",
-                            self.final_t
-                        ))
-                        .await?;
-                    self.ch
-                        .exec(&format!(
-                            "EXCHANGE TABLES {} AND {}{oc}",
-                            self.staging_t, self.final_t
-                        ))
-                        .await?;
-                    let _ = drop_own(
-                        &self.ch,
-                        &format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t),
-                    )
-                    .await;
                 } else if self.ddl.engine.is_some() {
                     // The final table needs the USER's engine, so a name swap with
                     // the MergeTree staging won't do: create the final with that
@@ -2914,45 +2958,63 @@ impl ChSink {
                     let oc = self.ddl.on_cluster_clause();
                     let create_cols = &self.plan_ddl;
                     let order_by = &self.staging_order_by;
-                    let exists = self
-                        .ch
-                        .exec(&format!(
-                            "SELECT count() FROM system.tables WHERE \
-                             database = currentDatabase() AND name = '{}'",
-                            ch_str(&self.final_bare)
-                        ))
-                        .await
-                        .and_then(|b| parse_num::<u64>(&b, "destination lookup"))?
-                        > 0;
+                    let exists = if publish_empty_missing {
+                        false
+                    } else {
+                        self.ch
+                            .exec(&format!(
+                                "SELECT count() FROM system.tables WHERE \
+                                 database = currentDatabase() AND name = '{}'",
+                                ch_str(&self.final_bare)
+                            ))
+                            .await
+                            .and_then(|b| parse_num::<u64>(&b, "destination lookup"))?
+                            > 0
+                    };
                     if !exists || flipped {
                         // Bootstrap: the destination gets the (possibly explicit)
                         // ZooKeeper path directly — no shadow table needed.
                         // IF NOT EXISTS: a partially-applied earlier ON CLUSTER
                         // create may have left the table on some hosts. Not on a
-                        // flipped bootstrap: there the CREATE is the atomic claim
-                        // — if a peer created the table since the probe, it must
-                        // fail rather than ATTACH into the peer's table (M-11).
-                        let ine = if flipped { "" } else { "IF NOT EXISTS " };
-                        self.ch
+                        // flipped or empty-target bootstrap: there the CREATE is
+                        // the atomic claim — if a peer created the table since the
+                        // probe, it must fail rather than ATTACH or overwrite (M-11).
+                        let ine = if flipped || publish_empty_missing {
+                            ""
+                        } else {
+                            "IF NOT EXISTS "
+                        };
+                        if let Err(e) = self
+                            .ch
                             .exec(&format!(
                                 "CREATE TABLE {ine}{}{oc} ({create_cols}) \
                                  ENGINE = {engine} ORDER BY {order_by}",
                                 self.final_t
                             ))
                             .await
-                            .map_err(|e| {
-                                if flipped {
-                                    flipped_lost(&self.final_bare, e)
-                                } else {
-                                    e
-                                }
-                            })?;
-                        self.ch
-                            .exec(&format!(
-                                "ALTER TABLE {} ATTACH PARTITION ID 'all' FROM {}",
-                                self.final_t, self.staging_t
-                            ))
-                            .await?;
+                        {
+                            if publish_empty_missing && !flipped {
+                                let _ = drop_own(
+                                    &self.ch,
+                                    &format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t),
+                                )
+                                .await;
+                                return Err(e);
+                            }
+                            return Err(if flipped {
+                                flipped_lost(&self.final_bare, e)
+                            } else {
+                                e
+                            });
+                        }
+                        if rows > 0 {
+                            self.ch
+                                .exec(&format!(
+                                    "ALTER TABLE {} ATTACH PARTITION ID 'all' FROM {}",
+                                    self.final_t, self.staging_t
+                                ))
+                                .await?;
+                        }
                         // Published: the staging drop waits for the state row.
                         drop_after = true;
                     } else {
@@ -3025,18 +3087,31 @@ impl ChSink {
                         // object rather than collecting it on a guess.
                         let _ = drop_own(&self.ch, &format!("DROP TABLE {tmp}{oc}")).await;
                     }
-                } else if flipped {
+                } else if flipped || publish_empty_missing {
                     // Atomic claim (M-11): fails with TABLE_ALREADY_EXISTS when
                     // a peer published since the probe, instead of swapping
                     // the peer's table into staging and dropping it.
-                    self.ch
+                    if let Err(e) = self
+                        .ch
                         .exec(&format!(
                             "RENAME TABLE {} TO {}",
                             self.staging_t, self.final_t
                         ))
                         .await
-                        .map_err(|e| flipped_lost(&self.final_bare, e))?;
-                    return self.publish_state_flipped(staged_wm.as_deref(), rows).await;
+                    {
+                        if publish_empty_missing && !flipped {
+                            let _ = drop_own(
+                                &self.ch,
+                                &format!("DROP TABLE IF EXISTS {}", self.staging_t),
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                        return Err(flipped_lost(&self.final_bare, e));
+                    }
+                    if flipped {
+                        return self.publish_state_flipped(staged_wm.as_deref(), rows).await;
+                    }
                 } else {
                     self.ch
                         .exec(&format!(
@@ -4507,5 +4582,219 @@ mod state_mode_tests {
     fn a_bootstrap_is_recorded_as_replace_not_merge() {
         assert_eq!(state_mode_label(Mode::Append), "append");
         assert_eq!(state_mode_label(Mode::Replace), "replace");
+    }
+
+    /// Minimal HTTP responder for ClickHouse `finalize_inner` unit tests.
+    async fn spawn_mock_ch<F>(handler: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        let handler = std::sync::Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_bg.clone();
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+                    seen_c.lock().unwrap().push(body.clone());
+                    let (code, resp_body) = h(&body);
+                    let status = if code == 200 { "200 OK" } else { "500 Internal Server Error" };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("clickhouse://127.0.0.1:{}/testdb", addr.port()), seen)
+    }
+
+    fn make_test_sink(url: &str, ddl: ChDdl, publish_empty: bool) -> ChSink {
+        let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "pg://host/db");
+        let mut s = ChSink::connect(url, "empty_tbl", ddl, &run).unwrap();
+        s.publish_empty = publish_empty;
+        s.plan_ddl = "`id` Int64, `note` Nullable(String)".into();
+        s.staging_order_by = "(`id`)".into();
+        s
+    }
+
+    #[tokio::test]
+    async fn publish_empty_publishes_missing_plain_target_atomically() {
+        let (url, seen) = spawn_mock_ch(|sql| {
+            if sql.contains("FROM system.tables") {
+                (200, "0\n".into())
+            } else {
+                (200, String::new())
+            }
+        })
+        .await;
+        let s = make_test_sink(&url, ChDdl::default(), true);
+        s.finalize_inner(0, Mode::Replace).await.unwrap();
+        let sqls = seen.lock().unwrap().clone();
+        assert!(
+            sqls.iter().any(|q| q.starts_with("RENAME TABLE ") && q.contains(" TO `empty_tbl`")),
+            "expected atomic RENAME TABLE for absent empty target, got: {sqls:?}"
+        );
+        assert!(
+            !sqls.iter().any(|q| q.contains("EXCHANGE TABLES")),
+            "must use atomic RENAME instead of EXCHANGE, got: {sqls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_empty_publishes_missing_custom_engine_without_attach_and_drops_staging() {
+        let (url, seen) = spawn_mock_ch(|sql| {
+            if sql.contains("FROM system.tables") {
+                (200, "0\n".into())
+            } else {
+                (200, String::new())
+            }
+        })
+        .await;
+        let ddl = ChDdl {
+            engine: Some("ReplacingMergeTree(_apitap_ver, _apitap_deleted)".into()),
+            ..Default::default()
+        };
+        let s = make_test_sink(&url, ddl, true);
+        s.finalize_inner(0, Mode::Replace).await.unwrap();
+        let sqls = seen.lock().unwrap().clone();
+        assert!(
+            sqls.iter().any(|q| q.starts_with("CREATE TABLE `empty_tbl`")
+                && !q.contains("IF NOT EXISTS")
+                && q.contains("ReplacingMergeTree(_apitap_ver, _apitap_deleted)")),
+            "expected atomic CREATE TABLE with custom engine, got: {sqls:?}"
+        );
+        assert!(
+            !sqls.iter().any(|q| q.contains("ATTACH PARTITION")),
+            "0-row publish must not run ATTACH PARTITION, got: {sqls:?}"
+        );
+        assert!(
+            sqls.iter().any(|q| q.starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                && q.contains("__apitap_staging`")),
+            "expected staging cleanup after custom-engine create, got: {sqls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_empty_on_cluster_syncs_replicas_before_rename() {
+        let (url, seen) = spawn_mock_ch(|sql| {
+            if sql.contains("FROM system.tables") {
+                (200, "0\n".into())
+            } else {
+                (200, String::new())
+            }
+        })
+        .await;
+        let ddl = ChDdl {
+            on_cluster: Some("prod_cluster".into()),
+            engine: Some("ReplicatedMergeTree".into()),
+            ..Default::default()
+        };
+        let s = make_test_sink(&url, ddl, true);
+        s.finalize_inner(0, Mode::Replace).await.unwrap();
+        let sqls = seen.lock().unwrap().clone();
+        let sync_idx = sqls
+            .iter()
+            .position(|q| q.starts_with("SYSTEM SYNC REPLICA ON CLUSTER `prod_cluster`"));
+        let rename_idx = sqls
+            .iter()
+            .position(|q| q.starts_with("RENAME TABLE ") && q.contains("ON CLUSTER `prod_cluster`"));
+        assert!(
+            matches!((sync_idx, rename_idx), (Some(a), Some(b)) if a < b),
+            "expected cluster replica sync before ON CLUSTER RENAME, got: {sqls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_empty_keeps_zero_row_guard_when_target_exists_or_probe_fails() {
+        for (label, resp) in [("exists", (200, "1\n")), ("probe_err", (500, "boom"))] {
+            let resp_owned = (resp.0, resp.1.to_string());
+            let (url, seen) = spawn_mock_ch(move |sql| {
+                if sql.contains("FROM system.tables") {
+                    resp_owned.clone()
+                } else {
+                    (200, String::new())
+                }
+            })
+            .await;
+            let s = make_test_sink(&url, ChDdl::default(), true);
+            s.finalize_inner(0, Mode::Replace).await.unwrap();
+            let sqls = seen.lock().unwrap().clone();
+            assert!(
+                sqls.iter().any(|q| q.starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                    && q.contains("__apitap_staging`")),
+                "{label}: expected staging drop, got: {sqls:?}"
+            );
+            assert!(
+                !sqls.iter().any(|q| q.starts_with("RENAME TABLE")
+                    || q.starts_with("CREATE TABLE")
+                    || q.contains("EXCHANGE TABLES")
+                    || q.starts_with("DELETE FROM")),
+                "{label}: must not touch existing destination, got: {sqls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_load_and_append_never_publish_empty() {
+        for (publish_empty, mode) in [(false, Mode::Replace), (true, Mode::Append)] {
+            let (url, seen) = spawn_mock_ch(|_| (200, String::new())).await;
+            let s = make_test_sink(&url, ChDdl::default(), publish_empty);
+            s.finalize_inner(0, mode).await.unwrap();
+            let sqls = seen.lock().unwrap().clone();
+            assert_eq!(sqls.len(), 1, "expected only staging drop, got: {sqls:?}");
+            assert!(
+                sqls[0].starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                    && sqls[0].contains("__apitap_staging`"),
+                "got: {sqls:?}"
+            );
+        }
     }
 }

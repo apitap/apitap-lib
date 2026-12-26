@@ -1278,6 +1278,7 @@ fn seal_outcome(
         id,
         hit_budget,
         binary,
+        mysql_col_updates: HashMap::new(),
     })
 }
 

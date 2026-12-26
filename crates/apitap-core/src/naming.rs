@@ -1339,6 +1339,10 @@ impl StateRow {
         }
     }
 
+    pub(crate) fn watermark(&self) -> Option<&str> {
+        self.watermark.as_deref()
+    }
+
     fn is_cdc(&self) -> bool {
         self.mode == STATE_MODE_CDC
     }

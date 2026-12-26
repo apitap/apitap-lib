@@ -189,6 +189,22 @@ impl IceDest {
         )
     }
 
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        let Some(loaded) = self.store.load_table_cached(dest_table).await? else {
+            return Ok(None);
+        };
+        let cols: Vec<String> = loaded
+            .metadata
+            .current_schema()
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|f| f.name.clone())
+            .filter(|c| !c.starts_with("_apitap_"))
+            .collect();
+        Ok((!cols.is_empty()).then_some(cols))
+    }
+
     /// The bootstrap's replace just created the table (and cleared every
     /// apitap watermark property): nothing to add, and no snapshot — the data
     /// is already committed. The unit's close stamps the slot's LSN. Refused
@@ -877,10 +893,10 @@ mod store {
         batch_commits: AtomicBool,
         pending_batches: tokio::sync::Mutex<HashMap<String, (CdcBound, Vec<UploadedCdcWindow>)>>,
         /// Deferred props-only watermarks for idle tables (keyed by bare table ->
-        /// source_id -> `(raw_table, lsn, rows)`), flushed on drain completion so
+        /// source_id -> `(raw_table, watermark, rows)`), flushed on drain completion so
         /// every group member reaches `last_end` before the Postgres slot advances.
         pending_watermarks: tokio::sync::Mutex<
-            HashMap<String, std::collections::BTreeMap<String, (String, u64, u64)>>,
+            HashMap<String, std::collections::BTreeMap<String, (String, String, u64)>>,
         >,
         /// Minimum durably committed watermark per `(bare_table, source_id)` in a
         /// seeded Postgres slot group, used to clamp `standby_status` LSNs.
@@ -1161,9 +1177,9 @@ mod store {
             }
             if let Some(wm_map) = wm_entry {
                 if !wm_map.is_empty() {
-                    let batch: Vec<(String, String, u64, u64)> = wm_map
+                    let batch: Vec<(String, String, String, u64)> = wm_map
                         .into_iter()
-                        .map(|(sid, (rt, lsn, r))| (rt, sid, lsn, r))
+                        .map(|(sid, (rt, wm, r))| (rt, sid, wm, r))
                         .collect();
                     self.commit_set_batch(&bt, batch).await?;
                 }
@@ -1181,7 +1197,7 @@ mod store {
             };
             let mut drained_wms: HashMap<
                 String,
-                std::collections::BTreeMap<String, (String, u64, u64)>,
+                std::collections::BTreeMap<String, (String, String, u64)>,
             > = {
                 let mut map = self.pending_watermarks.lock().await;
                 map.drain().collect()
@@ -1232,12 +1248,12 @@ mod store {
                 }
             }
             if !drained_wms.is_empty() {
-                let wm_jobs: Vec<(String, Vec<(String, String, u64, u64)>)> = drained_wms
+                let wm_jobs: Vec<(String, Vec<(String, String, String, u64)>)> = drained_wms
                     .into_iter()
                     .map(|(bt, m)| {
                         let batch = m
                             .into_iter()
-                            .map(|(sid, (rt, lsn, r))| (rt, sid, lsn, r))
+                            .map(|(sid, (rt, wm, r))| (rt, sid, wm, r))
                             .collect();
                         (bt, batch)
                     })
@@ -1348,6 +1364,21 @@ mod store {
             Ok(cdc_state_from_meta(&loaded.metadata, source_id))
         }
 
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            for &(dt, sid) in pairs {
+                if let Some(row) = self.read_state(dt, sid).await? {
+                    if let Some(wm) = row.watermark() {
+                        out.insert((dt.to_string(), sid.to_string()), wm.to_string());
+                    }
+                }
+            }
+            Ok(out)
+        }
+
         pub(crate) async fn read_watermark_and_rows(
             &self,
             dest_table: &str,
@@ -1449,37 +1480,48 @@ mod store {
                 })?),
                 None => None,
             };
-            // Fold any sibling `Watermark::Set` marks for the staged table into
-            // the staged snapshot commit so data + all marks land in ONE POST.
+            // Fold any sibling `Watermark::Set` / `Watermark::SetText` marks for
+            // the staged table into the staged snapshot commit so data + all
+            // marks land in ONE POST.
             let mut consumed = vec![false; marks.len()];
-            let mut staged_extras: Vec<(String, u64, u64)> = Vec::new();
+            let mut staged_extras: Vec<(String, String, u64)> = Vec::new();
             if let (Some(s), Some(car_i)) = (&staged, at) {
                 let staged_bare = bare(&s.table);
                 for (i, m) in marks.iter().enumerate() {
                     if i == car_i {
                         continue;
                     }
-                    if let Watermark::Set {
-                        table,
-                        source_id,
-                        lsn,
-                        rows,
-                    } = m
-                    {
-                        if bare(table) == staged_bare {
-                            staged_extras.push((source_id.clone(), *lsn, *rows));
+                    match m {
+                        Watermark::Set {
+                            table,
+                            source_id,
+                            lsn,
+                            rows,
+                        } if bare(table) == staged_bare => {
+                            staged_extras.push((source_id.clone(), lsn.to_string(), *rows));
                             consumed[i] = true;
                         }
+                        Watermark::SetText {
+                            table,
+                            source_id,
+                            value,
+                        } if bare(table) == staged_bare => {
+                            staged_extras.push((source_id.clone(), value.clone(), 0));
+                            consumed[i] = true;
+                        }
+                        _ => {}
                     }
                 }
             }
 
-            // Collect pending props-only `Watermark::Set` marks per table so
-            // bootstrap's `[main_wm, mysnap_meta]` lands in ONE catalog POST.
-            let mut pending_sets: Vec<(String, Vec<(String, String, u64, u64)>)> = Vec::new();
-            let flush_sets = |pending: &mut Vec<(String, Vec<(String, String, u64, u64)>)>| {
-                std::mem::take(pending)
-            };
+            // Collect pending props-only `Watermark::Set` / `Watermark::SetText`
+            // marks per table so bootstrap's `[main_wm, mysnap_meta, mysql_cols]`
+            // lands in ONE catalog POST.
+            let mut pending_sets: Vec<(String, Vec<(String, String, String, u64)>)> = Vec::new();
+            let flush_sets =
+                |pending: &mut Vec<(String, Vec<(String, String, String, u64)>)>| {
+                    std::mem::take(pending)
+                };
 
             for (i, m) in marks.into_iter().enumerate() {
                 if consumed[i] {
@@ -1503,18 +1545,24 @@ mod store {
                         } = staged.take().expect("the carried window");
                         let bt = bare(&table).to_string();
                         if let Some(wm_map) = self.pending_watermarks.lock().await.remove(&bt) {
-                            for (psid, (_rt, plsn, prows)) in wm_map {
-                                if psid == source_id && plsn <= lsn {
+                            for (psid, (_rt, pwm, prows)) in wm_map {
+                                if psid == source_id
+                                    && pwm.parse::<u64>().is_ok_and(|plsn| plsn <= lsn)
+                                {
                                     continue;
                                 }
                                 if let Some(ex) =
                                     staged_extras.iter_mut().find(|(s, _, _)| *s == psid)
                                 {
-                                    if plsn > ex.1 {
-                                        *ex = (psid, plsn, prows);
+                                    let replace = match (pwm.parse::<u64>(), ex.1.parse::<u64>()) {
+                                        (Ok(plsn), Ok(elsn)) => plsn > elsn,
+                                        _ => false,
+                                    };
+                                    if replace {
+                                        *ex = (psid, pwm, prows);
                                     }
                                 } else {
-                                    staged_extras.push((psid, plsn, prows));
+                                    staged_extras.push((psid, pwm, prows));
                                 }
                             }
                         }
@@ -1577,8 +1625,10 @@ mod store {
                                 Ok(new_meta) => {
                                     self.update_cached_meta(&table, new_meta);
                                     self.record_durable_watermark(&bt, &source_id, lsn);
-                                    for (esid, elsn, _) in &staged_extras {
-                                        self.record_durable_watermark(&bt, esid, *elsn);
+                                    for (esid, ewm, _) in &staged_extras {
+                                        if let Ok(elsn) = ewm.parse::<u64>() {
+                                            self.record_durable_watermark(&bt, esid, elsn);
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -1595,6 +1645,7 @@ mod store {
                         rows,
                     } => {
                         let bt = bare(&table).to_string();
+                        let wm_str = lsn.to_string();
                         if self.batch_commits.load(Ordering::Acquire) {
                             let folded = {
                                 let mut map = self.pending_batches.lock().await;
@@ -1605,9 +1656,13 @@ mod store {
                                             .iter_mut()
                                             .find(|(s, _, _)| *s == source_id)
                                         {
-                                            *ex = (source_id.clone(), lsn, rows);
+                                            *ex = (source_id.clone(), wm_str.clone(), rows);
                                         } else {
-                                            last.extra_marks.push((source_id.clone(), lsn, rows));
+                                            last.extra_marks.push((
+                                                source_id.clone(),
+                                                wm_str.clone(),
+                                                rows,
+                                            ));
                                         }
                                         true
                                     } else {
@@ -1623,7 +1678,7 @@ mod store {
                                     .await
                                     .entry(bt)
                                     .or_default()
-                                    .insert(source_id, (table, lsn, rows));
+                                    .insert(source_id, (table, wm_str, rows));
                             }
                             continue;
                         }
@@ -1638,9 +1693,9 @@ mod store {
                         if due {
                             let mut extra_pending = Vec::new();
                             if let Some(wm_map) = self.pending_watermarks.lock().await.remove(&bt) {
-                                for (psid, (ptbl, plsn, prows)) in wm_map {
+                                for (psid, (ptbl, pwm, prows)) in wm_map {
                                     if psid != source_id {
-                                        extra_pending.push((ptbl, psid, plsn, prows));
+                                        extra_pending.push((ptbl, psid, pwm, prows));
                                     }
                                 }
                             }
@@ -1648,9 +1703,9 @@ mod store {
                                 pending_sets.iter_mut().find(|(t, _)| *t == bt)
                             {
                                 batch.extend(extra_pending);
-                                batch.push((table, source_id, lsn, rows));
+                                batch.push((table, source_id, wm_str, rows));
                             } else {
-                                extra_pending.push((table, source_id, lsn, rows));
+                                extra_pending.push((table, source_id, wm_str, rows));
                                 pending_sets.push((bt, extra_pending));
                             }
                         } else {
@@ -1659,7 +1714,65 @@ mod store {
                                 .await
                                 .entry(bt)
                                 .or_default()
-                                .insert(source_id, (table, lsn, rows));
+                                .insert(source_id, (table, wm_str, rows));
+                        }
+                    }
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => {
+                        let bt = bare(&table).to_string();
+                        if self.batch_commits.load(Ordering::Acquire) {
+                            let folded = {
+                                let mut map = self.pending_batches.lock().await;
+                                if let Some((_, ws)) = map.get_mut(&bt) {
+                                    if let Some(last) = ws.last_mut() {
+                                        if let Some(ex) = last
+                                            .extra_marks
+                                            .iter_mut()
+                                            .find(|(s, _, _)| *s == source_id)
+                                        {
+                                            *ex = (source_id.clone(), value.clone(), 0);
+                                        } else {
+                                            last.extra_marks.push((
+                                                source_id.clone(),
+                                                value.clone(),
+                                                0,
+                                            ));
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if !folded {
+                                self.pending_watermarks
+                                    .lock()
+                                    .await
+                                    .entry(bt)
+                                    .or_default()
+                                    .insert(source_id, (table, value, 0));
+                            }
+                            continue;
+                        }
+                        let mut extra_pending = Vec::new();
+                        if let Some(wm_map) = self.pending_watermarks.lock().await.remove(&bt) {
+                            for (psid, (ptbl, pwm, prows)) in wm_map {
+                                if psid != source_id {
+                                    extra_pending.push((ptbl, psid, pwm, prows));
+                                }
+                            }
+                        }
+                        if let Some((_, batch)) = pending_sets.iter_mut().find(|(t, _)| *t == bt) {
+                            batch.extend(extra_pending);
+                            batch.push((table, source_id, value, 0));
+                        } else {
+                            extra_pending.push((table, source_id, value, 0));
+                            pending_sets.push((bt, extra_pending));
                         }
                     }
                     Watermark::Clear { table, source_id } => {
@@ -1697,7 +1810,7 @@ mod store {
         async fn commit_set_batch(
             &self,
             bare_table: &str,
-            batch: Vec<(String, String, u64, u64)>,
+            batch: Vec<(String, String, String, u64)>,
         ) -> Result<()> {
             let cached = self
                 .meta_cache
@@ -1709,15 +1822,17 @@ mod store {
                         .then(|| opt.as_ref().map(|l| l.metadata.clone()))
                         .flatten()
                 });
-            let args: Vec<(String, u64, u64)> = batch
+            let args: Vec<(String, String, u64)> = batch
                 .iter()
-                .map(|(_, sid, lsn, rows)| (sid.clone(), *lsn, *rows))
+                .map(|(_, sid, wm, rows)| (sid.clone(), wm.clone(), *rows))
                 .collect();
             match cdc_set_watermarks(&self.conn, bare_table, cached, &args).await {
                 Ok(new_meta) => {
                     self.update_cached_meta(bare_table, new_meta);
-                    for (_, sid, lsn, _) in &batch {
-                        self.record_durable_watermark(bare_table, sid, *lsn);
+                    for (_, sid, wm, _) in &batch {
+                        if let Ok(lsn) = wm.parse::<u64>() {
+                            self.record_durable_watermark(bare_table, sid, lsn);
+                        }
                     }
                 }
                 Err(e) => {
@@ -1740,12 +1855,12 @@ mod store {
 
     fn fold_pending_wm_into_windows(
         windows: &mut [UploadedCdcWindow],
-        wm_map: std::collections::BTreeMap<String, (String, u64, u64)>,
+        wm_map: std::collections::BTreeMap<String, (String, String, u64)>,
     ) {
         if windows.is_empty() {
             return;
         }
-        for (psid, (_rt, plsn, prows)) in wm_map {
+        for (psid, (_rt, pwm, prows)) in wm_map {
             let max_existing = windows
                 .iter()
                 .flat_map(|w| {
@@ -1754,16 +1869,20 @@ mod store {
                         .extra_marks
                         .iter()
                         .filter(|(s, _, _)| *s == psid)
-                        .map(|(_, l, _)| *l);
+                        .filter_map(|(_, l, _)| l.parse::<u64>().ok());
                     main.into_iter().chain(extras)
                 })
                 .max();
-            if max_existing.is_none_or(|m| plsn > m) {
+            let should_fold = match pwm.parse::<u64>() {
+                Ok(plsn) => max_existing.is_none_or(|m| plsn > m),
+                Err(_) => true,
+            };
+            if should_fold {
                 let last = windows.last_mut().expect("non-empty windows");
                 if let Some(ex) = last.extra_marks.iter_mut().find(|(s, _, _)| *s == psid) {
-                    *ex = (psid, plsn, prows);
+                    *ex = (psid, pwm, prows);
                 } else {
-                    last.extra_marks.push((psid, plsn, prows));
+                    last.extra_marks.push((psid, pwm, prows));
                 }
             }
         }
@@ -1773,8 +1892,10 @@ mod store {
         let mut out = Vec::with_capacity(windows.len());
         for w in windows {
             out.push((w.source_id.clone(), w.end_lsn));
-            for (sid, lsn, _) in &w.extra_marks {
-                out.push((sid.clone(), *lsn));
+            for (sid, wm, _) in &w.extra_marks {
+                if let Ok(lsn) = wm.parse::<u64>() {
+                    out.push((sid.clone(), lsn));
+                }
             }
         }
         out

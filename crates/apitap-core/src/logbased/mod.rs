@@ -10,6 +10,7 @@ pub(crate) mod dest_ice;
 pub(crate) mod dest_my;
 pub(crate) mod dest_pg;
 pub(crate) mod drain;
+pub(crate) mod myalter;
 pub(crate) mod mypar;
 pub(crate) mod myrun;
 pub(crate) mod mysnap;

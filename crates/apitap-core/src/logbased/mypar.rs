@@ -762,7 +762,36 @@ pub(crate) async fn try_parallel_mysql_catchup(
 
     let (pre_res, pos_res) = tokio::join!(precheck(pool), master_position(pool));
     pre_res?;
-    let (live_file, live_pos) = pos_res?;
+    let (mut live_file, mut live_pos) = pos_res?;
+    // Verify the source catalog AFTER capturing `stop_pos` still matches
+    // `ctx.schema.names` (up to 3 attempts); if it changed, leave the parallel
+    // fast path cleanly so sequential `drain_windows` handles it.
+    let Some((db, bare)) = ctx.qualified.split_once('.') else {
+        return Ok(None);
+    };
+    let mut stable_pos = false;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            let (f, p) = master_position(pool).await?;
+            live_file = f;
+            live_pos = p;
+        }
+        let post_cols: std::result::Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.columns \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+        )
+        .bind(db)
+        .bind(bare)
+        .fetch_all(pool)
+        .await;
+        if post_cols.ok().as_deref() == Some(ctx.schema.names.as_slice()) {
+            stable_pos = true;
+            break;
+        }
+    }
+    if !stable_pos {
+        return Ok(None);
+    }
     let live = pack_pos(&live_file, live_pos);
     if wm >= live {
         // Let sequential drain_windows handle ahead-of-server error or empty catch-up.

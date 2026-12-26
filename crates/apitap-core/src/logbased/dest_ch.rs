@@ -99,8 +99,11 @@ impl ChDest {
     }
 
     /// Default the created table's ORDER BY to the PK so the per-window
-    /// key-join delete probes the sorting key instead of scanning.
+    /// key-join delete probes the sorting key instead of scanning, and publish
+    /// an empty target when the source starts with 0 rows (same D4 rule as
+    /// BigQuery, restricted in `ChSink` to when the destination does not exist).
     pub(crate) fn tweak_bootstrap_opts(&self, o2: &mut crate::TransferOptions, pk_cols: &[String]) {
+        o2.publish_empty = true;
         if o2.order_by.is_none() {
             // Quoted: a key is a column name, whatever MySQL or Postgres
             // allow in one (R1).
@@ -124,6 +127,16 @@ impl ChDest {
             dest_table,
             self.store.read_state(dest_table, source_id).await?,
         )
+    }
+
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        let cols = self.store.columns(dest_table).await?;
+        let names: Vec<String> = cols
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !n.starts_with("_apitap_"))
+            .collect();
+        Ok((!names.is_empty()).then_some(names))
     }
 
     pub(crate) async fn validate_changelog_ddl(
@@ -4250,7 +4263,7 @@ mod store {
 
     /// The structure `input()` is told for the one-statement mark set.
     pub(super) const STATE_BATCH_INPUT: &str =
-        "dest_key String, dest_table String, source_id String, lsn UInt64, rows UInt64";
+        "dest_key String, dest_table String, source_id String, watermark String, rows UInt64";
 
     /// One window's whole mark set as ONE `_apitap_state` INSERT: each member
     /// is a row of `input()`, and each row is fenced by ITS OWN lease row —
@@ -4269,7 +4282,7 @@ mod store {
     ) -> String {
         format!(
             "INSERT INTO `_apitap_state` (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
-             SELECT dest_table, source_id, '{cursor}', toString(lsn), 'log_based', rows, {version} \
+             SELECT dest_table, source_id, '{cursor}', watermark, 'log_based', rows, {version} \
              FROM input('{structure}') \
              WHERE dest_key IN (SELECT dest_key FROM `{lease}` WHERE token = '{tok}' GROUP BY dest_key \
                    HAVING count() > 0 AND argMax(collected, seq) = 0 AND \
@@ -4289,7 +4302,7 @@ mod store {
         key: &str,
         table: &str,
         source_id: &str,
-        lsn: u64,
+        watermark: &str,
         rows: u64,
         buf: &mut Vec<u8>,
     ) {
@@ -4299,7 +4312,7 @@ mod store {
         buf.push(b'\t');
         copy_escape(source_id.as_bytes(), buf);
         buf.push(b'\t');
-        buf.extend_from_slice(lsn.to_string().as_bytes());
+        copy_escape(watermark.as_bytes(), buf);
         buf.push(b'\t');
         buf.extend_from_slice(rows.to_string().as_bytes());
         buf.push(b'\n');
@@ -4591,7 +4604,7 @@ mod store {
         }
 
         /// The table's columns, in order, with their types.
-        async fn columns(&self, table: &str) -> Result<Vec<(String, String)>> {
+        pub(crate) async fn columns(&self, table: &str) -> Result<Vec<(String, String)>> {
             // TabSeparatedRaw, not TabSeparated: TSV escapes single quotes, so a
             // `DateTime64(6, 'UTC')` column would come back as
             // `DateTime64(6, \'UTC\')` and land verbatim in a CAST or input().
@@ -4659,6 +4672,62 @@ mod store {
                 Err(e) => return Err(e),
             };
             crate::sink::clickhouse::state_row_of(&body)
+        }
+
+        /// Batched text-watermark lookup for a whole group in one round-trip
+        /// per chunk (used for `server-identity:mysql-cols:` on 200+ table groups).
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            if pairs.is_empty() {
+                return Ok(out);
+            }
+            for chunk in pairs.chunks(400) {
+                let mut tuple_list = String::new();
+                for (i, (dt, sid)) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        tuple_list.push(',');
+                    }
+                    tuple_list.push_str("('");
+                    tuple_list.push_str(&ch_str(dt));
+                    tuple_list.push_str("','");
+                    tuple_list.push_str(&ch_str(sid));
+                    tuple_list.push_str("')");
+                }
+                let sql = format!(
+                    "SELECT dest_table, source_id, watermark FROM `_apitap_state` FINAL \
+                     WHERE (dest_table, source_id) IN ({tuple_list}) FORMAT TabSeparated"
+                );
+                let body = match self.ch.read(&sql).await {
+                    Ok(b) => b,
+                    Err(Error::Transfer(m))
+                        if m.contains("UNKNOWN_TABLE") || m.contains("doesn't exist") =>
+                    {
+                        return Ok(out);
+                    }
+                    Err(e) => return Err(e),
+                };
+                for line in body.lines().filter(|l| !l.is_empty()) {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.len() != 3 {
+                        return Err(Error::Transfer(format!(
+                            "malformed batched state row from ClickHouse: {line:?}"
+                        )));
+                    }
+                    let text = |s: &str| {
+                        crate::logbased::rowtext::tsv_unescape(s)
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    };
+                    if let (Some(dt), Some(sid), Some(wm)) = (text(f[0]), text(f[1]), text(f[2])) {
+                        if !wm.is_empty() {
+                            out.insert((dt, sid), wm);
+                        }
+                    }
+                }
+            }
+            Ok(out)
         }
 
         /// The source relation oid this table was bootstrapped from (N7), if
@@ -4732,6 +4801,23 @@ mod store {
             partition_by: Option<&str>,
             order_by: Option<&str>,
         ) -> Result<()> {
+            // Verify the destination table exists and has columns BEFORE any
+            // member of the group is rebuilt into a partitioned changelog table
+            // — even when partition_by and order_by are both default (None).
+            let col_count = self
+                .ch
+                .read(&format!(
+                    "SELECT count() FROM system.columns WHERE database = currentDatabase() \
+                     AND table = '{}'",
+                    ch_str(dest_table),
+                ))
+                .await?;
+            if col_count.trim() == "0" {
+                return Err(Error::Transfer(format!(
+                    "log_based changelog: ClickHouse table {dest_table} has no columns — \
+                     the bootstrap must run first"
+                )));
+            }
             let ft = ch_ident(dest_table);
             // partition_by is checked in its EXPANDED form — a bare column name
             // is a month, not a raw key — so validation and DDL can never
@@ -5693,36 +5779,62 @@ mod store {
             // mark (bootstrap rollback, single-table) and a single mark keep
             // the sequential path. A missing summary header falls back to it
             // too: the per-mark write is idempotent under ReplacingMergeTree.
-            if marks.len() > 1 && marks.iter().all(|m| matches!(m, Watermark::Set { .. })) {
+            if marks.len() > 1
+                && marks
+                    .iter()
+                    .all(|m| matches!(m, Watermark::Set { .. } | Watermark::SetText { .. }))
+            {
                 for m in &marks {
-                    if let Watermark::Set { table, .. } = m {
-                        self.refuse_clustered(table).await?;
+                    match m {
+                        Watermark::Set { table, .. } | Watermark::SetText { table, .. } => {
+                            self.refuse_clustered(table).await?;
+                        }
+                        Watermark::Clear { .. } => {}
                     }
                 }
                 u.keep(false).await?;
                 let mut body = Vec::with_capacity(64 * marks.len());
                 for m in &marks {
-                    if let Watermark::Set {
-                        table,
-                        source_id,
-                        lsn,
-                        rows,
-                    } = m
-                    {
-                        render_state_batch_row(
-                            &self.lease_key(table),
+                    match m {
+                        Watermark::Set {
                             table,
                             source_id,
-                            *lsn,
-                            *rows,
-                            &mut body,
-                        );
+                            lsn,
+                            rows,
+                        } => {
+                            render_state_batch_row(
+                                &self.lease_key(table),
+                                table,
+                                source_id,
+                                &lsn.to_string(),
+                                *rows,
+                                &mut body,
+                            );
+                        }
+                        Watermark::SetText {
+                            table,
+                            source_id,
+                            value,
+                        } => {
+                            render_state_batch_row(
+                                &self.lease_key(table),
+                                table,
+                                source_id,
+                                value,
+                                0,
+                                &mut body,
+                            );
+                        }
+                        Watermark::Clear { .. } => {}
                     }
                 }
                 let keys: Vec<(&str, &str)> = marks
                     .iter()
                     .filter_map(|m| match m {
                         Watermark::Set {
+                            table, source_id, ..
+                        }
+                        | Watermark::SetText {
                             table, source_id, ..
                         } => Some((table.as_str(), source_id.as_str())),
                         _ => None,
@@ -5775,6 +5887,42 @@ mod store {
                                     ))
                                     .await?;
                                 if now.trim() != lsn.to_string() {
+                                    return Err(no_longer_holds(&u.keys));
+                                }
+                            }
+                        }
+                    }
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => {
+                        self.refuse_clustered(table).await?;
+                        self.note("state");
+                        let sql = format!(
+                            "INSERT INTO `_apitap_state` \
+                             (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
+                             SELECT '{dt}', '{sid}', '{STATE_CURSOR}', '{wm}', 'log_based', 0, {v} WHERE {p}",
+                            dt = ch_str(table),
+                            sid = ch_str(source_id),
+                            wm = ch_str(value),
+                            v = crate::sink::clickhouse::state_version_expr(&[(table.as_str(), source_id.as_str())]),
+                            p = u.pred(),
+                        );
+                        match u.written_owned(&sql).await? {
+                            Some(1) => {}
+                            Some(_) => return Err(no_longer_holds(&u.keys)),
+                            None => {
+                                let now = self
+                                    .ch
+                                    .read(&format!(
+                                        "SELECT argMax(watermark, synced_at) FROM `_apitap_state` \
+                                         WHERE dest_table = '{}' AND source_id = '{}' FORMAT TabSeparatedRaw",
+                                        ch_str(table),
+                                        ch_str(source_id),
+                                    ))
+                                    .await?;
+                                if now.trim() != value.as_str() {
                                     return Err(no_longer_holds(&u.keys));
                                 }
                             }
@@ -7125,6 +7273,105 @@ mod chunk_by_bytes_tests {
         assert_eq!(
             super::decode_binlog_decimal_i64(&dpos, 12, 2, 4),
             Some(123_456_789_012_00i64)
+        );
+    }
+
+    #[tokio::test]
+    async fn changelog_group_preflight_fails_before_first_rebuild_when_any_table_has_no_columns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_c = seen_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+                    seen_c.lock().unwrap().push(body.clone());
+                    let resp_body = if body.contains("table = 'tbl_a'") {
+                        "3\n"
+                    } else if body.contains("table = 'tbl_b'") {
+                        "0\n"
+                    } else {
+                        ""
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("clickhouse://127.0.0.1:{}/testdb", addr.port());
+        let dest = super::ChDest::connect(&url).unwrap();
+
+        let mut opts = crate::TransferOptions::default();
+        dest.tweak_bootstrap_opts(&mut opts, &["id".into()]);
+        assert!(opts.publish_empty, "log_based bootstrap must set publish_empty");
+        assert_eq!(opts.order_by.as_deref(), Some("`id`"));
+
+        // Validating [tbl_a, tbl_b] with default (None, None) DDL must pass tbl_a and
+        // fail on tbl_b BEFORE any rebuild DDL is ever issued.
+        dest.validate_changelog_ddl("tbl_a", None, None).await.unwrap();
+        let err = dest
+            .validate_changelog_ddl("tbl_b", None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ClickHouse table tbl_b has no columns"),
+            "got: {err}"
+        );
+        let sqls = seen.lock().unwrap().clone();
+        assert!(
+            !sqls
+                .iter()
+                .any(|q| q.contains("CREATE TABLE") || q.contains("EXCHANGE TABLES")),
+            "must fail before any table rebuild, got: {sqls:?}"
         );
     }
 }

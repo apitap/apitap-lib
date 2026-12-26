@@ -160,6 +160,10 @@ pub(crate) struct TableMap {
     pub db: String,
     pub table: String,
     pub cols: Vec<ColDef>,
+    /// Authoritative column names from `TABLE_MAP` optional metadata TLV
+    /// `COLUMN_NAME` (`0x04`) when the MySQL source runs with
+    /// `binlog_row_metadata=FULL`; `None` under the default `MINIMAL`.
+    pub col_names: Option<Vec<String>>,
 }
 
 /// Schema facts the binlog itself does not carry under
@@ -203,6 +207,69 @@ impl TableSchema {
             labels: self.labels[..n.min(self.labels.len())].to_vec(),
             cols: self.cols[..n.min(self.cols.len())].to_vec(),
         }
+    }
+
+    /// Reorder/project this catalog schema to match an exact column-name list
+    /// carried by a `binlog_row_metadata=FULL` `TABLE_MAP` event (B204).
+    /// Returns `Err(missing_name)` if any event column no longer exists in the
+    /// live catalog (or appears twice).
+    pub(crate) fn reorder_by_names(&self, names: &[String]) -> std::result::Result<Self, String> {
+        let mut used = vec![false; self.names.len()];
+        let mut idxs = Vec::with_capacity(names.len());
+        for want in names {
+            let exact = self
+                .names
+                .iter()
+                .enumerate()
+                .find(|(i, n)| !used[*i] && *n == want)
+                .map(|(i, _)| i);
+            let idx = match exact {
+                Some(i) => i,
+                None => self
+                    .names
+                    .iter()
+                    .enumerate()
+                    .find(|(i, n)| !used[*i] && n.eq_ignore_ascii_case(want))
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| want.clone())?,
+            };
+            used[idx] = true;
+            idxs.push(idx);
+        }
+        let pick = |v_len: usize| -> bool { v_len == self.names.len() };
+        Ok(Self {
+            names: idxs.iter().map(|&i| self.names[i].clone()).collect(),
+            kinds: if pick(self.kinds.len()) {
+                idxs.iter().map(|&i| self.kinds[i]).collect()
+            } else {
+                vec![None; idxs.len()]
+            },
+            binaries: if pick(self.binaries.len()) {
+                idxs.iter().map(|&i| self.binaries[i]).collect()
+            } else {
+                vec![false; idxs.len()]
+            },
+            key: if pick(self.key.len()) {
+                idxs.iter().map(|&i| self.key[i]).collect()
+            } else {
+                vec![false; idxs.len()]
+            },
+            unsigned: if pick(self.unsigned.len()) {
+                idxs.iter().map(|&i| self.unsigned[i]).collect()
+            } else {
+                vec![false; idxs.len()]
+            },
+            labels: if pick(self.labels.len()) {
+                idxs.iter().map(|&i| self.labels[i].clone()).collect()
+            } else {
+                vec![None; idxs.len()]
+            },
+            cols: if pick(self.cols.len()) {
+                idxs.iter().map(|&i| self.cols[i].clone()).collect()
+            } else {
+                Vec::new()
+            },
+        })
     }
 }
 
@@ -290,9 +357,46 @@ impl<'a> R<'a> {
     }
 }
 
+/// MySQL `Table_map_event::Optional_metadata_fields::COLUMN_NAME` TLV code
+/// written when `binlog_row_metadata=FULL`.
+const OPT_META_COLUMN_NAME: u8 = 4;
+
+/// Best-effort parse of `TABLE_MAP` optional metadata TLVs to extract
+/// `COLUMN_NAME` (`0x04`) when `binlog_row_metadata=FULL` is enabled on MySQL.
+/// Returns `None` if absent (default `MINIMAL`) or malformed.
+fn parse_table_map_col_names(tail: &[u8], ncols: usize) -> Option<Vec<String>> {
+    if tail.is_empty() || ncols == 0 {
+        return None;
+    }
+    let mut r = R::new(tail);
+    while r.left() > 0 {
+        let ftype = r.u8().ok()?;
+        let flen = usize::try_from(r.lenenc().ok()?).ok()?;
+        let val = r.take(flen).ok()?;
+        if ftype == OPT_META_COLUMN_NAME {
+            let mut vr = R::new(val);
+            let mut names = Vec::with_capacity(ncols);
+            while vr.left() > 0 {
+                let slen = usize::try_from(vr.lenenc().ok()?).ok()?;
+                let sbytes = vr.take(slen).ok()?;
+                let s = std::str::from_utf8(sbytes).ok()?;
+                if s.is_empty() {
+                    return None;
+                }
+                names.push(s.to_string());
+            }
+            if names.len() == ncols && vr.left() == 0 {
+                return Some(names);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// TABLE_MAP(19): table id, db, table, column types + per-type metadata,
-/// null bitmap, then optional metadata TLVs (only SIGNEDNESS is read —
-/// names come from information_schema, which is authoritative anyway).
+/// null bitmap, then optional metadata TLVs (`COLUMN_NAME` 0x04 when
+/// `binlog_row_metadata=FULL`).
 pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
     let mut r = R::new(body);
     let table_id = r.u48le()?;
@@ -354,11 +458,13 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
     for (i, c) in cols.iter_mut().enumerate() {
         c.nullable = bm[i / 8] & (1 << (i % 8)) != 0;
     }
+    let col_names = parse_table_map_col_names(&body[r.p..], ncols);
     Ok(TableMap {
         table_id,
         db,
         table,
         cols,
+        col_names,
     })
 }
 
@@ -3011,6 +3117,7 @@ mod tests {
                     labels: None,
                 },
             ],
+            col_names: None,
         };
         let head = |b: &mut Vec<u8>| {
             b.extend_from_slice(&[0x2a, 0, 0, 0, 0, 0]); // table id
@@ -3098,6 +3205,7 @@ mod tests {
             table_id: 42,
             db: "bench".into(),
             table: "t".into(),
+            col_names: None,
             cols: vec![
                 ColDef {
                     kind: MT_LONG,
@@ -3180,6 +3288,7 @@ mod tests {
                     binary: false,
                     labels: None,
                 }],
+                col_names: None,
             },
         );
         st.schemas.insert(
@@ -3353,5 +3462,61 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(didx, vec![RawRowIdxOp::Delete(99)]);
+    }
+
+    #[test]
+    fn parse_table_map_extracts_column_name_tlv_and_reorders_schema() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[7, 0, 0, 0, 0, 0]);
+        body.extend_from_slice(&[0, 0]);
+        body.push(3);
+        body.extend_from_slice(b"app");
+        body.push(0);
+        body.push(1);
+        body.extend_from_slice(b"t");
+        body.push(0);
+        body.push(3);
+        body.extend_from_slice(&[MT_LONG, MT_VARCHAR, MT_VARCHAR]);
+        body.push(4);
+        body.extend_from_slice(&[100, 0, 100, 0]);
+        body.push(0b0000_0110);
+        body.push(1);
+        body.push(1);
+        body.push(0);
+        let mut names_val = Vec::new();
+        for name in ["id", "a", "b"] {
+            names_val.push(name.len() as u8);
+            names_val.extend_from_slice(name.as_bytes());
+        }
+        body.push(OPT_META_COLUMN_NAME);
+        body.push(names_val.len() as u8);
+        body.extend_from_slice(&names_val);
+
+        let tm = parse_table_map(&body).unwrap();
+        assert_eq!(
+            tm.col_names,
+            Some(vec!["id".into(), "a".into(), "b".into()])
+        );
+
+        let sc = TableSchema {
+            names: vec!["id".into(), "b".into(), "a".into()],
+            kinds: vec![
+                Some((MT_LONG, None)),
+                Some((MT_VARCHAR, None)),
+                Some((MT_VARCHAR, None)),
+            ],
+            binaries: vec![false, true, false],
+            key: vec![true, false, false],
+            unsigned: vec![true, false, false],
+            labels: vec![None, None, None],
+            cols: Vec::new(),
+        };
+        let reordered = sc.reorder_by_names(tm.col_names.as_ref().unwrap()).unwrap();
+        assert_eq!(reordered.names, vec!["id", "a", "b"]);
+        assert_eq!(reordered.binaries, vec![false, false, true]);
+        assert_eq!(reordered.unsigned, vec![true, false, false]);
+
+        let missing = sc.reorder_by_names(&["id".into(), "gone".into(), "b".into()]);
+        assert_eq!(missing.unwrap_err(), "gone");
     }
 }

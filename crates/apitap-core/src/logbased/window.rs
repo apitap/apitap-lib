@@ -399,6 +399,9 @@ pub(crate) struct DrainOutcome {
     /// The stream negotiated `binary 'true'` AND this lane renders RowBinary
     /// bodies: the tuples' cells are send-format bytes, not text.
     pub binary: bool,
+    /// Per-table (`qualified` -> JSON) MySQL source column-list state updates
+    /// to commit atomically alongside the binlog watermark for this window.
+    pub mysql_col_updates: HashMap<String, String>,
 }
 
 impl DrainOutcome {

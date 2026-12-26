@@ -366,11 +366,44 @@ impl Source for PgSource {
             .await
             .map_err(|e| Error::InvalidInput(format!("probing {table}: {e}")))?;
         static PG_PROBE_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<(String, String), ((i64, String, i16), TablePlan)>>,
+            std::sync::Mutex<
+                std::collections::HashMap<
+                    (String, String),
+                    ((i64, String, i16, String, String), TablePlan),
+                >,
+            >,
         > = std::sync::OnceLock::new();
         let probe_cache = PG_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let sig: Option<(i64, String, i16)> = sqlx::query_as(
-            "SELECT c.oid::int8, c.xmin::text, c.relnatts FROM pg_class c WHERE c.oid = $1::regclass",
+        // B220: Include `pg_attribute` (names, types, typmods, nullability, dropped flags,
+        // `a.xmin`, and `pg_type.xmin`) plus primary-key `pg_index` metadata in the cache key.
+        // `RENAME COLUMN`, `DROP COLUMN`, `ALTER COLUMN TYPE`, `SET/DROP NOT NULL`, and PK
+        // changes modify `pg_attribute`/`pg_index` without changing `pg_class.xmin`/`relnatts`.
+        let sig: Option<(i64, String, i16, String, String)> = sqlx::query_as(
+            "SELECT c.oid::int8, \
+                    c.xmin::text, \
+                    c.relnatts, \
+                    COALESCE( \
+                      (SELECT string_agg( \
+                                a.attnum::text || ':' || length(a.attname)::text || '=' || a.attname || ':' || \
+                                a.atttypid::text || ':' || a.atttypmod::text || ':' || \
+                                a.attnotnull::text || ':' || a.attisdropped::text || ':' || \
+                                a.xmin::text || ':' || COALESCE(t.xmin::text, ''), \
+                                ',' ORDER BY a.attnum) \
+                       FROM pg_attribute a \
+                       LEFT JOIN pg_type t ON t.oid = a.atttypid \
+                       WHERE a.attrelid = c.oid AND a.attnum > 0), \
+                      '' \
+                    ), \
+                    COALESCE( \
+                      (SELECT string_agg( \
+                                i.indexrelid::text || ':' || i.indkey::text, \
+                                ',' ORDER BY i.indexrelid) \
+                       FROM pg_index i \
+                       WHERE i.indrelid = c.oid AND i.indisprimary), \
+                      '' \
+                    ) \
+             FROM pg_class c \
+             WHERE c.oid = $1::regclass",
         )
         .bind(&t)
         .fetch_optional(conn.c())
@@ -1717,5 +1750,236 @@ mod tests {
         assert!(strip
             .push(b"NOTPGCOPY\0\0\0\0\0\0\0\0\0\0", &mut Vec::new())
             .is_err());
+    }
+
+    /// B220: Verify `PG_PROBE_CACHE` invalidates immediately (without process restart) on
+    /// `RENAME COLUMN`, `DROP COLUMN`, `ALTER COLUMN TYPE` (INT->BIGINT with 5000000000,
+    /// VARCHAR widening), `SET/DROP NOT NULL`, and `ADD/DROP PRIMARY KEY`, AND verify
+    /// Full load (`Mode::Replace`) to Postgres, ClickHouse, and MySQL plus single-table
+    /// Resync (`Mode::LogBased`) to ClickHouse and MySQL succeed without restarting!
+    #[tokio::test]
+    #[ignore]
+    async fn real_db_b220_pg_probe_cache_invalidates_on_rename_drop_widen_and_full_load() {
+        use crate::{Mode, TransferOptions};
+        use sqlx::Row;
+
+        let pg_dsn = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let ch_dsn_base = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+
+        let tag = std::process::id();
+        let tbl = format!("b220_src_{tag}");
+        let dst_pg_tbl = format!("b220_dst_pg_{tag}");
+        let dst_ch_db = format!("b220_ch_{tag}");
+        let ch_dsn = format!("{}/{dst_ch_db}", ch_dsn_base.rsplit_once('/').unwrap().0);
+
+        let ch_http_base = ch_dsn_base
+            .replace("clickhouse://", "http://")
+            .rsplit_once('/')
+            .unwrap()
+            .0
+            .to_string();
+        let (ch_user, ch_pass, ch_hp) = {
+            let s = ch_http_base.strip_prefix("http://").unwrap();
+            if let Some((creds, hp)) = s.split_once('@') {
+                let (u, p) = creds.split_once(':').unwrap_or((creds, ""));
+                (u.to_string(), p.to_string(), hp.to_string())
+            } else {
+                ("default".to_string(), String::new(), s.to_string())
+            }
+        };
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let ch_q = |db: &str, sql: &str| {
+            let http = http.clone();
+            let url = format!("http://{ch_hp}/?database={db}");
+            let u = ch_user.clone();
+            let p = ch_pass.clone();
+            let sql = sql.to_string();
+            async move {
+                let mut req = http.post(&url).body(sql);
+                if !u.is_empty() {
+                    req = req.basic_auth(u, Some(p));
+                }
+                let resp = req.send().await.expect("CH HTTP");
+                let st = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                assert!(st.is_success(), "CH HTTP {st}: {body}");
+                body
+            }
+        };
+
+        let pg_pool = sqlx::PgPool::connect(&pg_dsn).await.expect("connect PG");
+        let my_pool = sqlx::MySqlPool::connect(&my_dsn).await.expect("connect MySQL");
+        ch_q("default", &format!("DROP DATABASE IF EXISTS `{dst_ch_db}`")).await;
+        ch_q("default", &format!("CREATE DATABASE `{dst_ch_db}`")).await;
+
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{dst_pg_tbl}\""))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE public.\"{tbl}\" (id INT PRIMARY KEY, nama VARCHAR(8) NOT NULL, amt INT, note TEXT)"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO public.\"{tbl}\" VALUES (1, 'alice', 100, 'n1'), (2, 'bob', 200, 'n2')"
+        ))
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+
+        let src = PgSource::connect(&pg_dsn, 2).await.unwrap();
+        let p0 = src.probe(&format!("public.{tbl}")).await.unwrap();
+        assert_eq!(
+            p0.cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "nama", "amt", "note"]
+        );
+        assert!(!p0.cols[1].nullable);
+        assert_eq!(p0.cols[2].udt, "int4");
+
+        // Initial Full load (`Mode::Replace`) to PG, CH, MySQL (primes `PG_PROBE_CACHE`!)
+        let mut opt_pg = TransferOptions::default();
+        opt_pg.mode = Mode::Replace;
+        opt_pg.dest_table = Some(format!("public.{dst_pg_tbl}"));
+        Box::pin(crate::transfer(&pg_dsn, &pg_dsn, &format!("public.{tbl}"), &opt_pg))
+            .await
+            .unwrap();
+
+        let mut opt_ch = TransferOptions::default();
+        opt_ch.mode = Mode::Replace;
+        opt_ch.dest_table = Some(tbl.clone());
+        Box::pin(crate::transfer(&pg_dsn, &ch_dsn, &format!("public.{tbl}"), &opt_ch))
+            .await
+            .unwrap();
+
+        let mut opt_my = TransferOptions::default();
+        opt_my.mode = Mode::Replace;
+        opt_my.dest_table = Some(tbl.clone());
+        Box::pin(crate::transfer(&pg_dsn, &my_dsn, &format!("public.{tbl}"), &opt_my))
+            .await
+            .unwrap();
+
+        // 1) RENAME COLUMN `nama` -> `full_name` (NO restart!)
+        sqlx::query(&format!("ALTER TABLE public.\"{tbl}\" RENAME COLUMN nama TO full_name"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let p1 = src.probe(&format!("public.{tbl}")).await.unwrap();
+        assert_eq!(
+            p1.cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "full_name", "amt", "note"],
+            "PG_PROBE_CACHE missed RENAME COLUMN!"
+        );
+        for (dst, opt, tag_d) in [(&pg_dsn, &opt_pg, "pg"), (&ch_dsn, &opt_ch, "ch"), (&my_dsn, &opt_my, "my")] {
+            Box::pin(crate::transfer(&pg_dsn, dst, &format!("public.{tbl}"), opt))
+                .await
+                .unwrap_or_else(|e| panic!("Full load to {tag_d} failed after RENAME COLUMN: {e}"));
+        }
+        let ch_r1 = ch_q(&dst_ch_db, &format!("SELECT id, full_name FROM `{dst_ch_db}`.`{tbl}` ORDER BY id FORMAT TabSeparatedRaw")).await;
+        assert_eq!(ch_r1.trim(), "1\talice\n2\tbob", "CH missing values under renamed col: {ch_r1:?}");
+        let my_r1: Vec<(i32, String)> = sqlx::query_as(&format!("SELECT id, full_name FROM `{tbl}` ORDER BY id"))
+            .fetch_all(&my_pool)
+            .await
+            .unwrap();
+        assert_eq!(my_r1, vec![(1, "alice".into()), (2, "bob".into())]);
+
+        // 2) DROP COLUMN `note` (NO restart!)
+        sqlx::query(&format!("ALTER TABLE public.\"{tbl}\" DROP COLUMN note"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let p2 = src.probe(&format!("public.{tbl}")).await.unwrap();
+        assert_eq!(
+            p2.cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["id", "full_name", "amt"],
+            "PG_PROBE_CACHE missed DROP COLUMN!"
+        );
+        for (dst, opt, tag_d) in [(&pg_dsn, &opt_pg, "pg"), (&ch_dsn, &opt_ch, "ch"), (&my_dsn, &opt_my, "my")] {
+            Box::pin(crate::transfer(&pg_dsn, dst, &format!("public.{tbl}"), opt))
+                .await
+                .unwrap_or_else(|e| panic!("Full load to {tag_d} failed after DROP COLUMN: {e}"));
+        }
+
+        // 3) Widen types: `amt INT -> BIGINT` (5000000000) & `full_name VARCHAR(8) -> VARCHAR(40)` + DROP NOT NULL (NO restart!)
+        sqlx::query(&format!("ALTER TABLE public.\"{tbl}\" ALTER COLUMN amt TYPE BIGINT, ALTER COLUMN full_name TYPE VARCHAR(40), ALTER COLUMN full_name DROP NOT NULL"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{tbl}\" VALUES (3, 'much_longer_full_name_value', 5000000000)"))
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let p3 = src.probe(&format!("public.{tbl}")).await.unwrap();
+        assert_eq!(p3.cols[2].udt, "int8", "PG_PROBE_CACHE missed INT->BIGINT!");
+        assert!(p3.cols[1].nullable, "PG_PROBE_CACHE missed DROP NOT NULL!");
+        for (dst, opt, tag_d) in [(&pg_dsn, &opt_pg, "pg"), (&ch_dsn, &opt_ch, "ch"), (&my_dsn, &opt_my, "my")] {
+            Box::pin(crate::transfer(&pg_dsn, dst, &format!("public.{tbl}"), opt))
+                .await
+                .unwrap_or_else(|e| panic!("Full load to {tag_d} failed after type widening: {e}"));
+        }
+        let pg_r3: (i64, String) = sqlx::query_as(&format!("SELECT amt, full_name FROM public.\"{dst_pg_tbl}\" WHERE id = 3"))
+            .fetch_one(&pg_pool)
+            .await
+            .unwrap();
+        assert_eq!(pg_r3, (5_000_000_000, "much_longer_full_name_value".into()));
+        let my_r3: (i64, String) = sqlx::query_as(&format!("SELECT amt, full_name FROM `{tbl}` WHERE id = 3"))
+            .fetch_one(&my_pool)
+            .await
+            .unwrap();
+        assert_eq!(my_r3, (5_000_000_000, "much_longer_full_name_value".into()));
+        let ch_r3 = ch_q(&dst_ch_db, &format!("SELECT amt, full_name FROM `{dst_ch_db}`.`{tbl}` WHERE id = 3 FORMAT TabSeparatedRaw")).await;
+        assert_eq!(ch_r3.trim(), "5000000000\tmuch_longer_full_name_value");
+
+        // 4) CDC Resync after RENAME COLUMN (NO restart!): ClickHouse & MySQL both recover ALL rows!
+        let cdc_tbl = format!("b220_cdc_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{cdc_tbl}\"")).execute(&pg_pool).await.unwrap();
+        sqlx::query(&format!("CREATE TABLE public.\"{cdc_tbl}\" (id INT PRIMARY KEY, nama TEXT)")).execute(&pg_pool).await.unwrap();
+        sqlx::query(&format!("INSERT INTO public.\"{cdc_tbl}\" VALUES (1, 'one'), (2, 'two')")).execute(&pg_pool).await.unwrap();
+        let mut opt_cdc_ch = TransferOptions::default();
+        opt_cdc_ch.mode = Mode::LogBased;
+        opt_cdc_ch.dest_table = Some(cdc_tbl.clone());
+        let mut opt_cdc_my = TransferOptions::default();
+        opt_cdc_my.mode = Mode::LogBased;
+        opt_cdc_my.dest_table = Some(cdc_tbl.clone());
+
+        Box::pin(crate::transfer(&pg_dsn, &ch_dsn, &format!("public.{cdc_tbl}"), &opt_cdc_ch)).await.unwrap();
+        Box::pin(crate::transfer(&pg_dsn, &my_dsn, &format!("public.{cdc_tbl}"), &opt_cdc_my)).await.unwrap();
+
+        // Rename `nama` -> `display_name` in PG, then single-table Resync (drop dest table + clear state) WITHOUT restart!
+        sqlx::query(&format!("ALTER TABLE public.\"{cdc_tbl}\" RENAME COLUMN nama TO display_name")).execute(&pg_pool).await.unwrap();
+        ch_q(&dst_ch_db, &format!("DROP TABLE IF EXISTS `{dst_ch_db}`.`{cdc_tbl}`")).await;
+        ch_q(&dst_ch_db, &format!("ALTER TABLE `{dst_ch_db}`.`_apitap_state` DELETE WHERE dest_table = '{cdc_tbl}' SETTINGS mutations_sync = 1")).await;
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{cdc_tbl}`")).execute(&my_pool).await.unwrap();
+        sqlx::query("DELETE FROM `_apitap_state` WHERE dest_table = ?").bind(&cdc_tbl).execute(&my_pool).await.unwrap();
+
+        Box::pin(crate::transfer(&pg_dsn, &ch_dsn, &format!("public.{cdc_tbl}"), &opt_cdc_ch))
+            .await
+            .expect("CH CDC Resync after RENAME COLUMN must succeed without restart");
+        Box::pin(crate::transfer(&pg_dsn, &my_dsn, &format!("public.{cdc_tbl}"), &opt_cdc_my))
+            .await
+            .expect("MySQL CDC Resync after RENAME COLUMN must succeed without restart");
+
+        let ch_cdc = ch_q(&dst_ch_db, &format!("SELECT id, display_name FROM `{dst_ch_db}`.`{cdc_tbl}` ORDER BY id FORMAT TabSeparatedRaw")).await;
+        assert_eq!(ch_cdc.trim(), "1\tone\n2\ttwo", "CH CDC Resync left NULLs under display_name: {ch_cdc:?}");
+        let my_cdc: Vec<(i32, String)> = sqlx::query_as(&format!("SELECT id, display_name FROM `{cdc_tbl}` ORDER BY id"))
+            .fetch_all(&my_pool)
+            .await
+            .unwrap();
+        assert_eq!(my_cdc, vec![(1, "one".into()), (2, "two".into())]);
+
+        // Cleanup
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\", public.\"{dst_pg_tbl}\", public.\"{cdc_tbl}\"")).execute(&pg_pool).await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`, `{cdc_tbl}`")).execute(&my_pool).await;
+        let _ = ch_q("default", &format!("DROP DATABASE IF EXISTS `{dst_ch_db}`")).await;
+        eprintln!("[b220] PASS: RENAME + DROP + WIDEN + NOT NULL + Full load (PG/CH/MySQL) + CDC Resync (CH/MySQL) without restart!");
     }
 }

@@ -152,6 +152,25 @@ impl BqDest {
         crate::naming::cdc_watermark(t, self.store.read_state(t, source_id).await?)
     }
 
+    pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        let Some(meta) = self.store.table_meta(bare(dest_table)).await? else {
+            return Ok(None);
+        };
+        let Some(fields) = meta
+            .get("schema")
+            .and_then(|s| s.get("fields"))
+            .and_then(|f| f.as_array())
+        else {
+            return Ok(None);
+        };
+        let cols: Vec<String> = fields
+            .iter()
+            .filter_map(|f| f.get("name").and_then(|n| n.as_str()).map(String::from))
+            .filter(|c| !c.starts_with("_apitap_"))
+            .collect();
+        Ok((!cols.is_empty()).then_some(cols))
+    }
+
     /// The destination's SHAPE must match the mode — see the ClickHouse twin.
     /// Checked at run start, because an empty drain never reaches the apply.
     pub(crate) async fn precheck_mode(&self, dest_table: &str, changelog: bool) -> Result<()> {
@@ -2091,15 +2110,16 @@ mod store {
         state_fq: &str,
         table: &str,
         source_id: &str,
-        lsn: u64,
+        watermark: &str,
         rows: u64,
     ) -> String {
         format!(
             "INSERT INTO {state_fq} \
              (dest_table, source_id, cursor_col, watermark, mode, last_rows, synced_at) \
-             VALUES ('{dt}', '{sid}', '_lsn', '{lsn}', 'log_based', {rows}, CURRENT_TIMESTAMP());",
+             VALUES ('{dt}', '{sid}', '_lsn', '{wm}', 'log_based', {rows}, CURRENT_TIMESTAMP());",
             dt = sql_str(table),
             sid = sql_str(source_id),
+            wm = sql_str(watermark),
         )
     }
 
@@ -2188,6 +2208,54 @@ mod store {
                 }
                 crate::naming::StateRow::new(cell(0), cell(1), cell(2))
             }))
+        }
+
+        pub(crate) async fn read_state_texts(
+            &self,
+            pairs: &[(&str, &str)],
+        ) -> Result<HashMap<(String, String), String>> {
+            let mut out = HashMap::new();
+            if pairs.is_empty() || !self.conn.cdc_state_table_exists().await? {
+                return Ok(out);
+            }
+            for chunk in pairs.chunks(400) {
+                let dts = chunk
+                    .iter()
+                    .map(|(dt, _)| format!("'{}'", sql_str(bare(dt))))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sids = chunk
+                    .iter()
+                    .map(|(_, sid)| format!("'{}'", sql_str(sid)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "WITH s AS (SELECT dest_table, source_id, watermark, synced_at FROM {state} \
+                                WHERE dest_table IN ({dts})), \
+                     b AS (SELECT dest_table, MAX(synced_at) AS ts FROM s \
+                           WHERE source_id = '*' GROUP BY dest_table) \
+                     SELECT s.dest_table, s.source_id, s.watermark \
+                     FROM s LEFT JOIN b ON s.dest_table = b.dest_table \
+                     WHERE s.source_id IN ({sids}) \
+                       AND s.synced_at > IFNULL(b.ts, TIMESTAMP '1970-01-01') \
+                     QUALIFY ROW_NUMBER() OVER (PARTITION BY s.dest_table, s.source_id ORDER BY s.synced_at DESC) = 1",
+                    state = self.conn.state_fq(),
+                );
+                let rows = self.conn.cdc_query(&sql).await?;
+                let mut raw_map: HashMap<(String, String), String> = HashMap::new();
+                for row in rows {
+                    let cell = |i: usize| row.get(i).cloned().flatten();
+                    if let (Some(dt), Some(sid), Some(wm)) = (cell(0), cell(1), cell(2)) {
+                        raw_map.insert((dt, sid), wm);
+                    }
+                }
+                for &(dt, sid) in chunk {
+                    if let Some(w) = raw_map.get(&(bare(dt).to_string(), sid.to_string())) {
+                        out.insert((dt.to_string(), sid.to_string()), w.clone());
+                    }
+                }
+            }
+            Ok(out)
         }
 
         /// `_apitap_cdc_pending`, created on first use — outside any
@@ -2576,7 +2644,24 @@ mod store {
                         self.ensure_state_table().await?;
                         states.push((
                             bare(table).to_string(),
-                            state_insert_sql(&state, bare(table), source_id, *lsn, *rows),
+                            state_insert_sql(
+                                &state,
+                                bare(table),
+                                source_id,
+                                &lsn.to_string(),
+                                *rows,
+                            ),
+                        ));
+                    }
+                    Watermark::SetText {
+                        table,
+                        source_id,
+                        value,
+                    } => {
+                        self.ensure_state_table().await?;
+                        states.push((
+                            bare(table).to_string(),
+                            state_insert_sql(&state, bare(table), source_id, value, 0),
                         ));
                     }
                     Watermark::Clear { table, source_id } => {
@@ -3373,7 +3458,7 @@ WHEN NOT MATCHED BY TARGET AND _apitap_s._apitap_op = 'U' THEN
             ("t1".to_string(), vec![merge1.clone()]),
             ("t2".to_string(), vec![merge2.clone()]),
         ];
-        let st = |t: &str| store::state_insert_sql("`p.d._apitap_state`", t, "sid", 7, 1);
+        let st = |t: &str| store::state_insert_sql("`p.d._apitap_state`", t, "sid", "7", 1);
         // A member with no traffic has no group yet: its state makes one.
         let states = vec![
             ("t1".to_string(), st("t1")),
@@ -3565,8 +3650,13 @@ WHEN NOT MATCHED BY TARGET AND _apitap_s._apitap_op = 'U' THEN
 
             // The close puts the watermark in the same group, last, and the
             // packer never splits a group: one transaction.
-            let st =
-                store::state_insert_sql("`p.d._apitap_state`", "t", "s'1", plan.watermark(), 1);
+            let st = store::state_insert_sql(
+                "`p.d._apitap_state`",
+                "t",
+                "s'1",
+                &plan.watermark().to_string(),
+                1,
+            );
             let chunks = pack_whole_groups(
                 store::close_groups(
                     vec![("t".to_string(), sql.clone())],

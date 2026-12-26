@@ -291,23 +291,55 @@ fn with_tls_hint(e: Error, src_url: &str) -> Error {
     }
 }
 
-/// First run: capture the coordinate, then full-load every member.
-/// Returns `(watermark, per-table (rows, parallel))` — the caller writes
-/// the state rows, so no destination handle needs to cross into here.
+/// First run: read each member's ordered source column list BEFORE capturing
+/// the binlog coordinate, then full-load every member. Returns
+/// `(watermark, bootstrap_cols, per-table (rows, parallel))` — the caller
+/// writes the state rows atomically, so no destination handle needs to cross
+/// into here.
 pub(crate) async fn bootstrap<F, Fut>(
     pool: &MySqlPool,
     ctxs: &[MyCtx],
     opts: &TransferOptions,
     mut full_load: F,
-) -> Result<(u64, Vec<(u64, usize)>)>
+) -> Result<(u64, Vec<Vec<String>>, Vec<(u64, usize)>)>
 where
     F: FnMut(String, TransferOptions) -> Fut,
     Fut: std::future::Future<Output = Result<(u64, usize)>>,
 {
     mysource::precheck(pool).await?;
-    // BEFORE the load — see the module docs on why overlap beats a gap.
-    let (file, pos) = master_position(pool).await?;
-    let mark = pack_pos(&file, pos);
+    // Capture each member's ordered source column list BEFORE and AFTER
+    // reading the binlog position (up to 3 attempts) so the persisted column
+    // list is guaranteed to match the stored bootstrap watermark.
+    let mut stable: Option<(u64, Vec<Vec<String>>)> = None;
+    for _ in 0..3 {
+        let mut before_cols = Vec::with_capacity(ctxs.len());
+        for c in ctxs {
+            let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
+                Error::Transfer(format!("log_based: invalid qualified table '{}'", c.qualified))
+            })?;
+            before_cols.push(fetch_schema(pool, db, bare).await?.names);
+        }
+        // BEFORE the load — see the module docs on why overlap beats a gap.
+        let (file, pos) = master_position(pool).await?;
+        let mut after_cols = Vec::with_capacity(ctxs.len());
+        for c in ctxs {
+            let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
+                Error::Transfer(format!("log_based: invalid qualified table '{}'", c.qualified))
+            })?;
+            after_cols.push(fetch_schema(pool, db, bare).await?.names);
+        }
+        if before_cols == after_cols {
+            stable = Some((pack_pos(&file, pos), before_cols));
+            break;
+        }
+    }
+    let (mark, bootstrap_cols) = stable.ok_or_else(|| {
+        Error::Transfer(
+            "log_based: source table columns changed repeatedly while capturing bootstrap \
+             binlog position — retry once DDL finishes"
+                .into(),
+        )
+    })?;
 
     let mut out = Vec::with_capacity(ctxs.len());
     for c in ctxs {
@@ -337,7 +369,7 @@ where
         crate::progress::table_done();
         out.push(r);
     }
-    Ok((mark, out))
+    Ok((mark, bootstrap_cols, out))
 }
 
 /// Later runs: drain windows from `start` to the live stop-line, handing
@@ -363,18 +395,26 @@ pub(crate) async fn drain_windows(
     // ClickHouse replica mode: scan full single-int-PK binlog rows zero-copy
     // as `TupleCells::BinlogRaw` and transcode directly to ClickHouse RowBinary.
     raw_binlog: bool,
+    // Case-sensitive destination column names (ClickHouse, Postgres): treat
+    // case-only renames (`Email` -> `email`) as column renames on CDC.
+    dest_case_sensitive: bool,
     // Optional in-flight apply RAM backpressure (live-RAM 1-window collapse on
     // raw-binlog ClickHouse cages).
     inflight: Option<(
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         std::sync::Arc<tokio::sync::Notify>,
     )>,
-) -> Result<u64> {
+    col_states: HashMap<String, mysource::MyColState>,
+    dest_user_cols: HashMap<String, Vec<String>>,
+    member_floors: HashMap<String, u64>,
+    refused_tables: Option<std::sync::Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>>,
+) -> Result<(u64, HashMap<String, String>)> {
     let (pre_res, pos_res) = tokio::join!(mysource::precheck(pool), master_position(pool));
     pre_res?;
     let (live_file, live_pos) = pos_res?;
     let live = pack_pos(&live_file, live_pos);
     let mut stop_line = cap.map_or(live, |c| c.min(live));
+    let at_live = cap.is_none_or(|c| c >= live);
     // Follow mode (the MySQL twin of the Postgres lane's APITAP_FOLLOW_SECS):
     // the binlog drain kept a pass loop of its own — measured 196 passes in
     // 91 s at 20k/s — so the session/setup cost dominated exactly as it did on
@@ -404,7 +444,28 @@ pub(crate) async fn drain_windows(
         )));
     }
     if start >= stop_line {
-        return Ok(start);
+        let mut final_col_updates = HashMap::new();
+        // When caught up to the live position captured AFTER resolve(),
+        // every member's resolve() catalog is proved (never when capped by `cap`).
+        if at_live {
+            for c in ctxs {
+                let prev = col_states.get(&c.qualified);
+                let dcols = dest_user_cols.get(&c.qualified).map(Vec::as_slice);
+                if let Some(next) = mysource::next_mysql_col_state(
+                    prev,
+                    Some(&c.schema.names),
+                    Some(&c.schema.names),
+                    dcols,
+                    None,
+                    false,
+                    false,
+                    true,
+                ) {
+                    final_col_updates.insert(c.qualified.clone(), next.to_json());
+                }
+            }
+        }
+        return Ok((start, final_col_updates));
     }
 
     let (idx, pos) = mysource::unpack(start);
@@ -474,6 +535,11 @@ pub(crate) async fn drain_windows(
             .collect::<HashMap<_, _>>(),
         keep_old,
         raw_binlog,
+        dest_case_sensitive,
+        col_states,
+        dest_user_cols,
+        member_floors,
+        refused_tables,
         ..Default::default()
     };
     for c in ctxs {
@@ -483,6 +549,18 @@ pub(crate) async fn drain_windows(
             &c.pk_cols,
         )?);
         sess.st.schemas.insert(c.qualified.clone(), c.schema.clone());
+        // `c.schema` was read in `resolve()` strictly BEFORE `master_position`
+        // captured `live`. Record proof ONLY when not capped below `live`
+        // (`at_live == true`).
+        if at_live {
+            sess.col_proofs
+                .insert(c.qualified.clone(), c.schema.names.clone());
+        }
+        let init_live = match sess.col_states.get(&c.qualified) {
+            Some(st) => st.initial_live_cols(&c.schema.names),
+            None => mysource::LiveColState::LegacyFallback,
+        };
+        sess.live_cols.insert(c.qualified.clone(), init_live);
         sess.layouts.insert(c.qualified.clone(), l);
     }
 
@@ -502,6 +580,9 @@ pub(crate) async fn drain_windows(
     };
 
     let mut watermark = start;
+    let mut verify_rounds: u8 = 0;
+    let mut stalled_windows: u8 = 0;
+    let mut final_col_updates: HashMap<String, String> = HashMap::new();
     loop {
         if let (Some((ref inflight_bytes, ref notify)), Some(cap)) = (&inflight, cage_dyn_cap) {
             while inflight_bytes
@@ -534,44 +615,111 @@ pub(crate) async fn drain_windows(
         .await?;
         let hit_budget = o.hit_budget;
         let end = o.id.end();
-        if end == watermark && o.is_empty() {
-            // Caught up: the binlog said "nothing new". In follow mode this is
-            // not the end — roll the stop line and wait for the next change;
-            // without follow it is exactly the old break.
-            let Some(deadline) = follow else { break };
-            // SIGTERM ends the follow now (MASTER M-58).
-            if crate::shutdown::requested() || std::time::Instant::now() >= deadline {
+        let nothing_sent = end == watermark && o.is_empty() && o.mysql_col_updates.is_empty();
+        // Guard against an infinite loop of empty deadline-only windows (e.g.
+        // heartbeat-only stream that never advances past `stop_line`). Only
+        // count when nothing was sent and no spilled transaction is replaying
+        // chunks (`sess.replay.is_none()`); any row or position progress resets.
+        if !nothing_sent || end > watermark {
+            stalled_windows = 0;
+        } else if hit_budget && sess.replay.is_none() {
+            stalled_windows = stalled_windows.saturating_add(1);
+            if stalled_windows >= 3 {
+                let msg = format!(
+                    "mysql binlog: 3 consecutive windows without position progress \
+                     (watermark={watermark}, target={stop_line}); ending cycle early \
+                     without advancing column state"
+                );
+                crate::progress::note(&msg);
+                eprintln!("[log_based] {msg}");
                 break;
             }
-            let (lf, lp) = master_position(pool).await?;
-            let now = pack_pos(&lf, lp);
-            if now > stop_line {
-                stop_line = now;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        if !nothing_sent {
+            let est = o.ram_bytes_est();
+            if let Some((ref inflight_bytes, _)) = inflight {
+                inflight_bytes.fetch_add(est, std::sync::atomic::Ordering::AcqRel);
             }
-            continue;
-        }
-        let est = o.ram_bytes_est();
-        if let Some((ref inflight_bytes, _)) = inflight {
-            inflight_bytes.fetch_add(est, std::sync::atomic::Ordering::AcqRel);
-        }
-        if win_tx.send(o).await.is_err() {
-            if let Some((ref inflight_bytes, ref notify)) = inflight {
-                inflight_bytes.fetch_sub(est, std::sync::atomic::Ordering::AcqRel);
-                notify.notify_waiters();
+            if win_tx.send(o).await.is_err() {
+                if let Some((ref inflight_bytes, ref notify)) = inflight {
+                    inflight_bytes.fetch_sub(est, std::sync::atomic::Ordering::AcqRel);
+                    notify.notify_waiters();
+                }
+                // Apply task died — its JoinHandle carries the real error.
+                break;
             }
-            // Apply task died — its JoinHandle carries the real error.
-            break;
+            watermark = end;
+            // A long catch-up drains window after window; the number says which
+            // one is running, so a stalled run is distinguishable from a slow one.
+            crate::progress::next_window();
         }
-        watermark = end;
-        // A long catch-up drains window after window; the number says which
-        // one is running, so a stalled run is distinguishable from a slow one.
-        crate::progress::next_window();
         if !hit_budget {
+            // If any tracked table lost its proof during this cycle (and we
+            // are not capped by `cap`), run up to 3 verification rounds: read
+            // fresh R', then read fresh P'; if P' == watermark, R' is proved
+            // immediately; if P' > watermark, drain to P'.
+            if at_live && watermark >= stop_line && verify_rounds < 3 {
+                let unproved: Vec<String> = ctxs
+                    .iter()
+                    .filter(|c| {
+                        !sess.col_proofs.contains_key(&c.qualified)
+                            && !sess
+                                .member_floors
+                                .get(&c.qualified)
+                                .is_some_and(|&fl| watermark <= fl)
+                            && !sess
+                                .col_states
+                                .get(&c.qualified)
+                                .is_some_and(|st| st.refused)
+                    })
+                    .map(|c| c.qualified.clone())
+                    .collect();
+                if !unproved.is_empty() {
+                    verify_rounds += 1;
+                    for q in &unproved {
+                        if let Some((db, bare)) = q.split_once('.') {
+                            let sc = fetch_schema(pool, db, bare).await?;
+                            // Keep `col_proofs` strictly separate from `st.schemas`
+                            // and `layouts`: populate `st.schemas` only when absent
+                            // (never overwrite an active schema or drop `layouts`).
+                            sess.col_proofs.insert(q.clone(), sc.names.clone());
+                            sess.st.schemas.entry(q.clone()).or_insert(sc);
+                        }
+                    }
+                    let (lf, lp) = master_position(pool).await?;
+                    let p_new = pack_pos(&lf, lp);
+                    if p_new > watermark {
+                        stop_line = p_new;
+                        continue;
+                    }
+                    // P' == watermark: zero new binlog events -> R' is proved!
+                    for q in &unproved {
+                        let prev = sess.col_states.get(q);
+                        let proof = sess.col_proofs.get(q).map(Vec::as_slice);
+                        let dcols = sess.dest_user_cols.get(q).map(Vec::as_slice);
+                        if let Some(p) = proof {
+                            sess.live_cols
+                                .insert(q.clone(), mysource::LiveColState::Exact(p.to_vec()));
+                        }
+                        if let Some(next) = mysource::next_mysql_col_state(
+                            prev,
+                            proof,
+                            proof,
+                            dcols,
+                            None,
+                            false,
+                            sess.ddl_seen_in_stream.contains(q),
+                            true,
+                        ) {
+                            let json = next.to_json();
+                            sess.col_states.insert(q.clone(), next);
+                            final_col_updates.insert(q.clone(), json);
+                        }
+                    }
+                }
+            }
             let Some(deadline) = follow else {
-                // One-shot: the old shape, byte for byte.
-                if watermark >= stop_line || end < stop_line {
+                if nothing_sent || watermark >= stop_line || end < stop_line {
                     break;
                 }
                 continue;
@@ -580,16 +728,30 @@ pub(crate) async fn drain_windows(
                 break;
             }
             let (lf, lp) = master_position(pool).await?;
-            let now = pack_pos(&lf, lp);
-            if now > stop_line {
-                stop_line = now;
-            } else if watermark >= stop_line {
+            let probe = pack_pos(&lf, lp);
+            if probe > stop_line {
+                // Follow mode: re-read every tracked table's catalog strictly
+                // BEFORE capturing the new stop_line so proof stays exact.
+                // Keep `col_proofs` strictly separate from `st.schemas` and
+                // `layouts` so cached TABLE_MAP entries never outlive layouts.
+                for c in ctxs {
+                    if let Some((db, bare)) = c.qualified.split_once('.') {
+                        let sc = fetch_schema(pool, db, bare).await?;
+                        sess.col_proofs.insert(c.qualified.clone(), sc.names.clone());
+                        sess.st.schemas.entry(c.qualified.clone()).or_insert(sc);
+                    }
+                }
+                let (lf2, lp2) = master_position(pool).await?;
+                let p2 = pack_pos(&lf2, lp2);
+                stop_line = p2.max(probe);
+                verify_rounds = 0;
+            } else if nothing_sent || watermark >= stop_line {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             continue;
         }
     }
-    Ok(watermark)
+    Ok((watermark, final_col_updates))
 }
 
 #[cfg(test)]

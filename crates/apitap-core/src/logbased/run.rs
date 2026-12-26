@@ -310,6 +310,43 @@ impl Dest {
         }
     }
 
+    async fn read_state_text(&self, dest_table: &str, source_id: &str) -> Result<Option<String>> {
+        let row = match self {
+            Dest::Pg(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::Ch(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::My(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::Ice(d) => d.store().read_state(dest_table, source_id).await?,
+            Dest::Bq(d) => {
+                let bare = dest_table.rsplit_once('.').map_or(dest_table, |(_, b)| b);
+                d.store().read_state(bare, source_id).await?
+            }
+        };
+        Ok(row.and_then(|r| r.watermark().map(str::to_string)))
+    }
+
+    async fn read_state_texts(
+        &self,
+        pairs: &[(&str, &str)],
+    ) -> Result<HashMap<(String, String), String>> {
+        match self {
+            Dest::Pg(d) => d.store().read_state_texts(pairs).await,
+            Dest::Ch(d) => d.store().read_state_texts(pairs).await,
+            Dest::My(d) => d.store().read_state_texts(pairs).await,
+            Dest::Ice(d) => d.store().read_state_texts(pairs).await,
+            Dest::Bq(d) => d.store().read_state_texts(pairs).await,
+        }
+    }
+
+    async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
+        match self {
+            Dest::Pg(d) => d.user_columns(dest_table).await,
+            Dest::Ch(d) => d.user_columns(dest_table).await,
+            Dest::My(d) => d.user_columns(dest_table).await,
+            Dest::Ice(d) => d.user_columns(dest_table).await,
+            Dest::Bq(d) => d.user_columns(dest_table).await,
+        }
+    }
+
     /// The source relation oid this member was bootstrapped from, if the
     /// destination recorded one (N7). BigQuery records none yet: there the
     /// drain's in-stream check is the only one.
@@ -1604,7 +1641,7 @@ async fn run_group_mysql(
             let su = src_url.to_string();
             let du = dst_url.to_string();
             let run_c = tenure.run().clone();
-            let (mark, out) = myrun::bootstrap(&pool, &ctxs, opts, |table_arg, mut o2| {
+            let (mark, bootstrap_cols, out) = myrun::bootstrap(&pool, &ctxs, opts, |table_arg, mut o2| {
                 // The Postgres bootstrap defaults a ClickHouse ORDER BY to the
                 // key; this one never did, so a composite or text key landed
                 // ORDER BY tuple(): every window's delete scanned the table, and
@@ -1651,9 +1688,16 @@ async fn run_group_mysql(
                 } else {
                     None
                 };
-            for (c, (rows, _)) in ctxs.iter().zip(&out) {
+            for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
                 let extra = mysnap_mark.clone();
+                let col_state_json =
+                    mysource::MyColState::from_cols(&bcols, false, false).to_json();
+                let cols_mark = Watermark::SetText {
+                    table: c.dest_table.clone(),
+                    source_id: mysource::mysql_cols_source_id(&c.source_id),
+                    value: col_state_json,
+                };
                 let finished = async {
                     let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
                     let m = dest
@@ -1669,8 +1713,9 @@ async fn run_group_mysql(
                             ob,
                         )
                         .await?;
-                    let mut wmarks = Vec::with_capacity(2);
+                    let mut wmarks = Vec::with_capacity(3);
                     wmarks.push(m);
+                    wmarks.push(cols_mark);
                     if let Some(ex) = extra {
                         wmarks.push(ex);
                     }
@@ -1693,139 +1738,330 @@ async fn run_group_mysql(
             return Ok(out);
         }
 
-        // Drain from the group minimum — members ahead converge idempotently.
-        let wm = marks
-            .iter()
-            .flatten()
-            .copied()
-            .min()
-            .map_or(0, CdcWatermark::get);
-        // Each member's own position (M-55): see `member_cap`.
-        let floors: Vec<u64> = marks
-            .iter()
-            .map(|m| m.map_or(0, CdcWatermark::get))
-            .collect();
-        let cap = member_cap(wm, &floors);
-        let seed = ctxs
-            .iter()
-            .map(|c| c.source_id.as_str())
-            .collect::<Vec<_>>()
-            .join("\x1e");
-        // The overlap budget. G1.3 gave this lane the FULL budget because its
-        // drain and apply did not overlap — they do now (`run_overlapped`
-        // below, with a window queued in `win_tx`), so a window draining, one
-        // queued and one applying are resident together, each ~3x its byte
-        // count: about 260 MB at the 256 MB cap's 29 MB full budget (MASTER
-        // M-61). The halved budget is what the overlapped Postgres lanes use.
-        let budget = dest.my_cdc_window_bytes();
-
         // Armed for the incremental drain only — the bootstrap branch above returns
         // before reaching here. See `crate::shutdown` and the note in `drain_group`.
         let _stop = crate::shutdown::Guard::install();
 
-        if let Some(res) = crate::logbased::mysnap::try_mysql_snapshot_catchup(
-            src_url,
-            &pool,
-            &tenure,
-            &ctxs,
-            wm,
-            cap,
-            opts.changelog,
-        )
-        .await?
-        {
-            stamp(&tenure, &adopt, server).await?;
-            return Ok::<Vec<(u64, usize)>, Error>(res);
-        }
+        // When group members sit at different watermarks (`cap.is_some()`), run
+        // consecutive passes within this SAME cycle (recomputing member floors,
+        // re-reading fresh catalog `R` before `P`, and re-reading `col_states`
+        // on each subsequent pass) until one final uncapped pass
+        // (`cap.is_none()`) finishes at the live position `P` with full column
+        // proof. Bounded by `ctxs.len() + 1` passes; SIGTERM or error stops
+        // immediately.
+        let mut pass_ctxs = ctxs;
+        let mut total_rows = vec![0u64; pass_ctxs.len()];
+        let max_passes = pass_ctxs.len().saturating_add(1);
+        for pass in 0..max_passes {
+            if pass > 0 {
+                // Re-read member watermarks and fresh source catalog `R`
+                // strictly BEFORE the next pass captures `master_position` (`P`).
+                marks.clear();
+                for c in &pass_ctxs {
+                    let m = dest.read_state(&c.dest_table, &c.source_id).await?;
+                    marks.push(m);
+                }
+                for c in &mut pass_ctxs {
+                    if let Some((db, bare)) = c.qualified.split_once('.') {
+                        c.schema = mysource::fetch_schema(&pool, db, bare).await?;
+                    }
+                }
+            }
 
-        if let Some(res) = crate::logbased::mypar::try_parallel_mysql_catchup(
-            src_url,
-            &pool,
-            &tenure,
-            &ctxs,
-            wm,
-            cap,
-            &seed,
-            opts.changelog,
-        )
-        .await?
-        {
-            stamp(&tenure, &adopt, server).await?;
-            return Ok::<Vec<(u64, usize)>, Error>(res);
-        }
+            // Load per-member ordered MySQL column state in ONE batched destination
+            // query per group (and destination user columns ONLY for tables upgraded
+            // from older releases that do not yet have a stored `server-identity:mysql-cols:` row).
+            let mut col_states: HashMap<String, mysource::MyColState> = HashMap::new();
+            let mut dest_user_cols: HashMap<String, Vec<String>> = HashMap::new();
+            let col_sids: Vec<String> = pass_ctxs
+                .iter()
+                .map(|c| mysource::mysql_cols_source_id(&c.source_id))
+                .collect();
+            let col_pairs: Vec<(&str, &str)> = pass_ctxs
+                .iter()
+                .zip(&col_sids)
+                .map(|(c, sid)| (c.dest_table.as_str(), sid.as_str()))
+                .collect();
+            let stored_texts = dest.read_state_texts(&col_pairs).await?;
+            for (c, sid) in pass_ctxs.iter().zip(&col_sids) {
+                if let Some(raw) = stored_texts.get(&(c.dest_table.clone(), sid.clone())) {
+                    let st = mysource::MyColState::parse_json(raw.trim()).map_err(|e| {
+                        Error::Transfer(format!(
+                            "log_based: invalid mysql-cols metadata for {}: {e} — \
+                             clear this table's apitap state (or run Resync) to re-bootstrap",
+                            c.qualified
+                        ))
+                    })?;
+                    if st.refused {
+                        return Err(Error::InvalidInput(mysource::mysql_refused_error_for_state(
+                            &c.qualified,
+                            c.schema.names.len(),
+                            &st,
+                        )));
+                    }
+                    col_states.insert(c.qualified.clone(), st);
+                } else if let Some(dcols) = dest.user_columns(&c.dest_table).await? {
+                    dest_user_cols.insert(c.qualified.clone(), dcols);
+                }
+            }
 
-        // G1.2: the SAME overlapped shape as the Postgres lane — the binlog
-        // drain keeps decoding window N+1 while a spawned apply task lands
-        // window N (one unit per member; `apply_windows` batches the group
-        // close), instead of waiting for every member's apply before the next
-        // drain. `None` = no Postgres pool: MySQL windows have no
-        // TOAST-unchanged refetch to resolve.
-        let members: Vec<crate::logbased::dest_bq::Member> = ctxs
-            .iter()
-            .map(|c| {
-                (
-                    c.dest_table.clone(),
-                    c.qualified.clone(),
-                    c.source_id.clone(),
-                )
-            })
-            .collect();
-        let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
-        let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
-        let (durable_tx, _durable_rx) = tokio::sync::watch::channel::<u64>(wm);
-        let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
-        let inflight = raw_binlog.then(|| {
-            (
-                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                Arc::new(tokio::sync::Notify::new()),
-            )
-        });
-        if let Dest::Ice(ice) = tenure.dest() {
-            ice.set_batch_commits(true);
-        }
-        let apply = AbortOnDrop::spawn(apply_windows(
-            tenure.clone(),
-            None,
-            members,
-            floors,
-            win_rx,
-            applied_tx,
-            durable_tx,
-            inflight.clone(),
-        ));
-        let drained = run_overlapped(
-            async {
-                myrun::drain_windows(
+            // Drain from the group minimum — members ahead converge idempotently.
+            let wm = marks
+                .iter()
+                .flatten()
+                .copied()
+                .min()
+                .map_or(0, CdcWatermark::get);
+            // Each member's own position (M-55): see `member_cap`.
+            let floors: Vec<u64> = marks
+                .iter()
+                .map(|m| m.map_or(0, CdcWatermark::get))
+                .collect();
+            let member_floors: HashMap<String, u64> = pass_ctxs
+                .iter()
+                .zip(&floors)
+                .map(|(c, &fl)| (c.qualified.clone(), fl))
+                .collect();
+            let cap = member_cap(wm, &floors);
+            let seed = pass_ctxs
+                .iter()
+                .map(|c| c.source_id.as_str())
+                .collect::<Vec<_>>()
+                .join("\x1e");
+            // The overlap budget. G1.3 gave this lane the FULL budget because its
+            // drain and apply did not overlap — they do now (`run_overlapped`
+            // below, with a window queued in `win_tx`), so a window draining, one
+            // queued and one applying are resident together, each ~3x its byte
+            // count: about 260 MB at the 256 MB cap's 29 MB full budget (MASTER
+            // M-61). The halved budget is what the overlapped Postgres lanes use.
+            let budget = dest.my_cdc_window_bytes();
+
+            // Fast-path accelerators only when uncapped (`cap.is_none()`) and
+            // every member already has an exact, non-pending stored column list
+            // matching the current catalog.
+            let fast_path_cols_ok = cap.is_none()
+                && pass_ctxs.iter().all(|c| {
+                    col_states.get(&c.qualified).is_some_and(|st| {
+                        !st.ddl_pending && !st.refused && st.matches_exact(&c.schema.names)
+                    })
+                });
+
+            if fast_path_cols_ok {
+                if let Some(res) = Box::pin(crate::logbased::mysnap::try_mysql_snapshot_catchup(
                     src_url,
                     &pool,
-                    &ctxs,
+                    &tenure,
+                    &pass_ctxs,
+                    wm,
+                    cap,
+                    opts.changelog,
+                ))
+                .await?
+                {
+                    stamp(&tenure, &adopt, server).await?;
+                    let merged: Vec<(u64, usize)> = total_rows
+                        .into_iter()
+                        .zip(res)
+                        .map(|(prev, (r, par))| (prev + r, par))
+                        .collect();
+                    return Ok::<Vec<(u64, usize)>, Error>(merged);
+                }
+
+                if let Some(res) = Box::pin(crate::logbased::mypar::try_parallel_mysql_catchup(
+                    src_url,
+                    &pool,
+                    &tenure,
+                    &pass_ctxs,
                     wm,
                     cap,
                     &seed,
-                    my_window_secs(),
-                    budget,
                     opts.changelog,
-                    win_tx,
-                    false,
-                    raw_binlog,
-                    inflight,
+                ))
+                .await?
+                {
+                    stamp(&tenure, &adopt, server).await?;
+                    let merged: Vec<(u64, usize)> = total_rows
+                        .into_iter()
+                        .zip(res)
+                        .map(|(prev, (r, par))| (prev + r, par))
+                        .collect();
+                    return Ok::<Vec<(u64, usize)>, Error>(merged);
+                }
+            }
+
+            // G1.2: the SAME overlapped shape as the Postgres lane — the binlog
+            // drain keeps decoding window N+1 while a spawned apply task lands
+            // window N (one unit per member; `apply_windows` batches the group
+            // close), instead of waiting for every member's apply before the next
+            // drain. `None` = no Postgres pool: MySQL windows have no
+            // TOAST-unchanged refetch to resolve.
+            let members: Vec<crate::logbased::dest_bq::Member> = pass_ctxs
+                .iter()
+                .map(|c| {
+                    (
+                        c.dest_table.clone(),
+                        c.qualified.clone(),
+                        c.source_id.clone(),
+                    )
+                })
+                .collect();
+            let (win_tx, win_rx) = tokio::sync::mpsc::channel::<DrainOutcome>(window_depth());
+            let (applied_tx, _applied_rx) = tokio::sync::watch::channel::<u64>(wm);
+            let (durable_tx, _durable_rx) = tokio::sync::watch::channel::<u64>(wm);
+            let raw_binlog = !opts.changelog && matches!(tenure.dest(), Dest::Ch(_));
+            let dest_case_sensitive = matches!(tenure.dest(), Dest::Ch(_) | Dest::Pg(_));
+            let inflight = raw_binlog.then(|| {
+                (
+                    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    Arc::new(tokio::sync::Notify::new()),
                 )
-                .await
-                .map(|_| ())
-            },
-            apply,
-        )
-        .await;
-        if let Dest::Ice(ice) = tenure.dest() {
-            ice.set_batch_commits(false);
+            });
+            let refused_tables =
+                Arc::new(std::sync::Mutex::new(Vec::<(String, Option<(String, String)>)>::new()));
+            let final_col_updates_cell =
+                Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+            if let Dest::Ice(ice) = tenure.dest() {
+                ice.set_batch_commits(true);
+            }
+            let apply = AbortOnDrop::spawn(apply_windows(
+                tenure.clone(),
+                None,
+                members,
+                floors,
+                win_rx,
+                applied_tx,
+                durable_tx,
+                inflight.clone(),
+            ));
+            let drained = Box::pin(run_overlapped(
+                async {
+                    let (_, final_updates) = Box::pin(myrun::drain_windows(
+                        src_url,
+                        &pool,
+                        &pass_ctxs,
+                        wm,
+                        cap,
+                        &seed,
+                        my_window_secs(),
+                        budget,
+                        opts.changelog,
+                        win_tx,
+                        false,
+                        raw_binlog,
+                        dest_case_sensitive,
+                        inflight,
+                        col_states,
+                        dest_user_cols,
+                        member_floors,
+                        Some(refused_tables.clone()),
+                    ))
+                    .await?;
+                    if !final_updates.is_empty() {
+                        if let Ok(mut guard) = final_col_updates_cell.lock() {
+                            *guard = final_updates;
+                        }
+                    }
+                    Ok(())
+                },
+                apply,
+            ))
+            .await;
+            if let Dest::Ice(ice) = tenure.dest() {
+                ice.set_batch_commits(false);
+                if drained.is_err() {
+                    ice.abort_pending_commits().await;
+                }
+            }
             if drained.is_err() {
-                ice.abort_pending_commits().await;
+                let refused_list: Vec<(String, Option<(String, String)>)> = refused_tables
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                for (rq, renamed_pair) in refused_list {
+                    if let Some(c) = pass_ctxs.iter().find(|c| c.qualified == rq) {
+                        let sid = mysource::mysql_cols_source_id(&c.source_id);
+                        let cur = dest
+                            .read_state_text(&c.dest_table, &sid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|s| mysource::MyColState::parse_json(s.trim()).ok())
+                            .unwrap_or_else(mysource::MyColState::refused_only);
+                        let latched = cur.with_refused_rename(renamed_pair);
+                        let json = latched.to_json();
+                        {
+                            let save_res: Result<()> = async {
+                                let h = tenure.open(&[c.dest_table.as_str()]).await?;
+                                tenure
+                                    .close(
+                                        h,
+                                        vec![Watermark::SetText {
+                                            table: c.dest_table.clone(),
+                                            source_id: sid,
+                                            value: json,
+                                        }],
+                                    )
+                                    .await
+                            }
+                            .await;
+                            if let Err(se) = save_res {
+                                let msg = format!(
+                                    "log_based: failed saving schema-refusal flag for {}: {se}",
+                                    c.qualified
+                                );
+                                crate::progress::note(&msg);
+                                eprintln!("[log_based] {msg}");
+                            }
+                        }
+                    }
+                }
+            }
+            let drained = drained?;
+            for (tot, r) in total_rows.iter_mut().zip(drained) {
+                *tot += r;
+            }
+
+            // Persist any proved `server-identity:mysql-cols:` updates produced on
+            // the caught-up shortcut (`start >= stop_line`) or on a verification
+            // round where `P' == watermark` (only tables whose state actually changed).
+            let final_col_updates = final_col_updates_cell
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !final_col_updates.is_empty() {
+                let mut tables_to_open: Vec<&str> = Vec::new();
+                let mut marks_to_write: Vec<Watermark> = Vec::new();
+                for c in &pass_ctxs {
+                    if let Some(json) = final_col_updates.get(&c.qualified) {
+                        tables_to_open.push(c.dest_table.as_str());
+                        marks_to_write.push(Watermark::SetText {
+                            table: c.dest_table.clone(),
+                            source_id: mysource::mysql_cols_source_id(&c.source_id),
+                            value: json.clone(),
+                        });
+                    }
+                }
+                if !marks_to_write.is_empty() {
+                    if matches!(dest.as_ref(), Dest::Ice(_)) {
+                        // Iceberg commits table properties per table.
+                        for (dt, mark) in tables_to_open.into_iter().zip(marks_to_write) {
+                            let h = tenure.open(&[dt]).await?;
+                            tenure.close(h, vec![mark]).await?;
+                        }
+                    } else {
+                        let h = tenure.open(&tables_to_open).await?;
+                        tenure.close(h, marks_to_write).await?;
+                    }
+                }
+            }
+
+            if cap.is_none() || crate::shutdown::requested() {
+                break;
             }
         }
-        let drained = drained?;
 
         stamp(&tenure, &adopt, server).await?;
-        Ok::<Vec<(u64, usize)>, Error>(drained.into_iter().map(|r| (r, 1)).collect())
+        Ok::<Vec<(u64, usize)>, Error>(total_rows.into_iter().map(|r| (r, 1)).collect())
     }
     .await;
     // Waits for every open unit, stops and joins the keeper, then per member
@@ -1842,11 +2078,17 @@ async fn run_group_mysql(
 async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&'a str, &'a str)>) {
     for (table, source_id) in members {
         if let Ok(h) = tenure.open(&[table]).await {
-            let mark = Watermark::Clear {
+            let mut marks = vec![Watermark::Clear {
                 table: table.into(),
                 source_id: source_id.into(),
-            };
-            let _ = tenure.close(h, vec![mark]).await;
+            }];
+            if source_id.starts_with("mysql:") {
+                marks.push(Watermark::Clear {
+                    table: table.into(),
+                    source_id: mysource::mysql_cols_source_id(source_id),
+                });
+            }
+            let _ = tenure.close(h, marks).await;
         }
     }
 }
@@ -2882,18 +3124,21 @@ async fn close_prefix_window(
     t: &Tenure<Dest>,
     dest: &Dest,
     members: &[crate::logbased::dest_bq::Member],
-    per: Vec<(u64, Option<Watermark>, u64)>,
+    per: Vec<(u64, Vec<Watermark>, u64)>,
     rows_per: &mut [u64],
     applied_tx: &tokio::sync::watch::Sender<u64>,
     durable_tx: &tokio::sync::watch::Sender<u64>,
     end: u64,
 ) -> Result<()> {
-    // Members that skipped the window (already past it) carry no mark.
-    let marked: Vec<usize> = (0..per.len()).filter(|&i| per[i].1.is_some()).collect();
+    // Members that skipped the window (already past it) carry no marks.
+    let marked: Vec<usize> = (0..per.len()).filter(|&i| !per[i].1.is_empty()).collect();
     if !marked.is_empty() {
         let e0 = marked.iter().map(|&i| per[i].2).min().unwrap_or(0);
         let tables: Vec<&str> = marked.iter().map(|&i| members[i].0.as_str()).collect();
-        let marks: Vec<Watermark> = marked.iter().filter_map(|&i| per[i].1.clone()).collect();
+        let marks: Vec<Watermark> = marked
+            .iter()
+            .flat_map(|&i| per[i].1.iter().cloned())
+            .collect();
         let h = t.open_at(&tables, Some(e0)).await?;
         t.close(h, marks).await?;
     }
@@ -3012,7 +3257,18 @@ async fn apply_windows(
                     return Err(mismatch());
                 };
                 let applied = dest.apply_group(u, &members, &o, lanes).await?;
-                let (rows, marks): (Vec<u64>, Vec<Watermark>) = applied.into_iter().unzip();
+                let (rows, mut marks): (Vec<u64>, Vec<Watermark>) = applied.into_iter().unzip();
+                for (i, (dt, q, sid)) in members.iter().enumerate() {
+                    if o.id.ver() > floors[i] {
+                        if let Some(val) = o.mysql_col_updates.get(q) {
+                            marks.push(Watermark::SetText {
+                                table: dt.clone(),
+                                source_id: mysource::mysql_cols_source_id(sid),
+                                value: val.clone(),
+                            });
+                        }
+                    }
+                }
                 t.close(h, marks).await?;
                 Ok(rows)
             }
@@ -3065,7 +3321,7 @@ async fn apply_windows(
             // deadline passed un-renewed refuses the whole close and the
             // window replays — never a fresh group pin blessing skipped parts.
             // A member that skipped the window (already past it) has no mark.
-            let marked: Vec<_> = done.iter().filter(|(_, _, m, _)| m.is_some()).collect();
+            let marked: Vec<_> = done.iter().filter(|(_, _, m, _)| !m.is_empty()).collect();
             let closed: Result<()> = if marked.is_empty() {
                 Ok(())
             } else {
@@ -3074,8 +3330,10 @@ async fn apply_windows(
                     .iter()
                     .map(|(i, _, _, _)| members[*i].0.as_str())
                     .collect();
-                let marks: Vec<Watermark> =
-                    marked.iter().filter_map(|(_, _, m, _)| m.clone()).collect();
+                let marks: Vec<Watermark> = marked
+                    .iter()
+                    .flat_map(|(_, _, ms, _)| ms.iter().cloned())
+                    .collect();
                 async {
                     let h = t.open_at(&tables, Some(e0)).await?;
                     t.close(h, marks).await
@@ -3115,7 +3373,7 @@ async fn apply_windows(
                 o: DrainOutcome,
                 _guard: Option<InflightApplyGuard>,
                 id: u64,
-            ) -> Result<(u64, Vec<(u64, Option<Watermark>, u64)>, u64)> {
+            ) -> Result<(u64, Vec<(u64, Vec<Watermark>, u64)>, u64)> {
                 let mut per = Vec::with_capacity(members.len());
                 let end = o.id.end();
                 for (i, (dt, q, sid)) in members.iter().enumerate() {
@@ -3129,7 +3387,7 @@ async fn apply_windows(
             let mut expected = 0u64;
             let mut done: std::collections::BTreeMap<
                 u64,
-                (Vec<(u64, Option<Watermark>, u64)>, u64),
+                (Vec<(u64, Vec<Watermark>, u64)>, u64),
             > = std::collections::BTreeMap::new();
             let mut inflight = futures::stream::FuturesUnordered::new();
             // The window this arm was entered with goes in FIRST: the old
@@ -3349,7 +3607,15 @@ pub(super) async fn apply_member(
         let (n, m) = dest
             .apply(&mut h.unit, dest_table, qualified, source_id, o, src)
             .await?;
-        t.close(h, vec![m]).await?;
+        let mut marks = vec![m];
+        if let Some(val) = o.mysql_col_updates.get(qualified) {
+            marks.push(Watermark::SetText {
+                table: dest_table.to_string(),
+                source_id: mysource::mysql_cols_source_id(source_id),
+                value: val.clone(),
+            });
+        }
+        t.close(h, marks).await?;
         Ok(n)
     }
     .await;
@@ -3370,11 +3636,11 @@ async fn apply_member_pending(
     o: &DrainOutcome,
     src: Option<&PgPool>,
     floor: u64,
-) -> Result<(u64, Option<Watermark>, u64)> {
+) -> Result<(u64, Vec<Watermark>, u64)> {
     // Already past this window (M-55): nothing applied, no mark — its stored
     // watermark stays where it is rather than moving back to this window's.
     if o.id.ver() <= floor {
-        return Ok((0, None, u64::MAX));
+        return Ok((0, Vec::new(), u64::MAX));
     }
     let mut h = t.open(&[dest_table]).await?;
     let (n, m) = t
@@ -3386,7 +3652,15 @@ async fn apply_member_pending(
         _ => 0,
     };
     t.close(h, Vec::new()).await?;
-    Ok((n, Some(m), e0))
+    let mut marks = vec![m];
+    if let Some(val) = o.mysql_col_updates.get(qualified) {
+        marks.push(Watermark::SetText {
+            table: dest_table.to_string(),
+            source_id: mysource::mysql_cols_source_id(source_id),
+            value: val.clone(),
+        });
+    }
+    Ok((n, marks, e0))
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────
