@@ -1797,6 +1797,7 @@ async fn run_group_mysql(
                             &c.qualified,
                             c.schema.names.len(),
                             &st,
+                            opts.changelog,
                         )));
                     }
                     col_states.insert(c.qualified.clone(), st);

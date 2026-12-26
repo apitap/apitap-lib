@@ -899,26 +899,47 @@ fn format_col_preview(cols: &[String]) -> String {
     }
 }
 
-/// Error message when a non-changelog CDC table renamed a column in MySQL.
-pub(crate) fn mysql_renamed_error(q: &str, old_n: &str, new_n: &str) -> String {
-    format!(
-        "log_based: {q} renamed column `{old_n}` to `{new_n}` in the binlog — existing \
-         destination rows keep values under `{old_n}` and would be NULL under `{new_n}`, \
-         so changing columns again will not recover it. Recovery: run Resync for this \
-         table (or Resync all, or clear this table's apitap state) to re-bootstrap from \
-         its current schema."
-    )
+fn mysql_recovery_text(changelog: bool) -> &'static str {
+    if changelog {
+        "Recovery: run Resync all (which permanently deletes the change history \
+         already stored in ClickHouse) to re-bootstrap from its current schema."
+    } else {
+        "Recovery: run Resync for this table (or Resync all, or clear this table's \
+         apitap state) to re-bootstrap from its current schema."
+    }
+}
+
+/// Error message when a MySQL CDC or changelog table hits a refused column rename.
+/// Preserves the exact substrings matched by the console `errorDoctor.js`:
+/// ``log_based: {q} renamed column `{old_n}` to `{new_n}` in the binlog``
+/// and `changing columns again will not recover it`.
+pub(crate) fn mysql_renamed_error(q: &str, old_n: &str, new_n: &str, changelog: bool) -> String {
+    let recovery = mysql_recovery_text(changelog);
+    if changelog {
+        format!(
+            "log_based: {q} renamed column `{old_n}` to `{new_n}` in the binlog — \
+             `{old_n}` still exists in the source catalog, so applying rows across this \
+             change could mix column values or hide a PII rename, and changing columns \
+             again will not recover it. {recovery}"
+        )
+    } else {
+        format!(
+            "log_based: {q} renamed column `{old_n}` to `{new_n}` in the binlog — existing \
+             destination rows keep values under `{old_n}` and would be NULL under `{new_n}`, \
+             so changing columns again will not recover it. {recovery}"
+        )
+    }
 }
 
 /// Error message when a table is already latched as refused after an unsafe
-/// concurrent schema change.
-pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize) -> String {
+/// schema change.
+pub(crate) fn mysql_refused_error(q: &str, catalog_len: usize, changelog: bool) -> String {
+    let recovery = mysql_recovery_text(changelog);
     format!(
         "log_based: {q} has {catalog_len} columns in the source catalog but the binlog \
          events in this window cannot be applied because this table was previously refused \
          after a schema change while rows were being written — changing columns again will \
-         not recover it. Recovery: run Resync for this table (or Resync all, or clear this \
-         table's apitap state) to re-bootstrap from its current schema."
+         not recover it. {recovery}"
     )
 }
 
@@ -926,11 +947,12 @@ pub(crate) fn mysql_refused_error_for_state(
     q: &str,
     catalog_len: usize,
     st: &MyColState,
+    changelog: bool,
 ) -> String {
     if let Some((ref old_n, ref new_n)) = st.renamed {
-        mysql_renamed_error(q, old_n, new_n)
+        mysql_renamed_error(q, old_n, new_n, changelog)
     } else {
-        mysql_refused_error(q, catalog_len)
+        mysql_refused_error(q, catalog_len, changelog)
     }
 }
 
@@ -1014,13 +1036,7 @@ fn check_mysql_dropped_readd(
             .iter()
             .any(|c| c.eq_ignore_ascii_case(dname))
         {
-            let recovery = if changelog {
-                "Recovery: run Resync all (which permanently deletes the change history \
-                 already stored in ClickHouse) to re-bootstrap from its current schema."
-            } else {
-                "Recovery: run Resync for this table (or Resync all, or clear this table's \
-                 apitap state) to re-bootstrap from its current schema."
-            };
+            let recovery = mysql_recovery_text(changelog);
             return Err(format!(
                 "log_based: {q} has {} columns in the source catalog but the binlog \
                  events in this window include DROP COLUMN {dname} followed by re-adding \
@@ -1066,17 +1082,41 @@ pub(crate) fn check_mysql_table_map_cols(
     dest_user_cols: Option<&[String]>,
     ddl_seen_in_stream: bool,
 ) -> std::result::Result<(), String> {
+    check_mysql_table_map_cols_with_mode(
+        q,
+        map_ncols,
+        sc_names,
+        stored,
+        dest_user_cols,
+        ddl_seen_in_stream,
+        false,
+    )
+}
+
+pub(crate) fn check_mysql_table_map_cols_with_mode(
+    q: &str,
+    map_ncols: usize,
+    sc_names: &[String],
+    stored: Option<&MyColState>,
+    dest_user_cols: Option<&[String]>,
+    ddl_seen_in_stream: bool,
+    changelog: bool,
+) -> std::result::Result<(), String> {
+    let recovery = mysql_recovery_text(changelog);
     if let Some(st) = stored.filter(|st| st.refused) {
-        return Err(mysql_refused_error_for_state(q, sc_names.len(), st));
+        return Err(mysql_refused_error_for_state(
+            q,
+            sc_names.len(),
+            st,
+            changelog,
+        ));
     }
     if map_ncols > sc_names.len() {
         return Err(format!(
             "log_based: {q} has {} columns in the source catalog \
              but the binlog events in this window describe {} — \
              the table's definition changed while rows were being written, \
-             so changing columns again will not recover it. \
-             Recovery: run Resync for this table (or Resync all, or clear \
-             this table's apitap state) to re-bootstrap from its current schema.",
+             so changing columns again will not recover it. {recovery}",
             sc_names.len(),
             map_ncols
         ));
@@ -1089,9 +1129,7 @@ pub(crate) fn check_mysql_table_map_cols(
                      but the binlog events in this window describe {} while a \
                      prior DDL on this table is still pending — matching by \
                      position across concurrent column changes is unsafe, and \
-                     changing columns again will not recover it. Recovery: run \
-                     Resync for this table (or Resync all, or clear this table's \
-                     apitap state) to re-bootstrap from its current schema.",
+                     changing columns again will not recover it. {recovery}",
                     sc_names.len(),
                     map_ncols
                 ));
@@ -1102,9 +1140,7 @@ pub(crate) fn check_mysql_table_map_cols(
                      but the binlog events in this window describe {} — a column \
                      was added or moved before the end of the table while rows \
                      were being written, so changing columns again will not \
-                     recover it. Recovery: run Resync for this table (or Resync \
-                     all, or clear this table's apitap state) to re-bootstrap \
-                     from its current schema (previously tracked columns: {}).",
+                     recover it. {recovery} (previously tracked columns: {})",
                     sc_names.len(),
                     map_ncols,
                     st.format_tracked_summary()
@@ -1122,9 +1158,7 @@ pub(crate) fn check_mysql_table_map_cols(
                      but the binlog events in this window describe {} and no \
                      saved source column order or destination column list is \
                      available to verify that new columns were added at the end — \
-                     changing columns again will not recover it. Recovery: run \
-                     Resync for this table (or Resync all, or clear this table's \
-                     apitap state) to re-bootstrap from its current schema.",
+                     changing columns again will not recover it. {recovery}",
                     sc_names.len(),
                     map_ncols
                 ));
@@ -1148,9 +1182,7 @@ pub(crate) fn check_mysql_table_map_cols(
                      leading catalog columns do not match the destination table's \
                      columns — a column was added or moved before the end of the \
                      table while rows were being written, so changing columns \
-                     again will not recover it. Recovery: run Resync for this \
-                     table (or Resync all, or clear this table's apitap state) \
-                     to re-bootstrap from its current schema.",
+                     again will not recover it. {recovery}",
                     sc_names.len(),
                     map_ncols
                 ));
@@ -1171,10 +1203,8 @@ pub(crate) fn check_mysql_table_map_cols(
                  but the binlog events in this window were written before a \
                  column-order change — matching pre-DDL rows against the \
                  reordered catalog would shift values into the wrong columns, \
-                 so changing columns again will not recover it. Recovery: run \
-                 Resync for this table (or Resync all, or clear this table's \
-                 apitap state) to re-bootstrap from its current schema \
-                 (previously tracked layout: {}).",
+                 so changing columns again will not recover it. {recovery} \
+                 (previously tracked layout: {})",
                 sc_names.len(),
                 st.format_tracked_summary()
             ));
@@ -2108,6 +2138,7 @@ pub(crate) async fn drain_binlog(
                                 &q,
                                 sc.names.len(),
                                 st,
+                                changelog,
                             )));
                         }
                         if let Some(ref full_names) = map.col_names {
@@ -2138,7 +2169,7 @@ pub(crate) async fn drain_binlog(
                                                         Some((want.clone(), new_n.clone())),
                                                     );
                                                     return Err(Error::InvalidInput(
-                                                        mysql_renamed_error(&q, want, new_n),
+                                                        mysql_renamed_error(&q, want, new_n, changelog),
                                                     ));
                                                 }
                                             }
@@ -2150,10 +2181,9 @@ pub(crate) async fn drain_binlog(
                                             "log_based: {q} has {} columns in the source catalog \
                                              but the binlog events in this window include a column \
                                              ({missing}) that no longer exists in the source catalog — \
-                                             changing columns again will not recover it. Recovery: run \
-                                             Resync for this table (or Resync all, or clear this table's \
-                                             apitap state) to re-bootstrap from its current schema.",
-                                            sc.names.len()
+                                             changing columns again will not recover it. {}",
+                                            sc.names.len(),
+                                            mysql_recovery_text(changelog),
                                         ))
                                     })?;
                                     (Arc::new(r), true)
@@ -2168,12 +2198,11 @@ pub(crate) async fn drain_binlog(
                                             "log_based: {q} has {} columns in the source catalog \
                                              but the binlog events in this window describe {} and do not \
                                              cover the primary key ({}) — changing columns again will not \
-                                             recover it. Recovery: run Resync for this table (or Resync \
-                                             all, or clear this table's apitap state) to re-bootstrap \
-                                             from its current schema.",
+                                             recover it. {}",
                                             sc.names.len(),
                                             map.cols.len(),
-                                            keys.join(", ")
+                                            keys.join(", "),
+                                            mysql_recovery_text(changelog),
                                         ))
                                     },
                                 )?);
@@ -2235,13 +2264,11 @@ pub(crate) async fn drain_binlog(
                                              columns while tracked binlog layout has {} — an \
                                              unlogged or out-of-band schema change occurred while \
                                              rows were being written, so changing columns again \
-                                             will not recover it. Recovery: run Resync for this \
-                                             table (or Resync all, or clear this table's apitap \
-                                             state) to re-bootstrap from its current schema \
-                                             (previously tracked layout: {}).",
+                                             will not recover it. {} (previously tracked layout: {}).",
                                             sc.names.len(),
                                             map.cols.len(),
                                             live.len(),
+                                            mysql_recovery_text(changelog),
                                             format_col_preview(live)
                                         )));
                                     }
@@ -2261,7 +2288,7 @@ pub(crate) async fn drain_binlog(
                                                 Some((old_n.clone(), new_n.clone())),
                                             );
                                             return Err(Error::InvalidInput(mysql_renamed_error(
-                                                &q, old_n, new_n,
+                                                &q, old_n, new_n, changelog,
                                             )));
                                         }
                                     }
@@ -2272,12 +2299,11 @@ pub(crate) async fn drain_binlog(
                                              but the binlog events in this window describe {} \
                                              columns in a different column layout after multiple \
                                              or reordering schema changes — changing columns again \
-                                             will not recover it. Recovery: run Resync for this \
-                                             table (or Resync all, or clear this table's apitap \
-                                             state) to re-bootstrap from its current schema \
-                                             (previously tracked layout: {}; catalog: {}).",
+                                             will not recover it. {} (previously tracked layout: {}; \
+                                             catalog: {}).",
                                             sc.names.len(),
                                             map.cols.len(),
+                                            mysql_recovery_text(changelog),
                                             format_col_preview(live),
                                             format_col_preview(&sc.names)
                                         )));
@@ -2290,21 +2316,20 @@ pub(crate) async fn drain_binlog(
                                          but the binlog events in this window follow an \
                                          unrecognized or ambiguous ALTER TABLE on this table \
                                          ({reason}) — matching columns by position is unsafe, so \
-                                         changing columns again will not recover it. Recovery: \
-                                         run Resync for this table (or Resync all, or clear this \
-                                         table's apitap state) to re-bootstrap from its current \
-                                         schema.",
-                                        sc.names.len()
+                                         changing columns again will not recover it. {}",
+                                        sc.names.len(),
+                                        mysql_recovery_text(changelog),
                                     )));
                                 }
                                 Some(LiveColState::LegacyFallback) | None => {
-                                    if let Err(msg) = check_mysql_table_map_cols(
+                                    if let Err(msg) = check_mysql_table_map_cols_with_mode(
                                         &q,
                                         map.cols.len(),
                                         &sc.names,
                                         sess.col_states.get(&q),
                                         sess.dest_user_cols.get(&q).map(Vec::as_slice),
                                         sess.ddl_seen_in_stream.contains(&q),
+                                        changelog,
                                     ) {
                                         sess.note_refused(&q);
                                         return Err(Error::InvalidInput(msg));
@@ -2949,7 +2974,7 @@ pub(crate) async fn drain_binlog(
                                                         Some((old_n.to_string(), new_n.to_string())),
                                                     );
                                                     return Err(Error::InvalidInput(
-                                                        mysql_renamed_error(&q, old_n, new_n),
+                                                        mysql_renamed_error(&q, old_n, new_n, changelog),
                                                     ));
                                                 }
                                             }
@@ -2987,7 +3012,9 @@ pub(crate) async fn drain_binlog(
                                                                     )),
                                                                 );
                                                                 return Err(Error::InvalidInput(
-                                                                    mysql_renamed_error(&q, old_n, new_n),
+                                                                    mysql_renamed_error(
+                                                                        &q, old_n, new_n, changelog,
+                                                                    ),
                                                                 ));
                                                             }
                                                         }
@@ -6084,7 +6111,7 @@ mod tests {
             assert!(tracked.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT);
 
             let cases: Vec<(&str, String)> = vec![
-                ("refused", mysql_refused_error("app.orders", ncols)),
+                ("refused", mysql_refused_error("app.orders", ncols, false)),
                 (
                     "map_gt_catalog",
                     check_mysql_table_map_cols("app.orders", ncols + 1, &cols, Some(&tracked), None, false)
@@ -7038,8 +7065,36 @@ mod tests {
         // Non-rename refusal keeps legacy `"previously refused"` text and omits `renamed` in JSON.
         let plain = base.with_refused();
         assert!(!plain.to_json().contains("renamed"));
-        let plain_err = mysql_refused_error_for_state("app.users", 2, &plain);
+        let plain_err = mysql_refused_error_for_state("app.users", 2, &plain, false);
         assert!(plain_err.contains("previously refused"));
+        assert!(plain_err.contains("Resync for this table"));
+
+        // B242: changelog rename and latched retry must direct users to `Resync all`
+        // (never `Resync for this table`), while keeping `errorDoctor.js` substrings intact.
+        let cl_ren = mysql_renamed_error("app.users", "email", "surel", true);
+        assert!(
+            cl_ren.contains("log_based: app.users renamed column `email` to `surel` in the binlog")
+                && cl_ren.contains("changing columns again will not recover it")
+                && cl_ren.contains("Resync all (which permanently deletes the change history already stored in ClickHouse)")
+                && !cl_ren.contains("Resync for this table"),
+            "unexpected changelog rename error: {cl_ren}"
+        );
+        let cl_latched = mysql_refused_error_for_state("app.users", 2, &parsed, true);
+        assert!(
+            cl_latched.contains("log_based: app.users renamed column `email` to `email2` in the binlog")
+                && cl_latched.contains("changing columns again will not recover it")
+                && cl_latched.contains("Resync all (which permanently deletes the change history already stored in ClickHouse)")
+                && !cl_latched.contains("Resync for this table"),
+            "unexpected changelog latched rename error: {cl_latched}"
+        );
+        let cl_plain = mysql_refused_error_for_state("app.users", 2, &plain, true);
+        assert!(
+            cl_plain.contains("previously refused")
+                && cl_plain.contains("changing columns again will not recover it")
+                && cl_plain.contains("Resync all (which permanently deletes the change history already stored in ClickHouse)")
+                && !cl_plain.contains("Resync for this table"),
+            "unexpected changelog latched plain error: {cl_plain}"
+        );
     }
 
     /// B204 exhaustive real-DB oracle against live MySQL (5.7, 8.0, 8.4) -> ClickHouse:
@@ -9944,5 +9999,117 @@ mod tests {
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{t_pg}\"")).execute(&pg_pool).await;
         let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{t_ch}`")).await;
         let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{t_cl}`")).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.4 + ClickHouse 24.8 (TEST_MY_DSN, TEST_CH_DSN)"]
+    async fn b242_real_db_changelog_rename_error_text_and_latched_retry() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let my_pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(4)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        let ch = crate::sink::clickhouse::ChConn::parse(&ch_dsn).unwrap();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            % 100_000;
+        let tbl = format!("b242_cl_{tag}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`"))
+            .execute(&my_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{tbl}` (id INT PRIMARY KEY, email VARCHAR(80))"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{tbl}` VALUES (1, 'a@example.com')"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{tbl}`")).await;
+        let _ = ch.exec(&format!("DROP VIEW IF EXISTS `{tbl}__current`")).await;
+        let _ = ch
+            .exec(&format!(
+                "ALTER TABLE `_apitap_state` DELETE WHERE dest_table = '{tbl}' SETTINGS mutations_sync = 1"
+            ))
+            .await;
+
+        let opts = crate::TransferOptions {
+            mode: crate::Mode::LogBased,
+            changelog: true,
+            dest_table: Some(tbl.clone()),
+            ..crate::TransferOptions::default()
+        };
+        // Bootstrap + 1 steady sync
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts))
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{tbl}` VALUES (2, 'b@example.com')"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts))
+            .await
+            .unwrap();
+
+        // B242 repro: email -> surel, write 3 rows, surel -> email before sync
+        sqlx::query(&format!(
+            "ALTER TABLE `{tbl}` RENAME COLUMN email TO surel"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{tbl}` VALUES (3, 'c@example.com'), (4, 'd@example.com'), (5, 'e@example.com')"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{tbl}` RENAME COLUMN surel TO email"
+        ))
+        .execute(&my_pool)
+        .await
+        .unwrap();
+
+        let err1 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts))
+            .await
+            .expect_err("first sync must refuse rename-back in changelog")
+            .to_string();
+        assert!(
+            err1.contains("renamed column `email` to `surel` in the binlog")
+                && err1.contains("changing columns again will not recover it")
+                && err1.contains("Resync all (which permanently deletes the change history already stored in ClickHouse)")
+                && !err1.contains("Resync for this table"),
+            "unexpected first changelog rename error: {err1}"
+        );
+        let err2 = Box::pin(crate::transfer(&my_dsn, &ch_dsn, &tbl, &opts))
+            .await
+            .expect_err("latched retry must refuse with Resync all text")
+            .to_string();
+        assert!(
+            err2.contains("renamed column `email` to `surel` in the binlog")
+                && err2.contains("changing columns again will not recover it")
+                && err2.contains("Resync all (which permanently deletes the change history already stored in ClickHouse)")
+                && !err2.contains("Resync for this table"),
+            "unexpected latched changelog rename error: {err2}"
+        );
+        eprintln!("[b242] PASS: changelog rename & latched retry both say Resync all (never Resync for this table)");
+
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{tbl}`"))
+            .execute(&my_pool)
+            .await;
+        let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{tbl}`")).await;
+        let _ = ch.exec(&format!("DROP VIEW IF EXISTS `{tbl}__current`")).await;
     }
 }
