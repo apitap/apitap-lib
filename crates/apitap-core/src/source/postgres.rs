@@ -72,6 +72,10 @@ fn build_pg_pool_options(max: u32, acquire_timeout_secs: Option<u64>) -> PgPoolO
 }
 
 async fn connect_pool(url: &str, max: u32) -> Result<PgPool> {
+    connect_pool_with_wait(url, max, false).await
+}
+
+async fn connect_pool_with_wait(url: &str, max: u32, report_wait: bool) -> Result<PgPool> {
     // TLS by default off-loopback (review P0-3); explicit modes honoured.
     let user_url = url;
     let url = crate::dialect::postgres::secure_url(url);
@@ -84,8 +88,16 @@ async fn connect_pool(url: &str, max: u32) -> Result<PgPool> {
         Err(e) if matches!(e, sqlx::Error::PoolTimedOut) || too_many_connections(&e) => {
             let evicted = PgSource::evict_idle_for_url(user_url).await;
             if evicted > 0 || had_idle {
-                let _wait_guard = crate::progress::WaitReasonGuard;
-                crate::progress::set_wait_reason(PG_CONN_WAIT_REASON);
+                let confirmed_53300 = if report_wait {
+                    match url.parse::<sqlx::postgres::PgConnectOptions>() {
+                        Ok(opts) => confirm_pg_53300_for_wait(&e, &opts).await,
+                        Err(_) => too_many_connections(&e),
+                    }
+                } else {
+                    false
+                };
+                let _wait_guard = confirmed_53300
+                    .then(|| crate::progress::WaitReasonGuard::enter(PG_CONN_WAIT_REASON));
                 build_pg_pool_options(max, None).connect(&url).await
             } else {
                 Err(e)
@@ -218,6 +230,10 @@ pub(crate) struct PgSource {
     /// `set_config('statement_timeout', ..., true)` inside a `BEGIN READ ONLY` tx.
     /// `None` for all bulk transfers, CDC, and Resync.
     source_deadline: Option<std::time::Instant>,
+    /// B277: True ONLY for transfer-owned sources (`connect_for_transfer`), never
+    /// for SQL Studio (`connect` / `connect_shared`), so Studio waits never stain
+    /// healthy pipelines.
+    report_wait: bool,
 }
 
 /// B225: Transaction-local Postgres `statement_timeout` SQL that clamps the
@@ -249,15 +265,26 @@ impl PgSource {
     }
 
     pub(crate) async fn connect(url: &str, max_conns: usize) -> Result<Self> {
+        Self::connect_with_wait(url, max_conns, false).await
+    }
+
+    /// Connect for a transfer (Full load / CDC bootstrap), enabling B268/B277
+    /// transfer wait-reason reporting across this source and its spawned workers.
+    pub(crate) async fn connect_for_transfer(url: &str, max_conns: usize) -> Result<Self> {
+        Self::connect_with_wait(url, max_conns, true).await
+    }
+
+    async fn connect_with_wait(url: &str, max_conns: usize, report_wait: bool) -> Result<Self> {
         // Internal params ride the URL across the scheme-dispatch boundary
         // without widening every trait; they are stripped before sqlx sees the URL.
         let (url, snapshot, cdc_bootstrap_pubtruncate) = split_pg_internal_params(url);
         Ok(Self {
-            pool: connect_pool(&url, max_conns as u32).await?,
+            pool: connect_pool_with_wait(&url, max_conns as u32, report_wait).await?,
             url: std::sync::Arc::from(url.as_str()),
             snapshot,
             cdc_bootstrap_pubtruncate,
             source_deadline: None,
+            report_wait,
         })
     }
 
@@ -340,6 +367,7 @@ impl PgSource {
                 snapshot,
                 cdc_bootstrap_pubtruncate,
                 source_deadline: None,
+                report_wait: false,
             });
         }
         let pool = connect_pool(&clean, 8).await?;
@@ -353,6 +381,7 @@ impl PgSource {
             snapshot,
             cdc_bootstrap_pubtruncate,
             source_deadline: None,
+            report_wait: false,
         })
     }
 
@@ -1092,7 +1121,7 @@ impl Source for PgSource {
         let (snapshot, mut holder) = match &self.snapshot {
             Some(s) => (Some(s.clone()), None),
             None if stmts.len() > 1 => {
-                let (snap, conn) = export_snapshot_for(&self.pool, Some(&self.url)).await?;
+                let (snap, conn) = export_snapshot_for(&self.pool, Some(&self.url), self.report_wait).await?;
                 (Some(snap), Some(conn))
             }
             None => (None, None),
@@ -1158,6 +1187,7 @@ impl Source for PgSource {
             crate::rcvbuf::Sockets::unplanned(pipes.len())
         };
         let source_deadline = self.source_deadline;
+        let report_wait = self.report_wait;
         let rows = pipes
             .run(stmts, move |_| PgBody {
                 pool: self.pool.clone(),
@@ -1168,6 +1198,7 @@ impl Source for PgSource {
                 sockets: sockets.clone(),
                 source_deadline,
                 rel_guard: rel_guard.clone(),
+                report_wait,
             })
             .await;
         if let Some(conn) = holder {
@@ -1908,7 +1939,7 @@ impl HeldSnapshot {
         let opts: sqlx::postgres::PgConnectOptions = sec
             .parse()
             .map_err(|e| crate::dialect::postgres::connect_error("postgres source", url, e))?;
-        let (id, conn) = export_snapshot_with(&opts, Some(&clean)).await?;
+        let (id, conn) = export_snapshot_with(&opts, Some(&clean), false).await?;
         Ok(Self {
             id,
             conn,
@@ -1987,23 +2018,58 @@ fn too_many_connections(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("53300"))
 }
 
+/// B277: Confirm that a pool error actually stems from PostgreSQL SQLSTATE `53300`
+/// (`too_many_connections`) before surfacing `PG_CONN_WAIT_REASON`.
+/// - Direct `53300` returns `true` immediately without probing.
+/// - `PoolTimedOut` performs one 5 s direct `PgConnection::connect_with` probe:
+///   - `53300` -> `true`
+///   - Connects cleanly (local pool full while server still accepts connections) -> closes and returns `false`
+///   - Timeout (dropped packets / silent host) or any other error -> `false`
+pub(crate) async fn confirm_pg_53300_for_wait(
+    err: &sqlx::Error,
+    opts: &sqlx::postgres::PgConnectOptions,
+) -> bool {
+    if too_many_connections(err) {
+        return true;
+    }
+    if !matches!(err, sqlx::Error::PoolTimedOut) {
+        return false;
+    }
+    use sqlx::Connection as _;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sqlx::PgConnection::connect_with(opts),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => {
+            let _ = conn.close().await;
+            false
+        }
+        Ok(Err(e)) => too_many_connections(&e),
+        Err(_) => false,
+    }
+}
+
 /// A snapshot every span of one read can pin itself to, and the connection
 /// that keeps it alive: an exported snapshot lives only as long as the
 /// transaction that exported it.
 async fn export_snapshot(pool: &PgPool) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
-    export_snapshot_with(&pool.connect_options(), None).await
+    export_snapshot_with(&pool.connect_options(), None, false).await
 }
 
 async fn export_snapshot_for(
     pool: &PgPool,
     evict_url: Option<&str>,
+    report_wait: bool,
 ) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
-    export_snapshot_with(&pool.connect_options(), evict_url).await
+    export_snapshot_with(&pool.connect_options(), evict_url, report_wait).await
 }
 
 async fn export_snapshot_with(
     opts: &sqlx::postgres::PgConnectOptions,
     evict_url: Option<&str>,
+    report_wait: bool,
 ) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
     use sqlx::{Connection as _, Executor as _};
     let err = |e: sqlx::Error| {
@@ -2030,9 +2096,8 @@ async fn export_snapshot_with(
                         }
                     }
                 }
-                crate::progress::set_wait_reason(PG_CONN_WAIT_REASON);
-                if _wait_guard.is_none() {
-                    _wait_guard = Some(crate::progress::WaitReasonGuard);
+                if report_wait && _wait_guard.is_none() {
+                    _wait_guard = Some(crate::progress::WaitReasonGuard::enter(PG_CONN_WAIT_REASON));
                 }
                 let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 1000;
                 tokio::time::sleep(std::time::Duration::from_millis(500 + u64::from(jitter))).await;
@@ -2089,6 +2154,7 @@ struct PgBody {
     sockets: crate::rcvbuf::Sockets,
     source_deadline: Option<std::time::Instant>,
     rel_guard: Option<std::sync::Arc<PgCopyRelGuard>>,
+    report_wait: bool,
 }
 
 impl<L: Loader> PipeBody<L> for PgBody {
@@ -2104,6 +2170,7 @@ impl<L: Loader> PipeBody<L> for PgBody {
             self.sockets,
             self.source_deadline,
             self.rel_guard,
+            self.report_wait,
         )
         .await
     }
@@ -2242,6 +2309,7 @@ async fn acquire_waiting(
     pool: &PgPool,
     evict_url: &str,
     what: &str,
+    report_wait: bool,
 ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
     let t0 = std::time::Instant::now();
     let mut evicted_once = false;
@@ -2259,9 +2327,11 @@ async fn acquire_waiting(
                         continue;
                     }
                 }
-                crate::progress::set_wait_reason(PG_CONN_WAIT_REASON);
-                if _wait_guard.is_none() {
-                    _wait_guard = Some(crate::progress::WaitReasonGuard);
+                if report_wait
+                    && _wait_guard.is_none()
+                    && confirm_pg_53300_for_wait(&e, pool.connect_options().as_ref()).await
+                {
+                    _wait_guard = Some(crate::progress::WaitReasonGuard::enter(PG_CONN_WAIT_REASON));
                 }
                 let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 1000;
                 tokio::time::sleep(std::time::Duration::from_millis(200 + u64::from(jitter))).await;
@@ -2291,6 +2361,7 @@ async fn copy_out_worker<L: Loader>(
     sockets: crate::rcvbuf::Sockets,
     source_deadline: Option<std::time::Instant>,
     rel_guard: Option<std::sync::Arc<PgCopyRelGuard>>,
+    report_wait: bool,
 ) -> Result<Rows> {
     let framed_ok =
         matches!(mode, PgReadMode::FrameRaw | PgReadMode::FrameStrip) && pipe.framed_capable();
@@ -2618,7 +2689,7 @@ async fn copy_out_worker<L: Loader>(
         // dedicated connection inside a read-only transaction (with optional
         // SET TRANSACTION SNAPSHOT and transaction-local statement_timeout).
         let mut pinned_conn = if need_tx {
-            let conn = acquire_waiting(&pool, &url, "pin acquire").await?;
+            let conn = acquire_waiting(&pool, &url, "pin acquire", report_wait).await?;
             let mut tx = PgPooledTx::new(conn);
             let pin = async {
                 use sqlx::Executor as _;
@@ -2660,7 +2731,7 @@ async fn copy_out_worker<L: Loader>(
         };
         let mut plain_conn = match &pinned_conn {
             Some(_) => None,
-            None => Some(acquire_waiting(&pool, &url, "read").await?),
+            None => Some(acquire_waiting(&pool, &url, "read", report_wait).await?),
         };
         let copy_res: Result<()> = 'copy_sqlx: {
             let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
@@ -4064,6 +4135,7 @@ mod tests {
                     snapshot: None,
                     cdc_bootstrap_pubtruncate: None,
                     source_deadline: Some(Instant::now() + Duration::from_secs(10)),
+                    report_wait: false,
                 };
                 let (max_ro,): (i32,) = src_ro
                     .fetch_one_pinned(&format!("SELECT max(v) FROM public.\"{tv}\""))
@@ -4118,6 +4190,7 @@ mod tests {
                 snapshot: Some(snap),
                 cdc_bootstrap_pubtruncate: None,
                 source_deadline: Some(Instant::now() + Duration::from_secs(30)),
+                report_wait: false,
             };
             let res = tokio::time::timeout(
                 Duration::from_millis(80),
@@ -4142,6 +4215,7 @@ mod tests {
                 snapshot: Some(snap),
                 cdc_bootstrap_pubtruncate: None,
                 source_deadline: None,
+                report_wait: false,
             };
             let res = tokio::time::timeout(
                 Duration::from_millis(80),
@@ -4209,6 +4283,7 @@ mod tests {
                 sockets: crate::rcvbuf::Sockets::unplanned(1),
                 source_deadline: Some(Instant::now() + Duration::from_secs(30)),
                 rel_guard: None,
+                report_wait: false,
             };
             let res = tokio::time::timeout(
                 Duration::from_millis(120),
@@ -4243,6 +4318,7 @@ mod tests {
                 sockets: crate::rcvbuf::Sockets::unplanned(1),
                 source_deadline: None,
                 rel_guard: None,
+                report_wait: false,
             };
             let res = tokio::time::timeout(
                 Duration::from_millis(80),
@@ -4735,6 +4811,127 @@ mod tests {
             assert_eq!(after_unlim, 0, "B268 (d): expected 0 idle Studio connections after 40s for unlimited role, got {after_unlim}");
             assert_eq!(after_lim, 0, "B268 (d): expected 0 idle Studio connections after 40s for limited role, got {after_lim}");
             eprintln!("[b268-d] PASS after 40s idle: unlimited={after_unlim}, limited={after_lim}");
+        }
+
+        // ------------------------------------------------------------------
+        // TEST (b277): SQL Studio waiting on 53300 must NEVER populate
+        // `live_wait_reason()` / `live_wait_reason_after(...)`, while a
+        // stalled transfer (`connect_for_transfer`) DOES and clears on drop.
+        // ------------------------------------------------------------------
+        {
+            use sqlx::Connection as _;
+            let mut held_conns = Vec::new();
+            for _ in 0..10 {
+                let c = sqlx::PgConnection::connect(&lim_dsn).await.unwrap();
+                held_conns.push(c);
+            }
+            let lim_dsn_studio = lim_dsn.clone();
+            let studio_task = tokio::spawn(async move {
+                let _ = PgSource::connect(&lim_dsn_studio, 1).await;
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(
+                crate::progress::live_wait_reason(),
+                None,
+                "B277: SQL Studio waiting on 53300 must never set live_wait_reason()"
+            );
+            studio_task.abort();
+            let _ = studio_task.await;
+            for c in held_conns {
+                let _ = c.close().await;
+            }
+            eprintln!("[b268-b277] PASS Studio 53300 wait leaves live_wait_reason() == None");
+
+            // B277 confirm_pg_53300_for_wait:
+            // (1) Dropped packets / silent TCP peer -> PoolTimedOut must NOT set wait reason (returns false).
+            let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let silent_port = silent_listener.local_addr().unwrap().port();
+            let silent_srv = tokio::spawn(async move {
+                let mut kept = Vec::new();
+                while let Ok((sock, _)) = silent_listener.accept().await {
+                    kept.push(sock);
+                }
+            });
+            let silent_dsn = format!("postgres://postgres:b268pass@127.0.0.1:{silent_port}/postgres?sslmode=disable");
+            let silent_opts: sqlx::postgres::PgConnectOptions = silent_dsn.parse().unwrap();
+            assert!(
+                !confirm_pg_53300_for_wait(&sqlx::Error::PoolTimedOut, &silent_opts).await,
+                "B277: silent/dropped TCP host must NOT be treated as 53300"
+            );
+            assert_eq!(crate::progress::live_wait_reason(), None);
+            silent_srv.abort();
+
+            // (2) Role saturated (10/10 held) -> PoolTimedOut confirmed as 53300 (returns true) AND
+            //     acquire_waiting(report_wait=true) sets PG_CONN_WAIT_REASON and clears on drop.
+            let mut full_conns = Vec::new();
+            for _ in 0..10 {
+                full_conns.push(sqlx::PgConnection::connect(&lim_dsn).await.unwrap());
+            }
+            let lim_opts: sqlx::postgres::PgConnectOptions = lim_dsn.parse().unwrap();
+            assert!(
+                confirm_pg_53300_for_wait(&sqlx::Error::PoolTimedOut, &lim_opts).await,
+                "B277: saturated role must confirm 53300"
+            );
+            let tiny_lim_pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy(&lim_dsn)
+                .unwrap();
+            let acq_task = tokio::spawn({
+                let p = tiny_lim_pool.clone();
+                let u = lim_dsn.clone();
+                async move {
+                    let _ = acquire_waiting(&p, &u, "b277_full_role", true).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(
+                crate::progress::live_wait_reason().as_deref(),
+                Some(PG_CONN_WAIT_REASON),
+                "B277: saturated role must surface PG_CONN_WAIT_REASON in transfer acquire_waiting"
+            );
+            acq_task.abort();
+            let _ = acq_task.await;
+            assert_eq!(crate::progress::live_wait_reason(), None);
+            for c in full_conns {
+                let _ = c.close().await;
+            }
+            tiny_lim_pool.close().await;
+
+            // (3) Local pool full (1/1 checked out) while PG server still accepts connections ->
+            //     PoolTimedOut probe connects & closes, returns false, live_wait_reason() stays None,
+            //     and probe connection does NOT leak in pg_stat_activity!
+            let busy_local_pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_millis(200))
+                .connect(&unlim_dsn)
+                .await
+                .unwrap();
+            let _held_local = busy_local_pool.acquire().await.unwrap();
+            let local_task = tokio::spawn({
+                let p = busy_local_pool.clone();
+                let u = unlim_dsn.clone();
+                async move {
+                    let _ = acquire_waiting(&p, &u, "b277_local_pool_busy", true).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(
+                crate::progress::live_wait_reason(),
+                None,
+                "B277: local pool busy while PG server accepts connections must NOT set wait reason"
+            );
+            local_task.abort();
+            let _ = local_task.await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let active_after_probe = pg_idle_count(role_unlim.clone(), admin_pool.clone()).await;
+            assert_eq!(
+                active_after_probe, 1,
+                "B277: 5s probe connection must close cleanly (expected only 1 held pool conn, got {active_after_probe})"
+            );
+            drop(_held_local);
+            busy_local_pool.close().await;
+            eprintln!("[b268-b277-probe] PASS silent-drop=false, full-role=true, local-pool-busy=false (probe closed, active={active_after_probe})");
         }
 
         // Cleanup PG slots/publications/tables/roles & ClickHouse databases

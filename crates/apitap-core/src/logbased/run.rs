@@ -2903,8 +2903,13 @@ async fn connect_cdc_control_pool(src_url: &str, src_pool_url: &str) -> Result<P
         Err(e) if is_pg_pool_too_many_or_timeout(&e) => {
             let evicted = crate::source::postgres::PgSource::evict_idle_for_url(src_url).await;
             if evicted > 0 || had_idle {
-                let _wait_guard = crate::progress::WaitReasonGuard;
-                crate::progress::set_wait_reason(crate::source::postgres::PG_CONN_WAIT_REASON);
+                let confirmed_53300 = match src_pool_url.parse::<sqlx::postgres::PgConnectOptions>() {
+                    Ok(opts) => crate::source::postgres::confirm_pg_53300_for_wait(&e, &opts).await,
+                    Err(_) => matches!(e, sqlx::Error::Database(ref d) if d.code().as_deref() == Some("53300")),
+                };
+                let _wait_guard = confirmed_53300.then(|| {
+                    crate::progress::WaitReasonGuard::enter(crate::source::postgres::PG_CONN_WAIT_REASON)
+                });
                 cdc_control_pool_options(None)
                     .connect(src_pool_url)
                     .await

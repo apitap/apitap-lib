@@ -251,7 +251,7 @@ struct PgFrom;
 impl SrcScheme for PgFrom {
     type Src = PgSource;
     async fn connect(url: &str, pool: usize) -> Result<PgSource> {
-        PgSource::connect(url, pool).await
+        PgSource::connect_for_transfer(url, pool).await
     }
 }
 struct MyFrom;

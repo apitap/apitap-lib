@@ -25,8 +25,9 @@
 //! `1`/`on` = force the human format, `json` = one JSON object per line for a
 //! log collector. `APITAP_PROGRESS_INTERVAL` overrides the cadence in seconds.
 
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -102,54 +103,104 @@ fn label() -> &'static Mutex<String> {
     L.get_or_init(|| Mutex::new(String::new()))
 }
 
-fn wait_reason_slot() -> &'static Mutex<Option<(Instant, String)>> {
-    static W: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
-    W.get_or_init(|| Mutex::new(None))
+struct WaitState {
+    active: HashMap<u64, String>,
+    since_ms: Option<u64>,
 }
 
-/// Record why the active transfer is currently waiting (for example on a full
-/// PostgreSQL role CONNECTION LIMIT). Preserves the original start timestamp if
-/// the same reason is already active so the caller's delay threshold (e.g. 15s)
-/// is measured from when the wait began.
-pub(crate) fn set_wait_reason(reason: &str) {
-    if let Ok(mut g) = wait_reason_slot().lock() {
-        let same = g.as_ref().is_some_and(|(_, prev)| prev == reason);
-        if !same {
-            *g = Some((Instant::now(), reason.to_string()));
+static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+static WAITERS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LAST_DATA_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
+
+fn wait_epoch() -> &'static Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now)
+}
+
+#[inline]
+fn wait_now_ms() -> u64 {
+    // +1 so 0 remains the sentinel "no progress recorded yet".
+    wait_epoch().elapsed().as_millis().saturating_add(1) as u64
+}
+
+#[inline]
+fn record_wait_data_progress() {
+    LAST_DATA_PROGRESS_MS.store(wait_now_ms(), Relaxed);
+}
+
+fn wait_reason_slot() -> &'static Mutex<WaitState> {
+    static W: OnceLock<Mutex<WaitState>> = OnceLock::new();
+    W.get_or_init(|| {
+        Mutex::new(WaitState {
+            active: HashMap::new(),
+            since_ms: None,
+        })
+    })
+}
+
+/// Per-waiter RAII guard for transfer connection waits (B268 / B277).
+///
+/// Only transfer paths (Full load / CDC) construct this guard; SQL Studio paths
+/// never register a wait reason. Each waiter gets a unique ID so one waiter
+/// finishing never clears another active waiter's reason or resets `since_ms`.
+/// `Reporter::drop` never touches this state.
+pub(crate) struct WaitReasonGuard {
+    id: u64,
+}
+
+impl WaitReasonGuard {
+    pub(crate) fn enter(reason: &str) -> Self {
+        let id = NEXT_WAITER_ID.fetch_add(1, Relaxed);
+        let now_ms = wait_now_ms();
+        if let Ok(mut g) = wait_reason_slot().lock() {
+            if g.active.is_empty() {
+                g.since_ms = Some(now_ms);
+            }
+            g.active.insert(id, reason.to_string());
+            WAITERS_COUNT.store(g.active.len(), Relaxed);
+        }
+        Self { id }
+    }
+}
+
+impl Drop for WaitReasonGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = wait_reason_slot().lock() {
+            g.active.remove(&self.id);
+            if g.active.is_empty() {
+                g.since_ms = None;
+            }
+            WAITERS_COUNT.store(g.active.len(), Relaxed);
         }
     }
 }
 
-/// Clear the active wait reason once the connection is acquired or the transfer ends.
-pub(crate) fn clear_wait_reason() {
-    if let Ok(mut g) = wait_reason_slot().lock() {
-        *g = None;
-    }
-}
-
-/// RAII guard clearing [`wait_reason_slot`] when a waiting connect/acquire scope exits.
-pub(crate) struct WaitReasonGuard;
-
-impl Drop for WaitReasonGuard {
-    fn drop(&mut self) {
-        clear_wait_reason();
-    }
-}
-
-/// Current transfer wait reason, if any (regardless of duration).
+/// Current transfer wait reason, if any (regardless of duration or progress).
 pub fn live_wait_reason() -> Option<String> {
-    wait_reason_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
+    wait_reason_slot().lock().ok().and_then(|g| {
+        g.active
+            .iter()
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, s)| s.clone())
+    })
 }
 
-/// Current transfer wait reason only once the wait has lasted at least `min_wait`.
+/// Current transfer wait reason only once at least one transfer waiter has been
+/// waiting for `>= min_wait` AND no rows or bytes have advanced via
+/// `add_rows` / `add_bytes` during the last `min_wait` (B268 / B277).
 pub fn live_wait_reason_after(min_wait: Duration) -> Option<String> {
+    let now_ms = wait_now_ms();
+    let min_ms = min_wait.as_millis() as u64;
+    let prog_ms = LAST_DATA_PROGRESS_MS.load(Relaxed);
     wait_reason_slot().lock().ok().and_then(|g| {
-        g.as_ref()
-            .filter(|(since, _)| since.elapsed() >= min_wait)
-            .map(|(_, s)| s.clone())
+        let since_ms = g.since_ms?;
+        let (_, reason) = g.active.iter().min_by_key(|(id, _)| *id)?;
+        let eff_since_ms = if prog_ms > since_ms { prog_ms } else { since_ms };
+        if now_ms.saturating_sub(eff_since_ms) >= min_ms {
+            Some(reason.clone())
+        } else {
+            None
+        }
     })
 }
 
@@ -227,6 +278,9 @@ fn interval(fmt: Format) -> Duration {
 /// lanes that decode rows; a no-op when progress is off.
 #[inline]
 pub(crate) fn add_rows(n: u64) {
+    if n > 0 && WAITERS_COUNT.load(Relaxed) > 0 {
+        record_wait_data_progress();
+    }
     if ON.load(Relaxed) {
         ROWS.fetch_add(n, Relaxed);
         ROWS_EXACT.store(true, Relaxed);
@@ -238,6 +292,9 @@ pub(crate) fn add_rows(n: u64) {
 /// Count bytes handed to a sink loader — every lane passes here.
 #[inline]
 pub(crate) fn add_bytes(n: u64) {
+    if n > 0 && WAITERS_COUNT.load(Relaxed) > 0 {
+        record_wait_data_progress();
+    }
     if ON.load(Relaxed) {
         BYTES.fetch_add(n, Relaxed);
     }
@@ -515,10 +572,12 @@ impl Drop for Reporter {
         // Every reporter ends here (finish() consumes self, then drops it); a
         // drop without finish means the transfer unwound early. Stop the
         // thread; the error itself is the caller's to report.
+        // Do NOT clear wait_reason_slot here: per-waiter WaitReasonGuard owns its
+        // own lifetime, and a Studio materialize Reporter must never clear a
+        // concurrent transfer's wait reason (B277).
         RUNNING.store(false, Relaxed);
         ON.store(false, Relaxed);
         DEPTH.fetch_sub(1, Relaxed);
-        clear_wait_reason();
     }
 }
 
@@ -966,28 +1025,59 @@ mod tests {
     #[test]
     fn wait_reason_threshold_and_guard_cleanup() {
         let _lock = exclusive();
-        clear_wait_reason();
         assert_eq!(live_wait_reason(), None);
         assert_eq!(live_wait_reason_after(Duration::from_millis(50)), None);
 
+        // 1. Overlapping transfer waiters: first dropping does NOT clear or reset the second.
         {
-            let _g = WaitReasonGuard;
-            set_wait_reason("Waiting for PostgreSQL connection");
+            let w1 = WaitReasonGuard::enter("Waiting for PostgreSQL connection");
             assert_eq!(
                 live_wait_reason().as_deref(),
                 Some("Waiting for PostgreSQL connection")
             );
-            // Before the threshold elapses, live_wait_reason_after returns None (no false alarm).
             assert_eq!(live_wait_reason_after(Duration::from_secs(60)), None);
-            std::thread::sleep(Duration::from_millis(60));
-            // Re-setting the same reason preserves original start timestamp.
-            set_wait_reason("Waiting for PostgreSQL connection");
+            std::thread::sleep(Duration::from_millis(50));
+
+            let w2 = WaitReasonGuard::enter("Waiting for PostgreSQL connection");
+            drop(w1);
+            // w1 dropped, w2 still active — original start timestamp preserved (>= 50ms elapsed).
+            assert_eq!(
+                live_wait_reason().as_deref(),
+                Some("Waiting for PostgreSQL connection")
+            );
             assert_eq!(
                 live_wait_reason_after(Duration::from_millis(40)).as_deref(),
                 Some("Waiting for PostgreSQL connection")
             );
+
+            // 2. Reporter::drop (e.g. Studio materialize) must NOT clear active transfer wait.
+            let prev = std::env::var_os("APITAP_PROGRESS");
+            std::env::set_var("APITAP_PROGRESS", "json");
+            let rep = Reporter::start("mat", Unit::Rows, -1, 0).expect("rep");
+            drop(rep);
+            match prev {
+                Some(v) => std::env::set_var("APITAP_PROGRESS", v),
+                None => std::env::remove_var("APITAP_PROGRESS"),
+            }
+            assert_eq!(
+                live_wait_reason_after(Duration::from_millis(40)).as_deref(),
+                Some("Waiting for PostgreSQL connection")
+            );
+
+            // 3. Advancing rows or bytes immediately suppresses wait reason until stalled again.
+            add_rows(10);
+            assert_eq!(live_wait_reason_after(Duration::from_millis(40)), None);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                live_wait_reason_after(Duration::from_millis(40)).as_deref(),
+                Some("Waiting for PostgreSQL connection")
+            );
+            add_bytes(4096);
+            assert_eq!(live_wait_reason_after(Duration::from_millis(40)), None);
+
+            drop(w2);
         }
-        // Guard drop clears wait reason cleanly.
+        // Last waiter dropped -> cleared immediately.
         assert_eq!(live_wait_reason(), None);
         assert_eq!(live_wait_reason_after(Duration::ZERO), None);
     }
