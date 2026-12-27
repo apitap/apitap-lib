@@ -1097,27 +1097,79 @@ impl Walsender {
     }
 
     /// Return a cleanly-finished read-plane `Walsender` to the warm pool.
+    /// Under a tight PostgreSQL role cap (`headroom < 16`), drop immediately
+    /// instead of holding an idle socket open.
     pub(crate) fn return_read_pooled(self, url: &str) {
         if !self.co_window().is_empty() {
             return;
         }
         let clean = Self::clean_read_pool_key(url);
+        if crate::source::postgres::PgSource::is_tight_pg_url(&clean) {
+            return;
+        }
+        crate::source::postgres::ensure_pg_idle_reaper();
+        let mut expired: Vec<Walsender> = Vec::new();
         if let Ok(mut guard) = Self::read_idle_pool().lock() {
             let list = guard.entry(clean).or_default();
             let now = std::time::Instant::now();
-            list.retain(|(ts, _)| now.duration_since(*ts).as_secs() < 30);
+            let mut i = 0;
+            while i < list.len() {
+                if now.duration_since(list[i].0).as_secs() >= 30 {
+                    expired.push(list.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
             if list.len() < 12 {
                 list.push((now, self));
             }
         }
+        drop(expired);
     }
 
-    /// Drop any warm idle read-plane sockets for `url` (used under tight role caps).
-    pub(crate) fn evict_read_pooled(url: &str) {
-        let clean = Self::clean_read_pool_key(url);
+    /// Reap all warm idle read-plane sockets older than 30 s, dropping sockets
+    /// outside the mutex so idle connections close even without new Studio queries.
+    pub(crate) fn reap_read_pooled_expired() -> usize {
+        let mut expired: Vec<Walsender> = Vec::new();
         if let Ok(mut guard) = Self::read_idle_pool().lock() {
-            guard.remove(&clean);
+            let now = std::time::Instant::now();
+            guard.retain(|_, list| {
+                let mut i = 0;
+                while i < list.len() {
+                    if now.duration_since(list[i].0).as_secs() >= 30 {
+                        expired.push(list.swap_remove(i).1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                !list.is_empty()
+            });
         }
+        let n = expired.len();
+        drop(expired);
+        n
+    }
+
+    /// Whether `read_idle_pool` currently holds at least one idle socket for `url`.
+    pub(crate) fn has_read_pooled(url: &str) -> bool {
+        let clean = Self::clean_read_pool_key(url);
+        Self::read_idle_pool()
+            .lock()
+            .ok()
+            .is_some_and(|g| g.get(&clean).is_some_and(|l| !l.is_empty()))
+    }
+
+    /// Drop any warm idle read-plane sockets for `url` outside the mutex and
+    /// return how many sockets were evicted.
+    pub(crate) fn evict_read_pooled(url: &str) -> usize {
+        let clean = Self::clean_read_pool_key(url);
+        let removed = Self::read_idle_pool()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(&clean));
+        let n = removed.as_ref().map_or(0, Vec::len);
+        drop(removed);
+        n
     }
 
     /// The time zone a session of this URL's role and database starts in

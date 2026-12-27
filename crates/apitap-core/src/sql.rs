@@ -7773,7 +7773,7 @@ async fn pin_statement(query: &str, sources: &HashMap<String, String>) -> Result
         // than once does, and the holder would take the only connection.
         let free = if pinned.iter().any(|(u, _)| u == url) { None } else { headroom(url).await };
         if free.is_some_and(|h| h < 2) {
-            crate::source::postgres::PgSource::evict_shared(url).await;
+            let _ = crate::source::postgres::PgSource::evict_idle_for_url(url).await;
             if reads.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) < 2 {
                 // Unpinned: the statement's first plan reads this answer
                 // (`headroom_once`) instead of asking again.
@@ -7791,7 +7791,7 @@ async fn pin_statement(query: &str, sources: &HashMap<String, String>) -> Result
         }
         let to = match pinned.iter().find(|(u, _)| u == url) {
             Some((_, t)) => t.clone(),
-            None => match crate::source::postgres::HeldSnapshot::open_with_cache(url, free.is_none_or(|f| f >= 8)).await {
+            None => match crate::source::postgres::HeldSnapshot::open_with_cache(url, free.is_none_or(|f| f >= 16)).await {
                 Ok(h) => {
                     let t = format!("{url}{}__apitap_snapshot={}", if url.contains('?') { '&' } else { '?' }, h.id);
                     held.push(h);
@@ -8959,7 +8959,10 @@ async fn headroom(url: &str) -> Option<i64> {
         .await;
         let v = r.map_or(1, |x| x.0 + 1);
         if v < 16 {
-            crate::source::postgres::PgSource::evict_shared(url).await;
+            crate::source::postgres::PgSource::mark_tight_pg_url(url);
+            let _ = crate::source::postgres::PgSource::evict_idle_for_url(url).await;
+        } else {
+            crate::source::postgres::PgSource::clear_tight_pg_url(url);
         }
         return Some(v);
     }
@@ -8992,13 +8995,21 @@ async fn run_engine_inner(query: &str, sources: &HashMap<String, String>) -> Res
     // before its reads ([`execute`]) and, whatever happened, at its end.
     // Also scope the Iceberg metadata/manifest plan cache to this statement so
     // multi-pass joins fetch each table's snapshot & Avro manifests exactly once.
-    PLANNING
-        .scope(std::cell::RefCell::new(Vec::new()), async {
+    // Boxed to keep `sql::run` future layout depth well within rustc's limit.
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<SqlResult>> + '_>> =
+        Box::pin(PLANNING.scope(std::cell::RefCell::new(Vec::new()), async {
             let r = crate::ice_read::scope_plan_cache(run_engine_scoped(query, sources)).await;
             close_planning().await;
+            for url in sources.values() {
+                if (url.starts_with("postgres://") || url.starts_with("postgresql://"))
+                    && crate::source::postgres::PgSource::is_tight_pg_url(url)
+                {
+                    let _ = crate::source::postgres::PgSource::evict_idle_for_url(url).await;
+                }
+            }
             r
-        })
-        .await
+        }));
+    fut.await
 }
 
 async fn run_engine_scoped(query: &str, sources: &HashMap<String, String>) -> Result<SqlResult> {
@@ -9730,8 +9741,8 @@ async fn plan_probed(query: &str, sources: &HashMap<String, String>) -> Result<P
 /// 50 ms WAN: +1.2 s a statement).
 #[derive(Clone)]
 enum PlanSrc {
-    Pg(Arc<crate::source::postgres::PgSource>),
-    My(Arc<crate::source::mysql::MySqlSource>),
+    Pg(Arc<crate::source::postgres::PgSource>, bool),
+    My(Arc<crate::source::mysql::MySqlSource>, bool),
 }
 
 tokio::task_local! {
@@ -9756,44 +9767,49 @@ pub(crate) fn is_serial_capped() -> bool {
 /// The planning connection to a Postgres source (reuses process-wide shared
 /// control pool unless under a tight role cap).
 async fn planning_pg(url: &str) -> Result<Arc<crate::source::postgres::PgSource>> {
-    if let Some(PlanSrc::Pg(s)) = planning_cached(url) {
+    if let Some(PlanSrc::Pg(s, _)) = planning_cached(url) {
         return Ok(s);
     }
-    let s = if is_serial_capped() {
+    let dedicated = is_serial_capped() || crate::source::postgres::PgSource::is_tight_pg_url(url);
+    let s = if dedicated {
         Arc::new(crate::source::postgres::PgSource::connect(url, 1).await?)
     } else {
         Arc::new(crate::source::postgres::PgSource::connect_shared(url).await?)
     };
-    planning_keep(url, PlanSrc::Pg(s.clone()));
+    planning_keep(url, PlanSrc::Pg(s.clone(), dedicated));
     Ok(s)
 }
 
 /// [`planning_pg`] for MySQL.
 async fn planning_my(url: &str) -> Result<Arc<crate::source::mysql::MySqlSource>> {
-    if let Some(PlanSrc::My(s)) = planning_cached(url) {
+    if let Some(PlanSrc::My(s, _)) = planning_cached(url) {
         return Ok(s);
     }
-    let s = if is_serial_capped() {
+    let dedicated = is_serial_capped();
+    let s = if dedicated {
         Arc::new(crate::source::mysql::MySqlSource::connect(url, 1).await?)
     } else {
         Arc::new(crate::source::mysql::MySqlSource::connect_shared(url).await?)
     };
-    planning_keep(url, PlanSrc::My(s.clone()));
+    planning_keep(url, PlanSrc::My(s.clone(), dedicated));
     Ok(s)
 }
 
-/// Close the statement's planning connections when under a tight role cap
-/// (`serial_cap().is_some()`); under healthy headroom keep shared control pools
-/// warm across reads and sequential queries.
+/// Close dedicated planning connections (and drain idle sockets from shared
+/// pools when `is_tight_pg_url` is set, without calling `Pool::close()` on
+/// shared pools). Runs at statement end outside `SERIAL_CAP.scope` (B268).
 async fn close_planning() {
     let v = PLANNING.try_with(|m| std::mem::take(&mut *m.borrow_mut())).unwrap_or_default();
-    if !is_serial_capped() {
-        return;
-    }
-    for (_, s) in v {
+    for (url, s) in v {
         match s {
-            PlanSrc::Pg(s) => s.pool().close().await,
-            PlanSrc::My(s) => s.pool().close().await,
+            PlanSrc::Pg(s, true) => s.pool().close().await,
+            PlanSrc::Pg(_, false) => {
+                if crate::source::postgres::PgSource::is_tight_pg_url(&url) {
+                    let _ = crate::source::postgres::PgSource::evict_idle_for_url(&url).await;
+                }
+            }
+            PlanSrc::My(s, true) => s.pool().close().await,
+            PlanSrc::My(_, false) => {}
         }
     }
 }

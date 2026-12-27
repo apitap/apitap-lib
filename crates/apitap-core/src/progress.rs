@@ -102,6 +102,57 @@ fn label() -> &'static Mutex<String> {
     L.get_or_init(|| Mutex::new(String::new()))
 }
 
+fn wait_reason_slot() -> &'static Mutex<Option<(Instant, String)>> {
+    static W: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(None))
+}
+
+/// Record why the active transfer is currently waiting (for example on a full
+/// PostgreSQL role CONNECTION LIMIT). Preserves the original start timestamp if
+/// the same reason is already active so the caller's delay threshold (e.g. 15s)
+/// is measured from when the wait began.
+pub(crate) fn set_wait_reason(reason: &str) {
+    if let Ok(mut g) = wait_reason_slot().lock() {
+        let same = g.as_ref().is_some_and(|(_, prev)| prev == reason);
+        if !same {
+            *g = Some((Instant::now(), reason.to_string()));
+        }
+    }
+}
+
+/// Clear the active wait reason once the connection is acquired or the transfer ends.
+pub(crate) fn clear_wait_reason() {
+    if let Ok(mut g) = wait_reason_slot().lock() {
+        *g = None;
+    }
+}
+
+/// RAII guard clearing [`wait_reason_slot`] when a waiting connect/acquire scope exits.
+pub(crate) struct WaitReasonGuard;
+
+impl Drop for WaitReasonGuard {
+    fn drop(&mut self) {
+        clear_wait_reason();
+    }
+}
+
+/// Current transfer wait reason, if any (regardless of duration).
+pub fn live_wait_reason() -> Option<String> {
+    wait_reason_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
+}
+
+/// Current transfer wait reason only once the wait has lasted at least `min_wait`.
+pub fn live_wait_reason_after(min_wait: Duration) -> Option<String> {
+    wait_reason_slot().lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|(since, _)| since.elapsed() >= min_wait)
+            .map(|(_, s)| s.clone())
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     /// One rewritten line, for a human watching a terminal.
@@ -467,6 +518,7 @@ impl Drop for Reporter {
         RUNNING.store(false, Relaxed);
         ON.store(false, Relaxed);
         DEPTH.fetch_sub(1, Relaxed);
+        clear_wait_reason();
     }
 }
 
@@ -909,5 +961,34 @@ mod tests {
             Some(v) => std::env::set_var("APITAP_PROGRESS", v),
             None => std::env::remove_var("APITAP_PROGRESS"),
         }
+    }
+
+    #[test]
+    fn wait_reason_threshold_and_guard_cleanup() {
+        let _lock = exclusive();
+        clear_wait_reason();
+        assert_eq!(live_wait_reason(), None);
+        assert_eq!(live_wait_reason_after(Duration::from_millis(50)), None);
+
+        {
+            let _g = WaitReasonGuard;
+            set_wait_reason("Waiting for PostgreSQL connection");
+            assert_eq!(
+                live_wait_reason().as_deref(),
+                Some("Waiting for PostgreSQL connection")
+            );
+            // Before the threshold elapses, live_wait_reason_after returns None (no false alarm).
+            assert_eq!(live_wait_reason_after(Duration::from_secs(60)), None);
+            std::thread::sleep(Duration::from_millis(60));
+            // Re-setting the same reason preserves original start timestamp.
+            set_wait_reason("Waiting for PostgreSQL connection");
+            assert_eq!(
+                live_wait_reason_after(Duration::from_millis(40)).as_deref(),
+                Some("Waiting for PostgreSQL connection")
+            );
+        }
+        // Guard drop clears wait reason cleanly.
+        assert_eq!(live_wait_reason(), None);
+        assert_eq!(live_wait_reason_after(Duration::ZERO), None);
     }
 }

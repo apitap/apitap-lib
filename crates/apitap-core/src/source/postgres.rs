@@ -41,40 +41,68 @@ use sqlx::{PgPool, Row};
 /// key-range probe waits on them: `sql::key_range_of`).
 pub(crate) const NO_CONNECTION: &str = "no connection within 30 s";
 
+/// Human-readable wait reason exposed via [`crate::progress::live_wait_reason_after`]
+/// while a transfer waits for a free PostgreSQL connection (B268).
+pub(crate) const PG_CONN_WAIT_REASON: &str =
+    "Waiting for a PostgreSQL source connection (role CONNECTION LIMIT or max_connections is full)";
+
+fn build_pg_pool_options(max: u32, acquire_timeout_secs: Option<u64>) -> PgPoolOptions {
+    let mut opts = PgPoolOptions::new()
+        .max_connections(max)
+        .idle_timeout(std::time::Duration::from_secs(30));
+    if let Some(secs) = acquire_timeout_secs {
+        opts = opts.acquire_timeout(std::time::Duration::from_secs(secs));
+    }
+    opts.after_connect(|conn, _meta| {
+        Box::pin(async move {
+            // timestamptz then serializes with a "+00" offset in text mode, which
+            // ClickHouse's best_effort parser reads — saves an AT TIME ZONE cast on
+            // every row. Binary streams are timezone-independent, so this is safe
+            // for every lane.
+            sqlx::Executor::execute(
+                &mut *conn,
+                "SET timezone = 'UTC'; SET bytea_output = 'hex'; SET intervalstyle = 'postgres'; SET datestyle = 'ISO'; SET extra_float_digits = 3",
+            )
+            .await?;
+            // Best-effort: avoid ~200ms PG LLVM JIT compile on cold MIN/MAX & fallback scans.
+            let _ = sqlx::Executor::execute(&mut *conn, "SET jit = off").await;
+            Ok(())
+        })
+    })
+}
+
 async fn connect_pool(url: &str, max: u32) -> Result<PgPool> {
     // TLS by default off-loopback (review P0-3); explicit modes honoured.
     let user_url = url;
     let url = crate::dialect::postgres::secure_url(url);
-    PgPoolOptions::new()
-        .max_connections(max)
-        .after_connect(|conn, _meta| {
-            Box::pin(async move {
-                // timestamptz then serializes with a "+00" offset in text mode, which
-                // ClickHouse's best_effort parser reads — saves an AT TIME ZONE cast on
-                // every row. Binary streams are timezone-independent, so this is safe
-                // for every lane.
-                sqlx::Executor::execute(
-                    &mut *conn,
-                    "SET timezone = 'UTC'; SET bytea_output = 'hex'; SET intervalstyle = 'postgres'; SET datestyle = 'ISO'; SET extra_float_digits = 3",
-                )
-                .await?;
-                // Best-effort: avoid ~200ms PG LLVM JIT compile on cold MIN/MAX & fallback scans.
-                let _ = sqlx::Executor::execute(&mut *conn, "SET jit = off").await;
-                Ok(())
-            })
-        })
+    let had_idle = PgSource::has_idle_for_url(user_url);
+    let first = build_pg_pool_options(max, had_idle.then_some(5))
         .connect(&url)
-        .await
-        .map_err(|e| match e {
-            // sqlx retries "too many clients" until its acquire wait ends and
-            // then says only "pool timed out" (W1 round P, L4): name it.
-            sqlx::Error::PoolTimedOut => crate::error::Error::Connect(format!(
-                "postgres source: {NO_CONNECTION}: the server kept refusing new connections (its \
-                 max_connections, or the role's CONNECTION LIMIT, in use) or did not answer; run fewer statements \
-                 at once or raise the server's limit"
-            )),
-            e => crate::dialect::postgres::connect_error("postgres source", user_url, e),
-        })
+        .await;
+    let res = match first {
+        Ok(pool) => Ok(pool),
+        Err(e) if matches!(e, sqlx::Error::PoolTimedOut) || too_many_connections(&e) => {
+            let evicted = PgSource::evict_idle_for_url(user_url).await;
+            if evicted > 0 || had_idle {
+                let _wait_guard = crate::progress::WaitReasonGuard;
+                crate::progress::set_wait_reason(PG_CONN_WAIT_REASON);
+                build_pg_pool_options(max, None).connect(&url).await
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    res.map_err(|e| match e {
+        // sqlx retries "too many clients" until its acquire wait ends and
+        // then says only "pool timed out" (W1 round P, L4): name it.
+        sqlx::Error::PoolTimedOut => crate::error::Error::Connect(format!(
+            "postgres source: {NO_CONNECTION}: the server kept refusing new connections (its \
+             max_connections, or the role's CONNECTION LIMIT, in use) or did not answer; run fewer statements \
+             at once or raise the server's limit"
+        )),
+        e => crate::dialect::postgres::connect_error("postgres source", user_url, e),
+    })
 }
 
 /// A planning query's connection, put back in the pool before the next
@@ -239,12 +267,68 @@ impl PgSource {
         POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
     }
 
+    fn shared_pools_last_used() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+        static LAST: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+        LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn touch_shared_pool_used(clean: &str) {
+        if let Ok(mut g) = Self::shared_pools_last_used().lock() {
+            g.insert(clean.to_string(), std::time::Instant::now());
+        }
+        ensure_pg_idle_reaper();
+    }
+
+    /// Reap idle connections from `shared_pools` that have not been touched for
+    /// `>= 30 s` and have no active checked-out connections, without closing the
+    /// `PgPool` itself. Closes the gap where sqlx's built-in reaper only checks
+    /// every `idle_timeout` period (up to 60 s worst case).
+    fn reap_shared_pools_expired() -> usize {
+        let now = std::time::Instant::now();
+        let stale_keys: Vec<String> = Self::shared_pools_last_used()
+            .lock()
+            .ok()
+            .map(|g| {
+                g.iter()
+                    .filter(|(_, ts)| now.duration_since(**ts).as_secs() >= 30)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if stale_keys.is_empty() {
+            return 0;
+        }
+        let pools: Vec<PgPool> = Self::shared_pools()
+            .lock()
+            .ok()
+            .map(|g| {
+                stale_keys
+                    .iter()
+                    .filter_map(|k| g.get(k).filter(|p| !p.is_closed()).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut reaped = 0usize;
+        for pool in pools {
+            if pool.num_idle() > 0 && pool.size() as usize == pool.num_idle() {
+                while let Some(conn) = pool.try_acquire() {
+                    drop(conn.detach());
+                    reaped += 1;
+                }
+            }
+        }
+        reaped
+    }
+
     /// Reuse a process-wide lazy `PgPool` (`max_connections = 8`, opening 1
     /// connection on demand for planning/metadata and supporting fallback
     /// readers) keyed by the snapshot-stripped URL. Eliminates repeated
     /// SCRAM-SHA-256 handshakes across planning, key-range probes, and reads.
     pub(crate) async fn connect_shared(url: &str) -> Result<Self> {
         let (clean, snapshot, cdc_bootstrap_pubtruncate) = split_pg_internal_params(url);
+        Self::touch_shared_pool_used(&clean);
         if let Some(pool) = Self::shared_pools()
             .lock()
             .ok()
@@ -262,6 +346,7 @@ impl PgSource {
         if let Ok(mut g) = Self::shared_pools().lock() {
             g.insert(clean.clone(), pool.clone());
         }
+        Self::touch_shared_pool_used(&clean);
         Ok(Self {
             pool,
             url: std::sync::Arc::from(clean.as_str()),
@@ -271,15 +356,83 @@ impl PgSource {
         })
     }
 
-    /// Evict and close any shared pool for `url` (used under tight role caps).
-    pub(crate) async fn evict_shared(url: &str) {
+    fn tight_pg_urls() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+        static TIGHT: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        > = std::sync::OnceLock::new();
+        TIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Record that `url` recently reported tight connection headroom (`< 16`)
+    /// so SQL Studio drops read/snapshot/planning connections instead of caching them.
+    pub(crate) fn mark_tight_pg_url(url: &str) {
         let (clean, _, _) = split_pg_internal_params(url);
-        let old = Self::shared_pools().lock().ok().and_then(|mut g| g.remove(&clean));
-        if let Some(p) = old {
-            p.close().await;
+        if let Ok(mut g) = Self::tight_pg_urls().lock() {
+            g.insert(clean, std::time::Instant::now());
         }
-        crate::wire::walsender::Walsender::evict_read_pooled(&clean);
-        evict_warm_snapshot(&clean);
+    }
+
+    /// Clear the tight-headroom marker once `headroom(url) >= 16`.
+    pub(crate) fn clear_tight_pg_url(url: &str) {
+        let (clean, _, _) = split_pg_internal_params(url);
+        if let Ok(mut g) = Self::tight_pg_urls().lock() {
+            g.remove(&clean);
+        }
+    }
+
+    /// Whether `url` was marked tight (`headroom < 16`) within the last 60 s.
+    pub(crate) fn is_tight_pg_url(url: &str) -> bool {
+        let (clean, _, _) = split_pg_internal_params(url);
+        Self::tight_pg_urls()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&clean).copied())
+            .is_some_and(|ts| ts.elapsed().as_secs() < 60)
+    }
+
+    /// Whether any of the three SQL Studio idle pools currently hold an idle
+    /// connection for `url`.
+    pub(crate) fn has_idle_for_url(url: &str) -> bool {
+        let (clean, _, _) = split_pg_internal_params(url);
+        let has_shared_idle = Self::shared_pools()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&clean).filter(|p| !p.is_closed()).cloned())
+            .is_some_and(|p| p.num_idle() > 0);
+        has_shared_idle
+            || crate::wire::walsender::Walsender::has_read_pooled(&clean)
+            || has_warm_snapshot(&clean)
+    }
+
+    /// Evict ONLY idle connections for `url` across `shared_pools` (via
+    /// `try_acquire()` + close, leaving the `PgPool` open so concurrent Studio
+    /// queries never hit `PoolClosed`), `read_idle_pool`, and `warm_snap_pool`.
+    /// Returns the number of idle connections closed/dropped.
+    pub(crate) fn evict_idle_for_url<'a>(
+        url: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+        Box::pin(async move {
+            let (clean, _, _) = split_pg_internal_params(url);
+            let mut evicted = 0usize;
+            let pool_opt = Self::shared_pools()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&clean).filter(|p| !p.is_closed()).cloned());
+            if let Some(pool) = pool_opt {
+                while let Some(conn) = pool.try_acquire() {
+                    let _ = conn.close().await;
+                    evicted += 1;
+                }
+            }
+            evicted += crate::wire::walsender::Walsender::evict_read_pooled(&clean);
+            evicted += evict_warm_snapshot(&clean);
+            evicted
+        })
+    }
+
+    /// Evict idle connections for `url` safely without closing shared pools.
+    pub(crate) async fn evict_shared(url: &str) {
+        let _ = Self::evict_idle_for_url(url).await;
     }
 }
 
@@ -939,7 +1092,7 @@ impl Source for PgSource {
         let (snapshot, mut holder) = match &self.snapshot {
             Some(s) => (Some(s.clone()), None),
             None if stmts.len() > 1 => {
-                let (snap, conn) = export_snapshot(&self.pool).await?;
+                let (snap, conn) = export_snapshot_for(&self.pool, Some(&self.url)).await?;
                 (Some(snap), Some(conn))
             }
             None => (None, None),
@@ -1663,10 +1816,57 @@ fn warm_snap_pool() -> &'static std::sync::Mutex<std::collections::HashMap<Strin
     POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-pub(crate) fn evict_warm_snapshot(url: &str) {
+pub(crate) fn ensure_pg_idle_reaper() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("apitap-pg-idle-reaper".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let _ = crate::wire::walsender::Walsender::reap_read_pooled_expired();
+                let _ = reap_warm_snapshots_expired();
+                let _ = PgSource::reap_shared_pools_expired();
+            });
+    });
+}
+
+fn reap_warm_snapshots_expired() -> usize {
+    let mut expired: Vec<sqlx::PgConnection> = Vec::new();
     if let Ok(mut guard) = warm_snap_pool().lock() {
-        guard.remove(url);
+        let now = std::time::Instant::now();
+        let keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, (ts, _))| now.duration_since(*ts).as_secs() >= 30)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some((_, c)) = guard.remove(&k) {
+                expired.push(c);
+            }
+        }
     }
+    let n = expired.len();
+    drop(expired);
+    n
+}
+
+fn has_warm_snapshot(url: &str) -> bool {
+    let (clean, _, _) = split_pg_internal_params(url);
+    warm_snap_pool()
+        .lock()
+        .ok()
+        .is_some_and(|g| g.contains_key(&clean))
+}
+
+pub(crate) fn evict_warm_snapshot(url: &str) -> usize {
+    let (clean, _, _) = split_pg_internal_params(url);
+    let removed = warm_snap_pool()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.remove(&clean));
+    let n = usize::from(removed.is_some());
+    drop(removed);
+    n
 }
 
 impl HeldSnapshot {
@@ -1676,9 +1876,11 @@ impl HeldSnapshot {
 
     pub(crate) async fn open_with_cache(url: &str, allow_cache: bool) -> Result<Self> {
         use sqlx::Executor as _;
-        if allow_cache {
+        let (clean, _, _) = split_pg_internal_params(url);
+        let eff_cache = allow_cache && !PgSource::is_tight_pg_url(&clean);
+        if eff_cache {
             let cached = warm_snap_pool().lock().ok().and_then(|mut g| {
-                g.remove(url)
+                g.remove(&clean)
                     .filter(|(ts, _)| ts.elapsed().as_secs() < 30)
                     .map(|(_, c)| c)
             });
@@ -1695,34 +1897,39 @@ impl HeldSnapshot {
                         return Ok(Self {
                             id: std::sync::Arc::from(snap.as_str()),
                             conn,
-                            url: url.to_string(),
-                            allow_cache,
+                            url: clean,
+                            allow_cache: eff_cache,
                         });
                     }
                 }
             }
         }
-        let sec = crate::dialect::postgres::secure_url(url);
+        let sec = crate::dialect::postgres::secure_url(&clean);
         let opts: sqlx::postgres::PgConnectOptions = sec
             .parse()
             .map_err(|e| crate::dialect::postgres::connect_error("postgres source", url, e))?;
-        let (id, conn) = export_snapshot_with(&opts).await?;
+        let (id, conn) = export_snapshot_with(&opts, Some(&clean)).await?;
         Ok(Self {
             id,
             conn,
-            url: url.to_string(),
-            allow_cache,
+            url: clean,
+            allow_cache: eff_cache,
         })
     }
 
     pub(crate) async fn close(mut self) {
         use sqlx::{Connection as _, Executor as _};
-        if self.allow_cache {
+        if self.allow_cache && !PgSource::is_tight_pg_url(&self.url) {
             if self.conn.execute("ROLLBACK").await.is_ok() {
-                if let Ok(mut guard) = warm_snap_pool().lock() {
-                    guard.insert(self.url, (std::time::Instant::now(), self.conn));
-                    return;
-                }
+                ensure_pg_idle_reaper();
+                let prev = warm_snap_pool()
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        guard.insert(self.url.clone(), (std::time::Instant::now(), self.conn))
+                    });
+                drop(prev);
+                return;
             }
         }
         let _ = self.conn.close().await;
@@ -1784,10 +1991,20 @@ fn too_many_connections(e: &sqlx::Error) -> bool {
 /// that keeps it alive: an exported snapshot lives only as long as the
 /// transaction that exported it.
 async fn export_snapshot(pool: &PgPool) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
-    export_snapshot_with(&pool.connect_options()).await
+    export_snapshot_with(&pool.connect_options(), None).await
 }
 
-async fn export_snapshot_with(opts: &sqlx::postgres::PgConnectOptions) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
+async fn export_snapshot_for(
+    pool: &PgPool,
+    evict_url: Option<&str>,
+) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
+    export_snapshot_with(&pool.connect_options(), evict_url).await
+}
+
+async fn export_snapshot_with(
+    opts: &sqlx::postgres::PgConnectOptions,
+    evict_url: Option<&str>,
+) -> Result<(std::sync::Arc<str>, sqlx::PgConnection)> {
     use sqlx::{Connection as _, Executor as _};
     let err = |e: sqlx::Error| {
         Error::Transfer(format!(
@@ -1796,12 +2013,27 @@ async fn export_snapshot_with(opts: &sqlx::postgres::PgConnectOptions) -> Result
     };
     // A server (or role) full for now is waited for, within the bound the
     // read's own connections wait (W1 round P, L4: "too many connections"
-    // failed the statement at once).
+    // failed the statement at once). On first 53300, evict this process's own
+    // idle Studio connections for `evict_url` and retry immediately (B268).
     let t0 = std::time::Instant::now();
+    let mut evicted_once = false;
+    let mut _wait_guard: Option<crate::progress::WaitReasonGuard> = None;
     let mut conn = loop {
         match sqlx::PgConnection::connect_with(opts).await {
             Ok(c) => break c,
             Err(e) if too_many_connections(&e) && t0.elapsed() < crate::source::ACQUIRE_WAIT => {
+                if !evicted_once {
+                    evicted_once = true;
+                    if let Some(u) = evict_url {
+                        if PgSource::evict_idle_for_url(u).await > 0 {
+                            continue;
+                        }
+                    }
+                }
+                crate::progress::set_wait_reason(PG_CONN_WAIT_REASON);
+                if _wait_guard.is_none() {
+                    _wait_guard = Some(crate::progress::WaitReasonGuard);
+                }
                 let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 1000;
                 tokio::time::sleep(std::time::Duration::from_millis(500 + u64::from(jitter))).await;
             }
@@ -1816,6 +2048,7 @@ async fn export_snapshot_with(opts: &sqlx::postgres::PgConnectOptions) -> Result
             Err(e) => return Err(err(e)),
         }
     };
+    drop(_wait_guard);
     // The holder sends nothing until the last span is done, so on the server
     // it sits idle in transaction for the whole read. A role or database
     // idle_in_transaction_session_timeout (common on managed servers) killed
@@ -2005,16 +2238,35 @@ impl SpanState {
 /// statement up for good: a worker of the same read that has a connection
 /// finishes its span and its connection returns to this pool for the next,
 /// and a read with none waits for other statements to end theirs.
-async fn acquire_waiting(pool: &PgPool, what: &str) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+async fn acquire_waiting(
+    pool: &PgPool,
+    evict_url: &str,
+    what: &str,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
     let t0 = std::time::Instant::now();
+    let mut evicted_once = false;
+    let mut _wait_guard: Option<crate::progress::WaitReasonGuard> = None;
     loop {
         match pool.acquire().await {
             Ok(c) => return Ok(c),
-            Err(sqlx::Error::PoolTimedOut) if t0.elapsed() < crate::source::ACQUIRE_WAIT => {
+            Err(e)
+                if (matches!(e, sqlx::Error::PoolTimedOut) || too_many_connections(&e))
+                    && t0.elapsed() < crate::source::ACQUIRE_WAIT =>
+            {
+                if !evicted_once {
+                    evicted_once = true;
+                    if PgSource::evict_idle_for_url(evict_url).await > 0 {
+                        continue;
+                    }
+                }
+                crate::progress::set_wait_reason(PG_CONN_WAIT_REASON);
+                if _wait_guard.is_none() {
+                    _wait_guard = Some(crate::progress::WaitReasonGuard);
+                }
                 let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) % 1000;
                 tokio::time::sleep(std::time::Duration::from_millis(200 + u64::from(jitter))).await;
             }
-            Err(sqlx::Error::PoolTimedOut) => {
+            Err(e) if matches!(e, sqlx::Error::PoolTimedOut) || too_many_connections(&e) => {
                 return Err(Error::Transfer(format!(
                     "{what}: {NO_CONNECTION} (waited {} s): the server kept refusing new connections (its \
                      max_connections, or the role's CONNECTION LIMIT, in use); run fewer statements at once or raise \
@@ -2366,7 +2618,7 @@ async fn copy_out_worker<L: Loader>(
         // dedicated connection inside a read-only transaction (with optional
         // SET TRANSACTION SNAPSHOT and transaction-local statement_timeout).
         let mut pinned_conn = if need_tx {
-            let conn = acquire_waiting(&pool, "pin acquire").await?;
+            let conn = acquire_waiting(&pool, &url, "pin acquire").await?;
             let mut tx = PgPooledTx::new(conn);
             let pin = async {
                 use sqlx::Executor as _;
@@ -2408,7 +2660,7 @@ async fn copy_out_worker<L: Loader>(
         };
         let mut plain_conn = match &pinned_conn {
             Some(_) => None,
-            None => Some(acquire_waiting(&pool, "read").await?),
+            None => Some(acquire_waiting(&pool, &url, "read").await?),
         };
         let copy_res: Result<()> = 'copy_sqlx: {
             let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
@@ -4115,5 +4367,406 @@ mod tests {
         .execute(&pool)
         .await;
         pool.close().await;
+    }
+
+    /// B268 real-DB integration tests (Lead mandatory matrix a, b, c, d, e).
+    /// Requires `TEST_PG_DSN` (Postgres 16 superuser/admin with logical replication) and
+    /// `TEST_CH_DSN` (ClickHouse HTTP URL, e.g. `http://default:@127.0.0.1:18123`).
+    #[tokio::test]
+    #[ignore = "requires live Postgres + ClickHouse (TEST_PG_DSN, TEST_CH_DSN)"]
+    async fn b268_real_pg_full_matrix_a_through_e() {
+        use std::collections::HashMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::{Duration, Instant};
+
+        fn b268_sql<'a>(
+            q: &'a str,
+            srcs: &'a HashMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::Result<crate::sql::SqlResult>> + 'a>> {
+            Box::pin(crate::sql::run(q, srcs))
+        }
+        fn b268_xfer<'a>(
+            src: &'a str,
+            dst: &'a str,
+            tbl: &'a str,
+            opt: &'a crate::TransferOptions,
+        ) -> Pin<Box<dyn Future<Output = crate::Result<crate::TransferReport>> + 'a>> {
+            Box::pin(crate::transfer(src, dst, tbl, opt))
+        }
+
+        let admin_pg = std::env::var("TEST_PG_DSN").expect("TEST_PG_DSN required");
+        let ch_dsn = std::env::var("TEST_CH_DSN").expect("TEST_CH_DSN required");
+        let tag = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+                % 100_000
+        );
+        let role_lim = format!("b268_lim_{tag}");
+        let role_unlim = format!("b268_unlim_{tag}");
+        let tbl_lim = format!("b268_lim_tbl_{tag}");
+        let tbl_unlim = format!("b268_unlim_tbl_{tag}");
+        let ch_db = format!("b268_ch_{tag}");
+        let ch_db_e = format!("b268_che_{tag}");
+
+        let admin_pool = connect_pool(&admin_pg, 4).await.unwrap();
+        let parsed = reqwest::Url::parse(&admin_pg).unwrap();
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let port = parsed.port().unwrap_or(5432);
+        let db = parsed.path().trim_start_matches('/');
+        let lim_dsn = format!("postgres://{role_lim}:b268pass@{host}:{port}/{db}");
+        let unlim_dsn = format!("postgres://{role_unlim}:b268pass@{host}:{port}/{db}");
+
+        // Setup PG roles (NOSUPERUSER REPLICATION: one with CONNECTION LIMIT 10, one unlimited)
+        // and 100k-row tables owned by each role so `ensure_publication` works naturally.
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl_lim}\", public.\"{tbl_unlim}\" CASCADE")).execute(&admin_pool).await;
+        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS \"{role_lim}\", \"{role_unlim}\"")).execute(&admin_pool).await;
+        sqlx::query(&format!(
+            "CREATE ROLE \"{role_lim}\" NOSUPERUSER LOGIN PASSWORD 'b268pass' REPLICATION CONNECTION LIMIT 10"
+        ))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "CREATE ROLE \"{role_unlim}\" NOSUPERUSER LOGIN PASSWORD 'b268pass' REPLICATION"
+        ))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!("GRANT CREATE ON DATABASE \"{db}\" TO \"{role_lim}\", \"{role_unlim}\"")).execute(&admin_pool).await.unwrap();
+        sqlx::query(&format!("GRANT USAGE ON SCHEMA public TO \"{role_lim}\", \"{role_unlim}\"")).execute(&admin_pool).await.unwrap();
+        for (tname, owner) in [(&tbl_lim, &role_lim), (&tbl_unlim, &role_unlim)] {
+            sqlx::query(&format!(
+                "CREATE TABLE public.\"{tname}\" (id INT PRIMARY KEY, v BIGINT NOT NULL, pad TEXT NOT NULL)"
+            ))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO public.\"{tname}\" SELECT g, g * 3, repeat('x', 40) FROM generate_series(1, 100000) g"
+            ))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
+            sqlx::query(&format!("ALTER TABLE public.\"{tname}\" OWNER TO \"{owner}\"")).execute(&admin_pool).await.unwrap();
+        }
+
+        // Setup isolated ClickHouse databases.
+        let http = reqwest::Client::new();
+        let ch_parsed = reqwest::Url::parse(&ch_dsn).expect("valid TEST_CH_DSN");
+        let ch_user = ch_parsed.username().to_string();
+        let ch_pass = ch_parsed.password().unwrap_or("").to_string();
+        let ch_host = ch_parsed.host_str().unwrap_or("127.0.0.1").to_string();
+        let ch_port = ch_parsed.port().unwrap_or(8123);
+        let ch_http_base = format!("http://{ch_host}:{ch_port}");
+        let ch_auth = if ch_pass.is_empty() {
+            format!("{ch_user}:")
+        } else {
+            format!("{ch_user}:{ch_pass}")
+        };
+        let ch_post = |sql: String| {
+            let http = http.clone();
+            let ch_http_base = ch_http_base.clone();
+            let ch_user = ch_user.clone();
+            let ch_pass = ch_pass.clone();
+            async move {
+                let mut req = http.post(format!("{ch_http_base}/")).body(sql.clone());
+                if !ch_user.is_empty() {
+                    req = req.basic_auth(ch_user, Some(ch_pass));
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status();
+                let text = resp.text().await.unwrap();
+                assert!(status.is_success(), "ClickHouse HTTP {status} for `{sql}`: {text}");
+                text
+            }
+        };
+        for cdb in [&ch_db, &ch_db_e] {
+            let _ = ch_post(format!("CREATE DATABASE IF NOT EXISTS `{cdb}`")).await;
+        }
+        let ch_target = format!("clickhouse://{ch_auth}@{ch_host}:{ch_port}/{ch_db}");
+        let ch_target_e = format!("clickhouse://{ch_auth}@{ch_host}:{ch_port}/{ch_db_e}");
+
+        let pg_idle_count = |role: String, apool: PgPool| async move {
+            let (cnt,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+            )
+            .bind(&role)
+            .fetch_one(&apool)
+            .await
+            .unwrap();
+            cnt
+        };
+
+        // ------------------------------------------------------------------
+        // TEST (b): Long multi-acquire Studio query finishes cleanly while
+        // `evict_idle_for_url` runs mid-query (ZERO PoolClosed errors).
+        // ------------------------------------------------------------------
+        {
+            let mut srcs = HashMap::new();
+            srcs.insert("pg".to_string(), unlim_dsn.clone());
+            // Warm the shared pool first so it holds idle connections.
+            let _ = b268_sql(&format!("SELECT COUNT(*) FROM pg.{tbl_unlim}"), &srcs).await.unwrap();
+            let ev_url = unlim_dsn.clone();
+            let evictor = tokio::spawn(async move {
+                let mut total_ev = 0usize;
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    total_ev += PgSource::evict_idle_for_url(&ev_url).await;
+                }
+                total_ev
+            });
+            let qres = b268_sql(
+                &format!("SELECT COUNT(*) AS c, SUM(v) AS s FROM pg.{tbl_unlim} WHERE id > 0"),
+                &srcs,
+            )
+            .await
+            .expect("B268 (b): Studio query must NOT fail with PoolClosed during mid-query eviction");
+            let _ = evictor.await.unwrap();
+            assert_eq!(qres.batch.rows, 1);
+            eprintln!("[b268-b] PASS mid-query eviction with 0 PoolClosed");
+        }
+
+        // ------------------------------------------------------------------
+        // TEST (c): Sequential Studio queries with NO connection limit
+        // (benchmark report for comparison against e830a59).
+        // ------------------------------------------------------------------
+        {
+            let mut srcs = HashMap::new();
+            srcs.insert("pg".to_string(), unlim_dsn.clone());
+            let mut times_ms = Vec::new();
+            for i in 0..10 {
+                let t0 = Instant::now();
+                let res = b268_sql(
+                    &format!("SELECT COUNT(*) AS c, SUM(v) AS s FROM pg.{tbl_unlim} WHERE id > {}", i * 100),
+                    &srcs,
+                )
+                .await
+                .unwrap();
+                assert_eq!(res.batch.rows, 1);
+                times_ms.push(t0.elapsed().as_millis() as u64);
+            }
+            times_ms.sort_unstable();
+            let med = times_ms[times_ms.len() / 2];
+            let p95 = times_ms[times_ms.len() - 1];
+            eprintln!("[b268-c] PASS 10 sequential Studio queries (unlimited): median={med}ms max={p95}ms all={times_ms:?}");
+        }
+
+        // ------------------------------------------------------------------
+        // TEST (a): CONNECTION LIMIT 10: Studio COUNT(*) + SUM(v), idle ->
+        // 5/5 CDC-only, 5/5 Full-load-only, 5/5 CDC + Full load together,
+        // each advancing within 60s.
+        // ------------------------------------------------------------------
+        {
+            let mut srcs = HashMap::new();
+            srcs.insert("pg".to_string(), lim_dsn.clone());
+            let mut next_id = 100_001i32;
+
+            // a1) 5/5 Full load only after Studio queries
+            for round in 1..=5 {
+                let _ = b268_sql(&format!("SELECT COUNT(*) FROM pg.{tbl_lim}"), &srcs).await.unwrap();
+                let _ = b268_sql(&format!("SELECT SUM(v) FROM pg.{tbl_lim}"), &srcs).await.unwrap();
+                let t0 = Instant::now();
+                let mut opt = crate::TransferOptions::default();
+                opt.mode = crate::Mode::Replace;
+                opt.parallel = Some(4);
+                opt.dest_table = Some(format!("{tbl_lim}_fl"));
+                let tbl_q = format!("public.{tbl_lim}");
+                let rep = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    b268_xfer(&lim_dsn, &ch_target, &tbl_q, &opt),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("B268 (a1) Full load round {round} timed out (>60s)"))
+                .unwrap_or_else(|e| panic!("B268 (a1) Full load round {round} failed: {e}"));
+                assert_eq!(rep.rows, 100_000);
+                eprintln!("[b268-a1] PASS Full-load-only round {round}/5 in {}ms", t0.elapsed().as_millis());
+            }
+
+            // a2) 5/5 CDC only after Studio queries (bootstrap + 4 incremental advances)
+            for round in 1..=5 {
+                if round > 1 {
+                    sqlx::query(&format!(
+                        "INSERT INTO public.\"{tbl_lim}\" VALUES ($1, $2, 'cdc_r')"
+                    ))
+                    .bind(next_id)
+                    .bind(i64::from(next_id) * 3)
+                    .execute(&admin_pool)
+                    .await
+                    .unwrap();
+                    next_id += 1;
+                }
+                let _ = b268_sql(&format!("SELECT COUNT(*) FROM pg.{tbl_lim}"), &srcs).await.unwrap();
+                let _ = b268_sql(&format!("SELECT SUM(v) FROM pg.{tbl_lim}"), &srcs).await.unwrap();
+                let t0 = Instant::now();
+                let mut opt = crate::TransferOptions::default();
+                opt.mode = crate::Mode::LogBased;
+                opt.parallel = Some(4);
+                opt.dest_table = Some(format!("{tbl_lim}_cdc"));
+                let tbl_q = format!("public.{tbl_lim}");
+                let rep = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    b268_xfer(&lim_dsn, &ch_target, &tbl_q, &opt),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("B268 (a2) CDC round {round} timed out (>60s)"))
+                .unwrap_or_else(|e| panic!("B268 (a2) CDC round {round} failed: {e}"));
+                if round == 1 {
+                    assert_eq!(rep.rows, 100_000);
+                } else {
+                    assert!(rep.rows >= 1, "B268 (a2) CDC round {round} expected >=1 change, got {}", rep.rows);
+                }
+                eprintln!("[b268-a2] PASS CDC-only round {round}/5 rows={} in {}ms", rep.rows, t0.elapsed().as_millis());
+            }
+
+            // a3) 5/5 CDC + Full load concurrently after Studio queries
+            for round in 1..=5 {
+                sqlx::query(&format!(
+                    "INSERT INTO public.\"{tbl_lim}\" VALUES ($1, $2, 'both_r')"
+                ))
+                .bind(next_id)
+                .bind(i64::from(next_id) * 3)
+                .execute(&admin_pool)
+                .await
+                .unwrap();
+                let expected_total = next_id as u64;
+                next_id += 1;
+                let _ = b268_sql(&format!("SELECT COUNT(*) FROM pg.{tbl_lim}"), &srcs).await.unwrap();
+                let _ = b268_sql(&format!("SELECT SUM(v) FROM pg.{tbl_lim}"), &srcs).await.unwrap();
+                let t0 = Instant::now();
+                let mut opt_fl = crate::TransferOptions::default();
+                opt_fl.mode = crate::Mode::Replace;
+                opt_fl.parallel = Some(4);
+                opt_fl.dest_table = Some(format!("{tbl_lim}_fl"));
+                let mut opt_cdc = crate::TransferOptions::default();
+                opt_cdc.mode = crate::Mode::LogBased;
+                opt_cdc.parallel = Some(4);
+                opt_cdc.dest_table = Some(format!("{tbl_lim}_cdc"));
+                let tbl_lim_q = format!("public.{tbl_lim}");
+                let (r_fl, r_cdc) = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    async {
+                        tokio::join!(
+                            b268_xfer(&lim_dsn, &ch_target, &tbl_lim_q, &opt_fl),
+                            b268_xfer(&lim_dsn, &ch_target, &tbl_lim_q, &opt_cdc),
+                        )
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| panic!("B268 (a3) CDC+Full load round {round} timed out (>60s)"));
+                let fl_rep = r_fl.unwrap_or_else(|e| panic!("B268 (a3) Full load round {round} failed: {e}"));
+                let cdc_rep = r_cdc.unwrap_or_else(|e| panic!("B268 (a3) CDC round {round} failed: {e}"));
+                assert_eq!(fl_rep.rows, expected_total);
+                assert!(cdc_rep.rows >= 1);
+                eprintln!("[b268-a3] PASS CDC+Full-load round {round}/5 fl_rows={} cdc_rows={} in {}ms", fl_rep.rows, cdc_rep.rows, t0.elapsed().as_millis());
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // TEST (e): Unlimited role CDC initial copy, Resync, and Full load
+        // exact row counts & content match.
+        // ------------------------------------------------------------------
+        {
+            let mut opt_cdc = crate::TransferOptions::default();
+            opt_cdc.mode = crate::Mode::LogBased;
+            opt_cdc.engine = Some("ReplacingMergeTree(_apitap_ver, _apitap_deleted)".into());
+            opt_cdc.parallel = Some(4);
+            opt_cdc.dest_table = Some(format!("{tbl_unlim}_e_cdc"));
+            let tbl_unlim_q = format!("public.{tbl_unlim}");
+            let r1 = b268_xfer(&unlim_dsn, &ch_target_e, &tbl_unlim_q, &opt_cdc)
+                .await
+                .unwrap();
+            let (src_cnt, src_sum): (i64, i64) = sqlx::query_as(&format!(
+                "SELECT COUNT(*)::bigint, SUM(v)::bigint FROM public.\"{tbl_unlim}\""
+            ))
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+            assert_eq!(r1.rows, src_cnt as u64);
+
+            // Drop destination table + _apitap_state and resync fresh
+            let _ = ch_post(format!("DROP TABLE IF EXISTS `{ch_db_e}`.`{tbl_unlim}_e_cdc`")).await;
+            let _ = ch_post(format!("DROP TABLE IF EXISTS `{ch_db_e}`.`_apitap_state`")).await;
+            let r_resync = b268_xfer(&unlim_dsn, &ch_target_e, &tbl_unlim_q, &opt_cdc)
+                .await
+                .unwrap();
+            assert_eq!(r_resync.rows, src_cnt as u64);
+
+            let ch_check = ch_post(format!(
+                "SELECT count(), sum(v) FROM `{ch_db_e}`.`{tbl_unlim}_e_cdc` FINAL FORMAT TabSeparatedRaw"
+            ))
+            .await;
+            assert_eq!(ch_check.trim(), format!("{src_cnt}\t{src_sum}"), "B268 (e) CDC resync parity mismatch");
+
+            let mut opt_fl = crate::TransferOptions::default();
+            opt_fl.mode = crate::Mode::Replace;
+            opt_fl.parallel = Some(4);
+            opt_fl.dest_table = Some(format!("{tbl_unlim}_e_fl"));
+            let r_fl = b268_xfer(&unlim_dsn, &ch_target_e, &tbl_unlim_q, &opt_fl)
+                .await
+                .unwrap();
+            assert_eq!(r_fl.rows, src_cnt as u64);
+            let ch_fl_check = ch_post(format!(
+                "SELECT count(), sum(v) FROM `{ch_db_e}`.`{tbl_unlim}_e_fl` FORMAT TabSeparatedRaw"
+            ))
+            .await;
+            assert_eq!(ch_fl_check.trim(), format!("{src_cnt}\t{src_sum}"), "B268 (e) Full load parity mismatch");
+            eprintln!("[b268-e] PASS CDC + Resync + Full load exact parity ({src_cnt} rows, sum={src_sum})");
+        }
+
+        // ------------------------------------------------------------------
+        // TEST (d): After 40s idle with ZERO new queries, pg_stat_activity
+        // has 0 idle Studio connections for both roles.
+        // ------------------------------------------------------------------
+        {
+            let mut srcs = HashMap::new();
+            srcs.insert("pg".to_string(), unlim_dsn.clone());
+            let _ = b268_sql(&format!("SELECT COUNT(*) FROM pg.{tbl_unlim}"), &srcs).await.unwrap();
+            let _ = b268_sql(&format!("SELECT SUM(v) FROM pg.{tbl_unlim}"), &srcs).await.unwrap();
+            let before_idle = pg_idle_count(role_unlim.clone(), admin_pool.clone()).await;
+            eprintln!("[b268-d] idle connections right after Studio queries (unlimited): {before_idle}; sleeping 40s...");
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            let after_unlim = pg_idle_count(role_unlim.clone(), admin_pool.clone()).await;
+            let after_lim = pg_idle_count(role_lim.clone(), admin_pool.clone()).await;
+            assert_eq!(after_unlim, 0, "B268 (d): expected 0 idle Studio connections after 40s for unlimited role, got {after_unlim}");
+            assert_eq!(after_lim, 0, "B268 (d): expected 0 idle Studio connections after 40s for limited role, got {after_lim}");
+            eprintln!("[b268-d] PASS after 40s idle: unlimited={after_unlim}, limited={after_lim}");
+        }
+
+        // Cleanup PG slots/publications/tables/roles & ClickHouse databases
+        if let Ok(slots) = sqlx::query_scalar::<_, String>(
+            "SELECT slot_name FROM pg_replication_slots WHERE slot_name LIKE 'apitap_%'",
+        )
+        .fetch_all(&admin_pool)
+        .await
+        {
+            for s in slots {
+                if s.contains(&tag) || s.contains("b268_") {
+                    let _ = sqlx::query("SELECT pg_drop_replication_slot($1)").bind(&s).execute(&admin_pool).await;
+                }
+            }
+        }
+        if let Ok(pubs) = sqlx::query_scalar::<_, String>(
+            "SELECT pubname FROM pg_publication WHERE pubname LIKE 'apitap_%'",
+        )
+        .fetch_all(&admin_pool)
+        .await
+        {
+            for p in pubs {
+                let _ = sqlx::query(&format!("DROP PUBLICATION IF EXISTS \"{p}\"")).execute(&admin_pool).await;
+            }
+        }
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl_lim}\", public.\"{tbl_unlim}\" CASCADE")).execute(&admin_pool).await;
+        let _ = sqlx::query(&format!("REVOKE ALL ON DATABASE \"{db}\" FROM \"{role_lim}\", \"{role_unlim}\"")).execute(&admin_pool).await;
+        let _ = sqlx::query(&format!("REVOKE ALL ON SCHEMA public FROM \"{role_lim}\", \"{role_unlim}\"")).execute(&admin_pool).await;
+        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS \"{role_lim}\", \"{role_unlim}\"")).execute(&admin_pool).await;
+        for cdb in [&ch_db, &ch_db_e] {
+            let _ = ch_post(format!("DROP DATABASE IF EXISTS `{cdb}`")).await;
+        }
+        admin_pool.close().await;
     }
 }

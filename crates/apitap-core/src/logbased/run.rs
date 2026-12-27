@@ -1133,31 +1133,7 @@ async fn run_group(
     // The pool gets the TLS default (review P0-3); the walsender URL below
     // keeps its own mode negotiation, so only this binding is rewritten.
     let src_pool_url = crate::dialect::postgres::secure_url(src_url);
-    let src = PgPoolOptions::new()
-        .max_connections(2)
-        // Every control statement on this pool gives up behind a lock after
-        // 30 s. The startup's publication check (pg_publication_tables opens
-        // the table) queued forever behind an ACCESS EXCLUSIVE lock (a VACUUM
-        // FULL, an ALTER), and so did the TOAST refetch (P2, T19).
-        .after_connect(|conn, _meta| {
-            Box::pin(async move {
-                sqlx::Executor::execute(&mut *conn, "SET lock_timeout = '30s'").await?;
-                // The TOAST refetch reads bytea as text (D33), and every
-                // text value as the walsender renders it (p22).
-                sqlx::Executor::execute(
-                    conn,
-                    "SET bytea_output = 'hex'; SET intervalstyle = 'postgres'; SET datestyle = 'ISO'; SET extra_float_digits = 3",
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .connect(&src_pool_url)
-        .await
-        .map_err(|e| {
-            let hint = crate::dialect::postgres::tls_hint_for(src_url).unwrap_or_default();
-            Error::Transfer(format!("log_based: source connect: {e}{hint}"))
-        })?;
+    let src = connect_cdc_control_pool(src_url, &src_pool_url).await?;
 
     // Resolve every member: real (schema, name) + PK on the source.
     let single = tables.len() == 1;
@@ -2397,7 +2373,7 @@ async fn bootstrap_group(
     let tracked: Vec<String> = ctxs.iter().map(|c| c.qualified.clone()).collect();
     other_slots_report(src, slot, &tracked).await;
 
-    let mut ws = Walsender::connect(src_url).await?;
+    let mut ws = connect_cdc_walsender(src_url).await?;
     // The startup pinned idle_in_transaction_session_timeout = 0 (N8); PG 17
     // added transaction_timeout, which would kill the same idle holder, and
     // an unknown startup GUC is FATAL before 17, so it is SET here.
@@ -2765,7 +2741,7 @@ async fn drain_group(
     // the per-window budget shards by N (floor 1 MiB) to keep the process's
     // recorded memory ceiling intact.
     let budget = (tenure.dest().cdc_window_bytes() / budget_denom.max(1)).max(1 << 20);
-    let mut ws = Walsender::connect(src_url).await?;
+    let mut ws = connect_cdc_walsender(src_url).await?;
     // Binary pgoutput: the CH lane takes it by default (P4's RowBinary body
     // path, +15% measured); other lanes stay on text unless the env forces
     // it. The negotiation falls back to text on pre-14 servers either way.
@@ -2882,6 +2858,92 @@ async fn drain_group(
         }
     }
     Ok(rows.into_iter().map(|r| (r, 1)).collect())
+}
+
+fn is_pg_pool_too_many_or_timeout(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::PoolTimedOut)
+        || matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("53300"))
+}
+
+fn cdc_control_pool_options(acquire_timeout_secs: Option<u64>) -> PgPoolOptions {
+    let mut opts = PgPoolOptions::new().max_connections(2);
+    if let Some(secs) = acquire_timeout_secs {
+        opts = opts.acquire_timeout(std::time::Duration::from_secs(secs));
+    }
+    // Every control statement on this pool gives up behind a lock after
+    // 30 s. The startup's publication check (pg_publication_tables opens
+    // the table) queued forever behind an ACCESS EXCLUSIVE lock (a VACUUM
+    // FULL, an ALTER), and so did the TOAST refetch (P2, T19).
+    opts.after_connect(|conn, _meta| {
+        Box::pin(async move {
+            sqlx::Executor::execute(&mut *conn, "SET lock_timeout = '30s'").await?;
+            // The TOAST refetch reads bytea as text (D33), and every
+            // text value as the walsender renders it (p22).
+            sqlx::Executor::execute(
+                conn,
+                "SET bytea_output = 'hex'; SET intervalstyle = 'postgres'; SET datestyle = 'ISO'; SET extra_float_digits = 3",
+            )
+            .await?;
+            Ok(())
+        })
+    })
+}
+
+/// Connect the CDC control pool. When this process holds idle SQL Studio
+/// connections for `src_url`, cap the initial attempt at 5 s; on `53300` /
+/// `PoolTimedOut`, evict idle Studio sockets for `src_url` and retry once
+/// with the full 30 s timeout (B268).
+async fn connect_cdc_control_pool(src_url: &str, src_pool_url: &str) -> Result<PgPool> {
+    let had_idle = crate::source::postgres::PgSource::has_idle_for_url(src_url);
+    let first = cdc_control_pool_options(had_idle.then_some(5))
+        .connect(src_pool_url)
+        .await;
+    match first {
+        Ok(p) => Ok(p),
+        Err(e) if is_pg_pool_too_many_or_timeout(&e) => {
+            let evicted = crate::source::postgres::PgSource::evict_idle_for_url(src_url).await;
+            if evicted > 0 || had_idle {
+                let _wait_guard = crate::progress::WaitReasonGuard;
+                crate::progress::set_wait_reason(crate::source::postgres::PG_CONN_WAIT_REASON);
+                cdc_control_pool_options(None)
+                    .connect(src_pool_url)
+                    .await
+                    .map_err(|e2| {
+                        let hint =
+                            crate::dialect::postgres::tls_hint_for(src_url).unwrap_or_default();
+                        Error::Transfer(format!("log_based: source connect: {e2}{hint}"))
+                    })
+            } else {
+                let hint = crate::dialect::postgres::tls_hint_for(src_url).unwrap_or_default();
+                Err(Error::Transfer(format!(
+                    "log_based: source connect: {e}{hint}"
+                )))
+            }
+        }
+        Err(e) => {
+            let hint = crate::dialect::postgres::tls_hint_for(src_url).unwrap_or_default();
+            Err(Error::Transfer(format!(
+                "log_based: source connect: {e}{hint}"
+            )))
+        }
+    }
+}
+
+/// Connect the CDC walsender. On PostgreSQL `53300` (`too many connections`),
+/// evict this process's own idle SQL Studio sockets for `src_url` and retry
+/// once immediately (B268).
+async fn connect_cdc_walsender(src_url: &str) -> Result<Walsender> {
+    match Walsender::connect(src_url).await {
+        Ok(ws) => Ok(ws),
+        Err(e) if e.to_string().contains("walsender: server error 53300:") => {
+            if crate::source::postgres::PgSource::evict_idle_for_url(src_url).await > 0 {
+                Walsender::connect(src_url).await
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// A spawned task that cannot outlive its owner: dropped before it was
