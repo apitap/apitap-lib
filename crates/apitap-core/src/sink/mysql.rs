@@ -141,6 +141,96 @@ pub(crate) fn state_collation_fix(fq: &str) -> String {
     )
 }
 
+/// B289: strip display widths `(N)` from MySQL/MariaDB integer `COLUMN_TYPE`
+/// spellings (and canonical `year(4)` only) while preserving `unsigned`,
+/// `zerofill`, `year(2)`, and all length/precision parameters on other types
+/// (`varchar(N)`, `decimal(P,S)`, `char(N)`, `bit(N)`, etc.).
+///
+/// Behavior for types where MySQL 8 still keeps display width:
+/// - `tinyint(1)`: stripped to `tinyint` (identical 1-byte `-128..127` storage;
+///   `unsigned` remains distinct, so signed vs unsigned is never conflated).
+/// - `zerofill`: display width is stripped while `unsigned` and `zerofill`
+///   modifiers are preserved (`int(5) unsigned zerofill` -> `int unsigned zerofill`),
+///   keeping `zerofill` distinct from plain `int unsigned` and `int`.
+/// - `year`: only `year(4)` is stripped to `year`; `year(2)` is preserved
+///   verbatim because MariaDB still allows creating `year(2)` with 2-digit
+///   truncation (e.g. 1950 -> 50).
+pub(crate) fn normalize_mysql_column_type(ty: &str) -> String {
+    let lower = ty.trim().to_ascii_lowercase();
+    let split_at = lower
+        .find(|c: char| c == '(' || c.is_ascii_whitespace())
+        .unwrap_or(lower.len());
+    let base = &lower[..split_at];
+    if !matches!(
+        base,
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "year"
+    ) {
+        return lower;
+    }
+    let rest = &lower[split_at..];
+    let after_width = if let Some(inner_and_tail) = rest.strip_prefix('(') {
+        let Some(close) = inner_and_tail.find(')') else {
+            return lower;
+        };
+        let digits = &inner_and_tail[..close];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return lower;
+        }
+        if base == "year" && digits != "4" {
+            return lower;
+        }
+        let tail = &inner_and_tail[close + 1..];
+        if !tail.is_empty() && !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return lower;
+        }
+        tail
+    } else {
+        rest
+    };
+    let mut out = String::with_capacity(lower.len());
+    out.push_str(base);
+    for tok in after_width.split_ascii_whitespace() {
+        out.push(' ');
+        out.push_str(tok);
+    }
+    out
+}
+
+/// B289: whether an existing destination MySQL/MariaDB `COLUMN_TYPE` is
+/// schema-compatible with the source/staged `COLUMN_TYPE`.
+///
+/// Strips display widths on `tinyint`, `smallint`, `mediumint`, `int`, `bigint`,
+/// and canonical `year(4)` on both sides, and accepts destination `longtext`
+/// for source `json` ONLY when the destination server is MariaDB AND the
+/// destination column charset is `utf8mb4`. Plain `longtext` at the source vs
+/// `json` at a MySQL destination is still rejected.
+pub(crate) fn mysql_column_types_compatible(
+    dest_ty: &str,
+    dest_charset: Option<&str>,
+    src_ty: &str,
+    dest_is_mariadb: bool,
+) -> bool {
+    let d = normalize_mysql_column_type(dest_ty);
+    let s = normalize_mysql_column_type(src_ty);
+    if d == s {
+        return true;
+    }
+    dest_is_mariadb
+        && d == "longtext"
+        && s == "json"
+        && dest_charset.is_some_and(|cs| cs.trim().eq_ignore_ascii_case("utf8mb4"))
+}
+
+fn needs_mariadb_json_check(
+    dest_ty: &str,
+    dest_charset: Option<&str>,
+    src_ty: &str,
+) -> bool {
+    dest_ty.trim().eq_ignore_ascii_case("longtext")
+        && src_ty.trim().eq_ignore_ascii_case("json")
+        && dest_charset.is_some_and(|cs| cs.trim().eq_ignore_ascii_case("utf8mb4"))
+}
+
 /// A COUNT(*) answer as a number. Each was `.parse().ok().unwrap_or(0)`, so
 /// a damaged answer read as 0: "no state table", "no sibling" — the fan-in
 /// refusal bypassed (P2, T8). An answer that is not a number fails the run.
@@ -1572,17 +1662,17 @@ impl crate::sink::Sink for MySqlSink {
         }
         // Column drift: names AND types must match. A narrowed dest column
         // (e.g. VARCHAR(500)→VARCHAR(20)) would silently truncate under sql_mode=''.
-        let dest_cols: Vec<(String, String)> = {
+        let dest_cols: Vec<(String, String, Option<String>)> = {
             let mut conn = self.deadline_conn().await?;
             conn.query_map(
                 format!(
-                    "SELECT column_name, column_type FROM information_schema.columns \
+                    "SELECT column_name, column_type, character_set_name FROM information_schema.columns \
                      WHERE table_schema='{}' AND table_name='{}' AND column_name != '{INVISIBLE_KEY}' \
                      ORDER BY ordinal_position",
                     sql_lit(&self.db),
                     sql_lit(&self.bare)
                 ),
-                |(n, t): (String, String)| (n, t),
+                |(n, t, cs): (String, String, Option<String>)| (n, t, cs),
             )
             .await
             .map_err(|e| Error::Transfer(format!("mysql columns: {e}")))?
@@ -1604,7 +1694,7 @@ impl crate::sink::Sink for MySqlSink {
                 (c.name.clone(), ty)
             })
             .collect();
-        let dest_names: Vec<&String> = dest_cols.iter().map(|(n, _)| n).collect();
+        let dest_names: Vec<&String> = dest_cols.iter().map(|(n, _, _)| n).collect();
         let src_names: Vec<&String> = src_cols.iter().map(|(n, _)| n).collect();
         if dest_names != src_names {
             return Err(Error::InvalidInput(format!(
@@ -1618,12 +1708,28 @@ impl crate::sink::Sink for MySqlSink {
         // failed EVERY github+api incremental run after the first. The name/
         // order check above still catches drift; the types were created from
         // this very plan.
-        for ((dn, dt), (_, st)) in dest_cols.iter().zip(src_cols.iter()) {
-            if plan.engine == "mysql" && !dt.eq_ignore_ascii_case(st) {
-                return Err(Error::InvalidInput(format!(
-                    "destination column {dn} is {dt} but the source delivers {st} — \
-                     run once with mode='replace' to realign the schema"
-                )));
+        if plan.engine == "mysql" {
+            let mut dest_is_mariadb: Option<bool> = None;
+            for ((dn, dt, dcs), (_, st)) in dest_cols.iter().zip(src_cols.iter()) {
+                if mysql_column_types_compatible(dt, dcs.as_deref(), st, false) {
+                    continue;
+                }
+                let is_mariadb = if let Some(v) = dest_is_mariadb {
+                    v
+                } else if needs_mariadb_json_check(dt, dcs.as_deref(), st) {
+                    let ver = self.scalar("SELECT VERSION()").await?.unwrap_or_default();
+                    let m = ver.to_ascii_lowercase().contains("mariadb");
+                    dest_is_mariadb = Some(m);
+                    m
+                } else {
+                    false
+                };
+                if !mysql_column_types_compatible(dt, dcs.as_deref(), st, is_mariadb) {
+                    return Err(Error::InvalidInput(format!(
+                        "destination column {dn} is {dt} but the source delivers {st} — \
+                         run once with mode='replace' to realign the schema"
+                    )));
+                }
             }
         }
         // The state table legitimately doesn't exist on the first incremental run —
@@ -2254,5 +2360,506 @@ mod char_type_tests {
         assert_eq!(super::bounded_my_type(Some("character(10)"), 10), "CHAR(10)");
         assert_eq!(super::bounded_my_type(Some("character varying(10)"), 10), "VARCHAR(10)");
         assert_eq!(super::bounded_my_type(Some("character(300)"), 300), "VARCHAR(300)", "past CHAR's 255");
+    }
+}
+
+#[cfg(test)]
+mod b289_tests {
+    use super::*;
+
+    #[test]
+    fn b289_unit_mysql_column_type_compatibility() {
+        // Display widths stripped for tinyint, smallint, mediumint, int, bigint, year
+        assert_eq!(normalize_mysql_column_type("int(11)"), "int");
+        assert_eq!(normalize_mysql_column_type("INT"), "int");
+        assert_eq!(normalize_mysql_column_type("tinyint(4)"), "tinyint");
+        assert_eq!(normalize_mysql_column_type("tinyint(1)"), "tinyint");
+        assert_eq!(normalize_mysql_column_type("smallint(6)"), "smallint");
+        assert_eq!(normalize_mysql_column_type("mediumint(9)"), "mediumint");
+        assert_eq!(normalize_mysql_column_type("bigint(20)"), "bigint");
+        assert_eq!(
+            normalize_mysql_column_type("bigint(20) unsigned"),
+            "bigint unsigned"
+        );
+        assert_eq!(
+            normalize_mysql_column_type("BIGINT  UNSIGNED"),
+            "bigint unsigned"
+        );
+        assert_eq!(normalize_mysql_column_type("year(4)"), "year");
+        assert_eq!(normalize_mysql_column_type("year(2)"), "year(2)");
+        assert_eq!(
+            normalize_mysql_column_type("int(5) unsigned zerofill"),
+            "int unsigned zerofill"
+        );
+        assert_eq!(
+            normalize_mysql_column_type("int(10) unsigned zerofill"),
+            "int unsigned zerofill"
+        );
+        // Untouched non-integer / non-digit cases
+        assert_eq!(normalize_mysql_column_type("varchar(500)"), "varchar(500)");
+        assert_eq!(normalize_mysql_column_type("decimal(10,2)"), "decimal(10,2)");
+        assert_eq!(normalize_mysql_column_type("bit(1)"), "bit(1)");
+        assert_eq!(normalize_mysql_column_type("int(abc)"), "int(abc)");
+
+        // Cross-version compatible pairs (MySQL 8 <-> MariaDB)
+        for (d, s) in [
+            ("int(11)", "int"),
+            ("int", "int(11)"),
+            ("tinyint(4)", "tinyint"),
+            ("tinyint(1)", "tinyint"),
+            ("tinyint(1)", "tinyint(1)"),
+            ("smallint(6)", "smallint"),
+            ("mediumint(9)", "mediumint"),
+            ("bigint(20)", "bigint"),
+            ("bigint(20) unsigned", "bigint unsigned"),
+            ("bigint unsigned", "bigint(20) unsigned"),
+            ("year(4)", "year"),
+            ("year(2)", "year(2)"),
+            ("int(5) unsigned zerofill", "int(5) unsigned zerofill"),
+            ("int(10) unsigned zerofill", "int(5) unsigned zerofill"),
+            ("json", "json"),
+            ("longtext", "longtext"),
+        ] {
+            assert!(
+                mysql_column_types_compatible(d, None, s, false),
+                "expected compatible (MySQL): dest={d} src={s}"
+            );
+            assert!(
+                mysql_column_types_compatible(d, None, s, true),
+                "expected compatible (MariaDB): dest={d} src={s}"
+            );
+        }
+
+        // JSON -> LONGTEXT allowed ONLY when destination is MariaDB AND charset is utf8mb4
+        assert!(mysql_column_types_compatible(
+            "longtext",
+            Some("utf8mb4"),
+            "json",
+            true
+        ));
+        assert!(mysql_column_types_compatible(
+            "LONGTEXT",
+            Some("UTF8MB4"),
+            "JSON",
+            true
+        ));
+        assert!(!mysql_column_types_compatible(
+            "longtext",
+            Some("latin1"),
+            "json",
+            true
+        ));
+        assert!(!mysql_column_types_compatible(
+            "longtext",
+            Some("utf8mb3"),
+            "json",
+            true
+        ));
+        assert!(!mysql_column_types_compatible("longtext", None, "json", true));
+        assert!(!mysql_column_types_compatible(
+            "longtext",
+            Some("utf8mb4"),
+            "json",
+            false
+        ));
+        // Plain LONGTEXT at source vs JSON at destination MUST be rejected everywhere
+        assert!(!mysql_column_types_compatible("json", None, "longtext", false));
+        assert!(!mysql_column_types_compatible("json", None, "longtext", true));
+
+        // Real schema drift MUST be rejected (including year(2) vs year/year(4))
+        for (d, s) in [
+            ("year(2)", "year"),
+            ("year(2)", "year(4)"),
+            ("year", "year(2)"),
+            ("year(4)", "year(2)"),
+            ("varchar(20)", "varchar(500)"),
+            ("varchar(500)", "varchar(20)"),
+            ("decimal(10,2)", "decimal(12,2)"),
+            ("decimal(10,2)", "decimal(10,4)"),
+            ("decimal(10,2) unsigned", "decimal(10,2)"),
+            ("int(11)", "bigint"),
+            ("bigint(20)", "int"),
+            ("int(11) unsigned", "int"),
+            ("int", "int(11) unsigned"),
+            ("bigint(20) unsigned", "bigint"),
+            ("tinyint(1) unsigned", "tinyint(1)"),
+            ("int(5) unsigned zerofill", "int(5) unsigned"),
+            ("int(5) unsigned", "int(5) unsigned zerofill"),
+            ("bit(1)", "bit(8)"),
+        ] {
+            assert!(
+                !mysql_column_types_compatible(d, None, s, false),
+                "expected rejected (MySQL): dest={d} src={s}"
+            );
+            assert!(
+                !mysql_column_types_compatible(d, None, s, true),
+                "expected rejected (MariaDB): dest={d} src={s}"
+            );
+        }
+    }
+
+    /// B289 real-DB proof: Append between MySQL 8 and MariaDB 11.4 (both directions)
+    /// across tinyint, tinyint(1), smallint, mediumint, int, bigint, bigint unsigned,
+    /// year, zerofill, json, varchar, decimal — initial load + append + resync + append
+    /// verifying all column values — plus real schema-drift rejections (including
+    /// latin1 longtext destination for json).
+    /// Run explicitly with `-- --ignored` and B289_MY8_ADMIN_DSN + B289_MARIA114_ADMIN_DSN.
+    #[test]
+    #[ignore]
+    fn b289_real_append_mysql8_mariadb114_roundtrip_and_rejections() {
+        let my8_admin = std::env::var("B289_MY8_ADMIN_DSN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .expect("B289_MY8_ADMIN_DSN must be set when running ignored B289 real-DB proof");
+        let maria_admin = std::env::var("B289_MARIA114_ADMIN_DSN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .expect("B289_MARIA114_ADMIN_DSN must be set when running ignored B289 real-DB proof");
+        std::thread::Builder::new()
+            .name("b289-real".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    use mysql_async::prelude::Queryable;
+
+                    let suf = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        % 1_000_000;
+                    let my8_db = format!("b289_my8_{suf}");
+                    let maria_db = format!("b289_maria_{suf}");
+
+                    let with_db = |base: &str, db: &str| {
+                        format!("{}/{db}", base.trim_end_matches('/'))
+                    };
+                    let my8_pool = mysql_async::Pool::new(my8_admin.as_str());
+                    let maria_pool = mysql_async::Pool::new(maria_admin.as_str());
+                    {
+                        let mut c = my8_pool.get_conn().await.unwrap();
+                        c.query_drop(format!("CREATE DATABASE `{my8_db}`")).await.unwrap();
+                    }
+                    {
+                        let mut c = maria_pool.get_conn().await.unwrap();
+                        c.query_drop(format!("CREATE DATABASE `{maria_db}`")).await.unwrap();
+                    }
+
+                    let my8_dsn = with_db(&my8_admin, &my8_db);
+                    let maria_dsn = with_db(&maria_admin, &maria_db);
+
+                    let append_opts = || crate::TransferOptions {
+                        mode: Mode::Append,
+                        cursor: Some("id".into()),
+                        parallel: Some(1),
+                        ..Default::default()
+                    };
+                    let replace_opts = || crate::TransferOptions {
+                        mode: Mode::Replace,
+                        parallel: Some(1),
+                        ..Default::default()
+                    };
+
+                    // 1) MySQL 8 -> MariaDB 11.4 and MariaDB 11.4 -> MySQL 8:
+                    //    initial load, insert + append, resync (replace), insert + append.
+                    for (label, src_pool, dst_pool, src_db, dst_db, src_dsn, dst_dsn) in [
+                        ("my8->maria", &my8_pool, &maria_pool, &my8_db, &maria_db, &my8_dsn, &maria_dsn),
+                        ("maria->my8", &maria_pool, &my8_pool, &maria_db, &my8_db, &maria_dsn, &my8_dsn),
+                    ] {
+                        let tbl = format!("items_{}", label.replace("->", "_"));
+                        {
+                            let mut sc = src_pool.get_conn().await.unwrap();
+                            sc.query_drop(format!(
+                                "CREATE TABLE `{src_db}`.`{tbl}` (\
+                                 id INT PRIMARY KEY, \
+                                 t1 TINYINT NOT NULL, \
+                                 tb TINYINT(1) NOT NULL, \
+                                 sm SMALLINT NOT NULL, \
+                                 md MEDIUMINT NOT NULL, \
+                                 bg BIGINT NOT NULL, \
+                                 bgu BIGINT UNSIGNED NOT NULL, \
+                                 yr YEAR NOT NULL, \
+                                 zf INT(5) ZEROFILL NOT NULL, \
+                                 doc JSON NOT NULL, \
+                                 txt VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+                                 amt DECIMAL(10,2) NOT NULL\
+                                )"
+                            ))
+                            .await
+                            .unwrap();
+                            sc.query_drop(format!(
+                                "INSERT INTO `{src_db}`.`{tbl}` VALUES \
+                                 (1, -5, 1, 320, 40000, 9000000000, 18000000000000000000, 2026, 42, '{{\"k\":1}}', 'a', 12.34)"
+                            ))
+                            .await
+                            .unwrap();
+                        }
+
+                        // Initial load
+                        crate::transfer(src_dsn, dst_dsn, &tbl, &append_opts())
+                            .await
+                            .unwrap_or_else(|e| panic!("{label}: initial load failed: {e}"));
+
+                        // Insert row 2 -> Append
+                        {
+                            let mut sc = src_pool.get_conn().await.unwrap();
+                            sc.query_drop(format!(
+                                "INSERT INTO `{src_db}`.`{tbl}` VALUES \
+                                 (2, 7, 0, -12, 50000, -9000000000, 18000000000000000001, 2027, 7, '{{\"k\":2}}', 'b', 56.78)"
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        crate::transfer(src_dsn, dst_dsn, &tbl, &append_opts())
+                            .await
+                            .unwrap_or_else(|e| panic!("{label}: append after initial load failed: {e}"));
+
+                        // Resync (Replace)
+                        crate::transfer(src_dsn, dst_dsn, &tbl, &replace_opts())
+                            .await
+                            .unwrap_or_else(|e| panic!("{label}: resync failed: {e}"));
+
+                        // Insert row 3 -> Append after Resync
+                        {
+                            let mut sc = src_pool.get_conn().await.unwrap();
+                            sc.query_drop(format!(
+                                "INSERT INTO `{src_db}`.`{tbl}` VALUES \
+                                 (3, 12, 1, 99, 60000, 123456789012, 18000000000000000002, 2028, 999, '{{\"k\":3}}', 'c', 90.12)"
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        crate::transfer(src_dsn, dst_dsn, &tbl, &append_opts())
+                            .await
+                            .unwrap_or_else(|e| panic!("{label}: append after resync failed: {e}"));
+
+                        // Verify EVERY column value across all 3 rows, not just ids!
+                        type RowT = (
+                            i32,
+                            i8,
+                            i8,
+                            i16,
+                            i32,
+                            i64,
+                            String,
+                            String,
+                            String,
+                            String,
+                            String,
+                            String,
+                        );
+                        let mut dc = dst_pool.get_conn().await.unwrap();
+                        let rows: Vec<RowT> = dc
+                            .query(format!(
+                                "SELECT id, t1, tb, sm, md, bg, CAST(bgu AS CHAR), \
+                                 CAST(yr AS CHAR), CAST(zf AS CHAR), CAST(doc AS CHAR), \
+                                 txt, CAST(amt AS CHAR) FROM `{dst_db}`.`{tbl}` ORDER BY id"
+                            ))
+                            .await
+                            .unwrap();
+                        assert_eq!(rows.len(), 3, "{label}: expected 3 rows");
+                        let norm_json = |s: &str| {
+                            serde_json::from_str::<serde_json::Value>(s).unwrap()
+                        };
+                        let expected: Vec<RowT> = vec![
+                            (
+                                1,
+                                -5,
+                                1,
+                                320,
+                                40000,
+                                9000000000,
+                                "18000000000000000000".into(),
+                                "2026".into(),
+                                "00042".into(),
+                                "{\"k\":1}".into(),
+                                "a".into(),
+                                "12.34".into(),
+                            ),
+                            (
+                                2,
+                                7,
+                                0,
+                                -12,
+                                50000,
+                                -9000000000,
+                                "18000000000000000001".into(),
+                                "2027".into(),
+                                "00007".into(),
+                                "{\"k\":2}".into(),
+                                "b".into(),
+                                "56.78".into(),
+                            ),
+                            (
+                                3,
+                                12,
+                                1,
+                                99,
+                                60000,
+                                123456789012,
+                                "18000000000000000002".into(),
+                                "2028".into(),
+                                "00999".into(),
+                                "{\"k\":3}".into(),
+                                "c".into(),
+                                "90.12".into(),
+                            ),
+                        ];
+                        for (got, exp) in rows.iter().zip(expected.iter()) {
+                            assert_eq!(got.0, exp.0, "{label}: id mismatch");
+                            assert_eq!(got.1, exp.1, "{label}: t1 mismatch");
+                            assert_eq!(got.2, exp.2, "{label}: tb mismatch");
+                            assert_eq!(got.3, exp.3, "{label}: sm mismatch");
+                            assert_eq!(got.4, exp.4, "{label}: md mismatch");
+                            assert_eq!(got.5, exp.5, "{label}: bg mismatch");
+                            assert_eq!(got.6, exp.6, "{label}: bgu mismatch");
+                            assert_eq!(got.7, exp.7, "{label}: yr mismatch");
+                            assert_eq!(got.8, exp.8, "{label}: zf mismatch");
+                            assert_eq!(
+                                norm_json(&got.9),
+                                norm_json(&exp.9),
+                                "{label}: doc mismatch"
+                            );
+                            assert_eq!(got.10, exp.10, "{label}: txt mismatch");
+                            assert_eq!(got.11, exp.11, "{label}: amt mismatch");
+                        }
+                    }
+
+                    // 2) Rejections on real servers (MySQL 8 -> MariaDB AND MySQL 8 -> MySQL 8):
+                    let rej_cases: Vec<(&str, &str, &str, &mysql_async::Pool, &str, &str)> = vec![
+                        (
+                            "varchar_narrow",
+                            "v VARCHAR(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                            "v VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "decimal_prec",
+                            "v DECIMAL(10,2)",
+                            "v DECIMAL(12,2)",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "decimal_scale",
+                            "v DECIMAL(10,2)",
+                            "v DECIMAL(10,4)",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "int_vs_bigint",
+                            "v INT",
+                            "v BIGINT",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "int_vs_unsigned",
+                            "v INT",
+                            "v INT UNSIGNED",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "bigint_vs_unsigned",
+                            "v BIGINT",
+                            "v BIGINT UNSIGNED",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "json_to_mariadb_latin1_longtext",
+                            "v JSON",
+                            "v LONGTEXT CHARACTER SET latin1 COLLATE latin1_swedish_ci",
+                            &maria_pool,
+                            &maria_db,
+                            &maria_dsn,
+                        ),
+                        (
+                            "longtext_to_mysql_json",
+                            "v LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                            "v JSON",
+                            &my8_pool,
+                            &my8_db,
+                            &my8_dsn,
+                        ),
+                        (
+                            "json_to_mysql_longtext",
+                            "v JSON",
+                            "v LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                            &my8_pool,
+                            &my8_db,
+                            &my8_dsn,
+                        ),
+                    ];
+                    for (name, src_col, dst_col, dst_pool, dst_db, dst_dsn) in rej_cases {
+                        let stbl = format!("rej_src_{name}");
+                        let dtbl = format!("rej_dst_{name}");
+                        {
+                            let mut sc = my8_pool.get_conn().await.unwrap();
+                            sc.query_drop(format!(
+                                "CREATE TABLE `{my8_db}`.`{stbl}` (id INT PRIMARY KEY, {src_col})"
+                            ))
+                            .await
+                            .unwrap();
+                            sc.query_drop(format!(
+                                "INSERT INTO `{my8_db}`.`{stbl}` (id) VALUES (1)"
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        {
+                            let mut dc = dst_pool.get_conn().await.unwrap();
+                            dc.query_drop(format!(
+                                "CREATE TABLE `{dst_db}`.`{dtbl}` (id INT PRIMARY KEY, {dst_col})"
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        let opts = crate::TransferOptions {
+                            mode: Mode::Append,
+                            cursor: Some("id".into()),
+                            dest_table: Some(dtbl.clone()),
+                            parallel: Some(1),
+                            ..Default::default()
+                        };
+                        let err = crate::transfer(&my8_dsn, dst_dsn, &stbl, &opts)
+                            .await
+                            .expect_err(&format!("rejection case {name} must fail"));
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains("destination column v is"),
+                            "rejection case {name} had unexpected error: {msg}"
+                        );
+                    }
+
+                    // Cleanup
+                    {
+                        let mut c = my8_pool.get_conn().await.unwrap();
+                        let _ = c.query_drop(format!("DROP DATABASE IF EXISTS `{my8_db}`")).await;
+                    }
+                    {
+                        let mut c = maria_pool.get_conn().await.unwrap();
+                        let _ = c.query_drop(format!("DROP DATABASE IF EXISTS `{maria_db}`")).await;
+                    }
+                    let _ = my8_pool.disconnect().await;
+                    let _ = maria_pool.disconnect().await;
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
