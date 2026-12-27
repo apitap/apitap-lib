@@ -415,6 +415,40 @@ mod store {
         token: String,
         in_tx: bool,
         twins: bool,
+        /// B288: original server error when `SET SESSION max_error_count = 65535`
+        /// was refused with MySQL error 1227 so the connection fell back to the
+        /// server default cap.
+        max_error_count_denied: Option<String>,
+    }
+
+    pub(super) fn is_mysql_server_code_1227(err: &mysql_async::Error) -> bool {
+        matches!(err, mysql_async::Error::Server(se) if se.code == 1227)
+    }
+
+    pub(super) fn format_warning_refusal(
+        what: &str,
+        total: u32,
+        visible: usize,
+        said: &str,
+        max_error_count_denied: Option<&str>,
+        allow: &[u32],
+        all_visible_allowed: bool,
+    ) -> String {
+        if let Some(denied) = max_error_count_denied {
+            if !allow.is_empty() && (visible as u32) < total && all_visible_allowed {
+                return format!(
+                    "log_based: mysql max_error_count: {denied}. The {what} raised {total} \
+                     warning(s) and only {visible} were visible, so the window was refused: \
+                     a hidden warning can mean that a value was changed."
+                );
+            }
+        }
+        format!(
+            "log_based: the {what} raised {total} warning(s), and a warning here means a \
+             value was CHANGED to fit — LOAD DATA LOCAL cannot refuse a row, it can \
+             only report afterwards. Refusing the window rather than leaving a \
+             value the source never had. MySQL said: {said}"
+        )
     }
 
     fn my_err(what: &'static str) -> impl Fn(mysql_async::Error) -> Error {
@@ -633,11 +667,31 @@ mod store {
         /// (max_error_count is 1024 on MySQL 8, 64 on MariaDB): the key load's
         /// 1062 allowance needs every warning listed, and a bulk case-only
         /// key normalisation collides more than the default (R7/R17).
+        ///
+        /// B288: on MySQL 8.0/8.4, setting `max_error_count` requires the global
+        /// `SESSION_VARIABLES_ADMIN` or `SYSTEM_VARIABLES_ADMIN` privilege. If
+        /// the server refuses with error code 1227, fall back to the server's
+        /// default cap — `no_warnings_but` still compares `SHOW WARNINGS` row
+        /// count against `SHOW COUNT(*) WARNINGS`, so hidden warnings can never
+        /// slip through silently. Any other error still stops the pipeline.
         pub(crate) async fn list_every_warning(&mut self) -> Result<()> {
-            self.conn()
+            match self
+                .conn()
                 .query_drop("SET SESSION max_error_count = 65535")
                 .await
-                .map_err(|e| Error::Transfer(format!("log_based: mysql max_error_count: {e}")))
+            {
+                Ok(()) => {
+                    self.max_error_count_denied = None;
+                    Ok(())
+                }
+                Err(ref e) if is_mysql_server_code_1227(e) => {
+                    self.max_error_count_denied = Some(e.to_string());
+                    Ok(())
+                }
+                Err(e) => Err(Error::Transfer(format!(
+                    "log_based: mysql max_error_count: {e}"
+                ))),
+            }
         }
 
         /// `no_warnings`, letting the codes in `allow` through. Only when every
@@ -658,13 +712,13 @@ mod store {
                 .query_first("SHOW COUNT(*) WARNINGS")
                 .await
                 .map_err(|e| Error::Transfer(format!("log_based: mysql warning probe: {e}")))?;
-            if n.unwrap_or(0) == 0 {
+            let total = n.unwrap_or(0);
+            if total == 0 {
                 return Ok(());
             }
-            if !allow.is_empty()
-                && rows.len() as u32 == n.unwrap_or(0)
-                && rows.iter().all(|(_, code, _)| allow.contains(code))
-            {
+            let all_visible_allowed =
+                !allow.is_empty() && rows.iter().all(|(_, code, _)| allow.contains(code));
+            if all_visible_allowed && rows.len() as u32 == total {
                 return Ok(());
             }
             let said = rows
@@ -673,12 +727,14 @@ mod store {
                 .map(|(lvl, code, msg)| format!("{lvl} {code}: {msg}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            Err(Error::Transfer(format!(
-                "log_based: the {what} raised {} warning(s), and a warning here means a \
-                 value was CHANGED to fit — LOAD DATA LOCAL cannot refuse a row, it can \
-                 only report afterwards. Refusing the window rather than leaving a \
-                 value the source never had. MySQL said: {said}",
-                n.unwrap_or(0)
+            Err(Error::Transfer(format_warning_refusal(
+                what,
+                total,
+                rows.len(),
+                &said,
+                self.max_error_count_denied.as_deref(),
+                allow,
+                all_visible_allowed,
             )))
         }
 
@@ -1031,6 +1087,7 @@ mod store {
                 token: token.to_string(),
                 in_tx: false,
                 twins: false,
+                max_error_count_denied: None,
             })
         }
 
@@ -1287,5 +1344,466 @@ mod tests {
             plan.last().unwrap().sql(),
             "SET SESSION lock_wait_timeout = DEFAULT"
         );
+    }
+
+    #[test]
+    fn b288_unit_error_1227_classification_and_cap_hint() {
+        let e1227 = mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1227,
+            message: "Access denied; you need (at least one of) the SYSTEM_VARIABLES_ADMIN or SESSION_VARIABLES_ADMIN privilege(s) for this operation".into(),
+            state: "42000".into(),
+        });
+        let e1142 = mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1142,
+            message: "1227 in text must not fool code check".into(),
+            state: "42000".into(),
+        });
+        let e_other = mysql_async::Error::Other("ERROR 1227 (42000)".into());
+
+        assert!(store::is_mysql_server_code_1227(&e1227));
+        assert!(!store::is_mysql_server_code_1227(&e1142));
+        assert!(!store::is_mysql_server_code_1227(&e_other));
+
+        let denied_str = e1227.to_string();
+        let uuid_said = "Warning 1062: Duplicate entry '550e8400-e29b-41d4-a716-446655440000' for key '_ap_del.PRIMARY'; \
+                         Warning 1062: Duplicate entry '550e8400-e29b-41d4-a716-446655440001' for key '_ap_del.PRIMARY'; \
+                         Warning 1062: Duplicate entry '550e8400-e29b-41d4-a716-446655440002' for key '_ap_del.PRIMARY'";
+        let capped_msg = store::format_warning_refusal(
+            "key load",
+            1050,
+            1024,
+            uuid_said,
+            Some(&denied_str),
+            &[1062],
+            true,
+        );
+        assert_eq!(
+            capped_msg,
+            format!(
+                "log_based: mysql max_error_count: {denied_str}. The key load raised 1050 \
+                 warning(s) and only 1024 were visible, so the window was refused: \
+                 a hidden warning can mean that a value was changed."
+            )
+        );
+        assert!(
+            !capped_msg.contains("1062"),
+            "capped refusal should not quote 1062 warnings: {capped_msg}"
+        );
+        // Must match live console sessionRight.js:9 pattern
+        // (/\bmysql max_error_count: [\s\S]*\b1227 \(42000\)[\s\S]*SESSION_VARIABLES_ADMIN/)
+        // even after slot group prefix and 600-char agent summary truncation.
+        let agent_prefixed = format!(
+            "slot group 1/2 (public.orders_550e8400_e29b_41d4) failed: transfer: {capped_msg}"
+        );
+        let truncated_600: String = agent_prefixed.chars().take(600).collect();
+        let p_hdr = truncated_600
+            .find("mysql max_error_count: ")
+            .expect("missing mysql max_error_count: prefix within 600 chars");
+        let p_code = truncated_600[p_hdr..]
+            .find("1227 (42000)")
+            .expect("missing 1227 (42000) within 600 chars");
+        assert!(
+            truncated_600[p_hdr + p_code..].contains("SESSION_VARIABLES_ADMIN"),
+            "SESSION_VARIABLES_ADMIN must appear after 1227 (42000) within 600 chars: {truncated_600}"
+        );
+
+        let expected_legacy = format!(
+            "log_based: the key load raised 1050 warning(s), and a warning here means a \
+             value was CHANGED to fit — LOAD DATA LOCAL cannot refuse a row, it can \
+             only report afterwards. Refusing the window rather than leaving a \
+             value the source never had. MySQL said: {uuid_said}"
+        );
+        // Not denied -> exact legacy text
+        assert_eq!(
+            store::format_warning_refusal("key load", 1050, 1024, uuid_said, None, &[1062], true),
+            expected_legacy
+        );
+        // Empty allow (row load) -> exact legacy text
+        assert_eq!(
+            store::format_warning_refusal(
+                "key load",
+                1050,
+                1024,
+                uuid_said,
+                Some(&denied_str),
+                &[],
+                false,
+            ),
+            expected_legacy
+        );
+        // Visible warning was already disallowed (e.g. 1265 truncation) -> exact legacy text
+        assert_eq!(
+            store::format_warning_refusal(
+                "key load",
+                1050,
+                1024,
+                uuid_said,
+                Some(&denied_str),
+                &[1062],
+                false,
+            ),
+            expected_legacy
+        );
+        // All warnings visible -> exact legacy text
+        assert_eq!(
+            store::format_warning_refusal(
+                "key load",
+                1050,
+                1050,
+                uuid_said,
+                Some(&denied_str),
+                &[1062],
+                true,
+            ),
+            expected_legacy
+        );
+    }
+
+    /// B288 real-DB proof on MySQL 8.0, MySQL 8.4, and MariaDB 11.4:
+    /// 1) CDC (insert, update, delete) succeeds with a DB-scoped user having ZERO global privs.
+    /// 2) >1,024 colliding keys in one window on MySQL 8:
+    ///    - Without SESSION_VARIABLES_ADMIN: refused with short message matching console
+    ///      sessionRight.js:9 (both pure 1062 collisions AND 1062 + hidden 1265 truncation ->
+    ///      0 silent bad values).
+    ///    - With SESSION_VARIABLES_ADMIN: 1062 + 1265 truncation past slot 1,024 is STILL refused
+    ///      (0 silent bad values), while pure 1,050 x 1062 collisions succeed cleanly!
+    /// Run explicitly with `-- --ignored` and B288_PG_SRC_DSN + at least one target DSN.
+    #[test]
+    #[ignore]
+    fn b288_real_cdc_without_global_privs_and_over_1024_key_collisions() {
+        let pg_src = std::env::var("B288_PG_SRC_DSN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .expect("B288_PG_SRC_DSN must be set when running ignored B288 real-DB proof");
+        let mut targets: Vec<(&'static str, String)> = Vec::new();
+        for (lbl, var) in [
+            ("my80", "B288_MY80_ADMIN_DSN"),
+            ("my84", "B288_MY84_ADMIN_DSN"),
+            ("maria114", "B288_MARIA114_ADMIN_DSN"),
+        ] {
+            if let Ok(v) = std::env::var(var) {
+                if !v.trim().is_empty() {
+                    targets.push((lbl, v));
+                }
+            }
+        }
+        assert!(
+            !targets.is_empty(),
+            "at least one of B288_MY80_ADMIN_DSN / B288_MY84_ADMIN_DSN / B288_MARIA114_ADMIN_DSN must be set"
+        );
+        std::thread::Builder::new()
+            .name("b288-real".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+            use mysql_async::prelude::Queryable;
+            use sqlx::Connection;
+
+            let suf = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 1_000_000;
+            let pass = "B288Pass123!";
+
+            for (eng, admin_dsn) in targets {
+                let db = format!("b288_{eng}_{suf}");
+                let user = format!("b288_u_{suf}");
+                let tbl = format!("b288_t_{eng}_{suf}");
+                let slot_tbl = format!("public.{tbl}");
+
+                // Setup PG source table
+                {
+                    let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                    let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\""))
+                        .execute(&mut pg)
+                        .await;
+                    sqlx::query(&format!(
+                        "CREATE TABLE public.\"{tbl}\" (id INT PRIMARY KEY, val TEXT NOT NULL)"
+                    ))
+                    .execute(&mut pg)
+                    .await
+                    .unwrap();
+                    sqlx::query(&format!(
+                        "INSERT INTO public.\"{tbl}\" VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+                    ))
+                    .execute(&mut pg)
+                    .await
+                    .unwrap();
+                    let _ = pg.close().await;
+                }
+
+                // Setup MySQL/MariaDB database and DB-scoped user (ZERO global privileges!)
+                let admin_pool = mysql_async::Pool::new(admin_dsn.as_str());
+                {
+                    let mut c = admin_pool.get_conn().await.unwrap();
+                    c.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await.unwrap();
+                    c.query_drop(format!("CREATE DATABASE `{db}`")).await.unwrap();
+                    let _ = c.query_drop(format!("DROP USER IF EXISTS '{user}'@'%'")).await;
+                    c.query_drop(format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{pass}'"))
+                        .await
+                        .unwrap();
+                    c.query_drop(format!(
+                        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, CREATE TEMPORARY TABLES ON `{db}`.* TO '{user}'@'%'"
+                    ))
+                    .await
+                    .unwrap();
+                }
+
+                let host_port = admin_dsn
+                    .split_once('@')
+                    .expect("admin_dsn must contain @")
+                    .1
+                    .trim_end_matches('/');
+                let user_dsn = format!("mysql://{user}:{pass}@{host_port}/{db}");
+
+                let mut opts = crate::TransferOptions::default();
+                opts.mode = crate::Mode::LogBased;
+                opts.dest_table = Some(tbl.clone());
+                let slots_before: std::collections::HashSet<String> = {
+                    let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                    let rows: Vec<(String,)> =
+                        sqlx::query_as("SELECT slot_name FROM pg_replication_slots")
+                            .fetch_all(&mut pg)
+                            .await
+                            .unwrap();
+                    let _ = pg.close().await;
+                    rows.into_iter().map(|(s,)| s).collect()
+                };
+
+                // 1) Initial snapshot + CDC INSERT / UPDATE / DELETE without global privs!
+                crate::transfer(&pg_src, &user_dsn, &slot_tbl, &opts)
+                    .await
+                    .unwrap_or_else(|e| panic!("{eng}: initial log_based snapshot failed: {e}"));
+                {
+                    let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                    sqlx::query(&format!(
+                        "INSERT INTO public.\"{tbl}\" VALUES (4, 'inserted')"
+                    ))
+                    .execute(&mut pg)
+                    .await
+                    .unwrap();
+                    sqlx::query(&format!(
+                        "UPDATE public.\"{tbl}\" SET val = 'updated' WHERE id = 2"
+                    ))
+                    .execute(&mut pg)
+                    .await
+                    .unwrap();
+                    sqlx::query(&format!("DELETE FROM public.\"{tbl}\" WHERE id = 1"))
+                        .execute(&mut pg)
+                        .await
+                        .unwrap();
+                    let _ = pg.close().await;
+                }
+                crate::transfer(&pg_src, &user_dsn, &slot_tbl, &opts)
+                    .await
+                    .unwrap_or_else(|e| panic!("{eng}: CDC apply (I/U/D) without global privs failed: {e}"));
+
+                {
+                    let mut c = admin_pool.get_conn().await.unwrap();
+                    let rows: Vec<(i32, String)> = c
+                        .query(format!("SELECT id, val FROM `{db}`.`{tbl}` ORDER BY id"))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        rows,
+                        vec![
+                            (2, "updated".into()),
+                            (3, "c".into()),
+                            (4, "inserted".into()),
+                        ],
+                        "{eng}: CDC I/U/D rows mismatch"
+                    );
+                }
+
+                // 2) >1,024 colliding keys in one window on MySQL 8.0 and 8.4:
+                if eng == "my80" || eng == "my84" {
+                    let col_tbl = format!("b288_col_{eng}_{suf}");
+                    {
+                        let mut c = admin_pool.get_conn().await.unwrap();
+                        c.query_drop(format!(
+                            "CREATE TABLE `{db}`.`{col_tbl}` (k VARCHAR(16) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, v VARCHAR(16))"
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    // Helper: run `list_every_warning` + `LOAD DATA LOCAL IGNORE` into `_ap_del`
+                    // + `no_warnings_but("key load", &[1062])` via real `MyTx` (exact production path!)
+                    async fn run_key_batch(
+                        dsn: &str,
+                        db: &str,
+                        col_tbl: &str,
+                        suf: u64,
+                        body: Vec<u8>,
+                    ) -> crate::Result<()> {
+                        use crate::lease::{Fence, LeaseStore};
+                        let st = MyStore::connect(dsn).unwrap();
+                        let key = st.lease_key(col_tbl);
+                        let tok = format!("tok_{suf}");
+                        let lease_tbl = format!("`{db}`.`_apitap_lease`");
+                        let p = mysql_async::Pool::new(dsn);
+                        {
+                            let mut c = p.get_conn().await.unwrap();
+                            c.query_drop(format!(
+                                "CREATE TABLE IF NOT EXISTS {lease_tbl} (\
+                                 dest_key VARCHAR(512) NOT NULL, token VARCHAR(128) NOT NULL, \
+                                 expires_at DATETIME(6) NOT NULL, collected TINYINT(1) NOT NULL DEFAULT 0, \
+                                 PRIMARY KEY (dest_key, token))"
+                            ))
+                            .await
+                            .unwrap();
+                            c.query_drop(format!(
+                                "REPLACE INTO {lease_tbl} (dest_key, token, expires_at, collected) \
+                                 VALUES ('{key}', '{tok}', UTC_TIMESTAMP(6) + INTERVAL 60 SECOND, 0)"
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        let mut tx = st.open_unit(&[key], &tok).await.unwrap();
+                        tx.temp_ddl("CREATE TEMPORARY TABLE _ap_del (`k` VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, PRIMARY KEY (`k`)) ENGINE=InnoDB")
+                            .await
+                            .unwrap();
+                        tx.list_every_warning().await?;
+                        tx.load(
+                            body,
+                            |id| format!(
+                                "LOAD DATA LOCAL INFILE 'apitap:{id}' IGNORE INTO TABLE `_ap_del` \
+                                 CHARACTER SET utf8mb4 FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' \
+                                 LINES TERMINATED BY '\\n' (`k`)"
+                            ),
+                            "load keys",
+                        )
+                        .await?;
+                        let res = tx.no_warnings_but("key load", &[1062]).await;
+                        let _ = p.disconnect().await;
+                        res
+                    }
+
+                    // Build 1,050 case-colliding key pairs -> 1,050 x 1062 warnings (>1,024 default cap!)
+                    let mut body_pure = Vec::new();
+                    for i in 0..1050 {
+                        body_pure.extend_from_slice(format!("k{i:04}\nK{i:04}\n").as_bytes());
+                    }
+                    // Same 1,050 collisions PLUS 1 over-long key (1265 truncation) at the END (slot 1,051!)
+                    let mut body_with_trunc = body_pure.clone();
+                    body_with_trunc.extend_from_slice(b"this_key_is_way_too_long_for_varchar_16\n");
+
+                    // (a) Without SESSION_VARIABLES_ADMIN: pure 1,050 collisions refused with live sessionRight.js pattern
+                    let err_cap = run_key_batch(&user_dsn, &db, &col_tbl, suf, body_pure.clone())
+                        .await
+                        .expect_err("{eng}: >1024 collisions without SESSION_VARIABLES_ADMIN must fail");
+                    let err_cap_s = err_cap.to_string();
+                    assert!(
+                        err_cap_s.contains("mysql max_error_count: ")
+                            && err_cap_s.contains("1227 (42000)")
+                            && err_cap_s.contains("SESSION_VARIABLES_ADMIN"),
+                        "{eng}: capped refusal must match sessionRight.js pattern, got: {err_cap_s}"
+                    );
+
+                    // (b) Without SESSION_VARIABLES_ADMIN: 1,050 collisions + hidden 1265 truncation -> REFUSED (0 silent bad values!)
+                    let err_hid = run_key_batch(&user_dsn, &db, &col_tbl, suf, body_with_trunc.clone())
+                        .await
+                        .expect_err("{eng}: hidden 1265 truncation past 1024 cap must be refused");
+                    let err_hid_s = err_hid.to_string();
+                    assert!(
+                        err_hid_s.contains("mysql max_error_count: ")
+                            && err_hid_s.contains("1227 (42000)")
+                            && err_hid_s.contains("SESSION_VARIABLES_ADMIN"),
+                        "{eng}: hidden 1265 refusal under cap must match sessionRight.js pattern, got: {err_hid_s}"
+                    );
+
+                    // Grant SESSION_VARIABLES_ADMIN now:
+                    {
+                        let mut c = admin_pool.get_conn().await.unwrap();
+                        c.query_drop(format!(
+                            "GRANT SESSION_VARIABLES_ADMIN ON *.* TO '{user}'@'%'"
+                        ))
+                        .await
+                        .unwrap();
+                    }
+
+                    // (c) WITH SESSION_VARIABLES_ADMIN: 1,050 collisions + 1265 truncation past slot 1,024 -> STILL REFUSED (0 silent bad values!)
+                    let err_trunc = run_key_batch(&user_dsn, &db, &col_tbl, suf, body_with_trunc)
+                        .await
+                        .expect_err("{eng}: 1265 truncation past slot 1024 must be refused even with SESSION_VARIABLES_ADMIN");
+                    assert!(
+                        !err_trunc.to_string().contains("SESSION_VARIABLES_ADMIN"),
+                        "{eng}: real 1265 truncation with SESSION_VARIABLES_ADMIN must not claim cap denied, got: {err_trunc}"
+                    );
+
+                    // (d) WITH SESSION_VARIABLES_ADMIN: pure 1,050 colliding keys -> SUCCEEDS!
+                    run_key_batch(&user_dsn, &db, &col_tbl, suf, body_pure)
+                        .await
+                        .unwrap_or_else(|e| panic!("{eng}: pure 1050 collisions with SESSION_VARIABLES_ADMIN must succeed: {e}"));
+
+                    // (e) Non-1227 error on SET SESSION max_error_count (killed connection) must STILL stop the pipeline!
+                    {
+                        use crate::lease::{Fence, LeaseStore};
+                        let st = MyStore::connect(&user_dsn).unwrap();
+                        let key = st.lease_key(&col_tbl);
+                        let tok = format!("tok_{suf}");
+                        let mut tx = st.open_unit(&[key], &tok).await.unwrap();
+                        {
+                            let mut ac = admin_pool.get_conn().await.unwrap();
+                            let ids: Vec<u64> = ac
+                                .query(format!(
+                                    "SELECT ID FROM information_schema.processlist WHERE USER = '{user}'"
+                                ))
+                                .await
+                                .unwrap();
+                            assert!(!ids.is_empty(), "{eng}: expected active session for {user}");
+                            for cid in ids {
+                                let _ = ac.query_drop(format!("KILL {cid}")).await;
+                            }
+                        }
+                        let err_other = tx
+                            .list_every_warning()
+                            .await
+                            .expect_err("{eng}: non-1227 error on list_every_warning must fail");
+                        assert!(
+                            err_other.to_string().contains("log_based: mysql max_error_count"),
+                            "{eng}: unexpected non-1227 error: {err_other}"
+                        );
+                    }
+                }
+
+                // Cleanup
+                {
+                    let mut c = admin_pool.get_conn().await.unwrap();
+                    let _ = c.query_drop(format!("DROP DATABASE IF EXISTS `{db}`")).await;
+                    let _ = c.query_drop(format!("DROP USER IF EXISTS '{user}'@'%'")).await;
+                }
+                let _ = admin_pool.disconnect().await;
+                {
+                    let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                    let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\""))
+                        .execute(&mut pg)
+                        .await;
+                    let slots_after: Vec<(String,)> =
+                        sqlx::query_as("SELECT slot_name FROM pg_replication_slots")
+                            .fetch_all(&mut pg)
+                            .await
+                            .unwrap_or_default();
+                    for (sl,) in slots_after {
+                        if !slots_before.contains(&sl) && sl.starts_with("apitap_") {
+                            let _ = sqlx::query("SELECT pg_drop_replication_slot($1)")
+                                .bind(&sl)
+                                .execute(&mut pg)
+                                .await;
+                        }
+                    }
+                    let _ = pg.close().await;
+                }
+            }
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
