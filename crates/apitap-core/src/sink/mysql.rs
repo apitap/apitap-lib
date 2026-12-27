@@ -267,6 +267,11 @@ fn needs_mariadb_json_check(
         && dest_charset.is_some_and(|cs| cs.trim().eq_ignore_ascii_case("utf8mb4"))
 }
 
+fn is_legacy_mediumtext_widening(dest_ty: &str, staged_ty: &str) -> bool {
+    dest_ty.trim().eq_ignore_ascii_case("mediumtext")
+        && staged_ty.trim().eq_ignore_ascii_case("longtext")
+}
+
 /// A COUNT(*) answer as a number. Each was `.parse().ok().unwrap_or(0)`, so
 /// a damaged answer read as 0: "no state table", "no sibling" — the fan-in
 /// refusal bypassed (P2, T8). An answer that is not a number fails the run.
@@ -1418,32 +1423,40 @@ impl crate::sink::Sink for MySqlSink {
         // against the exact types THIS run would stage. (mediumtext ≡ longtext:
         // pre-0.13 tables were created MEDIUMTEXT — widening is safe.)
         if mode == Mode::Append && plan.engine != "mysql" {
-            let dest: Vec<(String, String)> = {
+            let dest: Vec<(String, String, Option<String>)> = {
                 let mut conn = self.deadline_conn().await?;
                 conn.query_map(
                     format!(
-                        "SELECT column_name, column_type FROM information_schema.columns \
+                        "SELECT column_name, column_type, character_set_name FROM information_schema.columns \
                          WHERE table_schema='{}' AND table_name='{}' AND column_name != '{INVISIBLE_KEY}' \
                          ORDER BY ordinal_position",
                         sql_lit(&self.db),
                         sql_lit(&self.bare)
                     ),
-                    |(n, t): (String, String)| (n, t),
+                    |(n, t, cs): (String, String, Option<String>)| (n, t, cs),
                 )
                 .await
                 .map_err(|e| Error::Transfer(format!("mysql columns: {e}")))?
             };
             if !dest.is_empty() && dest.len() == types.len() {
-                let norm = |t: &str| {
-                    let t = t.to_ascii_lowercase();
-                    if t == "mediumtext" {
-                        "longtext".to_string()
-                    } else {
-                        t
+                let mut dest_is_mariadb: Option<bool> = None;
+                for ((dn, dt, dcs), st) in dest.iter().zip(types.iter()) {
+                    if mysql_column_types_compatible(dt, dcs.as_deref(), st, false)
+                        || is_legacy_mediumtext_widening(dt, st)
+                    {
+                        continue;
                     }
-                };
-                for ((dn, dt), st) in dest.iter().zip(types.iter()) {
-                    if norm(dt) != norm(st) {
+                    let is_mariadb = if let Some(v) = dest_is_mariadb {
+                        v
+                    } else if needs_mariadb_json_check(dt, dcs.as_deref(), st) {
+                        let ver = self.scalar("SELECT VERSION()").await?.unwrap_or_default();
+                        let m = ver.to_ascii_lowercase().contains("mariadb");
+                        dest_is_mariadb = Some(m);
+                        m
+                    } else {
+                        false
+                    };
+                    if !mysql_column_types_compatible(dt, dcs.as_deref(), st, is_mariadb) {
                         return Err(Error::InvalidInput(format!(
                             "destination column {dn} is {dt} but this run would \
                              stage {st} — the source type changed since bootstrap; \
@@ -2983,5 +2996,369 @@ mod b289_tests {
             "ENUM('A\\\\','B')",
             false
         ));
+    }
+
+    #[test]
+    fn b289_unit_cross_engine_prepare_compatibility() {
+        // Non-MySQL staged types (my_type_of output) against MariaDB / MySQL 5.7 COLUMN_TYPE
+        for (dest_ty, staged_ty) in [
+            ("int(11)", "INT"),
+            ("bigint(20)", "BIGINT"),
+            ("smallint(6)", "SMALLINT"),
+            ("tinyint(1)", "TINYINT(1)"),
+            ("tinyint(4)", "TINYINT"),
+            ("decimal(10,2)", "DECIMAL(10,2)"),
+            ("varchar(20)", "VARCHAR(20)"),
+        ] {
+            assert!(
+                mysql_column_types_compatible(dest_ty, None, staged_ty, false),
+                "expected compatible: dest={dest_ty} staged={staged_ty}"
+            );
+        }
+        // Pre-0.13 MEDIUMTEXT destination still allowed for LONGTEXT, never for JSON
+        assert!(is_legacy_mediumtext_widening("mediumtext", "LONGTEXT"));
+        assert!(!is_legacy_mediumtext_widening("mediumtext", "JSON"));
+        assert!(!mysql_column_types_compatible(
+            "mediumtext",
+            Some("utf8mb4"),
+            "JSON",
+            true
+        ));
+        // Postgres jsonb (staged JSON) -> MariaDB longtext allowed ONLY when utf8mb4 on MariaDB
+        assert!(mysql_column_types_compatible(
+            "longtext",
+            Some("utf8mb4"),
+            "JSON",
+            true
+        ));
+        assert!(!mysql_column_types_compatible(
+            "longtext",
+            Some("latin1"),
+            "JSON",
+            true
+        ));
+        assert!(!mysql_column_types_compatible("longtext", None, "JSON", true));
+        assert!(!mysql_column_types_compatible(
+            "longtext",
+            Some("utf8mb4"),
+            "JSON",
+            false
+        ));
+        // Real source type changes still rejected
+        for (dest_ty, staged_ty) in [
+            ("int(11)", "BIGINT"),
+            ("varchar(20)", "VARCHAR(500)"),
+            ("decimal(10,2)", "DECIMAL(10,4)"),
+            ("json", "LONGTEXT"),
+        ] {
+            assert!(
+                !mysql_column_types_compatible(dest_ty, None, staged_ty, true),
+                "expected rejected: dest={dest_ty} staged={staged_ty}"
+            );
+            assert!(
+                !mysql_column_types_compatible(dest_ty, None, staged_ty, false),
+                "expected rejected: dest={dest_ty} staged={staged_ty}"
+            );
+        }
+    }
+
+    /// B289 part 2 real-DB proof: Append from Postgres to MariaDB 11.4 and MySQL 8
+    /// covering smallint, int, bigint, jsonb, boolean, numeric, varchar (verifying
+    /// every column value across all 3 rows) — plus real source type change rejections
+    /// (int->bigint, varchar(20)->varchar(500), numeric(10,2)->numeric(10,4)).
+    /// Run explicitly with `-- --ignored` and B289_PG_SRC_DSN + at least one target DSN.
+    #[test]
+    #[ignore]
+    fn b289_real_append_postgres_to_mariadb_and_mysql8() {
+        let pg_src = std::env::var("B289_PG_SRC_DSN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .expect("B289_PG_SRC_DSN must be set when running ignored B289 PG real-DB proof");
+        let mut targets: Vec<(&'static str, String)> = Vec::new();
+        for (lbl, var) in [
+            ("my84", "B289_MY8_ADMIN_DSN"),
+            ("maria114", "B289_MARIA114_ADMIN_DSN"),
+        ] {
+            if let Ok(v) = std::env::var(var) {
+                if !v.trim().is_empty() {
+                    targets.push((lbl, v));
+                }
+            }
+        }
+        assert!(
+            !targets.is_empty(),
+            "at least one of B289_MY8_ADMIN_DSN / B289_MARIA114_ADMIN_DSN must be set"
+        );
+        std::thread::Builder::new()
+            .name("b289-pg-real".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    use mysql_async::prelude::Queryable;
+                    use sqlx::Connection;
+
+                    let suf = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        % 1_000_000;
+
+                    for (eng, admin_dsn) in targets {
+                        let dst_db = format!("b289_pg_{eng}_{suf}");
+                        let tbl = format!("b289_pg_t_{eng}_{suf}");
+                        let dst_dsn = format!("{}/{dst_db}", admin_dsn.trim_end_matches('/'));
+                        let dst_pool = mysql_async::Pool::new(admin_dsn.as_str());
+                        {
+                            let mut c = dst_pool.get_conn().await.unwrap();
+                            c.query_drop(format!("CREATE DATABASE `{dst_db}`")).await.unwrap();
+                        }
+                        {
+                            let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                            sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\""))
+                                .execute(&mut pg)
+                                .await
+                                .unwrap();
+                            sqlx::query(&format!(
+                                "CREATE TABLE public.\"{tbl}\" (\
+                                 id INT PRIMARY KEY, \
+                                 sm SMALLINT NOT NULL, \
+                                 iv INT NOT NULL, \
+                                 bg BIGINT NOT NULL, \
+                                 jb JSONB NOT NULL, \
+                                 flag BOOLEAN NOT NULL, \
+                                 amt NUMERIC(10,2) NOT NULL, \
+                                 txt VARCHAR(20) NOT NULL\
+                                )"
+                            ))
+                            .execute(&mut pg)
+                            .await
+                            .unwrap();
+                            sqlx::query(&format!(
+                                "INSERT INTO public.\"{tbl}\" VALUES \
+                                 (1, 7, 100, 9000000001, '{{\"a\":1}}'::jsonb, true, 12.34, 'hello')"
+                            ))
+                            .execute(&mut pg)
+                            .await
+                            .unwrap();
+                            let _ = pg.close().await;
+                        }
+
+                        let append_opts = crate::TransferOptions {
+                            mode: Mode::Append,
+                            cursor: Some("id".into()),
+                            parallel: Some(1),
+                            ..Default::default()
+                        };
+                        let replace_opts = crate::TransferOptions {
+                            mode: Mode::Replace,
+                            parallel: Some(1),
+                            ..Default::default()
+                        };
+
+                        // Initial load
+                        crate::transfer(&pg_src, &dst_dsn, &format!("public.{tbl}"), &append_opts)
+                            .await
+                            .unwrap_or_else(|e| panic!("pg->{eng}: initial load failed: {e}"));
+
+                        // Insert row 2 -> Append
+                        {
+                            let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                            sqlx::query(&format!(
+                                "INSERT INTO public.\"{tbl}\" VALUES \
+                                 (2, -3, 200, 9000000002, '{{\"a\":2}}'::jsonb, false, 56.78, 'world')"
+                            ))
+                            .execute(&mut pg)
+                            .await
+                            .unwrap();
+                            let _ = pg.close().await;
+                        }
+                        crate::transfer(&pg_src, &dst_dsn, &format!("public.{tbl}"), &append_opts)
+                            .await
+                            .unwrap_or_else(|e| panic!("pg->{eng}: append failed: {e}"));
+
+                        // Resync (Replace) + insert row 3 + Append
+                        crate::transfer(&pg_src, &dst_dsn, &format!("public.{tbl}"), &replace_opts)
+                            .await
+                            .unwrap_or_else(|e| panic!("pg->{eng}: resync failed: {e}"));
+                        {
+                            let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                            sqlx::query(&format!(
+                                "INSERT INTO public.\"{tbl}\" VALUES \
+                                 (3, 42, 300, 9000000003, '{{\"a\":3}}'::jsonb, true, 90.12, 'resync')"
+                            ))
+                            .execute(&mut pg)
+                            .await
+                            .unwrap();
+                            let _ = pg.close().await;
+                        }
+                        crate::transfer(&pg_src, &dst_dsn, &format!("public.{tbl}"), &append_opts)
+                            .await
+                            .unwrap_or_else(|e| panic!("pg->{eng}: append after resync failed: {e}"));
+
+                        // Verify EVERY column value across all 3 rows, not just ids!
+                        {
+                            type PgRowT = (i32, i16, i32, i64, String, i8, String, String);
+                            let mut dc = dst_pool.get_conn().await.unwrap();
+                            let rows: Vec<PgRowT> = dc
+                                .query(format!(
+                                    "SELECT id, sm, iv, bg, CAST(jb AS CHAR), flag, \
+                                     CAST(amt AS CHAR), txt FROM `{dst_db}`.`{tbl}` ORDER BY id"
+                                ))
+                                .await
+                                .unwrap();
+                            assert_eq!(rows.len(), 3, "pg->{eng}: expected 3 rows");
+                            let norm_json = |s: &str| {
+                                serde_json::from_str::<serde_json::Value>(s).unwrap()
+                            };
+                            let expected: Vec<PgRowT> = vec![
+                                (
+                                    1,
+                                    7,
+                                    100,
+                                    9000000001,
+                                    "{\"a\":1}".into(),
+                                    1,
+                                    "12.34".into(),
+                                    "hello".into(),
+                                ),
+                                (
+                                    2,
+                                    -3,
+                                    200,
+                                    9000000002,
+                                    "{\"a\":2}".into(),
+                                    0,
+                                    "56.78".into(),
+                                    "world".into(),
+                                ),
+                                (
+                                    3,
+                                    42,
+                                    300,
+                                    9000000003,
+                                    "{\"a\":3}".into(),
+                                    1,
+                                    "90.12".into(),
+                                    "resync".into(),
+                                ),
+                            ];
+                            for (got, exp) in rows.iter().zip(expected.iter()) {
+                                assert_eq!(got.0, exp.0, "pg->{eng}: id mismatch");
+                                assert_eq!(got.1, exp.1, "pg->{eng}: sm mismatch");
+                                assert_eq!(got.2, exp.2, "pg->{eng}: iv mismatch");
+                                assert_eq!(got.3, exp.3, "pg->{eng}: bg mismatch");
+                                assert_eq!(
+                                    norm_json(&got.4),
+                                    norm_json(&exp.4),
+                                    "pg->{eng}: jb mismatch"
+                                );
+                                assert_eq!(got.5, exp.5, "pg->{eng}: flag mismatch");
+                                assert_eq!(got.6, exp.6, "pg->{eng}: amt mismatch");
+                                assert_eq!(got.7, exp.7, "pg->{eng}: txt mismatch");
+                            }
+                        }
+
+                        // Real source type changes on the SAME source table MUST be rejected:
+                        // (a) int -> bigint
+                        // (b) varchar(20) -> varchar(500)
+                        // (c) numeric(10,2) -> numeric(10,4)
+                        let drift_cases = [
+                            (
+                                "int_to_bigint",
+                                "ALTER COLUMN iv TYPE BIGINT",
+                                "ALTER COLUMN iv TYPE INT",
+                                "iv",
+                            ),
+                            (
+                                "varchar_widen",
+                                "ALTER COLUMN txt TYPE VARCHAR(500)",
+                                "ALTER COLUMN txt TYPE VARCHAR(20)",
+                                "txt",
+                            ),
+                            (
+                                "numeric_scale",
+                                "ALTER COLUMN amt TYPE NUMERIC(10,4)",
+                                "ALTER COLUMN amt TYPE NUMERIC(10,2)",
+                                "amt",
+                            ),
+                        ];
+                        for (idx, (case_name, alter_sql, revert_sql, bad_col)) in
+                            drift_cases.iter().enumerate()
+                        {
+                            let new_id = 10 + idx as i32;
+                            {
+                                let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                                sqlx::query(&format!(
+                                    "ALTER TABLE public.\"{tbl}\" {alter_sql}"
+                                ))
+                                .execute(&mut pg)
+                                .await
+                                .unwrap();
+                                sqlx::query(&format!(
+                                    "INSERT INTO public.\"{tbl}\" VALUES \
+                                     ({new_id}, 1, 400, 9000000004, '{{\"a\":4}}'::jsonb, true, 1.23, 'drift')"
+                                ))
+                                .execute(&mut pg)
+                                .await
+                                .unwrap();
+                                let _ = pg.close().await;
+                            }
+                            let err = crate::transfer(
+                                &pg_src,
+                                &dst_dsn,
+                                &format!("public.{tbl}"),
+                                &append_opts,
+                            )
+                            .await
+                            .expect_err(&format!(
+                                "pg->{eng} drift case {case_name} must be rejected"
+                            ));
+                            let msg = err.to_string();
+                            assert!(
+                                msg.contains(&format!("destination column {bad_col} is")),
+                                "pg->{eng} drift case {case_name} unexpected error: {msg}"
+                            );
+                            {
+                                let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                                sqlx::query(&format!(
+                                    "DELETE FROM public.\"{tbl}\" WHERE id = {new_id}"
+                                ))
+                                .execute(&mut pg)
+                                .await
+                                .unwrap();
+                                sqlx::query(&format!(
+                                    "ALTER TABLE public.\"{tbl}\" {revert_sql}"
+                                ))
+                                .execute(&mut pg)
+                                .await
+                                .unwrap();
+                                let _ = pg.close().await;
+                            }
+                        }
+
+                        // Cleanup
+                        {
+                            let mut c = dst_pool.get_conn().await.unwrap();
+                            let _ = c.query_drop(format!("DROP DATABASE IF EXISTS `{dst_db}`")).await;
+                        }
+                        let _ = dst_pool.disconnect().await;
+                        {
+                            let mut pg = sqlx::PgConnection::connect(&pg_src).await.unwrap();
+                            let _ = sqlx::query(&format!("DROP TABLE IF EXISTS public.\"{tbl}\""))
+                                .execute(&mut pg)
+                                .await;
+                            let _ = pg.close().await;
+                        }
+                    }
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
