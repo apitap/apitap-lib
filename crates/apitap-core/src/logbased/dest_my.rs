@@ -21,7 +21,7 @@ use crate::logbased::rowtext::{
     bytea_hex, render_my_key, render_my_row, row_key_refs, strip_utc_offset, BOOL_OID, BYTEA_OID,
     TIMESTAMPTZ_OID, TIMETZ_OID,
 };
-use crate::logbased::window::TableWindow;
+use crate::logbased::window::{Layout, TableWindow};
 use crate::sink::mysql::sql_lit;
 use crate::wire::pgoutput::Cell;
 use std::collections::{HashMap, HashSet};
@@ -122,6 +122,37 @@ fn twin_col_ddl(name: &str, ty: &str, cs: Option<&str>, coll: Option<&str>) -> S
     d
 }
 
+/// B315: Effective type OIDs for MySQL CDC apply.
+///
+/// On the MySQL binlog lane, `Layout::oids()` are all 0 (Postgres-only, kept
+/// zero because other destinations such as `dest_pg` use all-zero OIDs to
+/// detect raw-byte MySQL streams). `wire/mybinlog.rs` renders `TIMESTAMP` /
+/// `TIMESTAMP2` cells with a trailing `+00` UTC offset, and `Layout::from_mysql`
+/// records those columns as `Delivered::DateTime { utc: true }` (while
+/// `DATETIME` is `utc: false` and `VARCHAR`/`TEXT` is `Text`). Map those
+/// columns to `TIMESTAMPTZ_OID` here so `LOAD DATA` rows, delete keys, and
+/// residue `WHERE`/literal clauses strip `+00` strictly by column type — never
+/// from text columns that happen to end with `+00`.
+fn effective_my_oids(layout: &Layout) -> Vec<u32> {
+    layout
+        .oids()
+        .iter()
+        .enumerate()
+        .map(|(i, &oid)| {
+            if oid == 0
+                && matches!(
+                    layout.delivered().get(i),
+                    Some(Some(crate::plan::Delivered::DateTime { utc: true }))
+                )
+            {
+                TIMESTAMPTZ_OID
+            } else {
+                oid
+            }
+        })
+        .collect()
+}
+
 /// Apply one collapsed window for one table through the unit, and name the
 /// watermark its close writes. A window with no traffic for this table writes
 /// nothing but that mark. Columns, types and keys are the window's own layout.
@@ -143,10 +174,12 @@ async fn apply_unit(
         return Ok((0, set(0)));
     };
     let (c, l) = (w.body(), w.layout());
-    let (wal_cols, oids, pk_cols, pk_idx) = (l.cols(), l.oids(), l.key_cols(), l.key_idx());
+    let (wal_cols, pk_cols, pk_idx) = (l.cols(), l.key_cols(), l.key_idx());
+    let eff_oids = effective_my_oids(l);
+    let oids: &[u32] = &eff_oids;
     let table = bare(dest_table);
     let ft = u.fq(table);
-    let pk_oids = l.key_oids();
+    let pk_oids: Vec<u32> = pk_idx.iter().map(|&i| oids[i]).collect();
 
     // O(1) under the fence — see the module doc and `MyTx::owned_ddl`.
     if c.truncate {
@@ -1805,5 +1838,226 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// B315: MySQL binlog TIMESTAMP / TIMESTAMP(6) cells carry a trailing `+00`
+    /// UTC offset. `effective_my_oids` + `render_my_row` / `render_my_key` /
+    /// `my_literal` / `key_pred` must strip `+00` strictly by column type
+    /// (covering normal values, fractional fsp=6, NULL, zero `0000-00-00 00:00:00`,
+    /// primary keys, and non-UTC source instants encoded as UTC epoch in binlog),
+    /// while NEVER stripping `+00` from DATETIME or VARCHAR/TEXT columns.
+    #[test]
+    fn b315_mysql_binlog_timestamp_strips_utc_offset_by_type_only() {
+        use crate::plan::ColumnPlan;
+        use crate::wire::mybinlog::{
+            parse_rows, ColDef, TableMap, TableSchema, MT_DATETIME2, MT_LONGLONG, MT_TIMESTAMP2,
+            MT_VARCHAR,
+        };
+        use crate::wire::pgoutput::Cell;
+        use bytes::Bytes;
+
+        let mk_col = |name: &str, udt: &str| ColumnPlan {
+            name: name.into(),
+            nullable: true,
+            int_pk: false,
+            native_ddl: None,
+            udt: udt.into(),
+            precision: None,
+            scale: None,
+            base: None,
+        };
+        let sc = TableSchema {
+            names: vec![
+                "id".into(),
+                "ts".into(),
+                "ts6".into(),
+                "dt6".into(),
+                "note".into(),
+            ],
+            kinds: vec![
+                Some((MT_LONGLONG, None)),
+                Some((MT_TIMESTAMP2, None)),
+                Some((MT_TIMESTAMP2, None)),
+                Some((MT_DATETIME2, None)),
+                Some((MT_VARCHAR, None)),
+            ],
+            binaries: vec![false; 5],
+            key: vec![true, true, false, false, false],
+            unsigned: vec![false; 5],
+            labels: vec![None; 5],
+            cols: vec![
+                mk_col("id", "bigint"),
+                mk_col("ts", "timestamp"),
+                mk_col("ts6", "timestamp"),
+                mk_col("dt6", "datetime"),
+                mk_col("note", "varchar"),
+            ],
+        };
+        let layout = Layout::from_mysql("app.events", &sc, &["id".into(), "ts".into()]).unwrap();
+        // Raw OIDs remain all-zero (so dest_pg keeps recognizing raw-byte MySQL streams).
+        assert_eq!(layout.oids(), &[0, 0, 0, 0, 0]);
+        let eff = effective_my_oids(&layout);
+        assert_eq!(eff, vec![0, TIMESTAMPTZ_OID, TIMESTAMPTZ_OID, 0, 0]);
+        let pk_oids: Vec<u32> = layout.key_idx().iter().map(|&i| eff[i]).collect();
+        assert_eq!(pk_oids, vec![0, TIMESTAMPTZ_OID]);
+
+        // Also verify kinds-only fallback when `sc.cols` is empty.
+        let mut sc_kinds_only = sc.clone();
+        sc_kinds_only.cols.clear();
+        let layout_k =
+            Layout::from_mysql("app.events", &sc_kinds_only, &["id".into(), "ts".into()]).unwrap();
+        assert_eq!(
+            effective_my_oids(&layout_k),
+            vec![0, TIMESTAMPTZ_OID, TIMESTAMPTZ_OID, 0, 0]
+        );
+
+        // Decode real binlog WRITE_ROWS_V2 (event kind 30) with:
+        // - row 1: non-UTC source instant (2026-12-28 19:30:45+07:00 == 12:30:45 UTC = 1798461045),
+        //          ts6 = 1798461045.123456, note = "keep+00"
+        // - row 2: zero timestamp (secs=0, frac=0 -> 0000-00-00 00:00:00+00), ts6 = NULL,
+        //          note = "2026-12-28 12:30:45+00"
+        let map = TableMap {
+            table_id: 1,
+            db: "app".into(),
+            table: "events".into(),
+            col_names: None,
+            cols: vec![
+                ColDef {
+                    kind: MT_LONGLONG,
+                    meta: 0,
+                    nullable: false,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                },
+                ColDef {
+                    kind: MT_TIMESTAMP2,
+                    meta: 0,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                },
+                ColDef {
+                    kind: MT_TIMESTAMP2,
+                    meta: 6,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                },
+                ColDef {
+                    kind: MT_VARCHAR,
+                    meta: 255,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                },
+                ColDef {
+                    kind: MT_VARCHAR,
+                    meta: 255,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                },
+            ],
+        };
+        let mut body = Vec::new();
+        body.extend_from_slice(&[1, 0, 0, 0, 0, 0]); // table_id = 1 (6 bytes)
+        body.extend_from_slice(&[0, 0]); // flags
+        body.extend_from_slice(&[2, 0]); // extra_data_len = 2 (no extra data)
+        body.push(5); // ncols = 5
+        body.push(0x1f); // columns-present bitmap (5 bits)
+        // Row 1: no NULLs
+        body.push(0x00);
+        body.extend_from_slice(&1i64.to_le_bytes());
+        body.extend_from_slice(&1_798_461_045u32.to_be_bytes()); // 2026-12-28 12:30:45 UTC
+        body.extend_from_slice(&1_798_461_045u32.to_be_bytes());
+        body.extend_from_slice(&[0x01, 0xe2, 0x40]); // 123456 micros (3 bytes BE)
+        let dt_s = b"2026-12-28 19:30:45.654321";
+        body.push(dt_s.len() as u8);
+        body.extend_from_slice(dt_s);
+        let note1 = b"keep+00";
+        body.push(note1.len() as u8);
+        body.extend_from_slice(note1);
+        // Row 2: col 2 (ts6) is NULL (bit 2 = 0x04)
+        body.push(0x04);
+        body.extend_from_slice(&2i64.to_le_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes()); // zero timestamp
+        let dt_s2 = b"2026-12-28 00:00:00.000000";
+        body.push(dt_s2.len() as u8);
+        body.extend_from_slice(dt_s2);
+        let note2 = b"2026-12-28 12:30:45+00";
+        body.push(note2.len() as u8);
+        body.extend_from_slice(note2);
+
+        let ev = parse_rows(&body, 30, &map).expect("decode MT_TIMESTAMP2 rows");
+        assert_eq!(ev.rows.len(), 2);
+
+        // Render LOAD DATA rows: `+00` stripped ONLY from ts and ts6, NEVER from note.
+        let mut tsv = Vec::new();
+        for (_, after) in &ev.rows {
+            render_my_row(after.as_ref().unwrap(), &eff, &mut tsv).unwrap();
+        }
+        let tsv_str = String::from_utf8(tsv).unwrap();
+        assert_eq!(
+            tsv_str,
+            "1\t2026-12-28 12:30:45\t2026-12-28 12:30:45.123456\t2026-12-28 19:30:45.654321\tkeep+00\n\
+             2\t0000-00-00 00:00:00\t\\N\t2026-12-28 00:00:00.000000\t2026-12-28 12:30:45+00\n"
+        );
+
+        // Render DELETE / UPDATE key load (`render_my_key`) for composite PK (id, ts).
+        let mut key_tsv = Vec::new();
+        render_my_key(&[b"1", b"2026-12-28 12:30:45+00"], &pk_oids, &mut key_tsv).unwrap();
+        render_my_key(&[b"2", b"0000-00-00 00:00:00+00"], &pk_oids, &mut key_tsv).unwrap();
+        assert_eq!(
+            String::from_utf8(key_tsv).unwrap(),
+            "1\t2026-12-28 12:30:45\n2\t0000-00-00 00:00:00\n"
+        );
+
+        // Residue SQL literals & WHERE predicates (`my_literal` / `key_pred`):
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(b"2026-12-28 12:30:45.123456+00")), TIMESTAMPTZ_OID).unwrap(),
+            "'2026-12-28 12:30:45.123456'"
+        );
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(b"0000-00-00 00:00:00+00")), TIMESTAMPTZ_OID).unwrap(),
+            "'0000-00-00 00:00:00'"
+        );
+        assert_eq!(
+            my_literal(&Cell::Null, TIMESTAMPTZ_OID).unwrap(),
+            "NULL"
+        );
+        // Text column ending in `+00` must keep `+00` verbatim in literals AND keys!
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(b"2026-12-28 12:30:45+00")), 0).unwrap(),
+            "'2026-12-28 12:30:45+00'"
+        );
+        let pred = key_pred(
+            &["id".into(), "ts".into()],
+            &[b"1".to_vec(), b"2026-12-28 12:30:45+00".to_vec()],
+            &pk_oids,
+        )
+        .unwrap();
+        assert_eq!(pred, "`id` = '1' AND `ts` = '2026-12-28 12:30:45'");
+
+        // Also test composite PK with (id, ts6, note) where note ends in "+00".
+        let pk_mixed_oids = vec![0, TIMESTAMPTZ_OID, 0];
+        let pred_mixed = key_pred(
+            &["id".into(), "ts6".into(), "note".into()],
+            &[
+                b"1".to_vec(),
+                b"2026-12-28 12:30:45.123456+00".to_vec(),
+                b"tag+00".to_vec(),
+            ],
+            &pk_mixed_oids,
+        )
+        .unwrap();
+        assert_eq!(
+            pred_mixed,
+            "`id` = '1' AND `ts6` = '2026-12-28 12:30:45.123456' AND `note` = 'tag+00'"
+        );
     }
 }

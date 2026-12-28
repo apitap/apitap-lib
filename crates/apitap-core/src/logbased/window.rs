@@ -155,6 +155,18 @@ impl Layout {
                 .iter()
                 .map(|c| crate::source::mysql::my_pg_delivered(c).ok())
                 .collect()
+        } else if sc.kinds.len() == sc.names.len() {
+            sc.kinds
+                .iter()
+                .map(|k| match k {
+                    Some((
+                        crate::wire::mybinlog::MT_TIMESTAMP
+                        | crate::wire::mybinlog::MT_TIMESTAMP2,
+                        _,
+                    )) => Some(Delivered::DateTime { utc: true }),
+                    _ => None,
+                })
+                .collect()
         } else {
             vec![None; sc.names.len()]
         };
