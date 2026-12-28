@@ -4328,6 +4328,8 @@ impl FileWrite for SharedWrite {
 pub(crate) enum DeleteCol {
     Int(Vec<i64>),
     Text(Vec<String>),
+    /// Whole-number decimal keys (`scale == 0`, e.g. MySQL `BIGINT UNSIGNED` as `decimal(20, 0)`).
+    Dec { precision: u32, vals: Vec<i128> },
 }
 
 impl DeleteCol {
@@ -4335,6 +4337,7 @@ impl DeleteCol {
         match self {
             DeleteCol::Int(v) => v.len(),
             DeleteCol::Text(v) => v.len(),
+            DeleteCol::Dec { vals, .. } => vals.len(),
         }
     }
 }
@@ -4365,7 +4368,9 @@ fn write_delete_parquet(
         }
     }
     use parquet::basic::Compression;
-    use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+    use parquet::data_type::{
+        ByteArray, ByteArrayType, FixedLenByteArray, FixedLenByteArrayType, Int32Type, Int64Type,
+    };
     use parquet::file::properties::WriterProperties;
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::types::Type;
@@ -4410,6 +4415,63 @@ fn write_delete_parquet(
                     col.typed::<Int64Type>()
                         .write_batch(ints, Some(&defs), None)
                         .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
+                }
+                (Delivered::Decimal { p, s: 0 }, DeleteCol::Dec { precision, vals }) => {
+                    let (dp, _) = crate::wire::bqparquet::decimal_ps(*p, 0);
+                    if dp != *precision {
+                        return Err(Error::Transfer(format!(
+                            "delete parquet: decimal precision mismatch ({dp} != {precision})"
+                        )));
+                    }
+                    match crate::wire::bqparquet::dec_phys(
+                        dp,
+                        crate::wire::bqparquet::ParquetLane::Iceberg,
+                    ) {
+                        crate::wire::bqparquet::DecPhys::Int32 => {
+                            let ints: Vec<i32> = vals
+                                .iter()
+                                .map(|&v| {
+                                    i32::try_from(v).map_err(|_| {
+                                        Error::Transfer(
+                                            "delete parquet: decimal(p<=9) overflows i32".into(),
+                                        )
+                                    })
+                                })
+                                .collect::<Result<_>>()?;
+                            col.typed::<Int32Type>()
+                                .write_batch(&ints, Some(&defs), None)
+                                .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
+                        }
+                        crate::wire::bqparquet::DecPhys::Int64 => {
+                            let ints: Vec<i64> = vals
+                                .iter()
+                                .map(|&v| {
+                                    i64::try_from(v).map_err(|_| {
+                                        Error::Transfer(
+                                            "delete parquet: decimal(p<=18) overflows i64".into(),
+                                        )
+                                    })
+                                })
+                                .collect::<Result<_>>()?;
+                            col.typed::<Int64Type>()
+                                .write_batch(&ints, Some(&defs), None)
+                                .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
+                        }
+                        crate::wire::bqparquet::DecPhys::Fixed(len) => {
+                            let mut arena = Vec::with_capacity(vals.len() * len);
+                            for &v in vals {
+                                let be = v.to_be_bytes();
+                                arena.extend_from_slice(&be[16 - len..]);
+                            }
+                            let arena = bytes::Bytes::from(arena);
+                            let fvals: Vec<FixedLenByteArray> = (0..vals.len())
+                                .map(|i| FixedLenByteArray::from(ByteArray::from(arena.slice(i * len..(i + 1) * len))))
+                                .collect();
+                            col.typed::<FixedLenByteArrayType>()
+                                .write_batch(&fvals, Some(&defs), None)
+                                .map_err(|e| Error::Transfer(format!("delete parquet: {e}")))?;
+                        }
+                    }
                 }
                 (_, DeleteCol::Text(texts)) => {
                     // One buffer, sliced per key (a refcount bump each), instead
@@ -9001,5 +9063,519 @@ mod tests {
         assert_eq!(client.bearer_token().await.unwrap(), "tok_long");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn decimal_scale_zero_delete_parquet_encodes_u64_boundaries_and_composite_keys() {
+        use parquet::basic::Type as PhysicalType;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::Field;
+
+        let d_u64 = Delivered::Decimal { p: 20, s: 0 };
+        let vals = vec![
+            0i128,
+            1i128,
+            i64::MAX as i128,
+            (i64::MAX as i128) + 1, // 2^63 = 9223372036854775808
+            u64::MAX as i128,       // 18446744073709551615
+        ];
+
+        // 1. Composite (Text, Decimal(20,0)) equality-delete file.
+        let bytes = write_delete_parquet(
+            &["tenant_id", "id"],
+            &[&Delivered::Text, &d_u64],
+            &[10, 20],
+            &[
+                DeleteCol::Text(vec![
+                    "t0".into(),
+                    "t1".into(),
+                    "t2".into(),
+                    "t3".into(),
+                    "t4".into(),
+                ]),
+                DeleteCol::Dec {
+                    precision: 20,
+                    vals: vals.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
+        let sdescr = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(sdescr.num_columns(), 2);
+        assert_eq!(sdescr.column(0).self_type().get_basic_info().id(), 10);
+        assert_eq!(sdescr.column(1).self_type().get_basic_info().id(), 20);
+        assert_eq!(sdescr.column(1).physical_type(), PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        assert_eq!(sdescr.column(1).type_length(), 9);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 5);
+
+        let decoded: Vec<(String, i128)> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .map(|r| {
+                let r = r.unwrap();
+                let mut it = r.get_column_iter();
+                let t = match it.next().unwrap().1 {
+                    Field::Str(s) => s.clone(),
+                    other => panic!("unexpected col0 {other:?}"),
+                };
+                let id_val = match it.next().unwrap().1 {
+                    Field::Decimal(dec) => {
+                        let bs = dec.data();
+                        assert_eq!(bs.len(), 9);
+                        let mut full = [if bs[0] & 0x80 != 0 { 0xFF } else { 0x00 }; 16];
+                        full[16 - bs.len()..].copy_from_slice(bs);
+                        i128::from_be_bytes(full)
+                    }
+                    other => panic!("unexpected col1 {other:?}"),
+                };
+                (t, id_val)
+            })
+            .collect();
+        let expected: Vec<(String, i128)> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (format!("t{i}"), v))
+            .collect();
+        assert_eq!(decoded, expected);
+
+        // 2. Narrow whole-number decimals use INT32 (p<=9) and INT64 (p<=18) per Iceberg spec.
+        let b9 = write_delete_parquet(
+            &["k9"],
+            &[&Delivered::Decimal { p: 9, s: 0 }],
+            &[1],
+            &[DeleteCol::Dec {
+                precision: 9,
+                vals: vec![0, 999_999_999],
+            }],
+        )
+        .unwrap();
+        let r9 = SerializedFileReader::new(bytes::Bytes::from(b9)).unwrap();
+        assert_eq!(
+            r9.metadata().file_metadata().schema_descr().column(0).physical_type(),
+            PhysicalType::INT32
+        );
+
+        let b18 = write_delete_parquet(
+            &["k18"],
+            &[&Delivered::Decimal { p: 18, s: 0 }],
+            &[1],
+            &[DeleteCol::Dec {
+                precision: 18,
+                vals: vec![0, 999_999_999_999_999_999],
+            }],
+        )
+        .unwrap();
+        let r18 = SerializedFileReader::new(bytes::Bytes::from(b18)).unwrap();
+        assert_eq!(
+            r18.metadata().file_metadata().schema_descr().column(0).physical_type(),
+            PhysicalType::INT64
+        );
+
+        // 3. Non-zero scale decimal is refused as equality-delete key.
+        assert!(write_delete_parquet(
+            &["amt"],
+            &[&Delivered::Decimal { p: 18, s: 2 }],
+            &[1],
+            &[DeleteCol::Dec {
+                precision: 18,
+                vals: vec![100],
+            }],
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn decimal_scale_zero_iceberg_v2_update_delete_duckdb_readback() {
+        use crate::wire::bqparquet::{ParquetEncoder, ParquetLane, RowGroup};
+        use crate::wire::pgoutput::{Cell, Tuple};
+        use iceberg::spec::{Snapshot, SnapshotReference, SnapshotRetention, Summary, TableMetadataBuilder};
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!(
+            "apitap_ice_u64_duckdb_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_data_pq = |names: &[&str], delivered: &[Delivered], fids: &[i32], rows: &[Vec<&str>]| -> Vec<u8> {
+            let mut enc = ParquetEncoder::new_ext(
+                names.iter().map(|s| (*s).to_string()).collect(),
+                delivered.to_vec(),
+                None,
+                Some(fids.to_vec()),
+                None,
+                RowGroup::Mib24,
+                ParquetLane::Iceberg,
+            )
+            .unwrap();
+            for row in rows {
+                let cells: Vec<Cell> = row
+                    .iter()
+                    .map(|c| Cell::Text(bytes::Bytes::copy_from_slice(c.as_bytes())))
+                    .collect();
+                let tup = Tuple::from_cells(&cells);
+                enc.push_text_tuple(&tup, true).unwrap();
+            }
+            enc.finish_file().unwrap();
+            enc.out.take_all()
+        };
+
+        let write_v2_table = |tbl_dir: std::path::PathBuf,
+                              schema: Schema,
+                              eq_fids: Vec<i32>,
+                              data1_bytes: Vec<u8>,
+                              data1_rows: u64,
+                              del2_bytes: Vec<u8>,
+                              del2_rows: u64,
+                              data2_bytes: Vec<u8>,
+                              data2_rows: u64| async move {
+            let data_dir = tbl_dir.join("data");
+            let meta_dir = tbl_dir.join("metadata");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::create_dir_all(&meta_dir).unwrap();
+
+            let d1_path = data_dir.join("data-1.parquet");
+            let del2_path = data_dir.join("eq-del-2.parquet");
+            let d2_path = data_dir.join("data-2.parquet");
+            std::fs::write(&d1_path, &data1_bytes).unwrap();
+            std::fs::write(&del2_path, &del2_bytes).unwrap();
+            std::fs::write(&d2_path, &data2_bytes).unwrap();
+
+            let io = FileIO::new_with_memory();
+            let schema_ref = Arc::new(schema.clone());
+            let pspec = iceberg::spec::PartitionSpec::unpartition_spec();
+            let part = Struct::empty();
+
+            let df1 = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(d1_path.to_string_lossy().to_string())
+                .file_format(DataFileFormat::Parquet)
+                .partition(part.clone())
+                .record_count(data1_rows)
+                .file_size_in_bytes(data1_bytes.len() as u64)
+                .build()
+                .unwrap();
+            let (mut mf1, mf1_bytes) = write_manifest_avro_seq(
+                &io,
+                schema_ref.clone(),
+                pspec.clone(),
+                1001,
+                1,
+                false,
+                &[df1],
+                "memory:///m1.avro",
+            )
+            .await
+            .unwrap();
+            let m1_path = meta_dir.join("m1.avro");
+            std::fs::write(&m1_path, &mf1_bytes).unwrap();
+            mf1.manifest_path = m1_path.to_string_lossy().to_string();
+            mf1.manifest_length = mf1_bytes.len() as i64;
+
+            let df_del2 = DataFileBuilder::default()
+                .content(DataContentType::EqualityDeletes)
+                .file_path(del2_path.to_string_lossy().to_string())
+                .file_format(DataFileFormat::Parquet)
+                .partition(part.clone())
+                .record_count(del2_rows)
+                .file_size_in_bytes(del2_bytes.len() as u64)
+                .equality_ids(Some(eq_fids))
+                .build()
+                .unwrap();
+            let (mut mf_del2, mf_del2_bytes) = write_manifest_avro_seq(
+                &io,
+                schema_ref.clone(),
+                pspec.clone(),
+                1002,
+                2,
+                true,
+                &[df_del2],
+                "memory:///m2-del.avro",
+            )
+            .await
+            .unwrap();
+            let m2_del_path = meta_dir.join("m2-del.avro");
+            std::fs::write(&m2_del_path, &mf_del2_bytes).unwrap();
+            mf_del2.manifest_path = m2_del_path.to_string_lossy().to_string();
+            mf_del2.manifest_length = mf_del2_bytes.len() as i64;
+
+            let df2 = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(d2_path.to_string_lossy().to_string())
+                .file_format(DataFileFormat::Parquet)
+                .partition(part)
+                .record_count(data2_rows)
+                .file_size_in_bytes(data2_bytes.len() as u64)
+                .build()
+                .unwrap();
+            let (mut mf_d2, mf_d2_bytes) = write_manifest_avro_seq(
+                &io,
+                schema_ref,
+                pspec,
+                1002,
+                2,
+                false,
+                &[df2],
+                "memory:///m2-data.avro",
+            )
+            .await
+            .unwrap();
+            let m2_data_path = meta_dir.join("m2-data.avro");
+            std::fs::write(&m2_data_path, &mf_d2_bytes).unwrap();
+            mf_d2.manifest_path = m2_data_path.to_string_lossy().to_string();
+            mf_d2.manifest_length = mf_d2_bytes.len() as i64;
+
+            let list_buf = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut lw = ManifestListWriter::v2(
+                    Box::new(SharedWrite(list_buf.clone())),
+                    1002,
+                    None,
+                    2,
+                );
+                lw.add_manifests(vec![mf1, mf_del2, mf_d2].into_iter()).unwrap();
+                lw.close().await.unwrap();
+            }
+            let list_path = meta_dir.join("snap-1002.avro");
+            std::fs::write(&list_path, &*list_buf.lock().unwrap()).unwrap();
+
+            let meta0 = TableMetadataBuilder::new(
+                schema,
+                iceberg::spec::UnboundPartitionSpec::builder().build(),
+                iceberg::spec::SortOrder::unsorted_order(),
+                tbl_dir.to_string_lossy().to_string(),
+                FormatVersion::V2,
+                HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+            let snap = Snapshot::builder()
+                .with_manifest_list(list_path.to_string_lossy().to_string())
+                .with_snapshot_id(1002)
+                .with_sequence_number(2)
+                .with_timestamp_ms(meta0.last_updated_ms() + 1)
+                .with_schema_id(0)
+                .with_summary(Summary {
+                    operation: Operation::Overwrite,
+                    additional_properties: HashMap::new(),
+                })
+                .build();
+            let meta1 = TableMetadataBuilder::new_from_metadata(meta0, None)
+                .add_snapshot(snap)
+                .unwrap()
+                .set_ref(
+                    "main",
+                    SnapshotReference {
+                        snapshot_id: 1002,
+                        retention: SnapshotRetention::Branch {
+                            min_snapshots_to_keep: None,
+                            max_snapshot_age_ms: None,
+                            max_ref_age_ms: None,
+                        },
+                    },
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+            let meta_path = meta_dir.join("v1.metadata.json");
+            std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta1).unwrap()).unwrap();
+            meta_path
+        };
+
+        let d_u64 = Delivered::Decimal { p: 20, s: 0 };
+        let b_2p63: i128 = (i64::MAX as i128) + 1; // 9223372036854775808
+        let b_u64max: i128 = u64::MAX as i128; // 18446744073709551615
+
+        // Table 1: Single BIGINT UNSIGNED PK (`decimal(20,0)`) — INSERT, UPDATE 2^63, DELETE u64::MAX.
+        let s1 = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    IceType::Primitive(PrimitiveType::Decimal { precision: 20, scale: 0 }),
+                )),
+                Arc::new(NestedField::optional(2, "val", IceType::Primitive(PrimitiveType::String))),
+            ])
+            .build()
+            .unwrap();
+        let t1_d1 = write_data_pq(
+            &["id", "val"],
+            &[d_u64.clone(), Delivered::Text],
+            &[1, 2],
+            &[
+                vec!["0", "v0"],
+                vec!["9223372036854775807", "v_i64max"],
+                vec!["9223372036854775808", "v_2p63_old"],
+                vec!["18446744073709551615", "v_u64max_del"],
+            ],
+        );
+        let t1_del2 = write_delete_parquet(
+            &["id"],
+            &[&d_u64],
+            &[1],
+            &[DeleteCol::Dec {
+                precision: 20,
+                vals: vec![b_2p63, b_u64max],
+            }],
+        )
+        .unwrap();
+        let t1_d2 = write_data_pq(
+            &["id", "val"],
+            &[d_u64.clone(), Delivered::Text],
+            &[1, 2],
+            &[vec!["9223372036854775808", "v_2p63_new"]],
+        );
+        let meta1_path = write_v2_table(dir.join("single_pk"), s1, vec![1], t1_d1, 4, t1_del2, 2, t1_d2, 1).await;
+
+        // Table 2: Composite (BIGINT UNSIGNED, VARCHAR) PK — UPDATE (2^63, "a"), DELETE (u64::MAX, "x").
+        let s2 = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    IceType::Primitive(PrimitiveType::Decimal { precision: 20, scale: 0 }),
+                )),
+                Arc::new(NestedField::optional(2, "tenant", IceType::Primitive(PrimitiveType::String))),
+                Arc::new(NestedField::optional(3, "val", IceType::Primitive(PrimitiveType::String))),
+            ])
+            .build()
+            .unwrap();
+        let t2_d1 = write_data_pq(
+            &["id", "tenant", "val"],
+            &[d_u64.clone(), Delivered::Text, Delivered::Text],
+            &[1, 2, 3],
+            &[
+                vec!["9223372036854775808", "a", "old_a"],
+                vec!["9223372036854775808", "b", "keep_b"],
+                vec!["18446744073709551615", "x", "del_x"],
+                vec!["18446744073709551615", "y", "keep_y"],
+            ],
+        );
+        let t2_del2 = write_delete_parquet(
+            &["id", "tenant"],
+            &[&d_u64, &Delivered::Text],
+            &[1, 2],
+            &[
+                DeleteCol::Dec {
+                    precision: 20,
+                    vals: vec![b_2p63, b_u64max],
+                },
+                DeleteCol::Text(vec!["a".into(), "x".into()]),
+            ],
+        )
+        .unwrap();
+        let t2_d2 = write_data_pq(
+            &["id", "tenant", "val"],
+            &[d_u64.clone(), Delivered::Text, Delivered::Text],
+            &[1, 2, 3],
+            &[vec!["9223372036854775808", "a", "new_a"]],
+        );
+        let meta2_path = write_v2_table(dir.join("comp_pk"), s2, vec![1, 2], t2_d1, 4, t2_del2, 2, t2_d2, 1).await;
+
+        // Table 3: Composite (BIGINT UNSIGNED, INT) PK — UPDATE (2^63, 7), DELETE (u64::MAX, 9).
+        let d_int = Delivered::Int { bytes: 4, unsigned: false };
+        let s3 = Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                Arc::new(NestedField::optional(
+                    1,
+                    "id",
+                    IceType::Primitive(PrimitiveType::Decimal { precision: 20, scale: 0 }),
+                )),
+                Arc::new(NestedField::optional(2, "shard", IceType::Primitive(PrimitiveType::Int))),
+                Arc::new(NestedField::optional(3, "val", IceType::Primitive(PrimitiveType::String))),
+            ])
+            .build()
+            .unwrap();
+        let t3_d1 = write_data_pq(
+            &["id", "shard", "val"],
+            &[d_u64.clone(), d_int.clone(), Delivered::Text],
+            &[1, 2, 3],
+            &[
+                vec!["9223372036854775808", "7", "old_7"],
+                vec!["9223372036854775808", "8", "keep_8"],
+                vec!["18446744073709551615", "9", "del_9"],
+                vec!["18446744073709551615", "10", "keep_10"],
+            ],
+        );
+        let t3_del2 = write_delete_parquet(
+            &["id", "shard"],
+            &[&d_u64, &d_int],
+            &[1, 2],
+            &[
+                DeleteCol::Dec {
+                    precision: 20,
+                    vals: vec![b_2p63, b_u64max],
+                },
+                DeleteCol::Int(vec![7, 9]),
+            ],
+        )
+        .unwrap();
+        let t3_d2 = write_data_pq(
+            &["id", "shard", "val"],
+            &[d_u64, d_int, Delivered::Text],
+            &[1, 2, 3],
+            &[vec!["9223372036854775808", "7", "new_7"]],
+        );
+        let meta3_path = write_v2_table(dir.join("comp_int_pk"), s3, vec![1, 2], t3_d1, 4, t3_del2, 2, t3_d2, 1).await;
+
+        let duckdb_bin = std::env::var("APITAP_DUCKDB_BIN")
+            .ok()
+            .filter(|s| Path::new(s).is_file())
+            .or_else(|| {
+                let p = "/home/ubuntu/tbl-lab/bin/duckdb";
+                Path::new(p).is_file().then(|| p.to_string())
+            });
+        if let Some(bin) = duckdb_bin {
+            let run_duck = |sql: &str| -> String {
+                let out = std::process::Command::new(&bin)
+                    .args(["-csv", "-noheader", "-c", sql])
+                    .output()
+                    .expect("duckdb command");
+                assert!(
+                    out.status.success(),
+                    "duckdb failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_string()
+            };
+            let q1 = format!(
+                "LOAD iceberg; SELECT CAST(id AS VARCHAR), val FROM iceberg_scan('{}') ORDER BY id;",
+                meta1_path.display()
+            );
+            assert_eq!(
+                run_duck(&q1),
+                "0,v0\n9223372036854775807,v_i64max\n9223372036854775808,v_2p63_new",
+                "DuckDB must apply single decimal(20,0) equality deletes for UPDATE 2^63 and DELETE u64::MAX"
+            );
+            let q2 = format!(
+                "LOAD iceberg; SELECT CAST(id AS VARCHAR), tenant, val FROM iceberg_scan('{}') ORDER BY id, tenant;",
+                meta2_path.display()
+            );
+            assert_eq!(
+                run_duck(&q2),
+                "9223372036854775808,a,new_a\n9223372036854775808,b,keep_b\n18446744073709551615,y,keep_y",
+                "DuckDB must apply composite (decimal(20,0), string) equality deletes accurately"
+            );
+            let q3 = format!(
+                "LOAD iceberg; SELECT CAST(id AS VARCHAR), shard, val FROM iceberg_scan('{}') ORDER BY id, shard;",
+                meta3_path.display()
+            );
+            assert_eq!(
+                run_duck(&q3),
+                "9223372036854775808,7,new_7\n9223372036854775808,8,keep_8\n18446744073709551615,10,keep_10",
+                "DuckDB must apply composite (decimal(20,0), int) equality deletes accurately"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

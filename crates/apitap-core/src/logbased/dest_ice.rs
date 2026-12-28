@@ -53,38 +53,32 @@ fn check_pk_non_empty(pk_cols: &[String]) -> Result<&[String]> {
 }
 
 /// Whether a primary key column's source type maps to an Iceberg equality-delete
-/// key type (`PrimitiveType::Long | PrimitiveType::String`, excluding JSON/binary/decimal).
-fn ice_eq_delete_pk_ok(engine: &str, udt: &str, native_ddl: Option<&str>) -> bool {
+/// key type (`PrimitiveType::Long | PrimitiveType::String | PrimitiveType::Decimal { scale: 0, .. }`,
+/// including MySQL `BIGINT UNSIGNED` delivered as `decimal(20, 0)`).
+fn ice_eq_delete_pk_ok(engine: &str, udt: &str, _native_ddl: Option<&str>) -> bool {
     match engine {
         "postgres" => matches!(
             udt,
             "int2" | "int4" | "int8" | "text" | "varchar" | "bpchar" | "name" | "uuid"
         ),
-        "mysql" => {
-            let unsigned =
-                native_ddl.is_some_and(|d| d.to_ascii_lowercase().contains("unsigned"));
-            if udt == "bigint" && unsigned {
-                return false;
-            }
-            matches!(
-                udt,
-                "tinyint"
-                    | "smallint"
-                    | "mediumint"
-                    | "int"
-                    | "bigint"
-                    | "year"
-                    | "char"
-                    | "varchar"
-                    | "tinytext"
-                    | "text"
-                    | "mediumtext"
-                    | "longtext"
-                    | "enum"
-                    | "set"
-                    | "time"
-            )
-        }
+        "mysql" => matches!(
+            udt,
+            "tinyint"
+                | "smallint"
+                | "mediumint"
+                | "int"
+                | "bigint"
+                | "year"
+                | "char"
+                | "varchar"
+                | "tinytext"
+                | "text"
+                | "mediumtext"
+                | "longtext"
+                | "enum"
+                | "set"
+                | "time"
+        ),
         _ => false,
     }
 }
@@ -112,7 +106,7 @@ pub(crate) fn preflight_table_schema<'a>(
         if pk_cols.iter().any(|p| p == col_name) && !ice_eq_delete_pk_ok(engine, udt, native_ddl) {
             return Err(Error::InvalidInput(format!(
                 "table {table}: log_based: primary key '{col_name}' has type {udt} — iceberg \
-                 equality deletes support integer, text/varchar and uuid keys"
+                 equality deletes support integer (including MySQL bigint unsigned), text/varchar and uuid keys"
             )));
         }
     }
@@ -228,12 +222,18 @@ impl IceDest {
                     if !matches!(
                         f.field_type.as_ref(),
                         IceType::Primitive(
-                            PrimitiveType::Int | PrimitiveType::Long | PrimitiveType::String
+                            PrimitiveType::Int
+                                | PrimitiveType::Long
+                                | PrimitiveType::String
+                                | PrimitiveType::Decimal {
+                                    precision: 1..=38,
+                                    scale: 0,
+                                }
                         )
                     ) {
                         return Err(Error::InvalidInput(format!(
                             "log_based: primary key '{pk}' has iceberg type {} — iceberg \
-                             equality deletes support integer, text/varchar and uuid keys",
+                             equality deletes support integer, decimal(p,0), text/varchar and uuid keys",
                             f.field_type
                         )));
                     }
@@ -296,23 +296,33 @@ async fn apply_unit(
 
     let bound = u.bind(dest_table, wal_cols, oids, wal_delivered).await?;
 
-    let mut key_is_int = Vec::with_capacity(pk_indices.len());
+    #[derive(Clone, Copy)]
+    enum DeleteKeyKind {
+        Int,
+        Text,
+        Dec(u32),
+    }
+
+    let mut key_kinds = Vec::with_capacity(pk_indices.len());
     for ((&pk_i, pk), &pk_oid) in pk_indices.iter().zip(pk_cols.iter()).zip(pk_oids.iter()) {
-        let is_int = if pk_oid == 0 {
+        let kind = if pk_oid == 0 {
             match &bound.delivered()[pk_i] {
-                Delivered::Int { .. } => true,
-                Delivered::Text | Delivered::Uuid => false,
+                Delivered::Int { .. } => DeleteKeyKind::Int,
+                Delivered::Decimal { p, s: 0 } if (1..=38).contains(p) => {
+                    DeleteKeyKind::Dec(crate::wire::bqparquet::decimal_ps(*p, 0).0)
+                }
+                Delivered::Text | Delivered::Uuid => DeleteKeyKind::Text,
                 other => {
                     return Err(Error::InvalidInput(format!(
                         "log_based: primary key '{pk}' ({other:?}) cannot be an iceberg \
-                         equality-delete key — integer, text/varchar and uuid keys are supported"
+                         equality-delete key — integer, decimal(p,0), text/varchar and uuid keys are supported"
                     )))
                 }
             }
         } else {
             match pk_oid {
-                20 | 21 | 23 => true,
-                25 | 1042 | 1043 | 19 | 2950 => false,
+                20 | 21 | 23 => DeleteKeyKind::Int,
+                25 | 1042 | 1043 | 19 | 2950 => DeleteKeyKind::Text,
                 other => {
                     return Err(Error::InvalidInput(format!(
                         "log_based: primary key '{pk}' has type oid {other} — iceberg \
@@ -321,18 +331,19 @@ async fn apply_unit(
                 }
             }
         };
-        key_is_int.push(is_int);
+        key_kinds.push(kind);
     }
 
     let make_del_cols = |cap: usize| -> Vec<DeleteCol> {
-        key_is_int
+        key_kinds
             .iter()
-            .map(|&is_int| {
-                if is_int {
-                    DeleteCol::Int(Vec::with_capacity(cap))
-                } else {
-                    DeleteCol::Text(Vec::with_capacity(cap))
-                }
+            .map(|&kind| match kind {
+                DeleteKeyKind::Int => DeleteCol::Int(Vec::with_capacity(cap)),
+                DeleteKeyKind::Text => DeleteCol::Text(Vec::with_capacity(cap)),
+                DeleteKeyKind::Dec(precision) => DeleteCol::Dec {
+                    precision,
+                    vals: Vec::with_capacity(cap),
+                },
             })
             .collect()
     };
@@ -708,8 +719,39 @@ fn push_delete_key_col(
                 );
             }
         }
+        DeleteCol::Dec { precision, vals } => {
+            if binary {
+                return Err(Error::Transfer(
+                    "log_based: binary decimal primary key not supported on iceberg delete lane"
+                        .into(),
+                ));
+            }
+            vals.push(parse_decimal_int_key(k, *precision)?);
+        }
     }
     Ok(())
+}
+
+/// Parse a whole-number decimal primary key (e.g. MySQL `BIGINT UNSIGNED` up to
+/// `18446744073709551615` for `decimal(20, 0)`) into exact `i128` without `i64` overflow.
+fn parse_decimal_int_key(k: &[u8], precision: u32) -> Result<i128> {
+    let s = std::str::from_utf8(k)
+        .map_err(|_| Error::Transfer("log_based: non-UTF8 decimal key value".into()))?
+        .trim();
+    let v: i128 = s.parse().map_err(|_| {
+        Error::Transfer(format!(
+            "log_based: invalid whole-number decimal key '{s}'"
+        ))
+    })?;
+    if precision < 38 {
+        let limit = 10i128.pow(precision);
+        if v <= -limit || v >= limit {
+            return Err(Error::Transfer(format!(
+                "log_based: decimal key '{s}' exceeds precision {precision}"
+            )));
+        }
+    }
+    Ok(v)
 }
 
 #[inline]
@@ -2266,26 +2308,62 @@ mod tests {
             "unexpected bad composite PK error: {bad_cpk_err}"
         );
 
-        // 2. Non-equality-delete PK types refused (PG bytea PK, MySQL bigint unsigned PK, PG date PK).
+        // 2. MySQL `bigint unsigned` PK (single and composite) is now accepted as `decimal(20, 0)`.
+        super::preflight_table_schema(
+            "mysql",
+            "bench.t_u64_pk",
+            &["id".into()],
+            [("id", "bigint", None, Some("bigint unsigned"))],
+        )
+        .expect("MySQL bigint unsigned single PK must pass preflight");
+        super::preflight_table_schema(
+            "mysql",
+            "bench.t_u64_composite",
+            &["tenant".into(), "id".into()],
+            [
+                ("tenant", "varchar", None, Some("varchar(32)")),
+                ("id", "bigint", None, Some("bigint unsigned")),
+            ],
+        )
+        .expect("MySQL bigint unsigned composite PK must pass preflight");
+
+        // 2b. Non-equality-delete PK types still refused (PG bytea PK, PG date PK, MySQL decimal/varbinary).
         for (engine, tbl, udt, ddl) in [
             ("postgres", "public.t_bin_pk", "bytea", None),
-            ("mysql", "bench.t_u64_pk", "bigint", Some("bigint unsigned")),
             ("postgres", "public.t_date_pk", "date", None),
+            ("mysql", "bench.t_dec_pk", "decimal", Some("decimal(10,2)")),
         ] {
             let err = super::preflight_table_schema(
                 engine,
                 tbl,
                 &["id".into()],
-                [("id", udt, None, ddl)],
+                [("id", udt, Some(10), ddl)],
             )
             .unwrap_err()
             .to_string();
             assert!(
                 err.contains(tbl)
-                    && err.contains("iceberg equality deletes support integer, text/varchar and uuid keys"),
+                    && err.contains("iceberg equality deletes support integer (including MySQL bigint unsigned), text/varchar and uuid keys"),
                 "unexpected PK type error for {tbl}: {err}"
             );
         }
+
+        // 2c. Whole-number decimal key parser handles u64 boundary values >= 2^63 cleanly.
+        assert_eq!(super::parse_decimal_int_key(b"0", 20).unwrap(), 0);
+        assert_eq!(
+            super::parse_decimal_int_key(b"9223372036854775807", 20).unwrap(),
+            i64::MAX as i128
+        );
+        assert_eq!(
+            super::parse_decimal_int_key(b"9223372036854775808", 20).unwrap(),
+            (i64::MAX as i128) + 1
+        );
+        assert_eq!(
+            super::parse_decimal_int_key(b"18446744073709551615", 20).unwrap(),
+            u64::MAX as i128
+        );
+        assert!(super::parse_decimal_int_key(b"12.34", 20).is_err());
+        assert!(super::parse_decimal_int_key(b"100000000000000000000", 20).is_err());
 
         // 3. Unsupported Parquet columns refused (PG inet, PG unconstrained numeric, MySQL geometry).
         for (engine, tbl, col, udt, prec) in [

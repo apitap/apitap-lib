@@ -3519,4 +3519,135 @@ mod tests {
         let missing = sc.reorder_by_names(&["id".into(), "gone".into(), "b".into()]);
         assert_eq!(missing.unwrap_err(), "gone");
     }
+
+    #[test]
+    fn bigint_unsigned_2p63_and_u64_max_decode_positively_for_insert_update_delete() {
+        let cols = vec![
+            ColDef {
+                kind: MT_LONGLONG,
+                meta: 0,
+                nullable: false,
+                binary: false,
+                unsigned: true,
+                labels: None,
+            },
+            ColDef {
+                kind: MT_VARCHAR,
+                meta: 100,
+                nullable: true,
+                binary: false,
+                unsigned: false,
+                labels: None,
+            },
+        ];
+        let map = TableMap {
+            table_id: 99,
+            db: "app".into(),
+            table: "u64_t".into(),
+            cols: cols.clone(),
+            col_names: None,
+        };
+        let plan = BinlogRawPlan::new(&cols, &[0]).expect("u64 single PK builds U64Checked plan");
+        let pack_row = |id: u64, val: &str| -> Vec<u8> {
+            let mut r = Vec::new();
+            r.push(0x00); // null bitmap (2 cols, none null)
+            r.extend_from_slice(&id.to_le_bytes());
+            r.push(val.len() as u8);
+            r.extend_from_slice(val.as_bytes());
+            r
+        };
+        let wrap_rows = |kind: u8, payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&[99, 0, 0, 0, 0, 0]); // table_id
+            b.extend_from_slice(&[0, 0]); // flags
+            b.extend_from_slice(&[2, 0]); // extra_data_len = 2 (empty)
+            b.push(2); // n_cols = 2
+            b.push(0x03); // cols_present1
+            if kind == EV_UPDATE_ROWS {
+                b.push(0x03); // cols_present2
+            }
+            b.extend_from_slice(payload);
+            b
+        };
+
+        let boundary_2p63: u64 = (i64::MAX as u64) + 1; // 9223372036854775808
+        let boundary_max: u64 = u64::MAX; // 18446744073709551615
+
+        // 1. INSERT with i64::MAX, 2^63, and u64::MAX: raw i64 fast path MUST return None
+        //    (never wrap negative!), and fallback `parse_rows_filtered` MUST decode positive strings.
+        let mut ins_payload = Vec::new();
+        ins_payload.extend_from_slice(&pack_row(i64::MAX as u64, "i64max"));
+        ins_payload.extend_from_slice(&pack_row(boundary_2p63, "two63"));
+        ins_payload.extend_from_slice(&pack_row(boundary_max, "u64max"));
+        let ins_body = wrap_rows(EV_WRITE_ROWS, &ins_payload);
+        assert!(
+            parse_rows_raw_idx(&ins_body, EV_WRITE_ROWS, &plan).unwrap().is_none(),
+            "U64Checked fast path must fall back when any PK >= 2^63"
+        );
+        let ins_parsed = parse_rows_filtered(&ins_body, EV_WRITE_ROWS, &map, None).unwrap();
+        let ins_ids: Vec<String> = ins_parsed
+            .rows
+            .iter()
+            .map(|(_, after)| match after.as_ref().unwrap().get(0) {
+                Some(crate::wire::pgoutput::Cellv::Text(b)) => String::from_utf8(b.to_vec()).unwrap(),
+                other => panic!("unexpected cell {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            ins_ids,
+            vec!["9223372036854775807", "9223372036854775808", "18446744073709551615"]
+        );
+
+        // 2. UPDATE on 2^63 and u64::MAX: both before-image and after-image decode positively.
+        let mut upd_payload = Vec::new();
+        upd_payload.extend_from_slice(&pack_row(boundary_2p63, "old"));
+        upd_payload.extend_from_slice(&pack_row(boundary_2p63, "new"));
+        upd_payload.extend_from_slice(&pack_row(boundary_max, "old_m"));
+        upd_payload.extend_from_slice(&pack_row(boundary_max, "new_m"));
+        let upd_body = wrap_rows(EV_UPDATE_ROWS, &upd_payload);
+        assert!(parse_rows_raw_idx(&upd_body, EV_UPDATE_ROWS, &plan).unwrap().is_none());
+        let upd_parsed = parse_rows_filtered(&upd_body, EV_UPDATE_ROWS, &map, None).unwrap();
+        let upd_pairs: Vec<(String, String)> = upd_parsed
+            .rows
+            .iter()
+            .map(|(before, after)| {
+                let b_id = match before.as_ref().unwrap().get(0) {
+                    Some(crate::wire::pgoutput::Cellv::Text(b)) => String::from_utf8(b.to_vec()).unwrap(),
+                    other => panic!("unexpected before {other:?}"),
+                };
+                let a_id = match after.as_ref().unwrap().get(0) {
+                    Some(crate::wire::pgoutput::Cellv::Text(b)) => String::from_utf8(b.to_vec()).unwrap(),
+                    other => panic!("unexpected after {other:?}"),
+                };
+                (b_id, a_id)
+            })
+            .collect();
+        assert_eq!(
+            upd_pairs,
+            vec![
+                ("9223372036854775808".into(), "9223372036854775808".into()),
+                ("18446744073709551615".into(), "18446744073709551615".into()),
+            ]
+        );
+
+        // 3. DELETE on 2^63 and u64::MAX: before-image decodes positively.
+        let mut del_payload = Vec::new();
+        del_payload.extend_from_slice(&pack_row(boundary_2p63, "gone1"));
+        del_payload.extend_from_slice(&pack_row(boundary_max, "gone2"));
+        let del_body = wrap_rows(EV_DELETE_ROWS, &del_payload);
+        assert!(parse_rows_raw_idx(&del_body, EV_DELETE_ROWS, &plan).unwrap().is_none());
+        let del_parsed = parse_rows_filtered(&del_body, EV_DELETE_ROWS, &map, None).unwrap();
+        let del_ids: Vec<String> = del_parsed
+            .rows
+            .iter()
+            .map(|(before, _)| match before.as_ref().unwrap().get(0) {
+                Some(crate::wire::pgoutput::Cellv::Text(b)) => String::from_utf8(b.to_vec()).unwrap(),
+                other => panic!("unexpected del {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            del_ids,
+            vec!["9223372036854775808", "18446744073709551615"]
+        );
+    }
 }

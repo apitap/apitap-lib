@@ -134,12 +134,17 @@ pub(crate) fn parquet_residency(key_companion: bool) -> PipeResidency {
 
 /// Merge-key type gate, written once. `new_ext` and the Iceberg CDC delete
 /// file both ask here, so the two spellings cannot drift.
+/// Allows exact integers, whole-number decimals (`scale == 0`, `1 <= p <= 38`,
+/// e.g. MySQL `BIGINT UNSIGNED` delivered as `decimal(20, 0)`), UUID, and text.
 pub(crate) fn merge_key_ok(d: &Delivered) -> Result<()> {
     match d {
-        Delivered::Int { .. } | Delivered::Uuid | Delivered::Text => Ok(()),
+        Delivered::Int { .. }
+        | Delivered::Decimal { p: 1..=38, s: 0 }
+        | Delivered::Uuid
+        | Delivered::Text => Ok(()),
         other => Err(Error::InvalidInput(format!(
             "merge key column has type {other:?} — supported merge \
-             key types on this destination: integer, text, uuid"
+             key types on this destination: integer, decimal(p,0), text, uuid"
         ))),
     }
 }
@@ -4223,7 +4228,7 @@ impl ParquetEncoder {
                         let defs = self.defs[kc].as_slice();
                         let nulls = (nrows - self.cols[kc].non_null_len()) as u64;
                         let md = match &mut self.cols[kc] {
-                            ColBuf::I64(c) => {
+                            ColBuf::I64(c) | ColBuf::Dec64 { col: c, .. } => {
                                 let st = stats_i64(&kdescr, c.min_max_i64(), nulls);
                                 if want_dict {
                                     self.fast_scratch.write_dict_column_direct(
@@ -4233,6 +4238,78 @@ impl ParquetEncoder {
                                         c.dict_plain_bytes(),
                                         c.dict_len(),
                                         c.dict_ids(),
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                } else {
+                                    self.fast_scratch.write_plain_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        c.active_plain_mut(),
+                                        &[],
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                }
+                            }
+                            ColBuf::Dec32 { col: c, .. } => {
+                                let st = stats_i32(&kdescr, c.min_max_i32(), nulls);
+                                if want_dict {
+                                    self.fast_scratch.write_dict_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        &c.dict_plain,
+                                        c.dict_len(),
+                                        c.dict_ids(),
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                } else {
+                                    self.fast_scratch.write_plain_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        c.active_plain_mut(),
+                                        &[],
+                                        defs,
+                                        nrows,
+                                        nulls,
+                                        st,
+                                        &mut k.skip_snappy[ki],
+                                        Some(k_crc),
+                                    )?
+                                }
+                            }
+                            ColBuf::DecFixed { col: c, .. } => {
+                                let mm = c.min_max_be();
+                                let st = stats_fixed(
+                                    &kdescr,
+                                    mm.as_ref()
+                                        .map(|(a, b)| (&a[16 - c.len..], &b[16 - c.len..])),
+                                    nulls,
+                                );
+                                if want_dict {
+                                    self.fast_scratch.write_dict_column_direct(
+                                        k_vec,
+                                        &mut k.direct_off,
+                                        kdescr,
+                                        &c.dict_plain,
+                                        c.dict_len(),
+                                        DictIds::Slice(&c.ids),
                                         defs,
                                         nrows,
                                         nulls,
@@ -4293,7 +4370,7 @@ impl ParquetEncoder {
                             }
                             _ => {
                                 return Err(Error::Transfer(
-                                    "merge key builder is not I64/Bytes: gate bypassed".into(),
+                                    "merge key builder is not I64/Dec/Bytes: gate bypassed".into(),
                                 ))
                             }
                         };
@@ -4628,11 +4705,29 @@ impl ParquetEncoder {
                     let mut col = krg.next_column().map_err(pe)?.expect("key column");
                     let defs = levels(&self.defs[kc], &self.ones, nrows);
                     match &mut self.cols[kc] {
-                        ColBuf::I64(c) => {
+                        ColBuf::I64(c) | ColBuf::Dec64 { col: c, .. } => {
                             let vals = c.to_i64_vec();
                             col.typed::<Int64Type>()
                                 .write_batch(&vals, Some(defs), None)
                                 .map_err(pe)?;
+                            col.close().map_err(pe)?;
+                        }
+                        ColBuf::Dec32 { col: c, .. } => {
+                            let vals = c.to_i32_vec();
+                            col.typed::<Int32Type>()
+                                .write_batch(&vals, Some(defs), None)
+                                .map_err(pe)?;
+                            col.close().map_err(pe)?;
+                        }
+                        ColBuf::DecFixed { col: fcol, .. } => {
+                            write_fixed(
+                                col.typed::<FixedLenByteArrayType>(),
+                                fcol.plain.get(HEADROOM..).unwrap_or(&[]),
+                                fcol.len,
+                                defs,
+                                &mut self.scratch_fixed,
+                            )
+                            .map_err(pe)?;
                             col.close().map_err(pe)?;
                         }
                         ColBuf::Bytes(b) => {
@@ -4658,7 +4753,7 @@ impl ParquetEncoder {
                         }
                         _ => {
                             return Err(Error::Transfer(
-                                "merge key builder is not I64/Bytes: gate bypassed".into(),
+                                "merge key builder is not I64/Dec/Bytes: gate bypassed".into(),
                             ))
                         }
                     }
@@ -4667,7 +4762,7 @@ impl ParquetEncoder {
                     let defs = self.defs[kc].as_slice();
                     let nulls = (nrows - self.cols[kc].non_null_len()) as u64;
                     match &mut self.cols[kc] {
-                        ColBuf::I64(c) => {
+                        ColBuf::I64(c) | ColBuf::Dec64 { col: c, .. } => {
                             let st = stats_i64(&kdescr, c.min_max_i64(), nulls);
                             if want_dict {
                                 self.fast_scratch.append_dict_column(
@@ -4676,6 +4771,68 @@ impl ParquetEncoder {
                                     c.dict_plain_bytes(),
                                     c.dict_len(),
                                     c.dict_ids(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            } else {
+                                self.fast_scratch.append_plain_column(
+                                    &mut krg,
+                                    kdescr,
+                                    c.active_plain_mut(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            }
+                        }
+                        ColBuf::Dec32 { col: c, .. } => {
+                            let st = stats_i32(&kdescr, c.min_max_i32(), nulls);
+                            if want_dict {
+                                self.fast_scratch.append_dict_column(
+                                    &mut krg,
+                                    kdescr,
+                                    &c.dict_plain,
+                                    c.dict_len(),
+                                    c.dict_ids(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            } else {
+                                self.fast_scratch.append_plain_column(
+                                    &mut krg,
+                                    kdescr,
+                                    c.active_plain_mut(),
+                                    defs,
+                                    nrows,
+                                    nulls,
+                                    st,
+                                    &mut k.skip_snappy[ki],
+                                )?;
+                            }
+                        }
+                        ColBuf::DecFixed { col: c, .. } => {
+                            let mm = c.min_max_be();
+                            let st = stats_fixed(
+                                &kdescr,
+                                mm.as_ref()
+                                    .map(|(a, b)| (&a[16 - c.len..], &b[16 - c.len..])),
+                                nulls,
+                            );
+                            if want_dict {
+                                self.fast_scratch.append_dict_column(
+                                    &mut krg,
+                                    kdescr,
+                                    &c.dict_plain,
+                                    c.dict_len(),
+                                    DictIds::Slice(&c.ids),
                                     defs,
                                     nrows,
                                     nulls,
@@ -4726,7 +4883,7 @@ impl ParquetEncoder {
                         }
                         _ => {
                             return Err(Error::Transfer(
-                                "merge key builder is not I64/Bytes: gate bypassed".into(),
+                                "merge key builder is not I64/Dec/Bytes: gate bypassed".into(),
                             ))
                         }
                     }
@@ -9087,6 +9244,97 @@ mod e2_tests {
         let bad = copy_stream(&[vec![Some(b"t1".to_vec()), None]]);
         let err = enc_null.push(&bad).unwrap_err().to_string();
         assert!(err.contains("merge key column contains NULL"), "{err}");
+    }
+
+    #[test]
+    fn merge_key_decimal_scale_zero_and_u64_boundary_key_file() {
+        use parquet::record::Field;
+
+        // 1. Gate checks: whole-number decimals (1..=38, s=0) pass; non-zero scale or unconstrained fail.
+        assert!(merge_key_ok(&Delivered::Decimal { p: 20, s: 0 }).is_ok());
+        assert!(merge_key_ok(&Delivered::Decimal { p: 9, s: 0 }).is_ok());
+        assert!(merge_key_ok(&Delivered::Decimal { p: 18, s: 0 }).is_ok());
+        assert!(merge_key_ok(&Delivered::Decimal { p: 18, s: 2 }).is_err());
+        assert!(merge_key_ok(&Delivered::Decimal { p: 0, s: 0 }).is_err());
+
+        // 2. End-to-end ParquetEncoder Merge key_file for composite (Text, BIGINT UNSIGNED -> Decimal(20,0))
+        //    covering 0, i64::MAX, 2^63, and u64::MAX (18446744073709551615).
+        let mut enc = ParquetEncoder::new_ext(
+            vec!["tenant_id".into(), "id".into(), "note".into()],
+            vec![
+                Delivered::Text,
+                Delivered::Decimal { p: 20, s: 0 },
+                Delivered::Text,
+            ],
+            None,
+            Some(vec![10, 20, 30]),
+            Some(vec![0, 1]),
+            RowGroup::Mib24,
+            ParquetLane::Iceberg,
+        )
+        .unwrap();
+
+        let vals: [u64; 5] = [
+            0,
+            1,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1, // 2^63 = 9223372036854775808
+            u64::MAX,              // 18446744073709551615
+        ];
+        let mut pg_rows = Vec::new();
+        for (i, &v) in vals.iter().enumerate() {
+            let mut num_buf = Vec::new();
+            crate::wire::pgcopy::numeric_field_from_str(&v.to_string(), &mut num_buf).unwrap();
+            // Strip the 4-byte PG length prefix from numeric_field_from_str for copy_stream.
+            let num_payload = num_buf[4..].to_vec();
+            pg_rows.push(vec![
+                Some(format!("t{i}").into_bytes()),
+                Some(num_payload),
+                Some(format!("row-{i}").into_bytes()),
+            ]);
+        }
+        let stream = copy_stream(&pg_rows);
+        assert_eq!(enc.push(&stream).unwrap(), 5);
+        assert_eq!(enc.finish_file().unwrap(), Some(5));
+
+        let key_bytes = enc.key_file.as_ref().unwrap().out.0.lock().unwrap().clone();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(key_bytes)).unwrap();
+        let sdescr = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(sdescr.num_columns(), 2);
+        assert_eq!(sdescr.column(0).self_type().get_basic_info().id(), 10);
+        assert_eq!(sdescr.column(1).self_type().get_basic_info().id(), 20);
+        assert_eq!(sdescr.column(1).physical_type(), PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        assert_eq!(sdescr.column(1).type_length(), 9);
+
+        let decoded: Vec<(String, i128)> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .map(|r| {
+                let r = r.unwrap();
+                let mut it = r.get_column_iter();
+                let t = match it.next().unwrap().1 {
+                    Field::Str(s) => s.clone(),
+                    other => panic!("unexpected col0 {other:?}"),
+                };
+                let id_val = match it.next().unwrap().1 {
+                    Field::Decimal(dec) => {
+                        let bs = dec.data();
+                        assert_eq!(bs.len(), 9);
+                        let mut full = [if bs[0] & 0x80 != 0 { 0xFF } else { 0x00 }; 16];
+                        full[16 - bs.len()..].copy_from_slice(bs);
+                        i128::from_be_bytes(full)
+                    }
+                    other => panic!("unexpected col1 {other:?}"),
+                };
+                (t, id_val)
+            })
+            .collect();
+        let expected: Vec<(String, i128)> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (format!("t{i}"), v as i128))
+            .collect();
+        assert_eq!(decoded, expected);
     }
 
     #[test]
