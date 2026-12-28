@@ -204,9 +204,11 @@ fn format_col_list_budgeted(entries: &[String], list_budget: usize) -> String {
 /// Deduplicates columns by name (counting each rejected column once while
 /// preserving every distinct limit), keeps each entry strictly `name (source_type)`,
 /// writes each shared destination limit once under `Limits:`, and guarantees
-/// ` — cast them` stays inside the first 600 chars even with a ~100-char CDC
-/// bootstrap prefix. When every rejection is an existing-destination mismatch,
-/// suggests Resync / altering the destination column without mentioning "cast".
+/// ` — cast them` stays inside the first 600 chars even with a ~160-char outer
+/// prefix ("invalid input: " + CDC bootstrap prefix + optional
+/// "slot group n/m (...) failed: "). When every rejection is an
+/// existing-destination mismatch, suggests Resync / altering the destination
+/// column without mentioning "cast".
 pub(crate) fn format_wire_rejection(
     cols: &[RejectedCol],
     own_prefix_chars: usize,
@@ -235,7 +237,7 @@ pub(crate) fn format_wire_rejection(
         }
     }
 
-    const CDC_OUTER_RESERVE: usize = 100;
+    const CDC_OUTER_RESERVE: usize = 160;
     const CAP: usize = 595;
     if has_cast {
         const LEAD: &str = "Columns its wire format can't carry: ";
@@ -980,7 +982,7 @@ mod auto_cursor_tests {
         assert!(mismatch.contains("run Resync (mode='replace')"), "{mismatch}");
         assert!(!mismatch.contains("cast"), "{mismatch}");
 
-        // 10 realistic columns with 104-char CDC bootstrap prefix fit completely inside 600 chars.
+        // 10 realistic columns with 160-char outer CDC prefix fit completely inside 600 chars.
         let ten: Vec<super::RejectedCol> = [
             ("total_amount_usd", "decimal(40,2)"),
             ("net_tax_rate", "decimal(50,6)"),
@@ -996,7 +998,8 @@ mod auto_cursor_tests {
         .into_iter()
         .map(|(n, t)| super::RejectedCol::cast(n, t, "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"))
         .collect();
-        let cdc_prefix = "log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        let cdc_prefix = "slot group 1/2 (public.orders_1) failed: invalid input: log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        assert_eq!(cdc_prefix.chars().count(), 160);
         let full10 = format!("{cdc_prefix}BigQuery: {}", super::format_wire_rejection(&ten, "BigQuery: ".chars().count(), ""));
         let first600: String = full10.chars().take(600).collect();
         assert!(first600.contains(" — cast them"), "{first600}");

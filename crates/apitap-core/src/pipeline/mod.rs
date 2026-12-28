@@ -1793,5 +1793,39 @@ mod tests {
 
         let fallback = super::format_negotiation_error("postgres", &["binary COPY"], &[]).to_string();
         assert!(fallback.contains("Other causes:"), "{fallback}");
+
+        let ten: Vec<crate::plan::RejectedCol> = [
+            ("total_amount_usd", "decimal(40,2)"),
+            ("net_tax_rate", "decimal(50,6)"),
+            ("gross_revenue_amt", "decimal(45,4)"),
+            ("unit_cost_price", "decimal(39,2)"),
+            ("discount_amount", "decimal(42,3)"),
+            ("freight_charge", "decimal(48,2)"),
+            ("handling_fee_usd", "decimal(44,4)"),
+            ("invoice_balance", "decimal(55,8)"),
+            ("credit_limit_amt", "decimal(60,2)"),
+            ("settlement_total", "decimal(65,10)"),
+        ]
+        .into_iter()
+        .map(|(n, t)| {
+            crate::plan::RejectedCol::cast(
+                n,
+                t,
+                "BigQuery DECIMAL/NUMERIC precision is up to 38 digits",
+            )
+        })
+        .collect();
+        let cdc_prefix = "slot group 1/2 (public.orders_1) failed: invalid input: log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        assert_eq!(cdc_prefix.chars().count(), 160);
+        for offered in [
+            &["binary COPY"][..],
+            &["binary COPY", "PG text"][..],
+        ] {
+            let msg = super::format_negotiation_error("mysql", offered, &ten).to_string();
+            let full = format!("{cdc_prefix}{msg}");
+            let first600: String = full.chars().take(600).collect();
+            assert!(first600.contains(" — cast them"), "{offered:?}: {first600}");
+            assert!(first600.contains(" more — cast them"), "{offered:?}: {first600}");
+        }
     }
 }

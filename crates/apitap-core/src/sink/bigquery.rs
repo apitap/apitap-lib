@@ -6346,6 +6346,7 @@ mod col_rejection_tests {
     use crate::pipeline::PipeShape;
     use crate::plan::{ColumnPlan, Delivered, Lane, LaneCol, TablePlan, WireFormat};
     use crate::sink::Sink;
+    use crate::source::Source;
     use crate::wire::bqparquet::RowGroup;
 
     fn mk_col(
@@ -6482,5 +6483,65 @@ mod col_rejection_tests {
         assert!(!err.contains("9 fractional"), "{err}");
         assert!(err.contains("INT64"), "{err}");
         assert!(err.contains("run Resync (mode='replace')"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn postgres_unconstrained_and_wide_numeric_negotiate_via_csv_text_lane() {
+        let src = crate::source::postgres::PgSource::mock_for_test();
+        let cases = [
+            (
+                "combined",
+                vec![
+                    mk_col("id", "int8", None, None, Some("bigint")),
+                    mk_col("uncon", "numeric", None, None, Some("numeric")),
+                    mk_col("med", "numeric", Some(45), Some(10), Some("numeric(45,10)")),
+                    mk_col("wide", "numeric", Some(60), Some(20), Some("numeric(60,20)")),
+                ],
+                vec!["INT64", "BIGNUMERIC", "BIGNUMERIC", "STRING"],
+            ),
+            (
+                "unconstrained_only",
+                vec![
+                    mk_col("id", "int8", None, None, Some("bigint")),
+                    mk_col("uncon", "numeric", None, None, Some("numeric")),
+                ],
+                vec!["INT64", "BIGNUMERIC"],
+            ),
+            (
+                "wide_60_20_only",
+                vec![
+                    mk_col("id", "int8", None, None, Some("bigint")),
+                    mk_col("wide", "numeric", Some(60), Some(20), Some("numeric(60,20)")),
+                ],
+                vec!["INT64", "STRING"],
+            ),
+        ];
+
+        for (label, cols, expected_types) in cases {
+            let mut sink = mk_sink();
+            let plan = TablePlan {
+                engine: "postgres",
+                cols,
+                cursor: None,
+                pk_cols: Vec::new(),
+                cursor_col: None,
+                pg_rel: None,
+            };
+            assert!(!sink.lane_ok(&plan, WireFormat::PgCopyBinary), "{label}");
+            assert!(sink.lane_ok(&plan, WireFormat::TabSeparated), "{label}");
+            assert!(src.can_produce(&plan, WireFormat::TabSeparated), "{label}");
+
+            let format = sink
+                .accepts()
+                .iter()
+                .copied()
+                .find(|f| sink.lane_ok(&plan, *f) && src.can_produce(&plan, *f));
+            assert_eq!(format, Some(WireFormat::TabSeparated), "{label}");
+
+            let lane = src.plan_lane(&plan, WireFormat::TabSeparated);
+            sink.parquet_lane = lane.format == WireFormat::PgCopyBinary;
+            assert!(!sink.parquet_lane, "{label}");
+            assert_eq!(sink.validate_prepare_cols(&plan, &lane).unwrap(), expected_types, "{label}");
+        }
     }
 }

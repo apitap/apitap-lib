@@ -253,6 +253,18 @@ pub(crate) fn pg_local_timeout_sql(rem_ms: u64) -> String {
 }
 
 impl PgSource {
+    #[cfg(test)]
+    pub(crate) fn mock_for_test() -> Self {
+        let url = "postgres://u@127.0.0.1:1/db";
+        Self {
+            pool: PgPoolOptions::new().connect_lazy(url).unwrap(),
+            url: std::sync::Arc::from(url),
+            snapshot: None,
+            cdc_bootstrap_pubtruncate: None,
+            source_deadline: None,
+            report_wait: false,
+        }
+    }
     /// Attach a SQL Studio source execution deadline (B225).
     pub(crate) fn with_source_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
         self.source_deadline = deadline;

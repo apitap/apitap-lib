@@ -7193,7 +7193,8 @@ mod tests {
         .into_iter()
         .map(|(n, u, p, s)| mk(n, u, p, s))
         .collect();
-        let cdc_prefix = "log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        let cdc_prefix = "slot group 1/2 (public.orders_1) failed: invalid input: log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        assert_eq!(cdc_prefix.chars().count(), 160);
         for dest in ["BigQuery", "Iceberg", "S3", "GCS"] {
             let plan = crate::plan::TablePlan {
                 engine: "mysql",
