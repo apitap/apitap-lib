@@ -1935,6 +1935,15 @@ impl MySqlSink {
                     self.ensure_state_table().await?;
                 }
                 let mut conn = self.deadline_conn().await?;
+                // B312: Mirror CDC (`logbased/dest_my.rs:1078`) — enable
+                // STRICT_ALL_TABLES on the publish session so a non-STRICT
+                // server cannot silently replace out-of-charset characters
+                // (e.g. UTF-8 into a latin1 column -> "???") or truncate values.
+                // STRICT_ALL_TABLES alone does not add NO_ZERO_DATE, so
+                // '0000-00-00' dates keep working identically to CDC.
+                conn.query_drop(APPEND_PUBLISH_SESSION_SQL)
+                    .await
+                    .map_err(|e| Error::Transfer(format!("mysql append session: {e}")))?;
                 let insert = format!(
                     "INSERT INTO {} SELECT * FROM {}",
                     self.fq(&self.bare),
@@ -2008,6 +2017,11 @@ pub(crate) fn infile_remedy(e: &str) -> String {
         e.to_string()
     }
 }
+
+/// B312: Session settings for the Append publish transaction (`INSERT INTO final SELECT * FROM
+/// staging`), mirroring CDC (`logbased/dest_my.rs:1078`): enforces `STRICT_ALL_TABLES` without
+/// adding `NO_ZERO_DATE` / `NO_ZERO_IN_DATE` so zero dates (`0000-00-00`) behave identically.
+const APPEND_PUBLISH_SESSION_SQL: &str = "SET time_zone='+00:00', sql_mode='STRICT_ALL_TABLES'";
 
 /// The invisible key a key-less staging table gets under
 /// sql_require_primary_key=ON (MASTER M-52). Never part of a plan's columns.
@@ -2861,5 +2875,16 @@ mod b289_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn b312_append_publish_session_enables_strict_without_no_zero_date() {
+        assert!(APPEND_PUBLISH_SESSION_SQL.contains("sql_mode='STRICT_ALL_TABLES'"));
+        assert!(APPEND_PUBLISH_SESSION_SQL.contains("time_zone='+00:00'"));
+        assert!(
+            !APPEND_PUBLISH_SESSION_SQL.contains("NO_ZERO_DATE")
+                && !APPEND_PUBLISH_SESSION_SQL.contains("NO_ZERO_IN_DATE"),
+            "STRICT_ALL_TABLES must not add NO_ZERO_DATE so 0000-00-00 matches CDC"
+        );
     }
 }
