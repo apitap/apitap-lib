@@ -404,6 +404,22 @@ impl GcpAuth {
         guard.refresh_after = refresh_after;
         Ok(tok)
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(token: &str) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            source: GcpCredSource::MetadataServer {
+                base_url: "http://127.0.0.1:0".to_string(),
+            },
+            project_id: None,
+            cached: std::sync::Arc::new(tokio::sync::Mutex::new(CachedGcpToken {
+                access_token: token.to_string(),
+                fetched_at: std::time::Instant::now(),
+                refresh_after: std::time::Duration::from_secs(3600),
+            })),
+        }
+    }
 }
 
 #[cfg(test)]

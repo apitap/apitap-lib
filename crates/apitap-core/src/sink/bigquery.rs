@@ -100,6 +100,8 @@ pub(crate) struct BqConn {
     /// The project refused a DML statement (a sandbox / free-tier project):
     /// state rows go back to load jobs for the rest of this connection (D19).
     dml_refused: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    test_base: Option<String>,
 }
 
 /// Vet one BigQuery identifier before it is pasted between backticks.
@@ -203,7 +205,44 @@ impl BqConn {
             location,
             job_loc: Arc::new(tokio::sync::OnceCell::new()),
             dml_refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            test_base: None,
         })
+    }
+
+    fn api_base(&self) -> &str {
+        #[cfg(test)]
+        if let Some(base) = &self.test_base {
+            return base.as_str();
+        }
+        BQ_BASE
+    }
+
+    fn upload_base(&self) -> &str {
+        #[cfg(test)]
+        if let Some(base) = &self.test_base {
+            return base.as_str();
+        }
+        BQ_UPLOAD
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test(
+        base: String,
+        project: &str,
+        dataset: &str,
+        location: Option<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            gcp_auth: GcpAuth::for_test("test-token"),
+            project: project.to_string(),
+            dataset: dataset.to_string(),
+            location,
+            job_loc: Arc::new(tokio::sync::OnceCell::new()),
+            dml_refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            test_base: Some(base),
+        }
     }
 
     /// The current bearer token, auto-refreshed ahead of expiry so a long
@@ -259,8 +298,10 @@ impl BqConn {
 
     fn table_url(&self, table: &str) -> String {
         format!(
-            "{BQ_BASE}/projects/{}/datasets/{}/tables/{table}",
-            self.project, self.dataset
+            "{}/projects/{}/datasets/{}/tables/{table}",
+            self.api_base(),
+            self.project,
+            self.dataset
         )
     }
 
@@ -285,8 +326,10 @@ impl BqConn {
         self.api(
             reqwest::Method::POST,
             format!(
-                "{BQ_BASE}/projects/{}/datasets/{}/tables",
-                self.project, self.dataset
+                "{}/projects/{}/datasets/{}/tables",
+                self.api_base(),
+                self.project,
+                self.dataset
             ),
             Some(&body),
         )
@@ -310,8 +353,10 @@ impl BqConn {
         // percent-encoded; it went into the query raw (P2, T16).
         for _page in 0..100_000u32 {
             let mut url = format!(
-                "{BQ_BASE}/projects/{}/datasets/{}/tables?maxResults=1000",
-                self.project, self.dataset
+                "{}/projects/{}/datasets/{}/tables?maxResults=1000",
+                self.api_base(),
+                self.project,
+                self.dataset
             );
             if let Some(t) = &token {
                 url.push_str(&format!("&pageToken={}", crate::sink::s3::enc_seg(t)));
@@ -350,8 +395,10 @@ impl BqConn {
 
     pub(crate) async fn ensure_dataset(&self) -> Result<()> {
         let url = format!(
-            "{BQ_BASE}/projects/{}/datasets/{}",
-            self.project, self.dataset
+            "{}/projects/{}/datasets/{}",
+            self.api_base(),
+            self.project,
+            self.dataset
         );
         match self.api_opt(reqwest::Method::GET, url.clone(), None).await {
             Ok(Some(v)) => {
@@ -370,7 +417,7 @@ impl BqConn {
                 match self
                     .api(
                         reqwest::Method::POST,
-                        format!("{BQ_BASE}/projects/{}/datasets", self.project),
+                        format!("{}/projects/{}/datasets", self.api_base(), self.project),
                         Some(&body),
                     )
                     .await
@@ -406,16 +453,12 @@ impl BqConn {
     /// to the end and the count is checked against totalRows, so an answer cut
     /// short is an error, never a smaller result.
     async fn query(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        let mut body = json!({
-            "query": sql, "useLegacySql": false, "timeoutMs": 60_000,
-        });
-        if let Some(loc) = &self.location {
-            body["location"] = json!(loc);
-        }
+        let loc = self.job_location().await?;
+        let body = query_body(sql, &loc);
         let mut v = self
             .api(
                 reqwest::Method::POST,
-                format!("{BQ_BASE}/projects/{}/queries", self.project),
+                format!("{}/projects/{}/queries", self.api_base(), self.project),
                 Some(&body),
             )
             .await?;
@@ -425,11 +468,12 @@ impl BqConn {
             .to_string();
         let loc = v["jobReference"]["location"]
             .as_str()
-            .unwrap_or_default()
+            .unwrap_or(&loc)
             .to_string();
         let results = |token: Option<&str>| {
             let mut url = format!(
-                "{BQ_BASE}/projects/{}/queries/{}?timeoutMs=60000&location={}",
+                "{}/projects/{}/queries/{}?timeoutMs=60000&location={}",
+                self.api_base(),
                 self.project,
                 crate::sink::s3::enc_seg(&job_id),
                 crate::sink::s3::enc_seg(&loc),
@@ -536,6 +580,7 @@ impl BqConn {
     }
 
     async fn load_rows_once(&self, table: &str, ndjson: &[u8]) -> Result<()> {
+        let loc = self.job_location().await?;
         let load = json!({
             "destinationTable": {
                 "projectId": self.project, "datasetId": self.dataset,
@@ -545,7 +590,13 @@ impl BqConn {
             "writeDisposition": "WRITE_APPEND",
             "maxBadRecords": 0,
         });
-        let config = json!({ "configuration": { "load": load } });
+        let config = json!({
+            "jobReference": {
+                "projectId": self.project,
+                "location": loc,
+            },
+            "configuration": { "load": load },
+        });
         let boundary = "apitap_state_boundary";
         let mut body = Vec::new();
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -556,7 +607,8 @@ impl BqConn {
         body.extend_from_slice(ndjson);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let url = format!(
-            "{BQ_UPLOAD}/projects/{}/jobs?uploadType=multipart",
+            "{}/projects/{}/jobs?uploadType=multipart",
+            self.upload_base(),
             self.project
         );
         let resp = self
@@ -587,8 +639,11 @@ impl BqConn {
             .as_str()
             .ok_or_else(|| Error::Transfer("bigquery state load missing jobId".into()))?
             .to_string();
-        let loc = v["jobReference"]["location"].as_str().map(str::to_string);
-        self.poll_job(&job_id, loc.as_deref()).await.map(|_| ())
+        let resp_loc = v["jobReference"]["location"]
+            .as_str()
+            .map(str::to_string)
+            .or(Some(loc));
+        self.poll_job(&job_id, resp_loc.as_deref()).await.map(|_| ())
     }
 
     /// Poll a load/copy job to DONE; adaptive backoff (dense early — small jobs
@@ -612,9 +667,13 @@ impl BqConn {
         location: Option<&str>,
     ) -> std::result::Result<Value, ScriptErr> {
         let loc = location
-            .map(|l| format!("?location={l}"))
+            .map(|l| format!("?location={}", crate::sink::s3::enc_seg(l)))
             .unwrap_or_default();
-        let url = format!("{BQ_BASE}/projects/{}/jobs/{job_id}{loc}", self.project);
+        let url = format!(
+            "{}/projects/{}/jobs/{job_id}{loc}",
+            self.api_base(),
+            self.project
+        );
         for i in 0..916u32 {
             let v = self
                 .api(reqwest::Method::GET, url.clone(), None)
@@ -649,7 +708,8 @@ impl BqConn {
             .api(
                 reqwest::Method::POST,
                 format!(
-                    "{BQ_BASE}/projects/{}/jobs/{job_id}/cancel{loc}",
+                    "{}/projects/{}/jobs/{job_id}/cancel{loc}",
+                    self.api_base(),
                     self.project
                 ),
                 Some(&serde_json::json!({})),
@@ -686,8 +746,10 @@ impl BqConn {
         self.job_loc
             .get_or_try_init(|| async {
                 let url = format!(
-                    "{BQ_BASE}/projects/{}/datasets/{}",
-                    self.project, self.dataset
+                    "{}/projects/{}/datasets/{}",
+                    self.api_base(),
+                    self.project,
+                    self.dataset
                 );
                 let v = self.api(reqwest::Method::GET, url, None).await?;
                 v["location"].as_str().map(str::to_string).ok_or_else(|| {
@@ -712,7 +774,7 @@ impl BqConn {
     async fn run_job(&self, sql: &str, job_id: &str) -> std::result::Result<Value, ScriptErr> {
         let loc = self.job_location().await.map_err(ScriptErr::transport)?;
         let body = script_body(sql, &self.project, job_id, &loc);
-        let url = format!("{BQ_BASE}/projects/{}/jobs", self.project);
+        let url = format!("{}/projects/{}/jobs", self.api_base(), self.project);
         match self.api(reqwest::Method::POST, url, Some(&body)).await {
             Ok(_) => {}
             Err(Error::Transfer(m)) if m.contains("bigquery 409 ") => {
@@ -733,8 +795,10 @@ impl BqConn {
 
     fn job_url(&self, job_id: &str, location: &str) -> String {
         format!(
-            "{BQ_BASE}/projects/{}/jobs/{job_id}?location={location}",
-            self.project
+            "{}/projects/{}/jobs/{job_id}?location={}",
+            self.api_base(),
+            self.project,
+            crate::sink::s3::enc_seg(location),
         )
     }
 
@@ -993,7 +1057,8 @@ impl BqConn {
         body.extend_from_slice(ndjson);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let url = format!(
-            "{BQ_UPLOAD}/projects/{}/jobs?uploadType=multipart",
+            "{}/projects/{}/jobs?uploadType=multipart",
+            self.upload_base(),
             self.project
         );
         let resp = self
@@ -1223,6 +1288,35 @@ fn throttled_or_transient(r: &reqwest::Response) -> bool {
 /// still refuses a job whose text is not this one's.
 fn fresh_job_id() -> String {
     format!("apitap_cdc_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The `jobs.query` request body. Always names `location` so table-free
+/// queries (such as `server_now`) run in the dataset's location instead of
+/// defaulting to `US`.
+fn query_body(sql: &str, location: &str) -> Value {
+    json!({
+        "query": sql,
+        "useLegacySql": false,
+        "timeoutMs": 60_000,
+        "location": location,
+    })
+}
+
+/// Ensure a `jobs.insert` / resumable-upload configuration carries
+/// `jobReference.projectId` and `jobReference.location` without clobbering
+/// an existing `jobReference.jobId`.
+fn with_job_location(job_config: &Value, project: &str, location: &str) -> Value {
+    let mut cfg = job_config.clone();
+    let mut jr = cfg
+        .get("jobReference")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    jr.entry("projectId".to_string())
+        .or_insert_with(|| json!(project));
+    jr.insert("location".to_string(), json!(location));
+    cfg["jobReference"] = Value::Object(jr);
+    cfg
 }
 
 /// The `jobs.insert` body of one query job under a client id. It always
@@ -1478,13 +1572,19 @@ fn adopt_existing_copy(job: &Value, body: &Value) -> bool {
 
 /// Open a resumable load session for `job_config` (its Location URI).
 async fn resumable_begin_once(conn: &BqConn, job_config: &Value) -> Result<String> {
-    let url = format!("{BQ_UPLOAD}/projects/{}/jobs?uploadType=resumable", conn.project);
+    let loc = conn.job_location().await?;
+    let cfg = with_job_location(job_config, &conn.project, &loc);
+    let url = format!(
+        "{}/projects/{}/jobs?uploadType=resumable",
+        conn.upload_base(),
+        conn.project
+    );
     let resp = conn
         .client
         .post(&url)
         .bearer_auth(conn.bearer().await?)
         .header("X-Upload-Content-Type", "application/octet-stream")
-        .json(job_config)
+        .json(&cfg)
         .send()
         .await
         .map_err(|e| Error::Transfer(format!("bigquery resumable begin: {}", crate::http::why(e))))?;
@@ -1569,7 +1669,11 @@ async fn upload_multipart_parquet(
     let foot = bytes::Bytes::from(format!("\r\n--{boundary}--\r\n"));
     let content_len = head.len() + parquet_bytes.len() + foot.len();
     let content_type = format!("multipart/related; boundary={boundary}");
-    let url = format!("{BQ_UPLOAD}/projects/{}/jobs?uploadType=multipart", conn.project);
+    let url = format!(
+        "{}/projects/{}/jobs?uploadType=multipart",
+        conn.upload_base(),
+        conn.project
+    );
     for attempt in 0..5u32 {
         let stream = futures::stream::iter([
             Ok::<bytes::Bytes, std::io::Error>(head.clone()),
@@ -3077,7 +3181,7 @@ impl BqLoader {
             if !id.is_empty() {
                 let loc = location
                     .as_deref()
-                    .map(|l| format!("?location={l}"))
+                    .map(|l| format!("?location={}", crate::sink::s3::enc_seg(l)))
                     .unwrap_or_default();
                 // best effort: jobs.cancel is asynchronous and may not stop a load job
                 let _ = self
@@ -3085,8 +3189,10 @@ impl BqLoader {
                     .api(
                         reqwest::Method::POST,
                         format!(
-                            "{BQ_BASE}/projects/{}/jobs/{}/cancel{loc}",
-                            self.conn.project, id
+                            "{}/projects/{}/jobs/{}/cancel{loc}",
+                            self.conn.api_base(),
+                            self.conn.project,
+                            id
                         ),
                         None,
                     )
@@ -3728,7 +3834,11 @@ impl BqSink {
         });
         match self
             .conn
-            .api(reqwest::Method::POST, format!("{BQ_BASE}/projects/{}/jobs", self.conn.project), Some(&body))
+            .api(
+                reqwest::Method::POST,
+                format!("{}/projects/{}/jobs", self.conn.api_base(), self.conn.project),
+                Some(&body),
+            )
             .await
         {
             Ok(_) => {}
@@ -5520,4 +5630,248 @@ pub async fn live_table_stats(dst_url: &str, tables: &[String]) -> Result<(u64, 
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     Ok((non_empty, total_rows))
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::{query_body, resumable_begin_once, with_job_location, BqConn, BqSink};
+    use crate::naming::{BulkKind, RunId};
+    use crate::pipeline::PipeShape;
+    use crate::wire::bqparquet::RowGroup;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let req_line = headers.lines().next()?.to_string();
+        let content_len = headers
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_end = (header_end + content_len).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+        Some((req_line, body))
+    }
+
+    async fn write_http_response(
+        sock: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &str,
+        body: &str,
+    ) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             {extra_headers}\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    }
+
+    async fn spawn_mock_bq(
+        dataset_location: &'static str,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_srv = log.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                log_srv.lock().unwrap().push((req_line.clone(), body));
+                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                    let b = format!(r#"{{"location":"{dataset_location}"}}"#);
+                    write_http_response(&mut sock, "200 OK", "", &b).await;
+                } else if req_line.starts_with("POST /projects/proj/queries ") {
+                    let b = format!(
+                        r#"{{"jobComplete":true,"jobReference":{{"jobId":"j1","location":"{dataset_location}"}},"totalRows":"1","rows":[{{"f":[{{"v":"2026-12-29T00:00:00.123456Z"}}]}}]}}"#
+                    );
+                    write_http_response(&mut sock, "200 OK", "", &b).await;
+                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                    let b = format!(
+                        r#"{{"jobReference":{{"jobId":"j_load","location":"{dataset_location}"}}}}"#
+                    );
+                    write_http_response(&mut sock, "200 OK", "", &b).await;
+                } else if req_line.starts_with("GET /projects/proj/jobs/j_load?location=") {
+                    write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#)
+                        .await;
+                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
+                    let hdr = format!("Location: http://127.0.0.1:{port}/upload-session-1\r\n");
+                    write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                } else {
+                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                }
+            }
+        });
+        (base, log, handle)
+    }
+
+    #[test]
+    fn query_body_and_with_job_location_preserve_fields() {
+        let qb = query_body("SELECT 1", "asia-southeast2");
+        assert_eq!(qb["query"], "SELECT 1");
+        assert_eq!(qb["useLegacySql"], false);
+        assert_eq!(qb["timeoutMs"], 60_000);
+        assert_eq!(qb["location"], "asia-southeast2");
+
+        let plain = json!({"configuration": {"load": {"maxBadRecords": 0}}});
+        let updated = with_job_location(&plain, "proj", "EU");
+        assert_eq!(updated["jobReference"]["projectId"], "proj");
+        assert_eq!(updated["jobReference"]["location"], "EU");
+        assert_eq!(updated["configuration"]["load"]["maxBadRecords"], 0);
+
+        let with_id = json!({
+            "jobReference": {"jobId": "existing_id"},
+            "configuration": {"load": {}}
+        });
+        let updated_id = with_job_location(&with_id, "proj", "asia-southeast2");
+        assert_eq!(updated_id["jobReference"]["jobId"], "existing_id");
+        assert_eq!(updated_id["jobReference"]["projectId"], "proj");
+        assert_eq!(updated_id["jobReference"]["location"], "asia-southeast2");
+    }
+
+    #[tokio::test]
+    async fn server_now_sends_dataset_location_and_caches_it() {
+        let (base, log, srv) = spawn_mock_bq("asia-southeast2").await;
+        let conn = BqConn::mock_for_test(base, "proj", "ds", None);
+        let sink = BqSink::bind(
+            conn,
+            "orders",
+            PipeShape {
+                chunk: 4 << 20,
+                row_group: RowGroup::Mib8,
+                pipes: 2,
+            },
+            &RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders"),
+        )
+        .unwrap();
+
+        let expect = chrono::DateTime::parse_from_rfc3339("2026-12-29T00:00:00.123456Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t1 = sink.server_now().await.unwrap();
+        let t2 = sink.server_now().await.unwrap();
+        assert_eq!(t1, expect);
+        assert_eq!(t2, expect);
+
+        srv.abort();
+        let seen = log.lock().unwrap();
+        let ds_gets = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("GET /projects/proj/datasets/ds "))
+            .count();
+        assert_eq!(ds_gets, 1, "dataset location must be fetched once and cached: {seen:?}");
+
+        let queries: Vec<&String> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /projects/proj/queries "))
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(queries.len(), 2, "expected two query requests: {seen:?}");
+        for body in queries {
+            let v: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["location"], "asia-southeast2");
+            assert!(
+                v["query"].as_str().unwrap().contains("CURRENT_TIMESTAMP()"),
+                "unexpected server_now SQL: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_uses_explicit_url_location_without_dataset_get() {
+        let (base, log, srv) = spawn_mock_bq("EU").await;
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("EU".to_string()));
+        let rows = conn.query("SELECT 1").await.unwrap();
+        assert_eq!(rows.len(), 1);
+
+        srv.abort();
+        let seen = log.lock().unwrap();
+        assert!(
+            !seen.iter().any(|(line, _)| line.contains("/datasets/")),
+            "explicit URL location must avoid datasets.get: {seen:?}"
+        );
+        let (_, qbody) = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /projects/proj/queries "))
+            .expect("query POST missing");
+        let v: Value = serde_json::from_str(qbody).unwrap();
+        assert_eq!(v["location"], "EU");
+    }
+
+    #[tokio::test]
+    async fn load_rows_and_resumable_begin_send_dataset_location() {
+        let (base, log, srv) = spawn_mock_bq("asia-southeast2").await;
+        let conn = BqConn::mock_for_test(base.clone(), "proj", "ds", None);
+        conn.load_rows_once("_apitap_state", b"{}\n").await.unwrap();
+        let uri = resumable_begin_once(&conn, &json!({"configuration": {"load": {}}}))
+            .await
+            .unwrap();
+        assert_eq!(uri, format!("{base}/upload-session-1"));
+
+        srv.abort();
+        let seen = log.lock().unwrap();
+        let (_, mp_body) = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /projects/proj/jobs?uploadType=multipart "))
+            .expect("multipart POST missing");
+        let cfg_str = mp_body
+            .split("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            .nth(1)
+            .and_then(|s| s.split("\r\n--apitap_state_boundary").next())
+            .expect("multipart JSON config missing");
+        let mp_cfg: Value = serde_json::from_str(cfg_str).unwrap();
+        assert_eq!(mp_cfg["jobReference"]["projectId"], "proj");
+        assert_eq!(mp_cfg["jobReference"]["location"], "asia-southeast2");
+        assert!(
+            seen.iter().any(|(line, _)| {
+                line.starts_with("GET /projects/proj/jobs/j_load?location=asia-southeast2 ")
+            }),
+            "load_rows poll must include location: {seen:?}"
+        );
+
+        let (_, res_body) = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /projects/proj/jobs?uploadType=resumable "))
+            .expect("resumable POST missing");
+        let res_cfg: Value = serde_json::from_str(res_body).unwrap();
+        assert_eq!(res_cfg["jobReference"]["projectId"], "proj");
+        assert_eq!(res_cfg["jobReference"]["location"], "asia-southeast2");
+    }
 }
