@@ -654,10 +654,7 @@ fn format_negotiation_error(
     rejected: &[crate::plan::RejectedCol],
 ) -> Error {
     if !rejected.is_empty() {
-        let prefix = format!(
-            "no common wire format for {engine} → this destination (it accepts: {}). ",
-            offered.join(", ")
-        );
+        let prefix = format!("no common wire format for {engine} → this destination. ");
         return Error::InvalidInput(format!(
             "{prefix}{}",
             crate::plan::format_wire_rejection(rejected, prefix.chars().count(), "")
@@ -1762,6 +1759,13 @@ mod tests {
             )],
         )
         .to_string();
+        assert!(
+            single.starts_with(
+                "no common wire format for mysql → this destination. Columns its wire format can't carry:"
+            ),
+            "{single}"
+        );
+        assert!(!single.contains("(it accepts:"), "{single}");
         assert!(single.contains("Columns its wire format can't carry: amt (decimal(40,2)) — cast them"), "{single}");
         assert!(single.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{single}");
         assert!(!single.contains("9 fractional"), "{single}");
@@ -1792,6 +1796,7 @@ mod tests {
         assert_eq!(multi.matches("up to 65 digits").count(), 1, "{multi}");
 
         let fallback = super::format_negotiation_error("postgres", &["binary COPY"], &[]).to_string();
+        assert!(fallback.contains("(it accepts: binary COPY)"), "{fallback}");
         assert!(fallback.contains("Other causes:"), "{fallback}");
 
         let ten: Vec<crate::plan::RejectedCol> = [
@@ -1825,7 +1830,14 @@ mod tests {
             let full = format!("{cdc_prefix}{msg}");
             let first600: String = full.chars().take(600).collect();
             assert!(first600.contains(" — cast them"), "{offered:?}: {first600}");
-            assert!(first600.contains(" more — cast them"), "{offered:?}: {first600}");
+            assert!(!msg.contains(" more — cast them"), "{offered:?}: {msg}");
+            for c in &ten {
+                assert!(
+                    first600.contains(&c.name),
+                    "{offered:?} missing {} in first 600: {first600}",
+                    c.name
+                );
+            }
         }
     }
 }
