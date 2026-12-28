@@ -121,6 +121,11 @@ pub(crate) fn classify_ice_startup(
         return IceStartupPlan::NormalBootstrap;
     }
 
+    let active_pending = |m: &IceMemberState| {
+        m.raw_pending
+            .as_deref()
+            .filter(|v| !crate::sink::iceberg::is_bootstrap_pending_closed(v))
+    };
     let mut proven: Vec<(&IceMemberState, BootstrapPendingMarker)> = Vec::with_capacity(have.len());
     let mut all_proven = true;
     for &m in &have {
@@ -128,7 +133,7 @@ pub(crate) fn classify_ice_startup(
             all_proven = false;
             break;
         };
-        let Some(raw) = m.raw_pending.as_deref() else {
+        let Some(raw) = active_pending(m) else {
             all_proven = false;
             break;
         };
@@ -149,7 +154,7 @@ pub(crate) fn classify_ice_startup(
         if have.len() == members.len() {
             let strip_stale_pending = members
                 .iter()
-                .filter(|m| m.raw_pending.is_some())
+                .filter(|m| active_pending(m).is_some())
                 .map(|m| (m.dest_table.clone(), m.source_id.clone()))
                 .collect();
             return IceStartupPlan::NormalDrain {
@@ -568,6 +573,8 @@ mod tests {
         pub post_bodies: Vec<(String, serde_json::Value)>,
         pub fail_remove_table: Option<String>,
         pub fail_once_table: Option<String>,
+        pub remove_props_status: Option<&'static str>,
+        pub set_props_status: Option<&'static str>,
         pub post_delay: Duration,
         pub inflight: Arc<AtomicUsize>,
         pub max_inflight: Arc<AtomicUsize>,
@@ -678,11 +685,25 @@ mod tests {
                                 a.iter()
                                     .any(|u| u["action"].as_str() == Some("remove-properties"))
                             });
+                            let is_set = v["updates"].as_array().is_some_and(|a| {
+                                a.iter()
+                                    .any(|u| u["action"].as_str() == Some("set-properties"))
+                            });
                             let should_fail_once = g.fail_once_table.as_deref() == Some(tbl);
                             if should_fail_once {
                                 g.fail_once_table = None;
                             }
-                            if should_fail_once
+                            if is_remove && g.remove_props_status.is_some() {
+                                (
+                                    g.remove_props_status.unwrap(),
+                                    r#"{"error":{"message":"injected remove status"}}"#.to_string(),
+                                )
+                            } else if is_set && g.set_props_status.is_some() {
+                                (
+                                    g.set_props_status.unwrap(),
+                                    r#"{"error":{"message":"injected set status"}}"#.to_string(),
+                                )
+                            } else if should_fail_once
                                 || (is_remove && g.fail_remove_table.as_deref() == Some(tbl))
                             {
                                 (
@@ -1925,5 +1946,243 @@ mod tests {
         assert!(err.contains("bootstrap recovery"), "{err}");
         assert!(!err.contains("B316"), "{err}");
         assert!(!err.contains("B68"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remove_properties_permanent_4xx_falls_back_to_closed_and_next_cycle_does_zero_writes() {
+        for status in ["400 Bad Request", "422 Unprocessable Entity"] {
+            let sig = bootstrap_group_sig([("t1", "s1")]);
+            let mk_key = bootstrap_pending_prop_for("s1");
+            let mk_val = BootstrapPendingMarker::new_pg(&sig, 500, 11, "slot_a").to_json();
+            let mut props = wm_props("s1", 500);
+            props.push((Box::leak(mk_key.clone().into_boxed_str()), mk_val));
+            let (url, st) = mock_ice_catalog(vec![("t1", props)]).await;
+            st.lock().unwrap().remove_props_status = Some(status);
+
+            let ice = IceDest::connect(&url).await.unwrap();
+            close_bootstrap_pending_strict(&ice, &[("t1".into(), "s1".into())])
+                .await
+                .unwrap();
+            {
+                let g = st.lock().unwrap();
+                assert_eq!(g.post_bodies.len(), 2, "{status}: expected remove + set fallback");
+                let req_remove = &g.post_bodies[0].1;
+                let req_set = &g.post_bodies[1].1;
+                assert_eq!(req_remove["requirements"], req_set["requirements"], "{status}: UuidMatch must be identical");
+                assert_eq!(req_set["requirements"][0]["type"], "assert-table-uuid");
+                assert_eq!(req_set["requirements"][0]["uuid"], "11111111-2222-3333-4444-555555555555");
+                let set_updates = req_set["updates"][0]["updates"].as_object().unwrap();
+                assert_eq!(set_updates.len(), 1, "{status}: fallback must touch only bootstrap-pending");
+                assert_eq!(set_updates.get(&mk_key).and_then(|v| v.as_str()), Some("closed"));
+                assert_eq!(g.tables["t1"].get("apitap.watermark.s1").map(String::as_str), Some("500"));
+                assert_eq!(g.tables["t1"].get("apitap.watermark-cursor.s1").map(String::as_str), Some("_lsn"));
+                assert_eq!(g.tables["t1"].get(&mk_key).map(String::as_str), Some("closed"));
+            }
+
+            // Next healthy cycle sees no marker and performs zero writes.
+            let ice2 = IceDest::connect(&url).await.unwrap();
+            let before_posts = st.lock().unwrap().post_bodies.len();
+            let (wm, pending) = ice2.read_bootstrap_member("t1", "s1").await.unwrap();
+            assert_eq!(wm.map(|w| w.get()), Some(500));
+            assert_eq!(pending, None, "{status}: closed marker must read as None");
+            let (_, pending_fresh) = ice2.read_bootstrap_member_fresh("t1", "s1").await.unwrap();
+            assert_eq!(pending_fresh, None, "{status}: fresh read must also treat closed as None");
+            let plan = classify_ice_startup(
+                &[pg_member("t1", "s1", Some(500), pending, 11)],
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: true,
+                },
+            );
+            assert_eq!(
+                plan,
+                IceStartupPlan::NormalDrain {
+                    strip_stale_pending: vec![]
+                }
+            );
+            close_bootstrap_pending_strict(&ice2, &[("t1".into(), "s1".into())])
+                .await
+                .unwrap();
+            assert_eq!(
+                st.lock().unwrap().post_bodies.len(),
+                before_posts,
+                "{status}: subsequent healthy cycle must issue zero catalog writes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_properties_non_permanent_or_auth_errors_never_write_closed() {
+        use crate::sink::iceberg::is_remove_props_permanent_4xx;
+        for ok in [400u16, 405, 422] {
+            assert!(is_remove_props_permanent_4xx(ok), "expected permanent 4xx for {ok}");
+        }
+        for no in [200u16, 401, 403, 408, 409, 412, 429, 500, 503] {
+            assert!(!is_remove_props_permanent_4xx(no), "must NOT treat {no} as permanent 4xx fallback");
+        }
+
+        for status in [
+            "401 Unauthorized",
+            "403 Forbidden",
+            "408 Request Timeout",
+            "409 Conflict",
+            "412 Precondition Failed",
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+        ] {
+            let sig = bootstrap_group_sig([("t1", "s1")]);
+            let mk_key = bootstrap_pending_prop_for("s1");
+            let mk_val = BootstrapPendingMarker::new_pg(&sig, 500, 11, "slot_a").to_json();
+            let mut props = wm_props("s1", 500);
+            props.push((Box::leak(mk_key.clone().into_boxed_str()), mk_val.clone()));
+            let (url, st) = mock_ice_catalog(vec![("t1", props)]).await;
+            st.lock().unwrap().remove_props_status = Some(status);
+
+            let ice = IceDest::connect(&url).await.unwrap();
+            let err = close_bootstrap_pending_strict(&ice, &[("t1".into(), "s1".into())]).await;
+            assert!(err.is_err(), "{status}: must propagate error and retry");
+            let g = st.lock().unwrap();
+            assert_eq!(g.post_bodies.len(), 1, "{status}: must NOT attempt SetProperties fallback");
+            assert_eq!(
+                g.tables["t1"].get(&mk_key).map(String::as_str),
+                Some(mk_val.as_str()),
+                "{status}: open marker must remain untouched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_properties_4xx_and_set_properties_failure_stops_cycle() {
+        let sig = bootstrap_group_sig([("t1", "s1")]);
+        let mk_key = bootstrap_pending_prop_for("s1");
+        let mk_val = BootstrapPendingMarker::new_pg(&sig, 500, 11, "slot_a").to_json();
+        let mut props = wm_props("s1", 500);
+        props.push((Box::leak(mk_key.clone().into_boxed_str()), mk_val.clone()));
+        let (url, st) = mock_ice_catalog(vec![("t1", props)]).await;
+        {
+            let mut g = st.lock().unwrap();
+            g.remove_props_status = Some("422 Unprocessable Entity");
+            g.set_props_status = Some("500 Internal Server Error");
+        }
+        let ice = IceDest::connect(&url).await.unwrap();
+        let err = close_bootstrap_pending_strict(&ice, &[("t1".into(), "s1".into())]).await;
+        assert!(err.is_err(), "both RemoveProperties and SetProperties failing must stop cycle");
+        let g = st.lock().unwrap();
+        assert_eq!(g.post_bodies.len(), 2);
+        assert_eq!(g.tables["t1"].get(&mk_key).map(String::as_str), Some(mk_val.as_str()));
+    }
+
+    #[tokio::test]
+    async fn subsequent_initial_bootstrap_overwrites_closed_marker_with_open_marker() {
+        let mk_key = bootstrap_pending_prop_for("pg:public.orders");
+        let (url, st) = mock_ice_catalog(vec![(
+            "orders",
+            vec![(Box::leak(mk_key.clone().into_boxed_str()), "closed".into())],
+        )])
+        .await;
+        let dest = Arc::new(Dest::Ice(IceDest::connect(&url).await.unwrap()));
+        let run = RunId::mint_drain("postgres://h/db");
+        let tenure = Tenure::acquire(dest.clone(), &["orders".to_string()], run)
+            .await
+            .unwrap();
+        let sig = bootstrap_group_sig([("orders", "pg:public.orders")]);
+        let open_mk = BootstrapPendingMarker::new_pg(&sig, 900, 77, "slot_new").to_json();
+        let mut h = tenure.open(&["orders"]).await.unwrap();
+        if let crate::logbased::run::Unit::Ice(iu) = &mut h.unit {
+            iu.stage_raw_prop("orders", mk_key.clone(), open_mk.clone());
+        }
+        tenure
+            .close(
+                h,
+                vec![Watermark::Set {
+                    table: "orders".into(),
+                    source_id: "pg:public.orders".into(),
+                    lsn: 900,
+                    rows: 10,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            st.lock().unwrap().tables["orders"].get(&mk_key).map(String::as_str),
+            Some(open_mk.as_str())
+        );
+        let Dest::Ice(ice) = &*dest else {
+            panic!("expected Dest::Ice");
+        };
+        let (wm, pending) = ice
+            .read_bootstrap_member_fresh("orders", "pg:public.orders")
+            .await
+            .unwrap();
+        assert_eq!(wm.map(|w| w.get()), Some(900));
+        assert_eq!(pending.as_deref(), Some(open_mk.as_str()));
+        assert!(BootstrapPendingMarker::parse_pg(pending.as_deref().unwrap()).is_some());
+    }
+
+    #[tokio::test]
+    async fn mixed_group_absent_and_closed_is_healthy_and_closed_is_not_recopy_proof() {
+        let sig = bootstrap_group_sig([("ta", "sa"), ("tb", "sb")]);
+        let mk_b_key = bootstrap_pending_prop_for("sb");
+        let mut props_b = wm_props("sb", 500);
+        props_b.push((Box::leak(mk_b_key.clone().into_boxed_str()), "closed".into()));
+        let (url, st) = mock_ice_catalog(vec![("ta", wm_props("sa", 500)), ("tb", props_b)]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let (wma, pa) = ice.read_bootstrap_member("ta", "sa").await.unwrap();
+        let (wmb, pb) = ice.read_bootstrap_member("tb", "sb").await.unwrap();
+        assert_eq!(pa, None);
+        assert_eq!(pb, None);
+        let plan = classify_ice_startup(
+            &[
+                pg_member("ta", "sa", wma.map(|w| w.get()), pa, 11),
+                pg_member("tb", "sb", wmb.map(|w| w.get()), pb, 22),
+            ],
+            &sig,
+            &IceEngine::Postgres {
+                slot_owned: "slot_a".into(),
+                slot_new: "slot_a".into(),
+                slot_exists: true,
+            },
+        );
+        assert_eq!(
+            plan,
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
+        );
+        assert!(st.lock().unwrap().post_bodies.is_empty(), "mixed absent/closed group must issue zero writes");
+
+        // Defensively passing raw "closed" directly into classify_ice_startup also proves nothing.
+        assert_eq!(
+            classify_ice_startup(
+                &[
+                    pg_member("ta", "sa", Some(500), Some("closed".into()), 11),
+                    pg_member("tb", "sb", None, None, 22),
+                ],
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: false,
+                },
+            ),
+            IceStartupPlan::TornGroupRefusal
+        );
+
+        // clear_group_strict with watermark + open marker must NOT write "closed" on 400.
+        let mk_c_key = bootstrap_pending_prop_for("sc");
+        let mk_c_val = BootstrapPendingMarker::new_pg(&sig, 500, 33, "slot_a").to_json();
+        let mut props_c = wm_props("sc", 500);
+        props_c.push((Box::leak(mk_c_key.clone().into_boxed_str()), mk_c_val.clone()));
+        let (url_c, st_c) = mock_ice_catalog(vec![("tc", props_c)]).await;
+        st_c.lock().unwrap().remove_props_status = Some("400 Bad Request");
+        let ice_c = IceDest::connect(&url_c).await.unwrap();
+        let err = clear_group_strict(&ice_c, &[("tc".into(), "sc".into(), vec![])]).await;
+        assert!(err.is_err(), "atomic clear with watermarks must not fall back to closed");
+        let gc = st_c.lock().unwrap();
+        assert_eq!(gc.post_bodies.len(), 1);
+        assert_eq!(gc.tables["tc"].get("apitap.watermark.sc").map(String::as_str), Some("500"));
+        assert_eq!(gc.tables["tc"].get(&mk_c_key).map(String::as_str), Some(mk_c_val.as_str()));
     }
 }

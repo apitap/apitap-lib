@@ -1369,6 +1369,23 @@ impl IcebergConn {
         requirements: &[TableRequirement],
         updates: &[TableUpdate],
     ) -> Result<CommitTryMeta> {
+        match self
+            .commit_table_meta_status(table, requirements, updates)
+            .await?
+        {
+            CommitTryMetaStatus::Done(meta) => Ok(CommitTryMeta::Done(meta)),
+            CommitTryMetaStatus::Conflict => Ok(CommitTryMeta::Conflict),
+            CommitTryMetaStatus::Unknown(e) => Ok(CommitTryMeta::Unknown(e)),
+            CommitTryMetaStatus::Rejected { err, .. } => Err(err),
+        }
+    }
+
+    async fn commit_table_meta_status(
+        &self,
+        table: &str,
+        requirements: &[TableRequirement],
+        updates: &[TableUpdate],
+    ) -> Result<CommitTryMetaStatus> {
         #[derive(serde::Serialize)]
         struct CommitIdent<'a> {
             namespace: &'a [String],
@@ -1411,12 +1428,13 @@ impl IcebergConn {
             // case: the request may have been applied. The caller settles it
             // against the table's own metadata, never by assuming failure.
             Err(e) => {
-                return Ok(CommitTryMeta::Unknown(Error::Transfer(format!(
+                return Ok(CommitTryMetaStatus::Unknown(Error::Transfer(format!(
                     "iceberg commit: {e}"
                 ))))
             }
         };
-        match commit_status_class(r.status().as_u16()) {
+        let status = r.status().as_u16();
+        match commit_status_class(status) {
             // A 2xx IS done (P0-5): harvest the returned TableMetadata when
             // present so consecutive CDC windows skip a redundant GET; an
             // empty/truncated 2xx body still succeeds with `None`.
@@ -1427,16 +1445,16 @@ impl IcebergConn {
                     .ok()
                     .and_then(|b| serde_json::from_slice::<CommitTableResp>(&b).ok())
                     .map(|resp| resp.metadata);
-                Ok(CommitTryMeta::Done(meta))
+                Ok(CommitTryMetaStatus::Done(meta))
             }
-            CommitClass::Conflict => Ok(CommitTryMeta::Conflict),
-            CommitClass::Unknown => Ok(CommitTryMeta::Unknown(
+            CommitClass::Conflict => Ok(CommitTryMetaStatus::Conflict),
+            CommitClass::Unknown => Ok(CommitTryMetaStatus::Unknown(
                 Self::body_ok(r, "commit").await.unwrap_err(),
             )),
-            CommitClass::Failed => {
-                Self::body_ok(r, "commit").await?;
-                Ok(CommitTryMeta::Done(None))
-            }
+            CommitClass::Failed => match Self::body_ok(r, "commit").await {
+                Ok(_) => Ok(CommitTryMetaStatus::Done(None)),
+                Err(err) => Ok(CommitTryMetaStatus::Rejected { status, err }),
+            },
         }
     }
 }
@@ -1469,6 +1487,13 @@ enum CommitTryMeta {
     Done(Option<TableMetadata>),
     Conflict,
     Unknown(Error),
+}
+
+enum CommitTryMetaStatus {
+    Done(Option<TableMetadata>),
+    Conflict,
+    Unknown(Error),
+    Rejected { status: u16, err: Error },
 }
 
 /// HTTP status → attempt class. Pure, so the ambiguous/definite split is
@@ -4586,6 +4611,23 @@ pub(crate) fn bootstrap_pending_prop_for(source_id: &str) -> String {
     format!("apitap.bootstrap-pending.{source_id}")
 }
 
+/// Tombstone value written via `SetProperties` if a catalog rejects
+/// `RemoveProperties` with a permanent 4xx status. Treated as "no marker"
+/// everywhere in the engine so future healthy cycles perform zero writes.
+pub(crate) const BOOTSTRAP_PENDING_CLOSED: &str = "closed";
+
+pub(crate) fn is_bootstrap_pending_closed(val: &str) -> bool {
+    val == BOOTSTRAP_PENDING_CLOSED
+}
+
+/// True ONLY for permanent 4xx rejections of `RemoveProperties` where falling
+/// back to `SetProperties(apitap.bootstrap-pending.<sid> = "closed")` is safe.
+/// Excludes auth (401/403), timeout (408), conflict (409/412), throttle (429),
+/// and all non-4xx codes.
+pub(crate) fn is_remove_props_permanent_4xx(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 403 | 408 | 409 | 412 | 429)
+}
+
 /// Proof payload stored under [`bootstrap_pending_prop_for`] during an initial
 /// `Dest::Ice` CDC bootstrap. Removed strictly after all N tables commit their
 /// watermark and source identity (`set_source_rel` / `stamp`).
@@ -4650,6 +4692,7 @@ pub(crate) fn cdc_bootstrap_pending_from_meta(
 ) -> Option<String> {
     meta.properties()
         .get(&bootstrap_pending_prop_for(source_id))
+        .filter(|v| !is_bootstrap_pending_closed(v))
         .cloned()
 }
 
@@ -4699,7 +4742,10 @@ pub(crate) async fn cdc_clear_watermark(
 /// Strict recovery clear for B316: removes the watermark, cursor, rows,
 /// `bootstrap-pending`, `source-relid`, and any extra source-id state rows
 /// (e.g. MySQL `server-identity:*`, `mysql-cols:*`, `mysnap-meta:*`) in ONE
-/// catalog commit, propagating BOTH `Conflict` and `Unknown` errors.
+/// catalog commit, propagating `Conflict`, `Unknown`, and rejection errors.
+/// Only falls back to `SetProperties(..., "closed")` on permanent 4xx when
+/// `bootstrap-pending` is the sole key being removed (never while watermarks
+/// remain, which would discard recovery proof).
 pub(crate) async fn cdc_clear_bootstrap_recovery(
     conn: &IcebergConn,
     table: &str,
@@ -4711,11 +4757,12 @@ pub(crate) async fn cdc_clear_bootstrap_recovery(
     };
     let meta = loaded.metadata;
     let props = meta.properties();
+    let pending_key = bootstrap_pending_prop_for(source_id);
     let mut candidates = vec![
         wm_prop_for(source_id),
         cur_prop_for(source_id),
         rows_prop_for(source_id),
-        bootstrap_pending_prop_for(source_id),
+        pending_key.clone(),
         relid_prop_for(source_id),
     ];
     for extra in extra_source_ids {
@@ -4725,7 +4772,12 @@ pub(crate) async fn cdc_clear_bootstrap_recovery(
     }
     let mut removals = Vec::new();
     for k in candidates {
-        if props.contains_key(&k) && !removals.contains(&k) {
+        let present = if k == pending_key {
+            props.get(&k).is_some_and(|v| !is_bootstrap_pending_closed(v))
+        } else {
+            props.contains_key(&k)
+        };
+        if present && !removals.contains(&k) {
             removals.push(k);
         }
     }
@@ -4733,25 +4785,47 @@ pub(crate) async fn cdc_clear_bootstrap_recovery(
         return Ok(());
     }
     let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
+    let pending_only = removals.len() == 1 && removals[0] == pending_key;
     match conn
-        .commit_table(
+        .commit_table_meta_status(
             table,
             &requirements,
             &[TableUpdate::RemoveProperties { removals }],
         )
         .await?
     {
-        CommitTry::Done => Ok(()),
-        CommitTry::Conflict => Err(Error::Transfer(format!(
+        CommitTryMetaStatus::Done(_) => Ok(()),
+        CommitTryMetaStatus::Conflict => Err(Error::Transfer(format!(
             "log_based: iceberg bootstrap recovery clear for '{table}' conflicted — \
              was the table modified by another writer?"
         ))),
-        CommitTry::Unknown(e) => Err(e),
+        CommitTryMetaStatus::Unknown(e) => Err(e),
+        CommitTryMetaStatus::Rejected { status, err } => {
+            if !pending_only || !is_remove_props_permanent_4xx(status) {
+                return Err(err);
+            }
+            let mut updates = HashMap::with_capacity(1);
+            updates.insert(pending_key, BOOTSTRAP_PENDING_CLOSED.to_string());
+            match conn
+                .commit_table_meta(table, &requirements, &[TableUpdate::SetProperties { updates }])
+                .await?
+            {
+                CommitTryMeta::Done(_) => Ok(()),
+                CommitTryMeta::Conflict => Err(Error::Transfer(format!(
+                    "log_based: iceberg bootstrap recovery clear fallback for '{table}' conflicted — \
+                     was the table modified by another writer?"
+                ))),
+                CommitTryMeta::Unknown(e) => Err(e),
+            }
+        }
     }
 }
 
-/// Strictly remove `apitap.bootstrap-pending.<source_id>` from `table` once
+/// Strictly close `apitap.bootstrap-pending.<source_id>` on `table` once
 /// bootstrap (and source-identity stamping) has completed across the group.
+/// If the catalog rejects `RemoveProperties` with a permanent 4xx (excluding
+/// 401/403/408/409/412/429), falls back to setting the property to `"closed"`
+/// using the exact same `UuidMatch` requirement without touching watermarks.
 pub(crate) async fn cdc_remove_bootstrap_pending(
     conn: &IcebergConn,
     table: &str,
@@ -4762,26 +4836,48 @@ pub(crate) async fn cdc_remove_bootstrap_pending(
     };
     let meta = loaded.metadata;
     let key = bootstrap_pending_prop_for(source_id);
-    if !meta.properties().contains_key(&key) {
+    if meta
+        .properties()
+        .get(&key)
+        .is_none_or(|v| is_bootstrap_pending_closed(v))
+    {
         return Ok(Some(meta));
     }
     let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
     match conn
-        .commit_table_meta(
+        .commit_table_meta_status(
             table,
             &requirements,
             &[TableUpdate::RemoveProperties {
-                removals: vec![key],
+                removals: vec![key.clone()],
             }],
         )
         .await?
     {
-        CommitTryMeta::Done(new_meta) => Ok(new_meta),
-        CommitTryMeta::Conflict => Err(Error::Transfer(format!(
+        CommitTryMetaStatus::Done(new_meta) => Ok(new_meta),
+        CommitTryMetaStatus::Conflict => Err(Error::Transfer(format!(
             "log_based: iceberg bootstrap-pending close for '{table}' conflicted — \
              was the table modified by another writer?"
         ))),
-        CommitTryMeta::Unknown(e) => Err(e),
+        CommitTryMetaStatus::Unknown(e) => Err(e),
+        CommitTryMetaStatus::Rejected { status, err } => {
+            if !is_remove_props_permanent_4xx(status) {
+                return Err(err);
+            }
+            let mut updates = HashMap::with_capacity(1);
+            updates.insert(key, BOOTSTRAP_PENDING_CLOSED.to_string());
+            match conn
+                .commit_table_meta(table, &requirements, &[TableUpdate::SetProperties { updates }])
+                .await?
+            {
+                CommitTryMeta::Done(new_meta) => Ok(new_meta),
+                CommitTryMeta::Conflict => Err(Error::Transfer(format!(
+                    "log_based: iceberg bootstrap-pending close fallback for '{table}' conflicted — \
+                     was the table modified by another writer?"
+                ))),
+                CommitTryMeta::Unknown(e) => Err(e),
+            }
+        }
     }
 }
 
