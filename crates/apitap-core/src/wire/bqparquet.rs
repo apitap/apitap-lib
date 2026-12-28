@@ -162,6 +162,70 @@ pub(crate) fn parquet_col_ok(engine: &str, udt: &str, precision: Option<i32>) ->
     !matches!(udt, "numeric" | "decimal") || matches!(precision, Some(p) if (1..=38).contains(&p))
 }
 
+/// Explain why [`parquet_col_ok`] rejected a column, returning `None` when
+/// the column is accepted. Error-message helper only — never alters gating.
+pub(crate) fn parquet_col_limit(
+    dest: &str,
+    engine: &str,
+    udt: &str,
+    precision: Option<i32>,
+) -> Option<String> {
+    if parquet_col_ok(engine, udt, precision) {
+        return None;
+    }
+    let msg = if !parquet_decodable(engine, udt) {
+        if dest == "BigQuery" {
+            "BigQuery Parquet/binary lane does not support this column type".to_string()
+        } else {
+            format!(
+                "{dest} Parquet lane does not support this column type (the parquet lane can't encode it)"
+            )
+        }
+    } else if precision.is_none() {
+        if dest == "BigQuery" {
+            "BigQuery Parquet/binary lane requires declared DECIMAL/NUMERIC precision 1..=38 digits (unconstrained decimal has no fixed scale; BigQuery NUMERIC max 38 total digits / 9 fractional digits)".to_string()
+        } else {
+            format!(
+                "{dest} Parquet lane requires declared DECIMAL/NUMERIC precision 1..=38 digits (unconstrained decimal has no fixed scale; the parquet lane can't encode it)"
+            )
+        }
+    } else if dest == "BigQuery" {
+        "BigQuery Parquet/binary lane supports DECIMAL/NUMERIC precision 1..=38 digits (BigQuery NUMERIC max 38 total digits / 9 fractional digits)".to_string()
+    } else {
+        format!(
+            "{dest} Parquet lane supports DECIMAL/NUMERIC precision 1..=38 digits (max 38 digits; the parquet lane can't encode it)"
+        )
+    };
+    Some(msg)
+}
+
+/// Validate all columns of `plan` for a Parquet-only destination, reporting
+/// every rejected column at once with its source type and destination limit.
+pub(crate) fn validate_parquet_cols(
+    dest: &str,
+    plan: &crate::plan::TablePlan,
+    extra_hint: &str,
+) -> Result<()> {
+    let mut rejected = Vec::new();
+    for c in &plan.cols {
+        if let Some(limit) = parquet_col_limit(dest, plan.engine, &c.udt, c.precision) {
+            rejected.push(crate::plan::RejectedCol {
+                name: c.name.clone(),
+                source_type: c.source_type_display(),
+                limit,
+            });
+        }
+    }
+    if !rejected.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{dest} rejected {} column(s): {} — cast them in a source view (e.g. col::text){extra_hint}",
+            rejected.len(),
+            crate::plan::format_rejected_cols(&rejected)
+        )));
+    }
+    Ok(())
+}
+
 /// Whether a column of `udt`, read from an `engine` source, decodes exactly
 /// from the typed binary stream. The MySQL spellings below are MySQL's
 /// DATA_TYPE vocabulary and mean nothing else: a Postgres `time` (time_send's
@@ -7024,6 +7088,90 @@ mod tests {
         assert!(parquet_col_ok("mysql", "time", None));
         assert!(parquet_col_ok("mysql", "char", None));
         assert!(parquet_col_ok("mysql", "varchar", None));
+    }
+
+    #[test]
+    fn validate_parquet_cols_reports_all_rejected_columns_with_types_and_limits() {
+        let mk = |name: &str, udt: &str, p: Option<i32>, s: Option<i32>| crate::plan::ColumnPlan {
+            name: name.into(),
+            nullable: true,
+            int_pk: false,
+            native_ddl: None,
+            udt: udt.into(),
+            precision: p,
+            scale: s,
+            base: None,
+        };
+        let accepted = crate::plan::TablePlan {
+            engine: "mysql",
+            cols: vec![
+                mk("id", "bigint", None, None),
+                mk("ok_num", "decimal", Some(38), Some(9)),
+                mk("ok_big", "decimal", Some(38), Some(10)),
+                mk("raw", "blob", None, None),
+            ],
+            cursor: None,
+            pk_cols: vec!["id".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+        assert!(validate_parquet_cols("Iceberg", &accepted, "").is_ok());
+
+        let single = crate::plan::TablePlan {
+            engine: "mysql",
+            cols: vec![mk("amt", "decimal", Some(40), Some(2))],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let err_one = validate_parquet_cols("BigQuery", &single, "")
+            .unwrap_err()
+            .to_string();
+        assert!(err_one.contains("1 column(s)"), "{err_one}");
+        assert!(err_one.contains("amt (decimal(40,2)"), "{err_one}");
+        assert!(err_one.contains("38") && err_one.contains("9"), "{err_one}");
+
+        let multi = crate::plan::TablePlan {
+            engine: "mysql",
+            cols: vec![
+                mk("id", "bigint", None, None),
+                mk("amt", "decimal", Some(40), Some(2)),
+                mk("rate", "decimal", Some(65), Some(30)),
+                mk("shape", "geometry", None, None),
+            ],
+            cursor: None,
+            pk_cols: vec!["id".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let err_multi = validate_parquet_cols("Iceberg", &multi, "")
+            .unwrap_err()
+            .to_string();
+        assert!(err_multi.contains("3 column(s)"), "{err_multi}");
+        assert!(err_multi.contains("amt (decimal(40,2)"), "{err_multi}");
+        assert!(err_multi.contains("rate (decimal(65,30)"), "{err_multi}");
+        assert!(err_multi.contains("shape (geometry"), "{err_multi}");
+        assert!(err_multi.contains("max 38 digits"), "{err_multi}");
+
+        let pg_uncon = crate::plan::TablePlan {
+            engine: "postgres",
+            cols: vec![
+                mk("u", "numeric", None, None),
+                mk("ip", "inet", None, None),
+            ],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let err_pg = validate_parquet_cols("GCS", &pg_uncon, " or use format=csv")
+            .unwrap_err()
+            .to_string();
+        assert!(err_pg.contains("2 column(s)"), "{err_pg}");
+        assert!(err_pg.contains("u (numeric (unconstrained)"), "{err_pg}");
+        assert!(err_pg.contains("ip (inet"), "{err_pg}");
+        assert!(err_pg.contains("or use format=csv"), "{err_pg}");
     }
 
     #[test]

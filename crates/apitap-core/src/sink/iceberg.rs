@@ -50,7 +50,7 @@ use crate::plan::{
 use crate::sink::gcs::{GcsConn, UPLOAD_ALIGN as GCS_UPLOAD_ALIGN};
 use crate::sink::s3::{Multipart, S3Conn};
 use crate::wire::bqparquet::{
-    merge_key_ok, parquet_col_ok, parquet_field, ColMinMax, FileColStats, ParquetEncoder, RowGroup,
+    merge_key_ok, parquet_field, ColMinMax, FileColStats, ParquetEncoder, RowGroup,
 };
 use crate::Mode;
 use iceberg::io::{FileIO, FileWrite};
@@ -3411,16 +3411,10 @@ impl crate::sink::Sink for IcebergSink {
         _durable: bool,
         mode: Mode,
     ) -> Result<()> {
-        let mut names = Vec::new();
-        let mut delivered = Vec::new();
+        crate::wire::bqparquet::validate_parquet_cols("Iceberg", plan, "")?;
+        let mut names = Vec::with_capacity(plan.cols.len());
+        let mut delivered = Vec::with_capacity(plan.cols.len());
         for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
-            if !parquet_col_ok(plan.engine, &c.udt, c.precision) {
-                return Err(Error::InvalidInput(format!(
-                    "column {} has type {} — the parquet lane can't encode it; \
-                     cast it in a source view (e.g. {}::text)",
-                    c.name, c.udt, c.name
-                )));
-            }
             names.push(c.name.clone());
             delivered.push(lc.delivered.clone());
         }

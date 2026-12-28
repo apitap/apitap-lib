@@ -2257,12 +2257,13 @@ async fn preflight_pg_bootstrap(src: &PgPool, dest: &Dest, ctxs: &[TableCtx]) ->
         )?;
     }
     let relids: Vec<i64> = ctxs.iter().map(|c| c.relid as i64).collect();
-    let rows: Vec<(i64, String, String, Option<i32>)> = sqlx::query_as(
+    let rows: Vec<(i64, String, String, Option<i32>, String)> = sqlx::query_as(
         "SELECT a.attrelid::bigint AS relid, \
                 a.attname AS name, \
                 t.typname AS udt, \
                 CASE WHEN t.typname = 'numeric' AND a.atttypmod >= 4 \
-                     THEN (((a.atttypmod - 4) >> 16) & 65535) END::int4 AS p \
+                     THEN (((a.atttypmod - 4) >> 16) & 65535) END::int4 AS p, \
+                format_type(a.atttypid, a.atttypmod)::text AS native_ddl \
          FROM pg_attribute a \
          JOIN pg_type t ON t.oid = a.atttypid \
          WHERE a.attrelid::bigint = ANY($1) AND a.attnum > 0 AND NOT a.attisdropped \
@@ -2273,13 +2274,13 @@ async fn preflight_pg_bootstrap(src: &PgPool, dest: &Dest, ctxs: &[TableCtx]) ->
     .await
     .map_err(db_err)?;
 
-    let mut by_rel: HashMap<u32, Vec<(String, String, Option<i32>)>> =
+    let mut by_rel: HashMap<u32, Vec<(String, String, Option<i32>, String)>> =
         HashMap::with_capacity(ctxs.len());
-    for (relid, name, udt, prec) in rows {
+    for (relid, name, udt, prec, native_ddl) in rows {
         by_rel
             .entry(relid as u32)
             .or_default()
-            .push((name, udt, prec));
+            .push((name, udt, prec, native_ddl));
     }
     for c in ctxs {
         let cols = by_rel.get(&c.relid).map(Vec::as_slice).unwrap_or(&[]);
@@ -2287,8 +2288,14 @@ async fn preflight_pg_bootstrap(src: &PgPool, dest: &Dest, ctxs: &[TableCtx]) ->
             "postgres",
             &c.qualified,
             &c.pk_cols,
-            cols.iter()
-                .map(|(name, udt, prec)| (name.as_str(), udt.as_str(), *prec, None)),
+            cols.iter().map(|(name, udt, prec, native_ddl)| {
+                (
+                    name.as_str(),
+                    udt.as_str(),
+                    *prec,
+                    Some(native_ddl.as_str()),
+                )
+            }),
         )?;
     }
     let dest_tables: Vec<&str> = ctxs.iter().map(|c| c.dest_table.as_str()).collect();

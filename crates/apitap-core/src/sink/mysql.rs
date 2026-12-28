@@ -1290,6 +1290,106 @@ fn my_type_of(d: &Delivered, col: &str) -> Result<String> {
     })
 }
 
+fn validate_and_resolve_mysql_types(plan: &TablePlan, lane: &Lane) -> Result<Vec<String>> {
+    let mut rejected: Vec<crate::plan::RejectedCol> = Vec::new();
+    let mut base_types: Vec<Option<String>> = Vec::with_capacity(plan.cols.len());
+    for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
+        if plan.engine == "mysql" {
+            if let Some(native) = &c.native_ddl {
+                base_types.push(Some(native.clone()));
+                continue;
+            }
+        }
+        match my_type_of(&lc.delivered, &c.name) {
+            Ok(t) => base_types.push(Some(t)),
+            Err(e) => {
+                let limit = match &lc.delivered {
+                    Delivered::Decimal { p, s } if *p > 0 => format!(
+                        "MySQL DECIMAL limit is precision <= 65, scale <= 30, scale <= precision (got ({p},{s}))"
+                    ),
+                    _ => e.to_string(),
+                };
+                rejected.push(crate::plan::RejectedCol {
+                    name: c.name.clone(),
+                    source_type: c.source_type_display(),
+                    limit,
+                });
+                base_types.push(None);
+            }
+        }
+    }
+    // A BOUNDED source string keeps its declared length as VARCHAR(n):
+    // it holds exactly what the source enforced and, unlike LONGTEXT, can
+    // be a key part. But a VARCHAR counts 4n + 2 bytes against MySQL's
+    // 65,535-byte row (utf8mb4), and two varchar(10000) columns, or five
+    // varchar(4000), failed the staging CREATE with ERROR 1118 on every
+    // run (deep review 2, N23). Keys always keep VARCHAR; the others keep
+    // it, in column order, while the row fits, and are LONGTEXT past that
+    // (a pointer in the row). Every other column is counted at 16 bytes.
+    let mut as_varchar: HashSet<&str> = HashSet::new();
+    let mut row_bytes: u64 = 0;
+    let mut rest = Vec::new();
+    for (c, base_ty) in plan.cols.iter().zip(base_types.iter()) {
+        let bounded_len = if plan.engine == "mysql" {
+            None
+        } else if base_ty.as_deref() == Some("LONGTEXT") {
+            bounded_char_len(c.native_ddl.as_deref()).filter(|n| *n <= 16383)
+        } else {
+            None
+        };
+        match bounded_len {
+            Some(n) if plan.pk_cols.contains(&c.name) => {
+                row_bytes += 4 * u64::from(n) + 2;
+                as_varchar.insert(c.name.as_str());
+            }
+            Some(n) => rest.push((c.name.as_str(), n)),
+            None => row_bytes += 16,
+        }
+    }
+    for (name, n) in rest {
+        if row_bytes + 4 * u64::from(n) + 2 <= 65_535 {
+            row_bytes += 4 * u64::from(n) + 2;
+            as_varchar.insert(name);
+        } else {
+            row_bytes += 16;
+        }
+    }
+    let mut types = Vec::with_capacity(plan.cols.len());
+    for (c, base_ty) in plan.cols.iter().zip(base_types.into_iter()) {
+        let Some(mut ty) = base_ty else {
+            continue;
+        };
+        if plan.engine != "mysql" && as_varchar.contains(c.name.as_str()) {
+            if let Some(n) = bounded_char_len(c.native_ddl.as_deref()) {
+                ty = bounded_my_type(c.native_ddl.as_deref(), n);
+            }
+        }
+        // A LONGTEXT/JSON/LONGBLOB key part is unindexable (MySQL error
+        // 1170/3152), and a VARCHAR key part past 768 chars overflows the
+        // utf8mb4 3072-byte index cap — refuse all rejected columns at once
+        // with the remedy instead of surfacing the raw DDL error.
+        if plan.pk_cols.contains(&c.name) && pk_unindexable(&ty) {
+            rejected.push(crate::plan::RejectedCol {
+                name: c.name.clone(),
+                source_type: c.source_type_display(),
+                limit: format!(
+                    "maps to {ty}, which MySQL cannot index (LONGTEXT/JSON/LONGBLOB unindexable; VARCHAR PK max 768 chars under utf8mb4)"
+                ),
+            });
+            continue;
+        }
+        types.push(ty);
+    }
+    if !rejected.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "MySQL rejected {} column(s): {} — cast them in a source view",
+            rejected.len(),
+            crate::plan::format_rejected_cols(&rejected)
+        )));
+    }
+    Ok(types)
+}
+
 impl crate::sink::Sink for MySqlSink {
     type Loader = MySqlLoader;
 
@@ -1318,7 +1418,6 @@ impl crate::sink::Sink for MySqlSink {
         // anything else maps the lane's deliveries — same rule as the Postgres
         // sink.
         let mut ddl = Vec::new();
-        let mut types = Vec::with_capacity(plan.cols.len());
         // A key from another engine keeps that engine's equality: Postgres
         // text compares bytes, and under the server's default `_ci` collation
         // 'abc'/'ABC' (or 'e'/'é') are ONE key — LOAD DATA LOCAL dropped the
@@ -1337,70 +1436,8 @@ impl crate::sink::Sink for MySqlSink {
         } else {
             String::new()
         };
-        // A BOUNDED source string keeps its declared length as VARCHAR(n):
-        // it holds exactly what the source enforced and, unlike LONGTEXT, can
-        // be a key part. But a VARCHAR counts 4n + 2 bytes against MySQL's
-        // 65,535-byte row (utf8mb4), and two varchar(10000) columns, or five
-        // varchar(4000), failed the staging CREATE with ERROR 1118 on every
-        // run (deep review 2, N23). Keys always keep VARCHAR; the others keep
-        // it, in column order, while the row fits, and are LONGTEXT past that
-        // (a pointer in the row). Every other column is counted at 16 bytes.
-        let bounded =
-            |c: &crate::plan::ColumnPlan, lc: &crate::plan::LaneCol| -> Result<Option<u32>> {
-                if plan.engine == "mysql" || my_type_of(&lc.delivered, &c.name)? != "LONGTEXT" {
-                    return Ok(None);
-                }
-                Ok(bounded_char_len(c.native_ddl.as_deref()).filter(|n| *n <= 16383))
-            };
-        let mut as_varchar: HashSet<&str> = HashSet::new();
-        let mut row_bytes: u64 = 0;
-        let mut rest = Vec::new();
-        for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
-            match bounded(c, lc)? {
-                Some(n) if plan.pk_cols.contains(&c.name) => {
-                    row_bytes += 4 * u64::from(n) + 2;
-                    as_varchar.insert(c.name.as_str());
-                }
-                Some(n) => rest.push((c.name.as_str(), n)),
-                None => row_bytes += 16,
-            }
-        }
-        for (name, n) in rest {
-            if row_bytes + 4 * u64::from(n) + 2 <= 65_535 {
-                row_bytes += 4 * u64::from(n) + 2;
-                as_varchar.insert(name);
-            } else {
-                row_bytes += 16;
-            }
-        }
-        for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
-            let ty = match (&c.native_ddl, plan.engine) {
-                (Some(native), "mysql") => native.clone(),
-                _ => {
-                    let mut t = my_type_of(&lc.delivered, &c.name)?;
-                    if as_varchar.contains(c.name.as_str()) {
-                        if let Some(n) = bounded_char_len(c.native_ddl.as_deref()) {
-                            t = bounded_my_type(c.native_ddl.as_deref(), n);
-                        }
-                    }
-                    t
-                }
-            };
-            // A LONGTEXT/JSON/LONGBLOB key part is unindexable (MySQL error
-            // 1170/3152), and a VARCHAR key part past 768 chars overflows the
-            // utf8mb4 3072-byte index cap — refuse with the remedy instead of
-            // surfacing the raw DDL error.
-            if plan.pk_cols.contains(&c.name) {
-                if pk_unindexable(&ty) {
-                    return Err(Error::InvalidInput(format!(
-                        "primary-key column {} maps to {ty}, which MySQL cannot \
-                         index — cast it to a bounded type in a source view \
-                         (e.g. ::varchar(255))",
-                        c.name
-                    )));
-                }
-            }
-            types.push(ty.clone());
+        let types = validate_and_resolve_mysql_types(plan, lane)?;
+        for (c, ty) in plan.cols.iter().zip(types.iter()) {
             // A PK column must be NOT NULL — MySQL refuses a nullable key
             // part outright (Postgres implies NOT NULL; here it's explicit).
             let null = if c.nullable && !plan.pk_cols.contains(&c.name) {
@@ -3360,5 +3397,104 @@ mod b289_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn mysql_prepare_reports_all_rejected_columns_at_once() {
+        let mk = |name: &str, udt: &str, p: Option<i32>, s: Option<i32>, ddl: Option<&str>| {
+            crate::plan::ColumnPlan {
+                name: name.into(),
+                nullable: true,
+                int_pk: false,
+                native_ddl: ddl.map(str::to_string),
+                udt: udt.into(),
+                precision: p,
+                scale: s,
+                base: None,
+            }
+        };
+        let lc = |d: crate::plan::Delivered| crate::plan::LaneCol {
+            delivered: d,
+            select: "x".into(),
+        };
+        let ok_plan = crate::plan::TablePlan {
+            engine: "postgres",
+            cols: vec![
+                mk("id", "varchar", None, None, Some("character varying(255)")),
+                mk("amt", "numeric", Some(65), Some(30), Some("numeric(65,30)")),
+            ],
+            cursor: None,
+            pk_cols: vec!["id".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let ok_lane = crate::plan::Lane {
+            format: crate::plan::WireFormat::MyTsv,
+            cols: vec![
+                lc(crate::plan::Delivered::Text),
+                lc(crate::plan::Delivered::Decimal { p: 65, s: 30 }),
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        assert_eq!(
+            super::validate_and_resolve_mysql_types(&ok_plan, &ok_lane).unwrap(),
+            vec!["VARCHAR(255)".to_string(), "DECIMAL(65,30)".to_string()]
+        );
+
+        let single_plan = crate::plan::TablePlan {
+            engine: "postgres",
+            cols: vec![mk("d1", "numeric", Some(70), Some(2), Some("numeric(70,2)"))],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let single_lane = crate::plan::Lane {
+            format: crate::plan::WireFormat::MyTsv,
+            cols: vec![lc(crate::plan::Delivered::Decimal { p: 70, s: 2 })],
+            raw_frames: false,
+            push_where: None,
+        };
+        let err_one = super::validate_and_resolve_mysql_types(&single_plan, &single_lane)
+            .unwrap_err()
+            .to_string();
+        assert!(err_one.contains("1 column(s)"), "{err_one}");
+        assert!(err_one.contains("d1 (numeric(70,2)"), "{err_one}");
+        assert!(err_one.contains("precision <= 65") && err_one.contains("scale <= 30"), "{err_one}");
+
+        let multi_plan = crate::plan::TablePlan {
+            engine: "postgres",
+            cols: vec![
+                mk("k1", "text", None, None, Some("text")),
+                mk("k2", "varchar", None, None, Some("character varying(1000)")),
+                mk("d1", "numeric", Some(70), Some(2), Some("numeric(70,2)")),
+                mk("d2", "numeric", Some(40), Some(35), Some("numeric(40,35)")),
+            ],
+            cursor: None,
+            pk_cols: vec!["k1".into(), "k2".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let multi_lane = crate::plan::Lane {
+            format: crate::plan::WireFormat::MyTsv,
+            cols: vec![
+                lc(crate::plan::Delivered::Text),
+                lc(crate::plan::Delivered::Text),
+                lc(crate::plan::Delivered::Decimal { p: 70, s: 2 }),
+                lc(crate::plan::Delivered::Decimal { p: 40, s: 35 }),
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        let err_multi = super::validate_and_resolve_mysql_types(&multi_plan, &multi_lane)
+            .unwrap_err()
+            .to_string();
+        assert!(err_multi.contains("4 column(s)"), "{err_multi}");
+        assert!(err_multi.contains("d1 (numeric(70,2)"), "{err_multi}");
+        assert!(err_multi.contains("d2 (numeric(40,35)"), "{err_multi}");
+        assert!(err_multi.contains("k1 (text"), "{err_multi}");
+        assert!(err_multi.contains("k2 (character varying(1000)"), "{err_multi}");
+        assert!(err_multi.contains("LONGTEXT") && err_multi.contains("768"), "{err_multi}");
     }
 }

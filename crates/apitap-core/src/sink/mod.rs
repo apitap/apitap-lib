@@ -223,6 +223,16 @@ pub(crate) trait Sink: Sized + Send + Sync {
     fn lane_ok(&self, _plan: &TablePlan, _format: WireFormat) -> bool {
         true
     }
+    /// The columns that keep [`lane_ok`](Sink::lane_ok) false for `format`,
+    /// with source type and destination limit — surfaced together when
+    /// negotiation finds no common wire format.
+    fn lane_rejected_cols(
+        &self,
+        _plan: &TablePlan,
+        _format: WireFormat,
+    ) -> Vec<crate::plan::RejectedCol> {
+        Vec::new()
+    }
     /// Sink-specific plan constraints, applied before lane planning so the DDL and the
     /// encoders agree (e.g. ClickHouse: the ORDER BY column must be non-nullable).
     /// Default: none — a first-cut sink doesn't have to think about this.

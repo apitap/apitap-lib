@@ -97,6 +97,58 @@ pub(crate) struct TablePlan {
     pub pg_rel: Option<(String, String)>,
 }
 
+/// A column rejected by a destination or wire lane, with exact source type
+/// and the destination/lane limit that ruled it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RejectedCol {
+    pub name: String,
+    pub source_type: String,
+    pub limit: String,
+}
+
+/// Human-readable source type string preserving precision/scale for decimals
+/// and stripping MySQL charset/collation suffixes appended to `native_ddl`.
+pub(crate) fn format_source_type(
+    udt: &str,
+    precision: Option<i32>,
+    scale: Option<i32>,
+    native_ddl: Option<&str>,
+) -> String {
+    let clean_native = native_ddl
+        .map(|s| s.split(" CHARACTER SET ").next().unwrap_or(s).trim())
+        .filter(|s| !s.is_empty());
+    match udt {
+        "numeric" | "decimal" => match (precision, scale) {
+            (Some(p), Some(s)) => format!("{udt}({p},{s})"),
+            (Some(p), None) => match clean_native {
+                Some(n) if n.contains('(') => n.to_string(),
+                _ => format!("{udt}({p})"),
+            },
+            (None, _) => format!("{udt} (unconstrained)"),
+        },
+        _ => clean_native.unwrap_or(udt).to_string(),
+    }
+}
+
+/// Format all rejected columns for a table in a single readable list.
+pub(crate) fn format_rejected_cols(cols: &[RejectedCol]) -> String {
+    cols.iter()
+        .map(|c| format!("{} ({}: {})", c.name, c.source_type, c.limit))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+impl ColumnPlan {
+    pub(crate) fn source_type_display(&self) -> String {
+        format_source_type(
+            &self.udt,
+            self.precision,
+            self.scale,
+            self.native_ddl.as_deref(),
+        )
+    }
+}
+
 impl TablePlan {
     /// The cursor's column plan: in `cols`, or kept aside by a projection.
     pub(crate) fn cursor_plan(&self) -> Option<&ColumnPlan> {
@@ -732,5 +784,54 @@ mod auto_cursor_tests {
             ..composite
         };
         assert_eq!(single.auto_cursor().as_deref(), Some("tenant_id"));
+    }
+
+    #[test]
+    fn format_source_type_and_rejected_cols_preserve_precision_and_scale() {
+        assert_eq!(
+            super::format_source_type("decimal", Some(40), Some(2), Some("decimal(40,2)")),
+            "decimal(40,2)"
+        );
+        assert_eq!(
+            super::format_source_type("numeric", Some(50), None, Some("numeric(50,10)")),
+            "numeric(50,10)"
+        );
+        assert_eq!(
+            super::format_source_type("numeric", Some(50), None, None),
+            "numeric(50)"
+        );
+        assert_eq!(
+            super::format_source_type("numeric", None, None, None),
+            "numeric (unconstrained)"
+        );
+        assert_eq!(
+            super::format_source_type(
+                "varchar",
+                None,
+                None,
+                Some("varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+            ),
+            "varchar(255)"
+        );
+        assert_eq!(
+            super::format_source_type("geometry", None, None, None),
+            "geometry"
+        );
+        let msg = super::format_rejected_cols(&[
+            super::RejectedCol {
+                name: "amt".into(),
+                source_type: "decimal(40,2)".into(),
+                limit: "max 38 digits".into(),
+            },
+            super::RejectedCol {
+                name: "rate".into(),
+                source_type: "decimal(65,30)".into(),
+                limit: "max 38 digits".into(),
+            },
+        ]);
+        assert_eq!(
+            msg,
+            "amt (decimal(40,2): max 38 digits); rate (decimal(65,30): max 38 digits)"
+        );
     }
 }

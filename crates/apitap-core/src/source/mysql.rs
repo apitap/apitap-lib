@@ -2132,6 +2132,7 @@ impl Source for MySqlSource {
         }
         let mut cols = Vec::with_capacity(rows.len());
         let mut pk_cols: Vec<String> = Vec::new();
+        let mut rejected_cols: Vec<crate::plan::RejectedCol> = Vec::new();
         for r in &rows {
             let dt: String = r.get("dt");
             let nullable: String = r.get("nullable");
@@ -2173,9 +2174,23 @@ impl Source for MySqlSource {
                     .map(|v| v as i32),
                     base: None,
             };
-            // Fail fast, with the type name, instead of at lane planning.
-            my_rb(&col)?;
+            // Fail fast, reporting every unsupported column at once instead of
+            // discovering them one by one at lane planning.
+            if my_rb(&col).is_err() {
+                rejected_cols.push(crate::plan::RejectedCol {
+                    name: col.name.clone(),
+                    source_type: col.source_type_display(),
+                    limit: "MySQL source type is not supported yet".to_string(),
+                });
+            }
             cols.push(col);
+        }
+        if !rejected_cols.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "mysql source rejected {} column(s): {} — cast them in a source view",
+                rejected_cols.len(),
+                crate::plan::format_rejected_cols(&rejected_cols)
+            )));
         }
         Ok(TablePlan {
             engine: "mysql",

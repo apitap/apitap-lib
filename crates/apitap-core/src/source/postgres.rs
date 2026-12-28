@@ -777,14 +777,37 @@ impl Source for PgSource {
         }
     }
 
-    fn uncovered_cols(&self, plan: &TablePlan, format: WireFormat) -> Vec<(String, String)> {
-        let miss =
-            |covered: bool, c: &ColumnPlan| (!covered).then(|| (c.name.clone(), c.udt.clone()));
+    fn uncovered_cols(
+        &self,
+        plan: &TablePlan,
+        format: WireFormat,
+    ) -> Vec<crate::plan::RejectedCol> {
+        let reject = |covered: bool, c: &ColumnPlan, limit: &str| {
+            (!covered).then(|| crate::plan::RejectedCol {
+                name: c.name.clone(),
+                source_type: c.source_type_display(),
+                limit: limit.to_string(),
+            })
+        };
         plan.cols
             .iter()
             .filter_map(|c| match format {
-                WireFormat::MyTsv => miss(my_tsv_type(&c.udt, c.precision, c.scale).is_some(), c),
-                WireFormat::RowBinary => miss(rb_type(&c.udt, c.precision, c.scale).is_some(), c),
+                WireFormat::MyTsv => {
+                    let limit = if c.udt == "numeric" {
+                        "MySQL DECIMAL limit is precision <= 65, 0 <= scale <= 30, scale <= precision"
+                    } else {
+                        "type is not supported by the MySQL text lane"
+                    };
+                    reject(my_tsv_type(&c.udt, c.precision, c.scale).is_some(), c, limit)
+                }
+                WireFormat::RowBinary => {
+                    let limit = if c.udt == "numeric" {
+                        "RowBinary Decimal128 limit is precision <= 38 digits"
+                    } else {
+                        "type is not supported by the RowBinary lane"
+                    };
+                    reject(rb_type(&c.udt, c.precision, c.scale).is_some(), c, limit)
+                }
                 _ => None,
             })
             .collect()

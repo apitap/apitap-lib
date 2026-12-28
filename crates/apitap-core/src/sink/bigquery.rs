@@ -3618,6 +3618,55 @@ impl BqSink {
         Ok("INT64")
     }
 
+    /// Validate every column before staging, collecting all rejected columns
+    /// into one error with source type and destination limit.
+    fn validate_prepare_cols(&self, plan: &TablePlan, lane: &Lane) -> Result<Vec<&'static str>> {
+        let mut col_types = Vec::with_capacity(plan.cols.len());
+        let mut rejected = Vec::new();
+        for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
+            if check_col_name(&c.name).is_err() {
+                rejected.push(crate::plan::RejectedCol {
+                    name: c.name.clone(),
+                    source_type: c.source_type_display(),
+                    limit: "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters".to_string(),
+                });
+            }
+            if self.parquet_lane && !bq_parquet_col_ok(plan.engine, c) {
+                let limit = crate::wire::bqparquet::parquet_col_limit(
+                    "BigQuery",
+                    plan.engine,
+                    &c.udt,
+                    c.precision,
+                )
+                .unwrap_or_else(|| {
+                    "BigQuery Parquet/binary lane does not support this column type".to_string()
+                });
+                rejected.push(crate::plan::RejectedCol {
+                    name: c.name.clone(),
+                    source_type: c.source_type_display(),
+                    limit,
+                });
+                continue;
+            }
+            match self.col_type(plan.engine, c, &lc.delivered) {
+                Ok(ty) => col_types.push(ty),
+                Err(_) => rejected.push(crate::plan::RejectedCol {
+                    name: c.name.clone(),
+                    source_type: c.source_type_display(),
+                    limit: "existing BigQuery column is INT64 (legacy text lane), while BigQuery binary/Parquet lane writes BOOL — run once with mode='replace' or parallel<=3".to_string(),
+                }),
+            }
+        }
+        if !rejected.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "BigQuery rejected {} column(s): {} — cast or rename them in a source view",
+                rejected.len(),
+                crate::plan::format_rejected_cols(&rejected)
+            )));
+        }
+        Ok(col_types)
+    }
+
     /// Collect dead staging tables and refuse live peers.
     ///
     /// This REPLACES the blind prefix sweep, which was this sink's shape of the
@@ -4288,6 +4337,42 @@ impl crate::sink::Sink for BqSink {
         }
     }
 
+    fn lane_rejected_cols(
+        &self,
+        plan: &TablePlan,
+        format: WireFormat,
+    ) -> Vec<crate::plan::RejectedCol> {
+        if format != WireFormat::PgCopyBinary {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for c in &plan.cols {
+            if self.bytes_as_string.contains(&c.name) {
+                out.push(crate::plan::RejectedCol {
+                    name: c.name.clone(),
+                    source_type: c.source_type_display(),
+                    limit: "existing BigQuery destination column is STRING; BigQuery Parquet/binary lane writes BYTES only".to_string(),
+                });
+            } else if !bq_parquet_col_ok(plan.engine, c) {
+                let limit = crate::wire::bqparquet::parquet_col_limit(
+                    "BigQuery",
+                    plan.engine,
+                    &c.udt,
+                    c.precision,
+                )
+                .unwrap_or_else(|| {
+                    "BigQuery Parquet/binary lane does not support this column type".to_string()
+                });
+                out.push(crate::plan::RejectedCol {
+                    name: c.name.clone(),
+                    source_type: c.source_type_display(),
+                    limit,
+                });
+            }
+        }
+        out
+    }
+
     async fn prepare(
         &mut self,
         plan: &TablePlan,
@@ -4296,19 +4381,11 @@ impl crate::sink::Sink for BqSink {
         mode: Mode,
     ) -> Result<()> {
         self.parquet_lane = lane.format == WireFormat::PgCopyBinary;
-        let mut fields = Vec::new();
-        let mut delivered = Vec::new();
-        let mut names = Vec::new();
-        for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
-            check_col_name(&c.name)?;
-            if self.parquet_lane && !bq_parquet_col_ok(plan.engine, c) {
-                return Err(Error::InvalidInput(format!(
-                    "column {} has type {} — the binary lane can't decode it; \
-                     cast it in a source view (e.g. {}::text)",
-                    c.name, c.udt, c.name
-                )));
-            }
-            let ty = self.col_type(plan.engine, c, &lc.delivered)?;
+        let col_types = self.validate_prepare_cols(plan, lane)?;
+        let mut fields = Vec::with_capacity(plan.cols.len());
+        let mut delivered = Vec::with_capacity(plan.cols.len());
+        let mut names = Vec::with_capacity(plan.cols.len());
+        for ((c, lc), ty) in plan.cols.iter().zip(lane.cols.iter()).zip(col_types) {
             fields.push(json!({
                 "name": c.name, "type": ty, "mode": "NULLABLE",
             }));
@@ -5873,5 +5950,147 @@ mod location_tests {
         let res_cfg: Value = serde_json::from_str(res_body).unwrap();
         assert_eq!(res_cfg["jobReference"]["projectId"], "proj");
         assert_eq!(res_cfg["jobReference"]["location"], "asia-southeast2");
+    }
+}
+
+#[cfg(test)]
+mod col_rejection_tests {
+    use super::*;
+    use crate::naming::{BulkKind, RunId};
+    use crate::pipeline::PipeShape;
+    use crate::plan::{ColumnPlan, Delivered, Lane, LaneCol, TablePlan, WireFormat};
+    use crate::sink::Sink;
+    use crate::wire::bqparquet::RowGroup;
+
+    fn mk_col(
+        name: &str,
+        udt: &str,
+        p: Option<i32>,
+        s: Option<i32>,
+        native: Option<&str>,
+    ) -> ColumnPlan {
+        ColumnPlan {
+            name: name.into(),
+            nullable: true,
+            int_pk: false,
+            native_ddl: native.map(str::to_string),
+            udt: udt.into(),
+            precision: p,
+            scale: s,
+            base: None,
+        }
+    }
+
+    fn mk_sink() -> BqSink {
+        let conn = BqConn::mock_for_test("http://127.0.0.1:0".into(), "proj", "ds", Some("US".into()));
+        BqSink::bind(
+            conn,
+            "orders",
+            PipeShape {
+                chunk: 4 << 20,
+                row_group: RowGroup::Mib8,
+                pipes: 2,
+            },
+            &RunId::mint_bulk(BulkKind::Swap, "mysql://h/db::orders"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lane_rejected_cols_reports_single_and_multiple_and_keeps_accepted_mapping() {
+        let mut sink = mk_sink();
+        let accepted = TablePlan {
+            engine: "mysql",
+            cols: vec![
+                mk_col("n38_9", "decimal", Some(38), Some(9), Some("decimal(38,9)")),
+                mk_col("n38_10", "decimal", Some(38), Some(10), Some("decimal(38,10)")),
+                mk_col("raw", "blob", None, None, Some("blob")),
+            ],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        assert!(sink.lane_ok(&accepted, WireFormat::PgCopyBinary));
+        assert!(sink.lane_rejected_cols(&accepted, WireFormat::PgCopyBinary).is_empty());
+        assert_eq!(bq_type_of(&Delivered::Decimal { p: 38, s: 9 }), "NUMERIC");
+        assert_eq!(bq_type_of(&Delivered::Decimal { p: 38, s: 10 }), "BIGNUMERIC");
+        assert_eq!(bq_type_of(&Delivered::Int { bytes: 8, unsigned: true }), "NUMERIC");
+        assert_eq!(bq_type_of(&Delivered::Bytes), "BYTES");
+
+        let single = TablePlan {
+            engine: "mysql",
+            cols: vec![mk_col("amt", "decimal", Some(40), Some(2), Some("decimal(40,2)"))],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        assert!(!sink.lane_ok(&single, WireFormat::PgCopyBinary));
+        let rej_one = sink.lane_rejected_cols(&single, WireFormat::PgCopyBinary);
+        assert_eq!(rej_one.len(), 1);
+        assert_eq!(rej_one[0].name, "amt");
+        assert_eq!(rej_one[0].source_type, "decimal(40,2)");
+        assert!(rej_one[0].limit.contains("38") && rej_one[0].limit.contains("9"), "{rej_one:?}");
+
+        sink.bytes_as_string.insert("legacy_bin".to_string());
+        let multi = TablePlan {
+            engine: "mysql",
+            cols: vec![
+                mk_col("id", "bigint", None, None, Some("bigint")),
+                mk_col("amt", "decimal", Some(40), Some(2), Some("decimal(40,2)")),
+                mk_col("rate", "decimal", Some(65), Some(30), Some("decimal(65,30)")),
+                mk_col("shape", "geometry", None, None, Some("geometry")),
+                mk_col("legacy_bin", "blob", None, None, Some("blob")),
+            ],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        assert!(!sink.lane_ok(&multi, WireFormat::PgCopyBinary));
+        let rej = sink.lane_rejected_cols(&multi, WireFormat::PgCopyBinary);
+        let names: Vec<&str> = rej.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["amt", "rate", "shape", "legacy_bin"]);
+        assert_eq!(rej[0].source_type, "decimal(40,2)");
+        assert_eq!(rej[1].source_type, "decimal(65,30)");
+        assert_eq!(rej[2].source_type, "geometry");
+        assert!(rej[3].limit.contains("STRING") && rej[3].limit.contains("BYTES"));
+    }
+
+    #[test]
+    fn validate_prepare_cols_reports_all_failures_at_once() {
+        let mut sink = mk_sink();
+        sink.parquet_lane = true;
+        sink.bool_as_int.insert("flag".to_string());
+        let plan = TablePlan {
+            engine: "mysql",
+            cols: vec![
+                mk_col("bad-name", "int", None, None, Some("int")),
+                mk_col("amt", "decimal", Some(40), Some(2), Some("decimal(40,2)")),
+                mk_col("flag", "bool", None, None, Some("bool")),
+            ],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let lane = Lane {
+            format: WireFormat::PgCopyBinary,
+            cols: vec![
+                LaneCol { delivered: Delivered::Int { bytes: 4, unsigned: false }, select: "a".into() },
+                LaneCol { delivered: Delivered::Decimal { p: 40, s: 2 }, select: "b".into() },
+                LaneCol { delivered: Delivered::Bool, select: "c".into() },
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        let err = sink.validate_prepare_cols(&plan, &lane).unwrap_err().to_string();
+        assert!(err.contains("3 column(s)"), "{err}");
+        assert!(err.contains("bad-name (int"), "{err}");
+        assert!(err.contains("amt (decimal(40,2)"), "{err}");
+        assert!(err.contains("38") && err.contains("9"), "{err}");
+        assert!(err.contains("flag (bool"), "{err}");
+        assert!(err.contains("INT64"), "{err}");
     }
 }

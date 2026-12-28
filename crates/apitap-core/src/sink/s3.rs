@@ -16,7 +16,7 @@ use crate::aws::{
 };
 use crate::error::{Error, Result};
 use crate::plan::{Delivered, Lane, TablePlan, WireFormat};
-use crate::wire::bqparquet::{parquet_col_ok, ParquetEncoder, RowGroup, SharedBuf, SEND_THRESHOLD};
+use crate::wire::bqparquet::{ParquetEncoder, RowGroup, SharedBuf, SEND_THRESHOLD};
 use crate::Mode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1541,16 +1541,10 @@ impl crate::sink::Sink for S3Sink {
         _durable: bool,
         _mode: Mode,
     ) -> Result<()> {
-        let mut delivered = Vec::new();
-        let mut names = Vec::new();
+        crate::wire::bqparquet::validate_parquet_cols("S3", plan, "")?;
+        let mut delivered = Vec::with_capacity(plan.cols.len());
+        let mut names = Vec::with_capacity(plan.cols.len());
         for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
-            if !parquet_col_ok(plan.engine, &c.udt, c.precision) {
-                return Err(Error::InvalidInput(format!(
-                    "column {} has type {} — the parquet lane can't encode it; \
-                     cast it in a source view (e.g. {}::text)",
-                    c.name, c.udt, c.name
-                )));
-            }
             names.push(c.name.clone());
             delivered.push(lc.delivered.clone());
         }

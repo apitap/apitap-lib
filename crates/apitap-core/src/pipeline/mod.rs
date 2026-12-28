@@ -648,6 +648,54 @@ pub(crate) fn knobs_denom(
     Ok(shape)
 }
 
+fn format_negotiation_error(
+    engine: &str,
+    offered: &[&str],
+    rejected: &[crate::plan::RejectedCol],
+) -> Error {
+    if !rejected.is_empty() {
+        return Error::InvalidInput(format!(
+            "no common wire format for {engine} → this destination (it accepts: {}). \
+             Destination rejected {} column(s): {} — cast them in a source view.",
+            offered.join(", "),
+            rejected.len(),
+            crate::plan::format_rejected_cols(rejected)
+        ));
+    }
+    Error::InvalidInput(format!(
+        "no common wire format for {engine} → this destination (it accepts: {}). \
+         Other causes: a column type excluded from a lane, or gcs:// without \
+         format=parquet — see the route matrix in docs/usage.md",
+        offered.join(", ")
+    ))
+}
+
+fn negotiation_error<S: Source, K: Sink>(src: &S, sink: &K, plan: &TablePlan) -> Error {
+    let mut offered = Vec::new();
+    let mut rejected: Vec<crate::plan::RejectedCol> = Vec::new();
+    for &f in sink.accepts() {
+        offered.push(match f {
+            WireFormat::PgCopyBinary => "binary COPY",
+            WireFormat::RowBinary => "RowBinary",
+            WireFormat::TabSeparated => "PG text",
+            WireFormat::MyTsv => "MySQL text",
+        });
+        let cols = if src.can_produce(plan, f) && !sink.lane_ok(plan, f) {
+            sink.lane_rejected_cols(plan, f)
+        } else if !src.can_produce(plan, f) {
+            src.uncovered_cols(plan, f)
+        } else {
+            Vec::new()
+        };
+        for col in cols {
+            if !rejected.iter().any(|existing| existing.name == col.name) {
+                rejected.push(col);
+            }
+        }
+    }
+    format_negotiation_error(plan.engine, &offered, &rejected)
+}
+
 /// The whole transfer, once: probe → negotiate → stage → fan out → count → swap.
 /// `started` is taken by the caller BEFORE connecting, so `elapsed_ms` includes
 /// connection time (as the report always has). Borrows the source so a multi-table
@@ -745,43 +793,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         .iter()
         .copied()
         .find(|f| sink.lane_ok(&plan, *f) && src.can_produce(&plan, *f))
-        .ok_or_else(|| {
-            let mut offered = Vec::new();
-            let mut uncovered: Vec<(String, String)> = Vec::new();
-            for f in sink.accepts() {
-                offered.push(match f {
-                    WireFormat::PgCopyBinary => "binary COPY",
-                    WireFormat::RowBinary => "RowBinary",
-                    WireFormat::TabSeparated => "PG text",
-                    WireFormat::MyTsv => "MySQL text",
-                });
-                for (n, u) in src.uncovered_cols(&plan, *f) {
-                    if !uncovered.iter().any(|(en, _)| en == &n) {
-                        uncovered.push((n, u));
-                    }
-                }
-            }
-            let cols = if uncovered.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " Columns its wire format can't carry: {} — cast them in a \
-                     source view.",
-                    uncovered
-                        .iter()
-                        .map(|(n, u)| format!("{n} ({u})"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            Error::InvalidInput(format!(
-                "no common wire format for {} → this destination (it accepts: {}).{cols} \
-                 Other causes: a column type excluded from a lane, or gcs:// without \
-                 format=parquet — see the route matrix in docs/usage.md",
-                plan.engine,
-                offered.join(", ")
-            ))
-        })?;
+        .ok_or_else(|| negotiation_error(src, &sink, &plan))?;
     let lane = src.plan_lane(&plan, format);
 
     // A single-table run has no denominator yet (the multi-table path sets the
@@ -1737,5 +1749,51 @@ mod tests {
         tokio::task::yield_now().await; // waiter is queued behind the drain
         drop(first); // release all 4
         assert_eq!(waiter.await.unwrap(), 3); // woke with 3, not 1
+    }
+
+    #[test]
+    fn negotiation_error_lists_all_rejected_columns_with_types_and_limits() {
+        let single = super::format_negotiation_error(
+            "mysql",
+            &["binary COPY"],
+            &[crate::plan::RejectedCol {
+                name: "amt".into(),
+                source_type: "decimal(40,2)".into(),
+                limit: "BigQuery NUMERIC max 38 digits / 9 fractional digits".into(),
+            }],
+        )
+        .to_string();
+        assert!(single.contains("1 column(s)"), "{single}");
+        assert!(single.contains("amt (decimal(40,2): BigQuery NUMERIC max 38 digits / 9 fractional digits)"), "{single}");
+
+        let multi = super::format_negotiation_error(
+            "postgres",
+            &["MySQL text"],
+            &[
+                crate::plan::RejectedCol {
+                    name: "a".into(),
+                    source_type: "numeric(70,2)".into(),
+                    limit: "MySQL DECIMAL limit is precision <= 65, 0 <= scale <= 30, scale <= precision".into(),
+                },
+                crate::plan::RejectedCol {
+                    name: "b".into(),
+                    source_type: "numeric(40,35)".into(),
+                    limit: "MySQL DECIMAL limit is precision <= 65, 0 <= scale <= 30, scale <= precision".into(),
+                },
+                crate::plan::RejectedCol {
+                    name: "dur".into(),
+                    source_type: "interval".into(),
+                    limit: "type is not supported by the MySQL text lane".into(),
+                },
+            ],
+        )
+        .to_string();
+        assert!(multi.contains("3 column(s)"), "{multi}");
+        assert!(multi.contains("a (numeric(70,2)"), "{multi}");
+        assert!(multi.contains("b (numeric(40,35)"), "{multi}");
+        assert!(multi.contains("dur (interval"), "{multi}");
+
+        let fallback = super::format_negotiation_error("postgres", &["binary COPY"], &[]).to_string();
+        assert!(fallback.contains("Other causes:"), "{fallback}");
     }
 }

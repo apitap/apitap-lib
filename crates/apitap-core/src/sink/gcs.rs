@@ -21,7 +21,7 @@
 
 use crate::error::{Error, Result};
 use crate::plan::{Delivered, Lane, TablePlan, WireFormat};
-use crate::wire::bqparquet::{parquet_col_ok, ParquetEncoder, RowGroup, SEND_THRESHOLD};
+use crate::wire::bqparquet::{ParquetEncoder, RowGroup, SEND_THRESHOLD};
 use crate::wire::csvout::{csv_quote_into, tsv_to_csv};
 use crate::Mode;
 use std::io::Write;
@@ -826,18 +826,12 @@ impl crate::sink::Sink for GcsSink {
                 plan.cols[0].name
             )));
         }
-        let mut delivered = Vec::new();
-        let mut names = Vec::new();
+        if self.conn.format == GcsFormat::Parquet {
+            crate::wire::bqparquet::validate_parquet_cols("GCS", plan, " or use format=csv")?;
+        }
+        let mut delivered = Vec::with_capacity(plan.cols.len());
+        let mut names = Vec::with_capacity(plan.cols.len());
         for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
-            if self.conn.format == GcsFormat::Parquet
-                && !parquet_col_ok(plan.engine, &c.udt, c.precision)
-            {
-                return Err(Error::InvalidInput(format!(
-                    "column {} has type {} — the parquet lane can't encode it; \
-                     cast it in a source view (e.g. {}::text) or use format=csv",
-                    c.name, c.udt, c.name
-                )));
-            }
             names.push(c.name.clone());
             delivered.push(lc.delivered.clone());
         }

@@ -96,19 +96,31 @@ pub(crate) fn preflight_table_schema<'a>(
             "table {table}: iceberg log_based needs a primary key on the source table"
         )));
     }
+    let mut rejected: Vec<String> = Vec::new();
     for (col_name, udt, precision, native_ddl) in cols {
+        let src_ty = crate::plan::format_source_type(udt, precision, None, native_ddl);
         if !crate::wire::bqparquet::parquet_col_ok(engine, udt, precision) {
-            return Err(Error::InvalidInput(format!(
-                "table {table}: column {col_name} has type {udt} — the parquet lane can't encode it; \
-                 cast it in a source view (e.g. {col_name}::text)"
-            )));
+            let limit = crate::wire::bqparquet::parquet_col_limit(
+                "Iceberg",
+                engine,
+                udt,
+                precision,
+            )
+            .unwrap_or_else(|| "the parquet lane can't encode it".to_string());
+            rejected.push(format!("column {col_name} ({src_ty}: {limit})"));
         }
         if pk_cols.iter().any(|p| p == col_name) && !ice_eq_delete_pk_ok(engine, udt, native_ddl) {
-            return Err(Error::InvalidInput(format!(
-                "table {table}: log_based: primary key '{col_name}' has type {udt} — iceberg \
-                 equality deletes support integer (including MySQL bigint unsigned), text/varchar and uuid keys"
-            )));
+            rejected.push(format!(
+                "primary key '{col_name}' ({src_ty}: iceberg equality deletes support integer (including MySQL bigint unsigned), text/varchar and uuid keys)"
+            ));
         }
+    }
+    if !rejected.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "table {table}: destination rejected {} column(s): {} — cast unsupported columns in a source view",
+            rejected.len(),
+            rejected.join("; ")
+        )));
     }
     Ok(())
 }
@@ -2409,6 +2421,29 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn preflight_table_reports_all_rejected_columns_at_once() {
+        let err = super::preflight_table_schema(
+            "mysql",
+            "bench.multi_bad",
+            &["d".into()],
+            [
+                ("d", "date", None, Some("date")),
+                ("amt", "decimal", Some(40), Some("decimal(40,2)")),
+                ("rate", "decimal", Some(65), Some("decimal(65,30)")),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("bench.multi_bad"), "{err}");
+        assert!(err.contains("3 column(s)"), "{err}");
+        assert!(err.contains("primary key 'd' (date"), "{err}");
+        assert!(err.contains("column amt (decimal(40,2)"), "{err}");
+        assert!(err.contains("column rate (decimal(65,30)"), "{err}");
+        assert!(err.contains("max 38 digits"), "{err}");
+        assert!(err.contains("iceberg equality deletes support"), "{err}");
     }
 
     /// Stateful mock Iceberg REST catalog for testing multi-window idle watermark
