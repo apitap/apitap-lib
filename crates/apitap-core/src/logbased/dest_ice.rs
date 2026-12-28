@@ -213,6 +213,16 @@ impl IceDest {
         self.store.read_bootstrap_member(dest_table, source_id).await
     }
 
+    pub(crate) async fn read_bootstrap_member_fresh(
+        &self,
+        dest_table: &str,
+        source_id: &str,
+    ) -> Result<(Option<crate::naming::CdcWatermark>, Option<String>)> {
+        self.store
+            .read_bootstrap_member_fresh(dest_table, source_id)
+            .await
+    }
+
     pub(crate) async fn remove_bootstrap_pending(
         &self,
         dest_table: &str,
@@ -1469,10 +1479,23 @@ mod store {
             Ok(cdc_state_from_meta(&loaded.metadata, source_id))
         }
 
-        /// Always fetches fresh table metadata from the catalog (updating
-        /// `meta_cache`) so bootstrap recovery and anti-race re-reads never
-        /// rely on stale cached properties.
+        /// Reads watermark and optional `bootstrap-pending` marker through the
+        /// per-table metadata cache (`load_table_cached`) so healthy cycles pay
+        /// zero extra catalog GETs beyond `3a2f860`.
         pub(crate) async fn read_bootstrap_member(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+        ) -> Result<(Option<crate::naming::CdcWatermark>, Option<String>)> {
+            let k = bare(dest_table);
+            let loaded = self.load_table_cached(dest_table).await?;
+            parse_bootstrap_member(k, loaded, source_id)
+        }
+
+        /// Always fetches fresh table metadata from the catalog (bypassing and
+        /// refreshing `meta_cache`). Used ONLY for the post-pause anti-race
+        /// re-read before a Branch 2c re-copy.
+        pub(crate) async fn read_bootstrap_member_fresh(
             &self,
             dest_table: &str,
             source_id: &str,
@@ -1483,15 +1506,7 @@ mod store {
                 .lock()
                 .expect("meta cache")
                 .insert(k.to_string(), (loaded.clone(), std::time::Instant::now()));
-            let Some(loaded) = loaded else {
-                return Ok((None, None));
-            };
-            let wm = crate::naming::cdc_watermark(
-                k,
-                cdc_state_from_meta(&loaded.metadata, source_id),
-            )?;
-            let pending = cdc_bootstrap_pending_from_meta(&loaded.metadata, source_id);
-            Ok((wm, pending))
+            parse_bootstrap_member(k, loaded, source_id)
         }
 
         pub(crate) async fn remove_bootstrap_pending(
@@ -2051,6 +2066,22 @@ mod store {
             }
             Ok(())
         }
+    }
+
+    fn parse_bootstrap_member(
+        bare_table: &str,
+        loaded: Option<LoadedTable>,
+        source_id: &str,
+    ) -> Result<(Option<crate::naming::CdcWatermark>, Option<String>)> {
+        let Some(loaded) = loaded else {
+            return Ok((None, None));
+        };
+        let wm = crate::naming::cdc_watermark(
+            bare_table,
+            cdc_state_from_meta(&loaded.metadata, source_id),
+        )?;
+        let pending = cdc_bootstrap_pending_from_meta(&loaded.metadata, source_id);
+        Ok((wm, pending))
     }
 
     fn fold_pending_wm_into_windows(

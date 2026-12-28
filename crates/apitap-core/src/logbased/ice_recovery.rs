@@ -318,6 +318,24 @@ pub(crate) async fn read_snapshot(
     results.into_iter().collect()
 }
 
+pub(crate) async fn read_snapshot_fresh(
+    ice: &IceDest,
+    members: &[(&str, &str)],
+) -> Result<Vec<(Option<u64>, Option<String>)>> {
+    use futures::stream::StreamExt as _;
+    let conc = ice_meta_concurrency(members.iter().map(|(dt, _)| *dt));
+    let results: Vec<Result<(Option<u64>, Option<String>)>> =
+        futures::stream::iter(members.iter().copied())
+            .map(|(dt, sid)| async move {
+                let (wm, pending) = ice.read_bootstrap_member_fresh(dt, sid).await?;
+                Ok((wm.map(|w| w.get()), pending))
+            })
+            .buffered(conc)
+            .collect()
+            .await;
+    results.into_iter().collect()
+}
+
 pub(crate) async fn verify_reread_stable(
     ice: &IceDest,
     members: &[(&str, &str)],
@@ -327,7 +345,7 @@ pub(crate) async fn verify_reread_stable(
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let after = read_snapshot(ice, members).await?;
+    let after = read_snapshot_fresh(ice, members).await?;
     if after != before {
         return Err(Error::Transfer(
             "log_based: Iceberg bootstrap state changed during recovery verification — \
@@ -1565,5 +1583,223 @@ mod tests {
             assert!(st.lock().unwrap().tables[t].is_empty(), "table {t} not cleared");
         }
         tenure.release().await;
+    }
+
+    #[tokio::test]
+    async fn healthy_cycles_send_zero_extra_catalog_requests_vs_07520() {
+        // 1. Single-table Postgres -> Iceberg (1 GET total, matching 3a2f860).
+        let (url, st) = mock_ice_catalog(vec![("t1", wm_props("pg:t1", 500))]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let (wm, pending) = ice.read_bootstrap_member("t1", "pg:t1").await.unwrap();
+        let plan = classify_ice_startup(
+            &[pg_member("t1", "pg:t1", wm.map(|w| w.get()), pending, 11)],
+            &bootstrap_group_sig([("t1", "pg:t1")]),
+            &IceEngine::Postgres {
+                slot_owned: "slot_1".into(),
+                slot_new: "slot_1".into(),
+                slot_exists: true,
+            },
+        );
+        assert_eq!(
+            plan,
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
+        );
+        assert!(ice.store().load_table_cached("t1").await.unwrap().is_some());
+        assert!(ice.read_state("t1", "pg:t1").await.unwrap().is_some());
+        {
+            let g = st.lock().unwrap();
+            assert_eq!(g.gets.get("t1").copied(), Some(1), "single PG table must issue 1 GET");
+            assert!(g.post_bodies.is_empty());
+        }
+
+        // 2. Multi-table Postgres -> Iceberg (1 GET per table, matching 3a2f860).
+        let (url, st) = mock_ice_catalog(vec![
+            ("p1", wm_props("pg:p1", 500)),
+            ("p2", wm_props("pg:p2", 500)),
+            ("p3", wm_props("pg:p3", 500)),
+        ])
+        .await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let mut pg_states = Vec::new();
+        for (i, t) in ["p1", "p2", "p3"].iter().enumerate() {
+            let sid = format!("pg:{t}");
+            let (wm, pending) = ice.read_bootstrap_member(t, &sid).await.unwrap();
+            pg_states.push(pg_member(t, &sid, wm.map(|w| w.get()), pending, (i + 1) as u32));
+        }
+        let plan = classify_ice_startup(
+            &pg_states,
+            &bootstrap_group_sig([("p1", "pg:p1"), ("p2", "pg:p2"), ("p3", "pg:p3")]),
+            &IceEngine::Postgres {
+                slot_owned: "slot_3".into(),
+                slot_new: "slot_3".into(),
+                slot_exists: true,
+            },
+        );
+        assert_eq!(
+            plan,
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
+        );
+        for t in ["p1", "p2", "p3"] {
+            assert!(ice.store().load_table_cached(t).await.unwrap().is_some());
+        }
+        {
+            let g = st.lock().unwrap();
+            for t in ["p1", "p2", "p3"] {
+                assert_eq!(g.gets.get(t).copied(), Some(1), "multi PG table {t} must issue 1 GET");
+            }
+            assert!(g.post_bodies.is_empty());
+        }
+
+        // 3. Single-table MySQL -> Iceberg (prefetch + server-identity + bootstrap check + cols + bind = 1 GET total).
+        let (url, st) = mock_ice_catalog(vec![(
+            "m1",
+            vec![
+                ("apitap.watermark.mysql:db.m1", "400".into()),
+                ("apitap.watermark-cursor.mysql:db.m1", "_lsn".into()),
+                ("apitap.watermark.server-identity:mysql:db.m1", "777".into()),
+                (
+                    "apitap.watermark.server-identity:mysql-cols:mysql:db.m1",
+                    r#"{"cols":["id"]}"#.into(),
+                ),
+            ],
+        )])
+        .await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        assert!(ice.store().load_table_cached("m1").await.unwrap().is_some());
+        assert!(ice
+            .store()
+            .read_state("m1", "server-identity:mysql:db.m1")
+            .await
+            .unwrap()
+            .is_some());
+        let (wm, pending) = ice.read_bootstrap_member("m1", "mysql:db.m1").await.unwrap();
+        let plan = classify_ice_startup(
+            &[IceMemberState {
+                dest_table: "m1".into(),
+                qualified: "db.m1".into(),
+                source_id: "mysql:db.m1".into(),
+                watermark: wm.map(|w| w.get()),
+                raw_pending: pending,
+                current_relid: None,
+            }],
+            &bootstrap_group_sig([("m1", "mysql:db.m1")]),
+            &IceEngine::Mysql { server_id: 777 },
+        );
+        assert_eq!(
+            plan,
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
+        );
+        assert!(!ice
+            .store()
+            .read_state_texts(&[("m1", "server-identity:mysql-cols:mysql:db.m1")])
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(ice.store().load_table_cached("m1").await.unwrap().is_some());
+        {
+            let g = st.lock().unwrap();
+            assert_eq!(g.gets.get("m1").copied(), Some(1), "single MySQL table must issue 1 GET");
+            assert!(g.post_bodies.is_empty());
+        }
+
+        // 4. Multi-table MySQL -> Iceberg (1 GET per table, matching 3a2f860).
+        let my_props = |t: &str| {
+            vec![
+                (Box::leak(format!("apitap.watermark.mysql:db.{t}").into_boxed_str()), "400".into()),
+                (Box::leak(format!("apitap.watermark-cursor.mysql:db.{t}").into_boxed_str()), "_lsn".into()),
+                (Box::leak(format!("apitap.watermark.server-identity:mysql:db.{t}").into_boxed_str()), "777".into()),
+                (
+                    Box::leak(format!("apitap.watermark.server-identity:mysql-cols:mysql:db.{t}").into_boxed_str()),
+                    r#"{"cols":["id"]}"#.into(),
+                ),
+            ]
+        };
+        let (url, st) = mock_ice_catalog(vec![
+            ("m1", my_props("m1")),
+            ("m2", my_props("m2")),
+            ("m3", my_props("m3")),
+        ])
+        .await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let mut my_states = Vec::new();
+        for t in ["m1", "m2", "m3"] {
+            assert!(ice
+                .store()
+                .read_state(t, &format!("server-identity:mysql:db.{t}"))
+                .await
+                .unwrap()
+                .is_some());
+        }
+        for t in ["m1", "m2", "m3"] {
+            let sid = format!("mysql:db.{t}");
+            let (wm, pending) = ice.read_bootstrap_member(t, &sid).await.unwrap();
+            my_states.push(IceMemberState {
+                dest_table: t.into(),
+                qualified: format!("db.{t}"),
+                source_id: sid,
+                watermark: wm.map(|w| w.get()),
+                raw_pending: pending,
+                current_relid: None,
+            });
+        }
+        let plan = classify_ice_startup(
+            &my_states,
+            &bootstrap_group_sig([
+                ("m1", "mysql:db.m1"),
+                ("m2", "mysql:db.m2"),
+                ("m3", "mysql:db.m3"),
+            ]),
+            &IceEngine::Mysql { server_id: 777 },
+        );
+        assert_eq!(
+            plan,
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
+        );
+        let col_pairs = [
+            ("m1", "server-identity:mysql-cols:mysql:db.m1"),
+            ("m2", "server-identity:mysql-cols:mysql:db.m2"),
+            ("m3", "server-identity:mysql-cols:mysql:db.m3"),
+        ];
+        assert_eq!(
+            ice.store().read_state_texts(&col_pairs).await.unwrap().len(),
+            3
+        );
+        for t in ["m1", "m2", "m3"] {
+            assert!(ice.store().load_table_cached(t).await.unwrap().is_some());
+        }
+        {
+            let g = st.lock().unwrap();
+            for t in ["m1", "m2", "m3"] {
+                assert_eq!(g.gets.get(t).copied(), Some(1), "multi MySQL table {t} must issue 1 GET");
+            }
+            assert!(g.post_bodies.is_empty());
+        }
+
+        // 5. Anti-race second read (verify_reread_stable) MUST bypass cache and fetch fresh.
+        let sig_r = bootstrap_group_sig([("r1", "s1")]);
+        let mk_r = BootstrapPendingMarker::new_pg(&sig_r, 100, 11, "slot_r").to_json();
+        let mut p_r = wm_props("s1", 100);
+        p_r.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk_r));
+        let (url, st) = mock_ice_catalog(vec![("r1", p_r)]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("r1", "s1")];
+        let first = read_snapshot(&ice, &pairs).await.unwrap();
+        assert_eq!(st.lock().unwrap().gets.get("r1").copied(), Some(1));
+        verify_reread_stable(&ice, &pairs, &first, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            st.lock().unwrap().gets.get("r1").copied(),
+            Some(2),
+            "post-pause anti-race re-read must bypass meta_cache"
+        );
     }
 }
