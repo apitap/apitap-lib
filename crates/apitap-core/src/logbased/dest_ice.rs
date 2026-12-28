@@ -43,6 +43,10 @@ fn bare(dest_table: &str) -> &str {
     dest_table.rsplit_once('.').map_or(dest_table, |(_, t)| t)
 }
 
+pub(crate) fn bare_name(dest_table: &str) -> &str {
+    bare(dest_table)
+}
+
 fn check_pk_non_empty(pk_cols: &[String]) -> Result<&[String]> {
     if pk_cols.is_empty() {
         return Err(Error::InvalidInput(
@@ -199,6 +203,35 @@ impl IceDest {
             bare(dest_table),
             self.store.read_state(dest_table, source_id).await?,
         )
+    }
+
+    pub(crate) async fn read_bootstrap_member(
+        &self,
+        dest_table: &str,
+        source_id: &str,
+    ) -> Result<(Option<crate::naming::CdcWatermark>, Option<String>)> {
+        self.store.read_bootstrap_member(dest_table, source_id).await
+    }
+
+    pub(crate) async fn remove_bootstrap_pending(
+        &self,
+        dest_table: &str,
+        source_id: &str,
+    ) -> Result<()> {
+        self.store
+            .remove_bootstrap_pending(dest_table, source_id)
+            .await
+    }
+
+    pub(crate) async fn clear_bootstrap_recovery(
+        &self,
+        dest_table: &str,
+        source_id: &str,
+        extra_source_ids: &[String],
+    ) -> Result<()> {
+        self.store
+            .clear_bootstrap_recovery(dest_table, source_id, extra_source_ids)
+            .await
     }
 
     pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
@@ -917,10 +950,11 @@ mod store {
     use crate::lease::{Fence, LeaseStore, Watermark};
     use crate::plan::Delivered;
     use crate::sink::iceberg::{
-        cdc_bind_delivered_from_meta, cdc_bind_or_evolve, cdc_clear_watermark, cdc_load_table,
-        cdc_needs_schema_evolution, cdc_set_watermarks, cdc_state_from_meta,
-        cdc_watermark_and_rows_from_meta, CdcBound, CdcWindow, IcebergConn, LoadedTable,
-        UploadedCdcWindow,
+        cdc_bind_delivered_from_meta, cdc_bind_or_evolve, cdc_bootstrap_pending_from_meta,
+        cdc_clear_bootstrap_recovery, cdc_clear_watermark, cdc_load_table,
+        cdc_needs_schema_evolution, cdc_remove_bootstrap_pending, cdc_set_watermarks_with_props,
+        cdc_state_from_meta, cdc_watermark_and_rows_from_meta, CdcBound, CdcWindow, IcebergConn,
+        LoadedTable, UploadedCdcWindow,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1005,12 +1039,23 @@ mod store {
     pub(crate) struct IceUnit<'a> {
         s: &'a IceStore,
         staged: Option<Staged>,
+        /// Extra raw table properties (e.g. `apitap.bootstrap-pending.<sid>`)
+        /// committed in the exact same `commit_table_meta` POST as the unit's
+        /// watermark marks.
+        raw_props: Vec<(String, String, String)>,
     }
 
     impl IceUnit<'_> {
         /// The destination URL's `int_encoding=delta` opt-in.
         pub(crate) fn int_delta(&self) -> bool {
             self.s.conn.int_delta
+        }
+
+        /// Stage a raw table property to ride the same `commit_table_meta` POST
+        /// as this unit's props-only watermark commit.
+        pub(crate) fn stage_raw_prop(&mut self, dest_table: &str, key: String, value: String) {
+            self.raw_props
+                .push((bare(dest_table).to_string(), key, value));
         }
 
         /// Load the table and conform (or automatically evolve) it to the
@@ -1241,7 +1286,7 @@ mod store {
                         .into_iter()
                         .map(|(sid, (rt, wm, r))| (rt, sid, wm, r))
                         .collect();
-                    self.commit_set_batch(&bt, batch).await?;
+                    self.commit_set_batch(&bt, batch, &[]).await?;
                 }
             }
             Ok(())
@@ -1319,7 +1364,7 @@ mod store {
                     })
                     .collect();
                 let wm_results: Vec<Result<()>> = stream::iter(wm_jobs)
-                    .map(|(bt, batch)| async move { self.commit_set_batch(&bt, batch).await })
+                    .map(|(bt, batch)| async move { self.commit_set_batch(&bt, batch, &[]).await })
                     .buffer_unordered(6)
                     .collect()
                     .await;
@@ -1424,6 +1469,77 @@ mod store {
             Ok(cdc_state_from_meta(&loaded.metadata, source_id))
         }
 
+        /// Always fetches fresh table metadata from the catalog (updating
+        /// `meta_cache`) so bootstrap recovery and anti-race re-reads never
+        /// rely on stale cached properties.
+        pub(crate) async fn read_bootstrap_member(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+        ) -> Result<(Option<crate::naming::CdcWatermark>, Option<String>)> {
+            let k = bare(dest_table);
+            let loaded = cdc_load_table(&self.conn, k).await?;
+            self.meta_cache
+                .lock()
+                .expect("meta cache")
+                .insert(k.to_string(), (loaded.clone(), std::time::Instant::now()));
+            let Some(loaded) = loaded else {
+                return Ok((None, None));
+            };
+            let wm = crate::naming::cdc_watermark(
+                k,
+                cdc_state_from_meta(&loaded.metadata, source_id),
+            )?;
+            let pending = cdc_bootstrap_pending_from_meta(&loaded.metadata, source_id);
+            Ok((wm, pending))
+        }
+
+        pub(crate) async fn remove_bootstrap_pending(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+        ) -> Result<()> {
+            let bt = bare(dest_table);
+            match cdc_remove_bootstrap_pending(&self.conn, bt, source_id).await {
+                Ok(new_meta) => {
+                    self.update_cached_meta(dest_table, new_meta);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.invalidate_table(dest_table);
+                    Err(e)
+                }
+            }
+        }
+
+        pub(crate) async fn clear_bootstrap_recovery(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+            extra_source_ids: &[String],
+        ) -> Result<()> {
+            let bt = bare(dest_table);
+            {
+                let mut pmap = self.pending_watermarks.lock().await;
+                if let Some(m) = pmap.get_mut(bt) {
+                    m.remove(source_id);
+                    for extra in extra_source_ids {
+                        m.remove(extra);
+                    }
+                    if m.is_empty() {
+                        pmap.remove(bt);
+                    }
+                }
+                let mut dmap = self.durable_watermarks.lock().expect("durable watermarks");
+                dmap.remove(&(bt.to_string(), source_id.to_string()));
+                for extra in extra_source_ids {
+                    dmap.remove(&(bt.to_string(), extra.clone()));
+                }
+            }
+            self.invalidate_table(dest_table);
+            cdc_clear_bootstrap_recovery(&self.conn, bt, source_id, extra_source_ids).await
+        }
+
         pub(crate) async fn read_state_texts(
             &self,
             pairs: &[(&str, &str)],
@@ -1516,6 +1632,7 @@ mod store {
             Ok(IceUnit {
                 s: self,
                 staged: None,
+                raw_props: Vec::new(),
             })
         }
 
@@ -1530,7 +1647,24 @@ mod store {
             _token: &str,
             marks: Vec<Watermark>,
         ) -> Result<()> {
-            let IceUnit { mut staged, .. } = u;
+            let IceUnit {
+                mut staged,
+                mut raw_props,
+                ..
+            } = u;
+            let mut take_raw = |bt: &str| -> Vec<(String, String)> {
+                let mut out = Vec::new();
+                let mut keep = Vec::new();
+                for (t, k, v) in std::mem::take(&mut raw_props) {
+                    if t == bt {
+                        out.push((k, v));
+                    } else {
+                        keep.push((t, k, v));
+                    }
+                }
+                raw_props = keep;
+                out
+            };
             let at = match &staged {
                 Some(s) => Some(carrier(&s.table, &marks).ok_or_else(|| {
                     Error::Transfer(format!(
@@ -1595,7 +1729,8 @@ mod store {
                         rows,
                     } if Some(i) == at => {
                         for (bt, batch) in flush_sets(&mut pending_sets) {
-                            self.commit_set_batch(&bt, batch).await?;
+                            let extra_raw = take_raw(&bt);
+                            self.commit_set_batch(&bt, batch, &extra_raw).await?;
                         }
                         let Staged {
                             bound,
@@ -1837,7 +1972,8 @@ mod store {
                     }
                     Watermark::Clear { table, source_id } => {
                         for (bt, batch) in flush_sets(&mut pending_sets) {
-                            self.commit_set_batch(&bt, batch).await?;
+                            let extra_raw = take_raw(&bt);
+                            self.commit_set_batch(&bt, batch, &extra_raw).await?;
                         }
                         {
                             let bt = bare(&table);
@@ -1860,7 +1996,8 @@ mod store {
                 }
             }
             for (bt, batch) in flush_sets(&mut pending_sets) {
-                self.commit_set_batch(&bt, batch).await?;
+                let extra_raw = take_raw(&bt);
+                self.commit_set_batch(&bt, batch, &extra_raw).await?;
             }
             Ok(())
         }
@@ -1871,6 +2008,7 @@ mod store {
             &self,
             bare_table: &str,
             batch: Vec<(String, String, String, u64)>,
+            extra_props: &[(String, String)],
         ) -> Result<()> {
             let cached = self
                 .meta_cache
@@ -1886,7 +2024,9 @@ mod store {
                 .iter()
                 .map(|(_, sid, wm, rows)| (sid.clone(), wm.clone(), *rows))
                 .collect();
-            match cdc_set_watermarks(&self.conn, bare_table, cached, &args).await {
+            match cdc_set_watermarks_with_props(&self.conn, bare_table, cached, &args, extra_props)
+                .await
+            {
                 Ok(new_meta) => {
                     self.update_cached_meta(bare_table, new_meta);
                     for (_, sid, wm, _) in &batch {

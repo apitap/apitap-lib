@@ -1282,6 +1282,384 @@ async fn run_group(
     // behind and every later run of the table was refused over a drain that
     // never started. `e2e_state_contract.py` caught exactly that.
     let out = async {
+        if let Dest::Ice(ice) = dest.as_ref() {
+            use crate::logbased::ice_recovery;
+
+            let group_sig = ice_recovery::bootstrap_group_sig(
+                ctxs.iter().map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+            );
+            let pairs: Vec<(&str, &str)> = ctxs
+                .iter()
+                .map(|c| (c.dest_table.as_str(), c.source_id.as_str()))
+                .collect();
+            let pending_pairs: Vec<(String, String)> = ctxs
+                .iter()
+                .map(|c| (c.dest_table.clone(), c.source_id.clone()))
+                .collect();
+            let mut wms = Vec::with_capacity(ctxs.len());
+            let mut before = Vec::with_capacity(ctxs.len());
+            let mut member_states = Vec::with_capacity(ctxs.len());
+            for c in &ctxs {
+                let (wm, raw_pending) =
+                    ice.read_bootstrap_member(&c.dest_table, &c.source_id).await?;
+                if wm.is_some() {
+                    dest.precheck_mode(&c.dest_table, opts.changelog).await?;
+                }
+                let wm_u64 = wm.map(|w| w.get());
+                wms.push(wm);
+                before.push((wm_u64, raw_pending.clone()));
+                member_states.push(ice_recovery::IceMemberState {
+                    dest_table: c.dest_table.clone(),
+                    qualified: c.qualified.clone(),
+                    source_id: c.source_id.clone(),
+                    watermark: wm_u64,
+                    raw_pending,
+                    current_relid: Some(c.relid),
+                });
+            }
+            let have: Vec<&TableCtx> = ctxs
+                .iter()
+                .zip(&wms)
+                .filter(|(_, w)| w.is_some())
+                .map(|(c, _)| c)
+                .collect();
+            let existing = existing_slots(&src, &[slot_new.as_str(), slot_legacy.as_str()]).await?;
+            let (slot_owned, slot_exists) = if have.is_empty() {
+                (slot_new.clone(), false)
+            } else if existing.iter().any(|(n, _)| n == &slot_new) {
+                (slot_new.clone(), true)
+            } else if existing.iter().any(|(n, _)| n == &slot_legacy) {
+                (slot_legacy.clone(), true)
+            } else {
+                (slot_new.clone(), false)
+            };
+            let plan = ice_recovery::classify_ice_startup(
+                &member_states,
+                &group_sig,
+                &ice_recovery::IceEngine::Postgres {
+                    slot_owned: slot_owned.clone(),
+                    slot_new: slot_new.clone(),
+                    slot_exists,
+                },
+            );
+            let slot = &slot_owned;
+            let publication = format!("{slot_owned}_pub");
+            match plan {
+                ice_recovery::IceStartupPlan::NormalBootstrap => {
+                    preflight_pg_bootstrap(&src, &dest, &ctxs).await?;
+                    ensure_publication(&src, &publication, &qualified_all, &[], gencols).await?;
+                    crate::logbased::pgpeek::ensure_shard_publications(
+                        &src,
+                        &publication,
+                        &ctxs,
+                        &dest,
+                        opts.changelog,
+                        budget_denom,
+                        gencols,
+                    )
+                    .await;
+                    let r = bootstrap_group(
+                        src_url,
+                        dst_url,
+                        opts,
+                        &tenure,
+                        &src,
+                        slot,
+                        &publication,
+                        &ctxs,
+                        budget_denom,
+                        Some((&group_sig, &slot_new)),
+                    )
+                    .await?;
+                    for c in &ctxs {
+                        dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
+                            .await?;
+                    }
+                    ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
+                    return Ok(r);
+                }
+                ice_recovery::IceStartupPlan::SourceIdentityMismatch(
+                    ice_recovery::IdentityMismatch::PgRecreated {
+                        qualified,
+                        dest_table,
+                        was,
+                        now,
+                    },
+                ) => {
+                    return Err(recreated(&qualified, &dest_table, was, now));
+                }
+                ice_recovery::IceStartupPlan::SourceIdentityMismatch(
+                    ice_recovery::IdentityMismatch::MysqlDifferentServer { qualified },
+                ) => {
+                    return Err(ice_recovery::mysql_different_server_err(&qualified));
+                }
+                ice_recovery::IceStartupPlan::ResumeAfterPendingBootstrap { .. } => {
+                    let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
+                        .await?;
+                    crate::logbased::pgpeek::ensure_shard_publications(
+                        &src,
+                        &publication,
+                        &ctxs,
+                        &dest,
+                        opts.changelog,
+                        budget_denom,
+                        gencols,
+                    )
+                    .await;
+                    for c in &ctxs {
+                        dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
+                            .await?;
+                    }
+                    ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
+                    let _draining = DrainingGuard::enter();
+                    let floors: Vec<u64> =
+                        wms.iter().map(|w| w.expect("all present").get()).collect();
+                    let wm = *floors.iter().min().expect("nonempty");
+                    let first = drain_group(
+                        src_url,
+                        &src,
+                        tenure.clone(),
+                        slot,
+                        &publication,
+                        &ctxs,
+                        wm,
+                        floors,
+                        opts.changelog,
+                        budget_denom,
+                        false,
+                    )
+                    .await;
+                    return match first {
+                        Err(Error::Transfer(m))
+                            if m.contains(crate::logbased::drain::BINARY_HISTORIC)
+                                && crate::wire::walsender::pg_binary_setting().is_none() =>
+                        {
+                            crate::progress::note(&format!(
+                                "{m} — draining this run on text instead"
+                            ));
+                            let mut floors = Vec::with_capacity(ctxs.len());
+                            for c in &ctxs {
+                                let w = dest.read_state(&c.dest_table, &c.source_id).await?;
+                                floors.push(
+                                    w.ok_or_else(|| {
+                                        Error::Transfer(format!(
+                                            "log_based: {}: state row vanished during the run",
+                                            c.dest_table
+                                        ))
+                                    })?
+                                    .get(),
+                                );
+                            }
+                            let wm = *floors.iter().min().expect("nonempty");
+                            wait_slot_inactive(&src, slot).await;
+                            drain_group(
+                                src_url,
+                                &src,
+                                tenure.clone(),
+                                slot,
+                                &publication,
+                                &ctxs,
+                                wm,
+                                floors,
+                                opts.changelog,
+                                budget_denom,
+                                true,
+                            )
+                            .await
+                        }
+                        r => r,
+                    };
+                }
+                ice_recovery::IceStartupPlan::RecoverByRecopy { reason, old_slots } => {
+                    let clear_items: Vec<(String, String, Vec<String>)> = ctxs
+                        .iter()
+                        .map(|c| (c.dest_table.clone(), c.source_id.clone(), Vec::new()))
+                        .collect();
+                    let new_pub = format!("{slot_new}_pub");
+                    let src_ref = &src;
+                    let dest_ref: &Dest = &dest;
+                    let ctxs_ref: &[TableCtx] = &ctxs;
+                    let qualified_ref: &[&str] = &qualified_all;
+                    let tenure_ref: &Tenure<Dest> = &tenure;
+                    let group_sig_ref: &str = group_sig.as_str();
+                    let slot_new_ref = slot_new.as_str();
+                    let new_pub_ref = new_pub.as_str();
+                    let r = ice_recovery::recover_pg_group_step(
+                        ice,
+                        &pairs,
+                        &before,
+                        &clear_items,
+                        slot_new_ref,
+                        &reason,
+                        &old_slots,
+                        ice_recovery::RECOVERY_REREAD_DELAY,
+                        || async move {
+                            sqlx::query_scalar::<_, bool>(
+                                "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+                            )
+                            .bind(slot_new_ref)
+                            .fetch_optional(src_ref)
+                            .await
+                            .map_err(db_err)
+                        },
+                        || wait_slot_inactive(src_ref, slot_new_ref),
+                        || async move {
+                            sqlx::query("SELECT pg_drop_replication_slot($1)")
+                                .bind(slot_new_ref)
+                                .execute(src_ref)
+                                .await
+                                .map_err(db_err)?;
+                            Ok(())
+                        },
+                        || async move {
+                            preflight_pg_bootstrap(src_ref, dest_ref, ctxs_ref).await?;
+                            ensure_publication(src_ref, new_pub_ref, qualified_ref, &[], gencols)
+                                .await?;
+                            crate::logbased::pgpeek::ensure_shard_publications(
+                                src_ref,
+                                new_pub_ref,
+                                ctxs_ref,
+                                dest_ref,
+                                opts.changelog,
+                                budget_denom,
+                                gencols,
+                            )
+                            .await;
+                            Ok(())
+                        },
+                        || {
+                            bootstrap_group(
+                                src_url,
+                                dst_url,
+                                opts,
+                                tenure_ref,
+                                src_ref,
+                                slot_new_ref,
+                                new_pub_ref,
+                                ctxs_ref,
+                                budget_denom,
+                                Some((group_sig_ref, slot_new_ref)),
+                            )
+                        },
+                    )
+                    .await?;
+                    for c in &ctxs {
+                        dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
+                            .await?;
+                    }
+                    ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
+                    return Ok(r);
+                }
+                ice_recovery::IceStartupPlan::NormalDrain {
+                    strip_stale_pending,
+                } => {
+                    let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
+                        .await?;
+                    crate::logbased::pgpeek::ensure_shard_publications(
+                        &src,
+                        &publication,
+                        &ctxs,
+                        &dest,
+                        opts.changelog,
+                        budget_denom,
+                        gencols,
+                    )
+                    .await;
+                    let _draining = DrainingGuard::enter();
+                    check_source_rels(&dest, &ctxs).await?;
+                    ice_recovery::strip_stale_bootstrap_pending(ice, &strip_stale_pending).await;
+                    let floors: Vec<u64> =
+                        wms.iter().map(|w| w.expect("all present").get()).collect();
+                    let wm = *floors.iter().min().expect("nonempty");
+                    let first = drain_group(
+                        src_url,
+                        &src,
+                        tenure.clone(),
+                        slot,
+                        &publication,
+                        &ctxs,
+                        wm,
+                        floors,
+                        opts.changelog,
+                        budget_denom,
+                        false,
+                    )
+                    .await;
+                    return match first {
+                        Err(Error::Transfer(m))
+                            if m.contains(crate::logbased::drain::BINARY_HISTORIC)
+                                && crate::wire::walsender::pg_binary_setting().is_none() =>
+                        {
+                            crate::progress::note(&format!(
+                                "{m} — draining this run on text instead"
+                            ));
+                            let mut floors = Vec::with_capacity(ctxs.len());
+                            for c in &ctxs {
+                                let w = dest.read_state(&c.dest_table, &c.source_id).await?;
+                                floors.push(
+                                    w.ok_or_else(|| {
+                                        Error::Transfer(format!(
+                                            "log_based: {}: state row vanished during the run",
+                                            c.dest_table
+                                        ))
+                                    })?
+                                    .get(),
+                                );
+                            }
+                            let wm = *floors.iter().min().expect("nonempty");
+                            wait_slot_inactive(&src, slot).await;
+                            drain_group(
+                                src_url,
+                                &src,
+                                tenure.clone(),
+                                slot,
+                                &publication,
+                                &ctxs,
+                                wm,
+                                floors,
+                                opts.changelog,
+                                budget_denom,
+                                true,
+                            )
+                            .await
+                        }
+                        r => r,
+                    };
+                }
+                ice_recovery::IceStartupPlan::TornGroupRefusal => {
+                    let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
+                        .await?;
+                    crate::logbased::pgpeek::ensure_shard_publications(
+                        &src,
+                        &publication,
+                        &ctxs,
+                        &dest,
+                        opts.changelog,
+                        budget_denom,
+                        gencols,
+                    )
+                    .await;
+                    let missing: Vec<&str> = ctxs
+                        .iter()
+                        .zip(&wms)
+                        .filter(|(_, w)| w.is_none())
+                        .map(|(c, _)| c.dest_table.as_str())
+                        .collect();
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: the group has state for {} of {} tables (missing: {}) — \
+                         group membership changed, or a bootstrap was interrupted. Clear \
+                         the group's state rows (and drop slot {slot}) to re-bootstrap",
+                        have.len(),
+                        ctxs.len(),
+                        missing.join(", ")
+                    )));
+                }
+            }
+        }
+
         // Per-table watermarks: all absent = fresh bootstrap; all present = drain
         // from the group minimum; a mix is a torn group — refuse loudly.
         let mut wms = Vec::with_capacity(ctxs.len());
@@ -1376,6 +1754,7 @@ async fn run_group(
                 &publication,
                 &ctxs,
                 budget_denom,
+                None,
             )
             .await?;
             for c in &ctxs {
@@ -1539,18 +1918,7 @@ async fn run_group_mysql(
         let marker_id = format!("server-identity:{}", c.source_id);
         match dest.read_state(&c.dest_table, &marker_id).await? {
             Some(prev) if prev.get() != server => {
-                return Err(Error::InvalidInput(format!(
-                    "log_based: {} was last drained from a DIFFERENT MySQL server than \
-                     the one this URL now reaches. A binlog (file, position) is only \
-                     meaningful on the server that wrote it, so resuming here would \
-                     read unrelated changes at the stored coordinate and report \
-                     success. If the source really did move — a promoted replica, a \
-                     restored backup, a failover — clear this table's apitap state on \
-                     the destination and re-run, which bootstraps it against the new \
-                     server. If it did not, check that the URL still points where you \
-                     think it does.",
-                    c.qualified
-                )));
+                return Err(crate::logbased::ice_recovery::mysql_different_server_err(&c.qualified));
             }
             Some(_) => {}
             None => adopt.push((c.dest_table.clone(), marker_id)),
@@ -1575,6 +1943,124 @@ async fn run_group_mysql(
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_mysql_bootstrap(
+        src_url: &str,
+        dst_url: &str,
+        opts: &TransferOptions,
+        pool: &sqlx::MySqlPool,
+        dest: &Arc<Dest>,
+        tenure: &Arc<Tenure<Dest>>,
+        ctxs: &[myrun::MyCtx],
+        server: u64,
+        ice_group_sig: &str,
+        with_ice_pending: bool,
+    ) -> Result<Vec<(u64, usize)>> {
+        preflight_my_bootstrap(dest, ctxs).await?;
+        let su = src_url.to_string();
+        let du = dst_url.to_string();
+        let run_c = tenure.run().clone();
+        let (mark, bootstrap_cols, out) = myrun::bootstrap(pool, ctxs, opts, |table_arg, mut o2| {
+            if let Some(c) = ctxs.iter().find(|c| c.table_arg == table_arg) {
+                if !opts.changelog {
+                    if let (_, Some(ob)) = ddl_for(opts, &c.table_arg, &c.qualified) {
+                        o2.order_by = Some(ob.to_string());
+                    }
+                }
+                dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
+            }
+            let (su, du, r) = (su.clone(), du.clone(), run_c.clone());
+            let dest = dest.clone();
+            async move {
+                let _turn = bootstrap_turn(&dest).await;
+                let rep =
+                    Box::pin(crate::transfer_within(&r, &su, &du, &table_arg, &o2, 1)).await?;
+                Ok((rep.rows, rep.parallel))
+            }
+        })
+        .await?;
+        if opts.changelog {
+            for c in ctxs.iter() {
+                let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                dest.validate_changelog_ddl(&c.dest_table, pb, ob).await?;
+            }
+        }
+        let mysnap_mark = if !opts.changelog
+            && ctxs.len() == 1
+            && matches!(dest.as_ref(), Dest::Ch(_) | Dest::Ice(_))
+        {
+            crate::logbased::mysnap::capture_bootstrap_marker(
+                pool,
+                &ctxs[0].qualified,
+                &ctxs[0].dest_table,
+                &ctxs[0].source_id,
+                mark,
+            )
+            .await
+        } else {
+            None
+        };
+        for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
+            let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+            let extra = mysnap_mark.clone();
+            let col_state_json =
+                mysource::MyColState::from_cols(&bcols, false, false).to_json();
+            let cols_mark = Watermark::SetText {
+                table: c.dest_table.clone(),
+                source_id: mysource::mysql_cols_source_id(&c.source_id),
+                value: col_state_json,
+            };
+            let finished = async {
+                let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
+                let m = dest
+                    .bootstrap_finish(
+                        &mut h.unit,
+                        &c.dest_table,
+                        &c.source_id,
+                        &c.pk_cols,
+                        mark,
+                        *rows,
+                        opts.changelog,
+                        pb,
+                        ob,
+                    )
+                    .await?;
+                if with_ice_pending {
+                    if let Unit::Ice(iu) = &mut h.unit {
+                        let marker = crate::sink::iceberg::BootstrapPendingMarker::new_mysql(
+                            ice_group_sig,
+                            mark,
+                            server,
+                        );
+                        iu.stage_raw_prop(
+                            &c.dest_table,
+                            crate::sink::iceberg::bootstrap_pending_prop_for(&c.source_id),
+                            marker.to_json(),
+                        );
+                    }
+                }
+                let mut wmarks = Vec::with_capacity(3);
+                wmarks.push(m);
+                wmarks.push(cols_mark);
+                if let Some(ex) = extra {
+                    wmarks.push(ex);
+                }
+                tenure.close(h, wmarks).await
+            }
+            .await;
+            if let Err(e) = finished {
+                clear_group(
+                    tenure,
+                    ctxs.iter()
+                        .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+                )
+                .await;
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
+
     // THE TENURE — the MySQL twin of the Postgres path above, for the same
     // reason and with the same artifact. (resolve_names already ran, above
     // the server-identity check — this lane's earliest parts ask.)
@@ -1585,134 +2071,204 @@ async fn run_group_mysql(
     // EVERY exit — a drain that fails for any reason must not leave its lock
     // behind for the next run to refuse over.
     let out = async {
-        // State arbitration mirrors the Postgres path: all-absent bootstraps,
-        // all-present drains, a mix is a torn group.
         let mut marks = Vec::with_capacity(ctxs.len());
-        for c in &ctxs {
-            let m = dest.read_state(&c.dest_table, &c.source_id).await?;
-            if m.is_some() {
-                dest.precheck_mode(&c.dest_table, opts.changelog).await?;
+        let mut ice_bootstrap_plan = None;
+        let mut ice_pending_pairs: Vec<(String, String)> = Vec::new();
+        let mut ice_before: Vec<(Option<u64>, Option<String>)> = Vec::new();
+        let mut ice_group_sig = String::new();
+        if let Dest::Ice(ice) = dest.as_ref() {
+            use crate::logbased::ice_recovery;
+            ice_group_sig = ice_recovery::bootstrap_group_sig(
+                ctxs.iter().map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+            );
+            ice_pending_pairs = ctxs
+                .iter()
+                .map(|c| (c.dest_table.clone(), c.source_id.clone()))
+                .collect();
+            let mut member_states = Vec::with_capacity(ctxs.len());
+            for c in &ctxs {
+                let (m, raw_pending) =
+                    ice.read_bootstrap_member(&c.dest_table, &c.source_id).await?;
+                if m.is_some() {
+                    dest.precheck_mode(&c.dest_table, opts.changelog).await?;
+                }
+                let wm_u64 = m.map(|w| w.get());
+                marks.push(m);
+                ice_before.push((wm_u64, raw_pending.clone()));
+                member_states.push(ice_recovery::IceMemberState {
+                    dest_table: c.dest_table.clone(),
+                    qualified: c.qualified.clone(),
+                    source_id: c.source_id.clone(),
+                    watermark: wm_u64,
+                    raw_pending,
+                    current_relid: None,
+                });
             }
-            marks.push(m);
+            ice_bootstrap_plan = Some(ice_recovery::classify_ice_startup(
+                &member_states,
+                &ice_group_sig,
+                &ice_recovery::IceEngine::Mysql { server_id: server },
+            ));
+        } else {
+            // State arbitration mirrors the Postgres path: all-absent bootstraps,
+            // all-present drains, a mix is a torn group.
+            for c in &ctxs {
+                let m = dest.read_state(&c.dest_table, &c.source_id).await?;
+                if m.is_some() {
+                    dest.precheck_mode(&c.dest_table, opts.changelog).await?;
+                }
+                marks.push(m);
+            }
         }
         let present = marks.iter().filter(|m| m.is_some()).count();
-        if present != 0 && present != marks.len() {
-            let missing: Vec<&str> = ctxs
-                .iter()
-                .zip(&marks)
-                .filter(|(_, m)| m.is_none())
-                .map(|(c, _)| c.qualified.as_str())
-                .collect();
-            return Err(Error::Transfer(format!(
-                "log_based: torn group — these members have no watermark: {}. \
-                 Clear the group's state rows to re-bootstrap all of them",
-                missing.join(", ")
-            )));
-        }
 
-        if present == 0 {
-            preflight_my_bootstrap(&dest, &ctxs).await?;
-            // The full load is a nested run, exactly as on the Postgres path:
-            // the tenure is held through the load and every finish, and the
-            // release below is the only one.
-            let su = src_url.to_string();
-            let du = dst_url.to_string();
-            let run_c = tenure.run().clone();
-            let (mark, bootstrap_cols, out) = myrun::bootstrap(&pool, &ctxs, opts, |table_arg, mut o2| {
-                // The Postgres bootstrap defaults a ClickHouse ORDER BY to the
-                // key; this one never did, so a composite or text key landed
-                // ORDER BY tuple(): every window's delete scanned the table, and
-                // a Replacing engine collapsed all rows toward one (D16).
-                if let Some(c) = ctxs.iter().find(|c| c.table_arg == table_arg) {
-                    if !opts.changelog {
-                        if let (_, Some(ob)) = ddl_for(opts, &c.table_arg, &c.qualified) {
-                            o2.order_by = Some(ob.to_string());
-                        }
-                    }
-                    dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
-                }
-                let (su, du, r) = (su.clone(), du.clone(), run_c.clone());
-                let dest = dest.clone();
-                async move {
-                    let _turn = bootstrap_turn(&dest).await;
-                    // The MySQL lane is one group per process (slots is
-                    // Postgres-only), so nothing ever drains beside this
-                    // load: the share is undivided, by construction.
-                    let rep =
-                        Box::pin(crate::transfer_within(&r, &su, &du, &table_arg, &o2, 1)).await?;
-                    Ok((rep.rows, rep.parallel))
-                }
-            })
-            .await?;
-            if opts.changelog {
-                for c in ctxs.iter() {
-                    let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
-                    dest.validate_changelog_ddl(&c.dest_table, pb, ob).await?;
-                }
-            }
-            let mysnap_mark = if !opts.changelog
-                && ctxs.len() == 1
-                && matches!(dest.as_ref(), Dest::Ch(_) | Dest::Ice(_))
-            {
-                    crate::logbased::mysnap::capture_bootstrap_marker(
+        if let (Some(plan), Dest::Ice(ice)) = (ice_bootstrap_plan, dest.as_ref()) {
+            use crate::logbased::ice_recovery;
+            match plan {
+                ice_recovery::IceStartupPlan::NormalBootstrap => {
+                    let out = run_mysql_bootstrap(
+                        src_url,
+                        dst_url,
+                        opts,
                         &pool,
-                        &ctxs[0].qualified,
-                        &ctxs[0].dest_table,
-                        &ctxs[0].source_id,
-                        mark,
-                    )
-                    .await
-                } else {
-                    None
-                };
-            for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
-                let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
-                let extra = mysnap_mark.clone();
-                let col_state_json =
-                    mysource::MyColState::from_cols(&bcols, false, false).to_json();
-                let cols_mark = Watermark::SetText {
-                    table: c.dest_table.clone(),
-                    source_id: mysource::mysql_cols_source_id(&c.source_id),
-                    value: col_state_json,
-                };
-                let finished = async {
-                    let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
-                    let m = dest
-                        .bootstrap_finish(
-                            &mut h.unit,
-                            &c.dest_table,
-                            &c.source_id,
-                            &c.pk_cols,
-                            mark,
-                            *rows,
-                            opts.changelog,
-                            pb,
-                            ob,
-                        )
-                        .await?;
-                    let mut wmarks = Vec::with_capacity(3);
-                    wmarks.push(m);
-                    wmarks.push(cols_mark);
-                    if let Some(ex) = extra {
-                        wmarks.push(ex);
-                    }
-                    tenure.close(h, wmarks).await
-                }
-                .await;
-                if let Err(e) = finished {
-                    // Same rollback as the Postgres group: a half-written group is
-                    // worse than no group, because the next run refuses it.
-                    clear_group(
+                        &dest,
                         &tenure,
-                        ctxs.iter()
-                            .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+                        &ctxs,
+                        server,
+                        &ice_group_sig,
+                        true,
                     )
-                    .await;
-                    return Err(e);
+                    .await?;
+                    stamp(&tenure, &adopt, server).await?;
+                    ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
+                    return Ok(out);
+                }
+                ice_recovery::IceStartupPlan::SourceIdentityMismatch(
+                    ice_recovery::IdentityMismatch::MysqlDifferentServer { qualified },
+                ) => {
+                    return Err(ice_recovery::mysql_different_server_err(&qualified));
+                }
+                ice_recovery::IceStartupPlan::SourceIdentityMismatch(
+                    ice_recovery::IdentityMismatch::PgRecreated {
+                        qualified,
+                        dest_table,
+                        was,
+                        now,
+                    },
+                ) => {
+                    return Err(recreated(&qualified, &dest_table, was, now));
+                }
+                ice_recovery::IceStartupPlan::ResumeAfterPendingBootstrap { .. } => {
+                    stamp(&tenure, &adopt, server).await?;
+                    ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
+                }
+                ice_recovery::IceStartupPlan::RecoverByRecopy { reason, .. } => {
+                    let pairs: Vec<(&str, &str)> = ctxs
+                        .iter()
+                        .map(|c| (c.dest_table.as_str(), c.source_id.as_str()))
+                        .collect();
+                    let clear_items: Vec<(String, String, Vec<String>)> = ctxs
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.dest_table.clone(),
+                                c.source_id.clone(),
+                                ice_recovery::extra_recovery_source_ids_mysql(&c.source_id),
+                            )
+                        })
+                        .collect();
+                    let pool_ref = &pool;
+                    let dest_ref = &dest;
+                    let tenure_ref = &tenure;
+                    let ctxs_ref: &[myrun::MyCtx] = &ctxs;
+                    let sig_ref: &str = ice_group_sig.as_str();
+                    let out = ice_recovery::recover_mysql_group_step(
+                        ice,
+                        &pairs,
+                        &ice_before,
+                        &clear_items,
+                        &reason,
+                        ice_recovery::RECOVERY_REREAD_DELAY,
+                        || {
+                            run_mysql_bootstrap(
+                                src_url,
+                                dst_url,
+                                opts,
+                                pool_ref,
+                                dest_ref,
+                                tenure_ref,
+                                ctxs_ref,
+                                server,
+                                sig_ref,
+                                true,
+                            )
+                        },
+                    )
+                    .await?;
+                    let adopt_all: Vec<(String, String)> = ctxs
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.dest_table.clone(),
+                                format!("server-identity:{}", c.source_id),
+                            )
+                        })
+                        .collect();
+                    stamp(&tenure, &adopt_all, server).await?;
+                    ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
+                    return Ok(out);
+                }
+                ice_recovery::IceStartupPlan::NormalDrain {
+                    strip_stale_pending,
+                } => {
+                    ice_recovery::strip_stale_bootstrap_pending(ice, &strip_stale_pending).await;
+                }
+                ice_recovery::IceStartupPlan::TornGroupRefusal => {
+                    let missing: Vec<&str> = ctxs
+                        .iter()
+                        .zip(&marks)
+                        .filter(|(_, m)| m.is_none())
+                        .map(|(c, _)| c.qualified.as_str())
+                        .collect();
+                    return Err(Error::Transfer(format!(
+                        "log_based: torn group — these members have no watermark: {}. \
+                         Clear the group's state rows to re-bootstrap all of them",
+                        missing.join(", ")
+                    )));
                 }
             }
-            stamp(&tenure, &adopt, server).await?;
-            return Ok(out);
+        } else {
+            if present != 0 && present != marks.len() {
+                let missing: Vec<&str> = ctxs
+                    .iter()
+                    .zip(&marks)
+                    .filter(|(_, m)| m.is_none())
+                    .map(|(c, _)| c.qualified.as_str())
+                    .collect();
+                return Err(Error::Transfer(format!(
+                    "log_based: torn group — these members have no watermark: {}. \
+                     Clear the group's state rows to re-bootstrap all of them",
+                    missing.join(", ")
+                )));
+            }
+
+            if present == 0 {
+                let out = run_mysql_bootstrap(
+                    src_url,
+                    dst_url,
+                    opts,
+                    &pool,
+                    &dest,
+                    &tenure,
+                    &ctxs,
+                    server,
+                    &ice_group_sig,
+                    false,
+                )
+                .await?;
+                stamp(&tenure, &adopt, server).await?;
+                return Ok(out);
+            }
         }
 
         // Armed for the incremental drain only — the bootstrap branch above returns
@@ -2332,6 +2888,7 @@ async fn preflight_my_bootstrap(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bootstrap_group(
     src_url: &str,
     dst_url: &str,
@@ -2342,6 +2899,7 @@ async fn bootstrap_group(
     publication: &str,
     ctxs: &[TableCtx],
     budget_denom: usize,
+    ice_pending: Option<(&str, &str)>,
 ) -> Result<Vec<(u64, usize)>> {
     let (dest, run) = (tenure.dest(), tenure.run());
     // A slot with no matching state is a leftover from an aborted bootstrap —
@@ -2549,6 +3107,19 @@ async fn bootstrap_group(
                         ob,
                     )
                     .await?;
+                if let (Some((group_sig, slot_name)), Unit::Ice(iu)) = (ice_pending, &mut h.unit) {
+                    let marker = crate::sink::iceberg::BootstrapPendingMarker::new_pg(
+                        group_sig,
+                        lsn,
+                        c.relid,
+                        slot_name,
+                    );
+                    iu.stage_raw_prop(
+                        &c.dest_table,
+                        crate::sink::iceberg::bootstrap_pending_prop_for(&c.source_id),
+                        marker.to_json(),
+                    );
+                }
                 let mut marks = Vec::with_capacity(3);
                 marks.push(m);
                 if let Some(ex) = extra {

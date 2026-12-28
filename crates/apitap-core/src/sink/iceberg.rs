@@ -4579,6 +4579,80 @@ pub(crate) async fn cdc_read_state(
     Ok(state_row_of(loaded.metadata.properties(), source_id))
 }
 
+/// Property key marking an in-progress initial CDC snapshot on Iceberg.
+/// Intentionally outside `apitap.watermark.*` so 0.75.20's fan-in guard
+/// (`k.starts_with("apitap.watermark.")`) never treats it as another source.
+pub(crate) fn bootstrap_pending_prop_for(source_id: &str) -> String {
+    format!("apitap.bootstrap-pending.{source_id}")
+}
+
+/// Proof payload stored under [`bootstrap_pending_prop_for`] during an initial
+/// `Dest::Ice` CDC bootstrap. Removed strictly after all N tables commit their
+/// watermark and source identity (`set_source_rel` / `stamp`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BootstrapPendingMarker {
+    pub v: u32,
+    pub group_sig: String,
+    pub lsn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<u64>,
+}
+
+impl BootstrapPendingMarker {
+    pub(crate) fn new_pg(group_sig: &str, lsn: u64, relid: u32, slot_name: &str) -> Self {
+        Self {
+            v: 1,
+            group_sig: group_sig.to_string(),
+            lsn,
+            relid: Some(relid),
+            slot_name: Some(slot_name.to_string()),
+            server_id: None,
+        }
+    }
+
+    pub(crate) fn new_mysql(group_sig: &str, lsn: u64, server_id: u64) -> Self {
+        Self {
+            v: 1,
+            group_sig: group_sig.to_string(),
+            lsn,
+            relid: None,
+            slot_name: None,
+            server_id: Some(server_id),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("BootstrapPendingMarker always serializes")
+    }
+
+    pub(crate) fn parse_pg(raw: &str) -> Option<Self> {
+        let m: Self = serde_json::from_str(raw).ok()?;
+        (m.v == 1
+            && !m.group_sig.is_empty()
+            && m.relid.is_some()
+            && m.slot_name.as_deref().is_some_and(|s| !s.is_empty()))
+        .then_some(m)
+    }
+
+    pub(crate) fn parse_mysql(raw: &str) -> Option<Self> {
+        let m: Self = serde_json::from_str(raw).ok()?;
+        (m.v == 1 && !m.group_sig.is_empty() && m.server_id.is_some()).then_some(m)
+    }
+}
+
+pub(crate) fn cdc_bootstrap_pending_from_meta(
+    meta: &TableMetadata,
+    source_id: &str,
+) -> Option<String> {
+    meta.properties()
+        .get(&bootstrap_pending_prop_for(source_id))
+        .cloned()
+}
+
 /// Props-only watermark write (bootstrap finish, and windows with no traffic
 /// for the table). No snapshot: the data did not change.
 /// Remove one source's CDC watermark properties. A failed group bootstrap must
@@ -4596,6 +4670,7 @@ pub(crate) async fn cdc_clear_watermark(
         wm_prop_for(source_id),
         cur_prop_for(source_id),
         rows_prop_for(source_id),
+        bootstrap_pending_prop_for(source_id),
     ]
     .into_iter()
     .filter(|k| meta.properties().contains_key(k))
@@ -4621,15 +4696,106 @@ pub(crate) async fn cdc_clear_watermark(
     }
 }
 
+/// Strict recovery clear for B316: removes the watermark, cursor, rows,
+/// `bootstrap-pending`, `source-relid`, and any extra source-id state rows
+/// (e.g. MySQL `server-identity:*`, `mysql-cols:*`, `mysnap-meta:*`) in ONE
+/// catalog commit, propagating BOTH `Conflict` and `Unknown` errors.
+pub(crate) async fn cdc_clear_bootstrap_recovery(
+    conn: &IcebergConn,
+    table: &str,
+    source_id: &str,
+    extra_source_ids: &[String],
+) -> Result<()> {
+    let Some(loaded) = conn.load_table(table).await? else {
+        return Ok(());
+    };
+    let meta = loaded.metadata;
+    let props = meta.properties();
+    let mut candidates = vec![
+        wm_prop_for(source_id),
+        cur_prop_for(source_id),
+        rows_prop_for(source_id),
+        bootstrap_pending_prop_for(source_id),
+        relid_prop_for(source_id),
+    ];
+    for extra in extra_source_ids {
+        candidates.push(wm_prop_for(extra));
+        candidates.push(cur_prop_for(extra));
+        candidates.push(rows_prop_for(extra));
+    }
+    let mut removals = Vec::new();
+    for k in candidates {
+        if props.contains_key(&k) && !removals.contains(&k) {
+            removals.push(k);
+        }
+    }
+    if removals.is_empty() {
+        return Ok(());
+    }
+    let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
+    match conn
+        .commit_table(
+            table,
+            &requirements,
+            &[TableUpdate::RemoveProperties { removals }],
+        )
+        .await?
+    {
+        CommitTry::Done => Ok(()),
+        CommitTry::Conflict => Err(Error::Transfer(format!(
+            "log_based: iceberg bootstrap recovery clear for '{table}' conflicted — \
+             was the table modified by another writer?"
+        ))),
+        CommitTry::Unknown(e) => Err(e),
+    }
+}
+
+/// Strictly remove `apitap.bootstrap-pending.<source_id>` from `table` once
+/// bootstrap (and source-identity stamping) has completed across the group.
+pub(crate) async fn cdc_remove_bootstrap_pending(
+    conn: &IcebergConn,
+    table: &str,
+    source_id: &str,
+) -> Result<Option<TableMetadata>> {
+    let Some(loaded) = conn.load_table(table).await? else {
+        return Ok(None);
+    };
+    let meta = loaded.metadata;
+    let key = bootstrap_pending_prop_for(source_id);
+    if !meta.properties().contains_key(&key) {
+        return Ok(Some(meta));
+    }
+    let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
+    match conn
+        .commit_table_meta(
+            table,
+            &requirements,
+            &[TableUpdate::RemoveProperties {
+                removals: vec![key],
+            }],
+        )
+        .await?
+    {
+        CommitTryMeta::Done(new_meta) => Ok(new_meta),
+        CommitTryMeta::Conflict => Err(Error::Transfer(format!(
+            "log_based: iceberg bootstrap-pending close for '{table}' conflicted — \
+             was the table modified by another writer?"
+        ))),
+        CommitTryMeta::Unknown(e) => Err(e),
+    }
+}
+
 /// Batched props-only watermark commit for one Iceberg table — collapses
-/// bootstrap's `(main, mysnap-meta)` or multi-source marks into ONE catalog POST.
-pub(crate) async fn cdc_set_watermarks(
+/// bootstrap's `(main, mysnap-meta, mysql-cols, bootstrap-pending)` or
+/// multi-source marks into ONE catalog POST.
+pub(crate) async fn cdc_set_watermarks_with_props(
     conn: &IcebergConn,
     table: &str,
     cached: Option<TableMetadata>,
     marks: &[(String, String, u64)],
+    extra_props: &[(String, String)],
 ) -> Result<Option<TableMetadata>> {
-    if marks.is_empty() {
+    if marks.is_empty() && extra_props.is_empty() {
         return Ok(None);
     }
     let meta = match cached {
@@ -4645,11 +4811,14 @@ pub(crate) async fn cdc_set_watermarks(
                 ))
             })?,
     };
-    let mut prop_updates = HashMap::with_capacity(marks.len() * 3);
+    let mut prop_updates = HashMap::with_capacity(marks.len() * 3 + extra_props.len());
     for (source_id, watermark, rows) in marks {
         prop_updates.insert(wm_prop_for(source_id), watermark.clone());
         prop_updates.insert(cur_prop_for(source_id), CDC_CURSOR.to_string());
         prop_updates.insert(rows_prop_for(source_id), rows.to_string());
+    }
+    for (k, v) in extra_props {
+        prop_updates.insert(k.clone(), v.clone());
     }
     let updates = vec![TableUpdate::SetProperties {
         updates: prop_updates,
@@ -4669,6 +4838,15 @@ pub(crate) async fn cdc_set_watermarks(
         // answer. Fail loudly; the caller's next run retries the stamp.
         CommitTryMeta::Unknown(e) => Err(e),
     }
+}
+
+pub(crate) async fn cdc_set_watermarks(
+    conn: &IcebergConn,
+    table: &str,
+    cached: Option<TableMetadata>,
+    marks: &[(String, String, u64)],
+) -> Result<Option<TableMetadata>> {
+    cdc_set_watermarks_with_props(conn, table, cached, marks, &[]).await
 }
 
 #[allow(dead_code)]

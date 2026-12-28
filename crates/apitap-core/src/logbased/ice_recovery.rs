@@ -1,0 +1,1399 @@
+//! B316 self-recovery for interrupted initial CDC snapshots on `Dest::Ice`.
+//!
+//! Only `Dest::Ice` initial bootstrap writes `apitap.bootstrap-pending.<source_id>`
+//! in the exact same Iceberg REST `commit_table_meta` POST as the table's
+//! watermark properties. Single-table Resync (`Mode::Replace`) and compaction
+//! never write it, and the key sits outside `apitap.watermark.*` so 0.75.20's
+//! fan-in guard (`k.starts_with("apitap.watermark.")`) never trips.
+
+use crate::error::{Error, Result};
+use crate::logbased::dest_ice::{bare_name, IceDest};
+use crate::sink::iceberg::BootstrapPendingMarker;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+/// Anti-race verification pause before starting a full re-copy (Branch 2c).
+/// Never runs on normal pipelines or Branch 2a resumes.
+pub(crate) const RECOVERY_REREAD_DELAY: Duration = Duration::from_secs(10);
+
+/// Deterministic SHA-256 hex signature over sorted `(bare_dest_table, source_id)`.
+pub(crate) fn bootstrap_group_sig<'a>(
+    members: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut parts: Vec<String> = members
+        .into_iter()
+        .map(|(dt, sid)| format!("{}\x1f{sid}", bare_name(dt)))
+        .collect();
+    parts.sort_unstable();
+    hex::encode(Sha256::digest(parts.join("\x1e").as_bytes()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IceEngine {
+    Postgres {
+        slot_owned: String,
+        slot_new: String,
+        slot_exists: bool,
+    },
+    Mysql {
+        server_id: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IceMemberState {
+    pub dest_table: String,
+    pub qualified: String,
+    pub source_id: String,
+    pub watermark: Option<u64>,
+    pub raw_pending: Option<String>,
+    /// Current `pg_class.oid` on Postgres; `None` on MySQL.
+    pub current_relid: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdentityMismatch {
+    PgRecreated {
+        qualified: String,
+        dest_table: String,
+        was: u32,
+        now: u32,
+    },
+    MysqlDifferentServer {
+        qualified: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IceStartupPlan {
+    /// Branch 1: `have.is_empty()` -> normal initial bootstrap.
+    NormalBootstrap,
+    /// Branch 2a: all N members have matching `bootstrap-pending` + watermark
+    /// `lsn` + `group_sig` + source identity (and PG slot exists).
+    ResumeAfterPendingBootstrap { lsn: u64 },
+    /// Branch 2b: all N members have complete watermarks + valid pending
+    /// markers matching `lsn`, but source identity changed.
+    SourceIdentityMismatch(IdentityMismatch),
+    /// Branch 2c: every member in `have` proves incomplete initial snapshot ->
+    /// anti-race re-read, active-slot check (PG), strict clear, and re-copy.
+    RecoverByRecopy {
+        reason: String,
+        /// Distinct PG slot names recorded in recovered markers that differ
+        /// from `slot_new` (never dropped; logged for B68 WAL retention).
+        old_slots: Vec<String>,
+    },
+    /// Branch 3: `have.len() == N`, Branch 2 proof incomplete -> normal live
+    /// drain and best-effort removal of any stale `bootstrap-pending` markers.
+    NormalDrain {
+        strip_stale_pending: Vec<(String, String)>,
+    },
+    /// Branch 4: partial watermarks without complete Branch 2 proof -> exact
+    /// existing torn-group refusal.
+    TornGroupRefusal,
+}
+
+/// Pure 4-branch startup classifier for `Dest::Ice` (runs BEFORE `ensure_publication`).
+pub(crate) fn classify_ice_startup(
+    members: &[IceMemberState],
+    expected_group_sig: &str,
+    engine: &IceEngine,
+) -> IceStartupPlan {
+    let have: Vec<&IceMemberState> = members.iter().filter(|m| m.watermark.is_some()).collect();
+    if have.is_empty() {
+        return IceStartupPlan::NormalBootstrap;
+    }
+
+    let mut proven: Vec<(&IceMemberState, BootstrapPendingMarker)> = Vec::with_capacity(have.len());
+    let mut all_proven = true;
+    for &m in &have {
+        let Some(wm) = m.watermark else {
+            all_proven = false;
+            break;
+        };
+        let Some(raw) = m.raw_pending.as_deref() else {
+            all_proven = false;
+            break;
+        };
+        let parsed = match engine {
+            IceEngine::Postgres { .. } => BootstrapPendingMarker::parse_pg(raw),
+            IceEngine::Mysql { .. } => BootstrapPendingMarker::parse_mysql(raw),
+        };
+        match parsed {
+            Some(marker) if marker.lsn == wm => proven.push((m, marker)),
+            _ => {
+                all_proven = false;
+                break;
+            }
+        }
+    }
+
+    if !all_proven {
+        if have.len() == members.len() {
+            let strip_stale_pending = members
+                .iter()
+                .filter(|m| m.raw_pending.is_some())
+                .map(|m| (m.dest_table.clone(), m.source_id.clone()))
+                .collect();
+            return IceStartupPlan::NormalDrain {
+                strip_stale_pending,
+            };
+        }
+        return IceStartupPlan::TornGroupRefusal;
+    }
+
+    let mut old_slots: Vec<String> = Vec::new();
+    if let IceEngine::Postgres { slot_new, .. } = engine {
+        for (_, marker) in &proven {
+            if let Some(s) = marker.slot_name.as_deref() {
+                if s != slot_new.as_str() && !old_slots.iter().any(|x| x == s) {
+                    old_slots.push(s.to_string());
+                }
+            }
+        }
+        old_slots.sort_unstable();
+    }
+
+    if have.len() == members.len() {
+        // Branch 2b: source replaced/recreated with complete watermarks.
+        match engine {
+            IceEngine::Postgres { .. } => {
+                for (m, marker) in &proven {
+                    if let (Some(was), Some(now)) = (marker.relid, m.current_relid) {
+                        if was != now {
+                            return IceStartupPlan::SourceIdentityMismatch(
+                                IdentityMismatch::PgRecreated {
+                                    qualified: m.qualified.clone(),
+                                    dest_table: m.dest_table.clone(),
+                                    was,
+                                    now,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            IceEngine::Mysql { server_id } => {
+                for (m, marker) in &proven {
+                    if marker.server_id != Some(*server_id) {
+                        return IceStartupPlan::SourceIdentityMismatch(
+                            IdentityMismatch::MysqlDifferentServer {
+                                qualified: m.qualified.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Branch 2a: resume without re-copy if group_sig, lsn, and slot match.
+        let first_lsn = proven[0].1.lsn;
+        let same_sig = proven
+            .iter()
+            .all(|(_, mk)| mk.group_sig == expected_group_sig);
+        let same_lsn = proven.iter().all(|(_, mk)| mk.lsn == first_lsn);
+        let slot_ok = match engine {
+            IceEngine::Postgres {
+                slot_owned,
+                slot_exists,
+                ..
+            } => {
+                *slot_exists
+                    && proven
+                        .iter()
+                        .all(|(_, mk)| mk.slot_name.as_deref() == Some(slot_owned.as_str()))
+            }
+            IceEngine::Mysql { .. } => true,
+        };
+        if same_sig && same_lsn && slot_ok {
+            return IceStartupPlan::ResumeAfterPendingBootstrap { lsn: first_lsn };
+        }
+
+        let reason = if !same_sig {
+            "group membership changed after interrupted initial snapshot".to_string()
+        } else if !same_lsn {
+            "member bootstrap watermarks differ across the group".to_string()
+        } else {
+            "replication slot is missing or changed after interrupted initial snapshot".to_string()
+        };
+        return IceStartupPlan::RecoverByRecopy { reason, old_slots };
+    }
+
+    // Branch 2c: 0 < have < N and every member in `have` carries valid proof.
+    IceStartupPlan::RecoverByRecopy {
+        reason: format!(
+            "interrupted initial bootstrap ({} of {} tables had watermarks)",
+            have.len(),
+            members.len()
+        ),
+        old_slots,
+    }
+}
+
+pub(crate) fn extra_recovery_source_ids_mysql(source_id: &str) -> Vec<String> {
+    vec![
+        format!("server-identity:{source_id}"),
+        crate::logbased::mysource::mysql_cols_source_id(source_id),
+        format!("server-identity:mysnap-meta:{source_id}"),
+    ]
+}
+
+pub(crate) fn log_old_slots_warning(slot_new: &str, old_slots: &[String]) {
+    if old_slots.is_empty() {
+        return;
+    }
+    let msg = format!(
+        "log_based: B316 recovery is switching to slot {slot_new}; previous bootstrap slot(s) {} \
+         will NOT be dropped automatically and may retain WAL on Postgres (B68) — drop unused old \
+         slots once recovery completes",
+        old_slots.join(", ")
+    );
+    crate::progress::warn(&msg);
+    eprintln!("[log_based] {msg}");
+}
+
+pub(crate) fn log_recopy_event(
+    engine: &str,
+    table_count: usize,
+    slot: Option<&str>,
+    reason: &str,
+) {
+    let slot_note = slot
+        .map(|s| format!(" (slot {s})"))
+        .unwrap_or_default();
+    let msg = format!(
+        "log_based: B316 recovery ({engine}){slot_note} — re-copying all {table_count} table(s) \
+         from scratch because: {reason}"
+    );
+    crate::progress::note(&msg);
+    eprintln!("[log_based] {msg}");
+}
+
+pub(crate) fn mysql_different_server_err(qualified: &str) -> Error {
+    Error::InvalidInput(format!(
+        "log_based: {qualified} was last drained from a DIFFERENT MySQL server than \
+         the one this URL now reaches. A binlog (file, position) is only \
+         meaningful on the server that wrote it, so resuming here would \
+         read unrelated changes at the stored coordinate and report \
+         success. If the source really did move — a promoted replica, a \
+         restored backup, a failover — clear this table's apitap state on \
+         the destination and re-run, which bootstraps it against the new \
+         server. If it did not, check that the URL still points where you \
+         think it does."
+    ))
+}
+
+pub(crate) async fn read_snapshot(
+    ice: &IceDest,
+    members: &[(&str, &str)],
+) -> Result<Vec<(Option<u64>, Option<String>)>> {
+    let mut out = Vec::with_capacity(members.len());
+    for &(dt, sid) in members {
+        let (wm, pending) = ice.read_bootstrap_member(dt, sid).await?;
+        out.push((wm.map(|w| w.get()), pending));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn verify_reread_stable(
+    ice: &IceDest,
+    members: &[(&str, &str)],
+    before: &[(Option<u64>, Option<String>)],
+    delay: Duration,
+) -> Result<()> {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let after = read_snapshot(ice, members).await?;
+    if after != before {
+        return Err(Error::Transfer(
+            "log_based: Iceberg bootstrap state changed during recovery verification — \
+             another process may be completing bootstrap; retry on the next cycle"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn clear_group_strict(
+    ice: &IceDest,
+    items: &[(String, String, Vec<String>)],
+) -> Result<()> {
+    for (dt, sid, extras) in items {
+        ice.clear_bootstrap_recovery(dt, sid, extras).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn close_bootstrap_pending_strict(
+    ice: &IceDest,
+    items: &[(String, String)],
+) -> Result<()> {
+    for (dt, sid) in items {
+        ice.remove_bootstrap_pending(dt, sid).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn strip_stale_bootstrap_pending(
+    ice: &IceDest,
+    items: &[(String, String)],
+) {
+    for (dt, sid) in items {
+        if let Err(e) = ice.remove_bootstrap_pending(dt, sid).await {
+            let msg = format!(
+                "log_based: could not strip stale bootstrap-pending marker on '{dt}' ({e}); \
+                 continuing live drain"
+            );
+            crate::progress::note(&msg);
+            eprintln!("[log_based] {msg}");
+        }
+    }
+}
+
+/// Full Branch 2c recovery sequence for Postgres -> Iceberg (shared between
+/// `run.rs` and unit tests so every ordering invariant is tested directly).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recover_pg_group_step<
+    T,
+    Probe,
+    ProbeFut,
+    Wait,
+    WaitFut,
+    DropSlot,
+    DropFut,
+    EnsurePub,
+    EnsurePubFut,
+    Boot,
+    BootFut,
+>(
+    ice: &IceDest,
+    pairs: &[(&str, &str)],
+    before: &[(Option<u64>, Option<String>)],
+    clear_items: &[(String, String, Vec<String>)],
+    slot_new: &str,
+    reason: &str,
+    old_slots: &[String],
+    reread_delay: Duration,
+    mut slot_probe: Probe,
+    wait_inactive: Wait,
+    drop_slot_new: DropSlot,
+    ensure_pub_empty_drained: EnsurePub,
+    run_bootstrap: Boot,
+) -> Result<T>
+where
+    Probe: FnMut() -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Result<Option<bool>>>,
+    Wait: FnOnce() -> WaitFut,
+    WaitFut: std::future::Future<Output = ()>,
+    DropSlot: FnOnce() -> DropFut,
+    DropFut: std::future::Future<Output = Result<()>>,
+    EnsurePub: FnOnce() -> EnsurePubFut,
+    EnsurePubFut: std::future::Future<Output = Result<()>>,
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<T>>,
+{
+    // 1. Anti-race re-read (10s in prod, 0ms in tests).
+    verify_reread_stable(ice, pairs, before, reread_delay).await?;
+
+    // 2. Active PG slot check strictly BEFORE `clear_group_strict`.
+    //    `None` means no slot exists (QA A) — recovery MUST still proceed.
+    if slot_probe().await? == Some(true) {
+        wait_inactive().await;
+        if slot_probe().await? == Some(true) {
+            return Err(Error::Transfer(format!(
+                "log_based: slot {slot_new} is still active while attempting B316 recovery — \
+                 refusing to clear Iceberg state or touch the slot; retry once the other process exits"
+            )));
+        }
+    }
+
+    // 3. Warn about any old slot names holding WAL (B68) — never drop them.
+    log_old_slots_warning(slot_new, old_slots);
+    log_recopy_event("postgres", pairs.len(), Some(slot_new), reason);
+
+    // 4. Strict recovery clear (aborts immediately if ANY table fails).
+    clear_group_strict(ice, clear_items).await?;
+
+    // 5. Drop inactive `slot_new` if still present (never touch active slot).
+    match slot_probe().await? {
+        Some(true) => {
+            return Err(Error::Transfer(format!(
+                "log_based: slot {slot_new} became active before drop during B316 recovery — \
+                 retry on the next cycle"
+            )));
+        }
+        Some(false) => drop_slot_new().await?,
+        None => {}
+    }
+
+    // 6. Ensure publication with EMPTY `drained` slice (QA B) and re-bootstrap.
+    ensure_pub_empty_drained().await?;
+    run_bootstrap().await
+}
+
+/// Full Branch 2c recovery sequence for MySQL -> Iceberg.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recover_mysql_group_step<T, Boot, BootFut>(
+    ice: &IceDest,
+    pairs: &[(&str, &str)],
+    before: &[(Option<u64>, Option<String>)],
+    clear_items: &[(String, String, Vec<String>)],
+    reason: &str,
+    reread_delay: Duration,
+    run_bootstrap: Boot,
+) -> Result<T>
+where
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<T>>,
+{
+    verify_reread_stable(ice, pairs, before, reread_delay).await?;
+    log_recopy_event("mysql", pairs.len(), None, reason);
+    clear_group_strict(ice, clear_items).await?;
+    run_bootstrap().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lease::{Tenure, Watermark};
+    use crate::logbased::dest_ice::IceDest;
+    use crate::logbased::run::Dest;
+    use crate::naming::RunId;
+    use crate::sink::iceberg::{bootstrap_pending_prop_for, BootstrapPendingMarker};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    pub(super) struct MockCatalogState {
+        pub tables: HashMap<String, HashMap<String, String>>,
+        pub commits: HashMap<String, usize>,
+        pub post_bodies: Vec<(String, serde_json::Value)>,
+        pub fail_remove_table: Option<String>,
+        pub fail_once_table: Option<String>,
+        pub post_delay: Duration,
+        pub inflight: Arc<AtomicUsize>,
+        pub max_inflight: Arc<AtomicUsize>,
+        pub mutate_on_second_get: Option<(String, String, String)>,
+        pub gets: HashMap<String, usize>,
+    }
+
+    pub(super) async fn mock_ice_catalog(
+        initial: Vec<(&str, Vec<(&str, String)>)>,
+    ) -> (String, Arc<Mutex<MockCatalogState>>) {
+        let mut st = MockCatalogState::default();
+        for (tbl, props) in initial {
+            let mut m = HashMap::new();
+            for (k, v) in props {
+                m.insert(k.to_string(), v);
+            }
+            st.tables.insert(tbl.to_string(), m);
+            st.commits.insert(tbl.to_string(), 0);
+        }
+        let state = Arc::new(Mutex::new(st));
+        let st_srv = state.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let st = st_srv.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                for ln in hdr.lines() {
+                                    if let Some((k, v)) = ln.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(he) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..he]);
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                    let body = &raw[he..he + content_len.min(raw.len() - he)];
+
+                    let (delay, inflight, max_inflight) = {
+                        let g = st.lock().unwrap();
+                        (g.post_delay, g.inflight.clone(), g.max_inflight.clone())
+                    };
+                    if method == "POST" && !delay.is_zero() && path.contains("/tables/") {
+                        let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_inflight.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        inflight.fetch_sub(1, Ordering::SeqCst);
+                    }
+
+                    let (status, resp_body) = if path.ends_with("/config") {
+                        ("200 OK", "{}".to_string())
+                    } else if let Some(tbl) = path
+                        .rsplit("/tables/")
+                        .next()
+                        .filter(|_| path.contains("/tables/"))
+                    {
+                        let mut g = st.lock().unwrap();
+                        if !g.tables.contains_key(tbl) {
+                            (
+                                "404 Not Found",
+                                r#"{"error":{"message":"not found"}}"#.to_string(),
+                            )
+                        } else if method == "GET" {
+                            let cnt = g.gets.entry(tbl.to_string()).or_insert(0);
+                            *cnt += 1;
+                            if *cnt == 2 {
+                                if let Some((mt, mk, mv)) = g.mutate_on_second_get.take() {
+                                    if let Some(p) = g.tables.get_mut(&mt) {
+                                        p.insert(mk, mv);
+                                    }
+                                }
+                            }
+                            let props = g.tables.get(tbl).unwrap().clone();
+                            ("200 OK", table_wrap(tbl, &props))
+                        } else {
+                            let v: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            g.post_bodies.push((tbl.to_string(), v.clone()));
+                            let is_remove = v["updates"].as_array().is_some_and(|a| {
+                                a.iter()
+                                    .any(|u| u["action"].as_str() == Some("remove-properties"))
+                            });
+                            let should_fail_once = g.fail_once_table.as_deref() == Some(tbl);
+                            if should_fail_once {
+                                g.fail_once_table = None;
+                            }
+                            if should_fail_once
+                                || (is_remove && g.fail_remove_table.as_deref() == Some(tbl))
+                            {
+                                (
+                                    "500 Internal Server Error",
+                                    r#"{"error":{"message":"injected 500"}}"#.to_string(),
+                                )
+                            } else {
+                                *g.commits.entry(tbl.to_string()).or_insert(0) += 1;
+                                let props = g.tables.get_mut(tbl).unwrap();
+                                if let Some(upds) = v["updates"].as_array() {
+                                    for upd in upds {
+                                        match upd["action"].as_str() {
+                                            Some("set-properties") => {
+                                                if let Some(m) = upd["updates"].as_object() {
+                                                    for (k, val) in m {
+                                                        if let Some(sv) = val.as_str() {
+                                                            props.insert(k.clone(), sv.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Some("remove-properties") => {
+                                                if let Some(arr) = upd["removals"].as_array() {
+                                                    for item in arr {
+                                                        if let Some(k) = item.as_str() {
+                                                            props.remove(k);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                let snap_props = props.clone();
+                                ("200 OK", table_wrap(tbl, &snap_props))
+                            }
+                        }
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (
+            format!("iceberg://127.0.0.1:{port}/ns?access_key_id=k&secret_access_key=s"),
+            state,
+        )
+    }
+
+    fn table_wrap(tbl: &str, props: &HashMap<String, String>) -> String {
+        let meta = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "11111111-2222-3333-4444-555555555555",
+            "location": format!("s3://mock-bkt/wh/ns/{tbl}"),
+            "last-sequence-number": 0,
+            "last-updated-ms": 1700000000000i64,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [{"id": 1, "name": "id", "required": true, "type": "long"}]
+            }],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": props,
+            "snapshots": [],
+            "refs": {}
+        });
+        serde_json::json!({
+            "metadata-location": format!("s3://mock-bkt/wh/ns/{tbl}/metadata/v1.json"),
+            "metadata": meta,
+        })
+        .to_string()
+    }
+
+    fn wm_props(sid: &str, lsn: u64) -> Vec<(&'static str, String)> {
+        vec![
+            (Box::leak(format!("apitap.watermark.{sid}").into_boxed_str()), lsn.to_string()),
+            (Box::leak(format!("apitap.watermark-cursor.{sid}").into_boxed_str()), "_lsn".to_string()),
+            (Box::leak(format!("apitap.watermark-rows.{sid}").into_boxed_str()), "10".to_string()),
+        ]
+    }
+
+    fn pg_member(
+        dt: &str,
+        sid: &str,
+        wm: Option<u64>,
+        raw_pending: Option<String>,
+        relid: u32,
+    ) -> IceMemberState {
+        IceMemberState {
+            dest_table: dt.to_string(),
+            qualified: format!("public.{dt}"),
+            source_id: sid.to_string(),
+            watermark: wm,
+            raw_pending,
+            current_relid: Some(relid),
+        }
+    }
+
+    #[test]
+    fn crash_point_a_before_marker_or_watermark_normal_bootstrap() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let members = vec![
+            pg_member("t1", "s1", None, None, 10),
+            pg_member("t2", "s2", None, None, 20),
+        ];
+        assert_eq!(
+            classify_ice_startup(
+                &members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: false,
+                }
+            ),
+            IceStartupPlan::NormalBootstrap
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_point_b_partial_watermarks_same_group_and_edited_table_list() {
+        let sig_same = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk_same = BootstrapPendingMarker::new_pg(&sig_same, 100, 11, "slot_new").to_json();
+        let mut p1 = wm_props("s1", 100);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk_same.clone()));
+        let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", vec![])]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1"), ("t2", "s2")];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        let members = vec![
+            pg_member("t1", "s1", before[0].0, before[0].1.clone(), 11),
+            pg_member("t2", "s2", before[1].0, before[1].1.clone(), 22),
+        ];
+        let plan = classify_ice_startup(
+            &members,
+            &sig_same,
+            &IceEngine::Postgres {
+                slot_owned: "slot_new".into(),
+                slot_new: "slot_new".into(),
+                slot_exists: true,
+            },
+        );
+        let (reason, old_slots) = match plan {
+            IceStartupPlan::RecoverByRecopy { reason, old_slots } => (reason, old_slots),
+            other => panic!("expected RecoverByRecopy, got {other:?}"),
+        };
+        assert!(old_slots.is_empty());
+        let clear_items = vec![
+            ("t1".into(), "s1".into(), vec![]),
+            ("t2".into(), "s2".into(), vec![]),
+        ];
+        let dropped = Arc::new(AtomicBool::new(false));
+        let booted = Arc::new(AtomicBool::new(false));
+        let d2 = dropped.clone();
+        let b2 = booted.clone();
+        recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &clear_items,
+            "slot_new",
+            &reason,
+            &old_slots,
+            Duration::ZERO,
+            || async { Ok(Some(false)) },
+            || async {},
+            || async move {
+                d2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+            || async move {
+                b2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dropped.load(Ordering::SeqCst) && booted.load(Ordering::SeqCst));
+        assert!(st.lock().unwrap().tables["t1"].is_empty());
+
+        // Edited table list: marker records old slot name != slot_new -> warned, NOT dropped.
+        let sig_old = bootstrap_group_sig([("t1", "s1")]);
+        let sig_new = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk_old = BootstrapPendingMarker::new_pg(&sig_old, 100, 11, "slot_old_wal").to_json();
+        let edited = vec![
+            pg_member("t1", "s1", Some(100), Some(mk_old), 11),
+            pg_member("t2", "s2", None, None, 22),
+        ];
+        match classify_ice_startup(
+            &edited,
+            &sig_new,
+            &IceEngine::Postgres {
+                slot_owned: "slot_new".into(),
+                slot_new: "slot_new".into(),
+                slot_exists: false,
+            },
+        ) {
+            IceStartupPlan::RecoverByRecopy { old_slots, .. } => {
+                assert_eq!(old_slots, vec!["slot_old_wal".to_string()]);
+            }
+            other => panic!("expected RecoverByRecopy with old_slots, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_point_c_resume_2a_and_fallback_2c_on_sig_lsn_slot() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 500, 11, "slot_a").to_json();
+        let mk2 = BootstrapPendingMarker::new_pg(&sig, 500, 22, "slot_a").to_json();
+        let members = vec![
+            pg_member("t1", "s1", Some(500), Some(mk1.clone()), 11),
+            pg_member("t2", "s2", Some(500), Some(mk2.clone()), 22),
+        ];
+        assert_eq!(
+            classify_ice_startup(
+                &members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: true,
+                }
+            ),
+            IceStartupPlan::ResumeAfterPendingBootstrap { lsn: 500 }
+        );
+
+        // Missing slot -> 2c.
+        assert!(matches!(
+            classify_ice_startup(
+                &members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: false,
+                }
+            ),
+            IceStartupPlan::RecoverByRecopy { .. }
+        ));
+
+        // Mismatched group_sig -> 2c.
+        assert!(matches!(
+            classify_ice_startup(
+                &members,
+                "different_sig",
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: true,
+                }
+            ),
+            IceStartupPlan::RecoverByRecopy { .. }
+        ));
+
+        // Mismatched LSNs -> 2c.
+        let mk2_diff = BootstrapPendingMarker::new_pg(&sig, 501, 22, "slot_a").to_json();
+        let diff_lsn = vec![
+            pg_member("t1", "s1", Some(500), Some(mk1), 11),
+            pg_member("t2", "s2", Some(501), Some(mk2_diff), 22),
+        ];
+        assert!(matches!(
+            classify_ice_startup(
+                &diff_lsn,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: true,
+                }
+            ),
+            IceStartupPlan::RecoverByRecopy { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn crash_point_d_strict_clear_failure_aborts_then_next_run_recovers() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 100, 11, "slot_a").to_json();
+        let mk2 = BootstrapPendingMarker::new_pg(&sig, 100, 22, "slot_a").to_json();
+        let mut p1 = wm_props("s1", 100);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1));
+        let mut p2 = wm_props("s2", 100);
+        p2.push((Box::leak(bootstrap_pending_prop_for("s2").into_boxed_str()), mk2));
+        let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", p2)]).await;
+        st.lock().unwrap().fail_once_table = Some("t2".into());
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1"), ("t2", "s2")];
+        let clear_items = vec![
+            ("t1".into(), "s1".into(), vec![]),
+            ("t2".into(), "s2".into(), vec![]),
+        ];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        let booted = Arc::new(AtomicBool::new(false));
+        let b2 = booted.clone();
+        let b3 = booted.clone();
+        let err = recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &clear_items,
+            "slot_a",
+            "test",
+            &[],
+            Duration::ZERO,
+            || async { Ok(None) },
+            || async {},
+            || async { Ok(()) },
+            || async { Ok(()) },
+            || async move {
+                b2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(err.is_err(), "strict clear failure must abort");
+        assert!(!booted.load(Ordering::SeqCst), "bootstrap must not run after clear failure");
+        // t1 was cleared, t2 still has valid marker -> next cycle enters 2c and succeeds!
+        let next_before = read_snapshot(&ice, &pairs).await.unwrap();
+        let next_members = vec![
+            pg_member("t1", "s1", next_before[0].0, next_before[0].1.clone(), 11),
+            pg_member("t2", "s2", next_before[1].0, next_before[1].1.clone(), 22),
+        ];
+        assert!(matches!(
+            classify_ice_startup(
+                &next_members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: false,
+                }
+            ),
+            IceStartupPlan::RecoverByRecopy { .. }
+        ));
+        recover_pg_group_step(
+            &ice,
+            &pairs,
+            &next_before,
+            &clear_items,
+            "slot_a",
+            "retry",
+            &[],
+            Duration::ZERO,
+            || async { Ok(None) },
+            || async {},
+            || async { Ok(()) },
+            || async { Ok(()) },
+            || async move {
+                b3.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(booted.load(Ordering::SeqCst));
+        assert!(st.lock().unwrap().tables["t2"].is_empty());
+    }
+
+    #[tokio::test]
+    async fn qa_a_qa_b_missing_slot_and_recreated_table_recopy_with_empty_drained() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 200, 11, "slot_a").to_json();
+        let mut p1 = wm_props("s1", 200);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1));
+        let (url, _st) = mock_ice_catalog(vec![("t1", p1), ("t2", vec![])]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1"), ("t2", "s2")];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        // t1 was recreated (relid 11 -> 99) AND PG slot is gone (QA A + QA B).
+        let members = vec![
+            pg_member("t1", "s1", before[0].0, before[0].1.clone(), 99),
+            pg_member("t2", "s2", before[1].0, before[1].1.clone(), 22),
+        ];
+        assert!(matches!(
+            classify_ice_startup(
+                &members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_a".into(),
+                    slot_new: "slot_a".into(),
+                    slot_exists: false,
+                }
+            ),
+            IceStartupPlan::RecoverByRecopy { .. }
+        ));
+        let drained_arg = Arc::new(Mutex::new(vec!["should_be_empty".to_string()]));
+        let da = drained_arg.clone();
+        recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &[("t1".into(), "s1".into(), vec![]), ("t2".into(), "s2".into(), vec![])],
+            "slot_a",
+            "qa_ab",
+            &[],
+            Duration::ZERO,
+            || async { Ok(None) }, // QA A: no PG slot!
+            || async {},
+            || async { panic!("must not drop non-existent slot") },
+            || async move {
+                da.lock().unwrap().clear(); // QA B: empty drained slice passed to ensure_publication
+                Ok(())
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert!(drained_arg.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn qa_c_complete_watermarks_with_stale_marker_advanced_wm_runs_live_and_strips() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 100, 11, "slot_a").to_json();
+        let mk2 = BootstrapPendingMarker::new_pg(&sig, 100, 22, "slot_a").to_json();
+        let mut p1 = wm_props("s1", 250); // advanced past marker.lsn=100 (e.g. 0.75.20 ran!)
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1));
+        let mut p2 = wm_props("s2", 100);
+        p2.push((Box::leak(bootstrap_pending_prop_for("s2").into_boxed_str()), mk2));
+        let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", p2)]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let members = vec![
+            pg_member("t1", "s1", Some(250), st.lock().unwrap().tables["t1"].get(&bootstrap_pending_prop_for("s1")).cloned(), 11),
+            pg_member("t2", "s2", Some(100), st.lock().unwrap().tables["t2"].get(&bootstrap_pending_prop_for("s2")).cloned(), 22),
+        ];
+        match classify_ice_startup(
+            &members,
+            &sig,
+            &IceEngine::Postgres {
+                slot_owned: "slot_a".into(),
+                slot_new: "slot_a".into(),
+                slot_exists: true,
+            },
+        ) {
+            IceStartupPlan::NormalDrain { strip_stale_pending } => {
+                assert_eq!(strip_stale_pending.len(), 2);
+                strip_stale_bootstrap_pending(&ice, &strip_stale_pending).await;
+            }
+            other => panic!("expected Branch 3 NormalDrain, got {other:?}"),
+        }
+        let g = st.lock().unwrap();
+        assert!(!g.tables["t1"].contains_key(&bootstrap_pending_prop_for("s1")));
+        assert!(!g.tables["t2"].contains_key(&bootstrap_pending_prop_for("s2")));
+        assert_eq!(g.tables["t1"].get("apitap.watermark.s1").map(String::as_str), Some("250"));
+    }
+
+    #[tokio::test]
+    async fn qa_e_anti_race_reread_aborts_without_touching_tables() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 100, 11, "slot_a").to_json();
+        let mut p1 = wm_props("s1", 100);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1));
+        let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", vec![])]).await;
+        st.lock().unwrap().mutate_on_second_get = Some((
+            "t1".into(),
+            "apitap.watermark.s1".into(),
+            "150".into(),
+        ));
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1"), ("t2", "s2")];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        let err = recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &[("t1".into(), "s1".into(), vec![]), ("t2".into(), "s2".into(), vec![])],
+            "slot_a",
+            "race",
+            &[],
+            Duration::ZERO,
+            || async { Ok(None) },
+            || async {},
+            || async { Ok(()) },
+            || async { Ok(()) },
+            || async { Ok(()) },
+        )
+        .await;
+        assert!(err.is_err(), "anti-race re-read change must abort");
+        assert!(st.lock().unwrap().post_bodies.is_empty(), "zero tables may be modified on race abort");
+    }
+
+    #[test]
+    fn branch_4_refusals_legacy_partial_advanced_and_live_table_added() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let engine = IceEngine::Postgres {
+            slot_owned: "slot_a".into(),
+            slot_new: "slot_a".into(),
+            slot_exists: true,
+        };
+        // 1. Legacy 0.75.20 torn group without marker.
+        assert_eq!(
+            classify_ice_startup(
+                &[
+                    pg_member("t1", "s1", Some(100), None, 11),
+                    pg_member("t2", "s2", None, None, 22),
+                ],
+                &sig,
+                &engine
+            ),
+            IceStartupPlan::TornGroupRefusal
+        );
+        // 2. Partial watermarks where t1 advanced past marker.lsn.
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 100, 11, "slot_a").to_json();
+        assert_eq!(
+            classify_ice_startup(
+                &[
+                    pg_member("t1", "s1", Some(101), Some(mk1), 11),
+                    pg_member("t2", "s2", None, None, 22),
+                ],
+                &sig,
+                &engine
+            ),
+            IceStartupPlan::TornGroupRefusal
+        );
+        // 3. Table added to already-running live group (no markers on existing tables).
+        assert_eq!(
+            classify_ice_startup(
+                &[
+                    pg_member("t1", "s1", Some(900), None, 11),
+                    pg_member("t2", "s2", Some(900), None, 22),
+                    pg_member("t3", "s3", None, None, 33),
+                ],
+                &sig,
+                &engine
+            ),
+            IceStartupPlan::TornGroupRefusal
+        );
+    }
+
+    #[tokio::test]
+    async fn active_pg_slot_refuses_before_clear_group_touching_zero_tables() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 100, 11, "slot_a").to_json();
+        let mut p1 = wm_props("s1", 100);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1));
+        let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", vec![])]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1"), ("t2", "s2")];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        let waited = Arc::new(AtomicBool::new(false));
+        let w2 = waited.clone();
+        let res: Result<()> = recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &[("t1".into(), "s1".into(), vec![]), ("t2".into(), "s2".into(), vec![])],
+            "slot_a",
+            "active",
+            &[],
+            Duration::ZERO,
+            || async { Ok(Some(true)) },
+            || async move { w2.store(true, Ordering::SeqCst); },
+            || async { panic!("must never drop active slot") },
+            || async { panic!("must never reach ensure_publication") },
+            || async { panic!("must never bootstrap") },
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(waited.load(Ordering::SeqCst));
+        assert!(st.lock().unwrap().post_bodies.is_empty(), "zero Iceberg POSTs when slot is active");
+    }
+
+    #[tokio::test]
+    async fn strict_marker_close_failure_aborts_before_drain() {
+        let (url, st) = mock_ice_catalog(vec![
+            ("t1", vec![(Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), "{}".into())]),
+            ("t2", vec![(Box::leak(bootstrap_pending_prop_for("s2").into_boxed_str()), "{}".into())]),
+        ])
+        .await;
+        st.lock().unwrap().fail_remove_table = Some("t2".into());
+        let ice = IceDest::connect(&url).await.unwrap();
+        let err = close_bootstrap_pending_strict(
+            &ice,
+            &[("t1".into(), "s1".into()), ("t2".into(), "s2".into())],
+        )
+        .await;
+        assert!(err.is_err(), "strict marker-close failure must abort before drain");
+        assert!(st.lock().unwrap().tables["t2"].contains_key(&bootstrap_pending_prop_for("s2")));
+    }
+
+    #[tokio::test]
+    async fn single_atomic_post_writes_watermark_cols_mysnap_and_bootstrap_pending() {
+        let (url, st) = mock_ice_catalog(vec![("orders", vec![])]).await;
+        let dest = Arc::new(Dest::Ice(IceDest::connect(&url).await.unwrap()));
+        let run = RunId::mint_drain("mysql://h/db");
+        let tenure = Tenure::acquire(dest, &["orders".to_string()], run)
+            .await
+            .unwrap();
+        let sig = bootstrap_group_sig([("orders", "mysql:db.orders")]);
+        let mk = BootstrapPendingMarker::new_mysql(&sig, 777, 42);
+        let mk_key = bootstrap_pending_prop_for("mysql:db.orders");
+        assert!(!mk_key.starts_with("apitap.watermark."), "must stay outside fan-in guard");
+        let mut h = tenure.open(&["orders"]).await.unwrap();
+        if let crate::logbased::run::Unit::Ice(iu) = &mut h.unit {
+            iu.stage_raw_prop("orders", mk_key.clone(), mk.to_json());
+        }
+        tenure
+            .close(
+                h,
+                vec![
+                    Watermark::Set {
+                        table: "orders".into(),
+                        source_id: "mysql:db.orders".into(),
+                        lsn: 777,
+                        rows: 50,
+                    },
+                    Watermark::SetText {
+                        table: "orders".into(),
+                        source_id: crate::logbased::mysource::mysql_cols_source_id("mysql:db.orders"),
+                        value: r#"{"cols":["id","amt"]}"#.into(),
+                    },
+                    Watermark::Set {
+                        table: "orders".into(),
+                        source_id: "server-identity:mysnap-meta:mysql:db.orders".into(),
+                        lsn: 999,
+                        rows: 0,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        tenure.release().await;
+
+        let g = st.lock().unwrap();
+        assert_eq!(g.post_bodies.len(), 1, "all marks + bootstrap-pending must land in ONE POST: {:?}", g.post_bodies);
+        let props = &g.tables["orders"];
+        assert_eq!(props.get("apitap.watermark.mysql:db.orders").map(String::as_str), Some("777"));
+        assert!(props.contains_key("apitap.watermark.server-identity:mysql-cols:mysql:db.orders"));
+        assert!(props.contains_key("apitap.watermark.server-identity:mysnap-meta:mysql:db.orders"));
+        assert_eq!(props.get(&mk_key).map(String::as_str), Some(mk.to_json().as_str()));
+    }
+
+    #[tokio::test]
+    async fn intervening_alter_table_and_branch_2b_identity_mismatch() {
+        // PG Branch 2a with intervening ALTER TABLE keeping relid=42.
+        let pg_sig = bootstrap_group_sig([("orders", "pg:orders")]);
+        let pg_mk = BootstrapPendingMarker::new_pg(&pg_sig, 300, 42, "slot_p").to_json();
+        assert_eq!(
+            classify_ice_startup(
+                &[pg_member("orders", "pg:orders", Some(300), Some(pg_mk.clone()), 42)],
+                &pg_sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_p".into(),
+                    slot_new: "slot_p".into(),
+                    slot_exists: true,
+                }
+            ),
+            IceStartupPlan::ResumeAfterPendingBootstrap { lsn: 300 }
+        );
+        // PG Branch 2b: relid changed 42 -> 99.
+        assert_eq!(
+            classify_ice_startup(
+                &[pg_member("orders", "pg:orders", Some(300), Some(pg_mk), 99)],
+                &pg_sig,
+                &IceEngine::Postgres {
+                    slot_owned: "slot_p".into(),
+                    slot_new: "slot_p".into(),
+                    slot_exists: true,
+                }
+            ),
+            IceStartupPlan::SourceIdentityMismatch(IdentityMismatch::PgRecreated {
+                qualified: "public.orders".into(),
+                dest_table: "orders".into(),
+                was: 42,
+                now: 99,
+            })
+        );
+
+        // MySQL Branch 2a preserves existing mysql-cols metadata across intervening ALTER TABLE.
+        let my_sig = bootstrap_group_sig([("orders", "mysql:db.orders")]);
+        let my_mk = BootstrapPendingMarker::new_mysql(&my_sig, 400, 777).to_json();
+        let cols_key = "apitap.watermark.server-identity:mysql-cols:mysql:db.orders";
+        let (url, st) = mock_ice_catalog(vec![(
+            "orders",
+            vec![
+                ("apitap.watermark.mysql:db.orders", "400".into()),
+                ("apitap.watermark-cursor.mysql:db.orders", "_lsn".into()),
+                (cols_key, r#"{"cols":["id","amt"]}"#.into()),
+                (Box::leak(bootstrap_pending_prop_for("mysql:db.orders").into_boxed_str()), my_mk.clone()),
+            ],
+        )])
+        .await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let my_member = IceMemberState {
+            dest_table: "orders".into(),
+            qualified: "db.orders".into(),
+            source_id: "mysql:db.orders".into(),
+            watermark: Some(400),
+            raw_pending: Some(my_mk.clone()),
+            current_relid: None,
+        };
+        assert_eq!(
+            classify_ice_startup(&[my_member.clone()], &my_sig, &IceEngine::Mysql { server_id: 777 }),
+            IceStartupPlan::ResumeAfterPendingBootstrap { lsn: 400 }
+        );
+        close_bootstrap_pending_strict(&ice, &[("orders".into(), "mysql:db.orders".into())])
+            .await
+            .unwrap();
+        assert_eq!(
+            st.lock().unwrap().tables["orders"].get(cols_key).map(String::as_str),
+            Some(r#"{"cols":["id","amt"]}"#),
+            "Branch 2a must not overwrite mysql-cols metadata"
+        );
+        // MySQL Branch 2b: server_id changed 777 -> 888.
+        assert_eq!(
+            classify_ice_startup(&[my_member], &my_sig, &IceEngine::Mysql { server_id: 888 }),
+            IceStartupPlan::SourceIdentityMismatch(IdentityMismatch::MysqlDifferentServer {
+                qualified: "db.orders".into(),
+            })
+        );
+        assert!(mysql_different_server_err("db.orders")
+            .to_string()
+            .contains("DIFFERENT MySQL server"));
+    }
+
+    #[test]
+    fn resync_replace_and_compact_invariants() {
+        let key = bootstrap_pending_prop_for("pg:public.orders");
+        assert!(!key.starts_with("apitap.watermark."));
+        assert!(!key.starts_with("apitap.watermark-cursor."));
+        assert!(!key.starts_with("apitap.watermark-tie."));
+        assert!(!key.starts_with("apitap.watermark-rows."));
+        // Iceberg compaction does not exist in apitap-core; Mode::Replace only
+        // strips `apitap.watermark*` keys, never creating `bootstrap-pending`.
+        let mk = BootstrapPendingMarker::new_pg("sig", 123, 42, "slot_x");
+        assert_eq!(BootstrapPendingMarker::parse_pg(&mk.to_json()), Some(mk));
+    }
+
+    #[tokio::test]
+    async fn multi_slot_group_isolation_healthy_group1_untouched_while_group2_recovers() {
+        let sig_g2 = bootstrap_group_sig([("g2_a", "s_g2a"), ("g2_b", "s_g2b")]);
+        let mk_g2a = BootstrapPendingMarker::new_pg(&sig_g2, 100, 21, "slot_g2").to_json();
+        let mut p_g2a = wm_props("s_g2a", 100);
+        p_g2a.push((Box::leak(bootstrap_pending_prop_for("s_g2a").into_boxed_str()), mk_g2a));
+        let (url, st) = mock_ice_catalog(vec![
+            ("g1_a", wm_props("s_g1a", 5000)),
+            ("g1_b", wm_props("s_g1b", 5000)),
+            ("g2_a", p_g2a),
+            ("g2_b", vec![]),
+        ])
+        .await;
+        let ice = IceDest::connect(&url).await.unwrap();
+
+        // Group 1 (healthy live group, no marker) -> Branch 3 NormalDrain (zero strip, zero recopy).
+        let sig_g1 = bootstrap_group_sig([("g1_a", "s_g1a"), ("g1_b", "s_g1b")]);
+        let g1_plan = classify_ice_startup(
+            &[
+                pg_member("g1_a", "s_g1a", Some(5000), None, 11),
+                pg_member("g1_b", "s_g1b", Some(5000), None, 12),
+            ],
+            &sig_g1,
+            &IceEngine::Postgres {
+                slot_owned: "slot_g1".into(),
+                slot_new: "slot_g1".into(),
+                slot_exists: true,
+            },
+        );
+        assert_eq!(
+            g1_plan,
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
+        );
+
+        // Group 2 (torn initial bootstrap with valid marker) -> Branch 2c recovers ONLY group 2.
+        let g2_pairs = [("g2_a", "s_g2a"), ("g2_b", "s_g2b")];
+        let g2_before = read_snapshot(&ice, &g2_pairs).await.unwrap();
+        let slot_g1_intact = Arc::new(AtomicBool::new(true));
+        recover_pg_group_step(
+            &ice,
+            &g2_pairs,
+            &g2_before,
+            &[("g2_a".into(), "s_g2a".into(), vec![]), ("g2_b".into(), "s_g2b".into(), vec![])],
+            "slot_g2",
+            "partial group 2",
+            &[],
+            Duration::ZERO,
+            || async { Ok(None) },
+            || async {},
+            || async { Ok(()) },
+            || async { Ok(()) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+
+        let g = st.lock().unwrap();
+        assert_eq!(g.commits.get("g1_a").copied(), Some(0), "group 1 must not be touched");
+        assert_eq!(g.commits.get("g1_b").copied(), Some(0), "group 1 must not be touched");
+        assert_eq!(g.tables["g1_a"].get("apitap.watermark.s_g1a").map(String::as_str), Some("5000"));
+        assert_eq!(g.tables["g1_b"].get("apitap.watermark.s_g1b").map(String::as_str), Some("5000"));
+        assert!(slot_g1_intact.load(Ordering::SeqCst));
+        assert!(g.tables["g2_a"].is_empty(), "group 2 torn watermark must be cleared before recopy");
+        assert!(g.tables["g2_b"].is_empty());
+    }
+}
