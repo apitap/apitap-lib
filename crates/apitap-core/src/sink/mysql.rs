@@ -152,11 +152,47 @@ pub(crate) fn state_collation_fix(fq: &str) -> String {
 /// - `zerofill`: display width is stripped while `unsigned` and `zerofill`
 ///   modifiers are preserved (`int(5) unsigned zerofill` -> `int unsigned zerofill`),
 ///   keeping `zerofill` distinct from plain `int unsigned` and `int`.
+/// B311: Lowercase SQL type keywords and modifiers outside single-quoted literals
+/// while preserving exact character casing inside single quotes (for `enum(...)`
+/// and `set(...)` member lists, respecting both `''` doubled quotes and `\` escapes).
+fn lowercase_outside_single_quotes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.trim().chars().peekable();
+    let mut in_quote = false;
+    while let Some(c) = chars.next() {
+        if !in_quote {
+            if c == '\'' {
+                in_quote = true;
+                out.push('\'');
+            } else {
+                out.push(c.to_ascii_lowercase());
+            }
+        } else if c == '\\' {
+            out.push('\\');
+            if let Some(esc) = chars.next() {
+                out.push(esc);
+            }
+        } else if c == '\'' {
+            out.push('\'');
+            if chars.peek() == Some(&'\'') {
+                out.push(chars.next().unwrap());
+            } else {
+                in_quote = false;
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// - `year`: only `year(4)` is stripped to `year`; `year(2)` is preserved
 ///   verbatim because MariaDB still allows creating `year(2)` with 2-digit
 ///   truncation (e.g. 1950 -> 50).
+/// - `enum(...)` / `set(...)` (B311): type keywords outside quotes are
+///   lowercased, while member literals inside single quotes keep exact case.
 pub(crate) fn normalize_mysql_column_type(ty: &str) -> String {
-    let lower = ty.trim().to_ascii_lowercase();
+    let lower = lowercase_outside_single_quotes(ty);
     let split_at = lower
         .find(|c: char| c == '(' || c.is_ascii_whitespace())
         .unwrap_or(lower.len());
@@ -2886,5 +2922,66 @@ mod b289_tests {
                 && !APPEND_PUBLISH_SESSION_SQL.contains("NO_ZERO_IN_DATE"),
             "STRICT_ALL_TABLES must not add NO_ZERO_DATE so 0000-00-00 matches CDC"
         );
+    }
+
+    #[test]
+    fn b311_enum_and_set_members_compare_case_sensitively_while_type_name_ignores_case() {
+        // Type keyword differs in case, members match -> compatible.
+        assert!(mysql_column_types_compatible(
+            "enum('A','B')",
+            Some("utf8mb4"),
+            "ENUM('A','B')",
+            false
+        ));
+        assert!(mysql_column_types_compatible(
+            "set('Read','Write')",
+            Some("utf8mb4"),
+            "SET('Read','Write')",
+            true
+        ));
+        // Members differ only in case -> MUST be rejected (prevents silent "B" -> "b").
+        assert!(!mysql_column_types_compatible(
+            "enum('a','b')",
+            Some("utf8mb4"),
+            "enum('A','B')",
+            false
+        ));
+        assert!(!mysql_column_types_compatible(
+            "enum('a','b')",
+            Some("utf8mb4"),
+            "ENUM('A','B')",
+            true
+        ));
+        assert!(!mysql_column_types_compatible(
+            "set('read','write')",
+            Some("utf8mb4"),
+            "set('Read','Write')",
+            false
+        ));
+        // Escaped quotes (`''` and `\'`) and trailing backslash inside member literals.
+        assert!(!mysql_column_types_compatible(
+            "enum('don''t','OK')",
+            Some("utf8mb4"),
+            "ENUM('Don''t','OK')",
+            false
+        ));
+        assert!(mysql_column_types_compatible(
+            "enum('Don''t','OK')",
+            Some("utf8mb4"),
+            "ENUM('Don''t','OK')",
+            false
+        ));
+        assert!(!mysql_column_types_compatible(
+            "enum('a\\'b','C')",
+            Some("utf8mb4"),
+            "ENUM('A\\'B','C')",
+            false
+        ));
+        assert!(mysql_column_types_compatible(
+            "enum('A\\\\','B')",
+            Some("utf8mb4"),
+            "ENUM('A\\\\','B')",
+            false
+        ));
     }
 }
