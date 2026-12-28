@@ -3656,7 +3656,7 @@ impl BqSink {
         let mut rejected = Vec::new();
         for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
             if check_col_name(&c.name).is_err() {
-                rejected.push(crate::plan::RejectedCol::cast(
+                rejected.push(crate::plan::RejectedCol::rename(
                     c.name.clone(),
                     c.source_type_display(),
                     "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters",
@@ -6478,11 +6478,76 @@ mod col_rejection_tests {
             push_where: None,
         };
         let err = sink.validate_prepare_cols(&plan, &lane).unwrap_err().to_string();
-        assert!(err.contains("Columns its wire format can't carry: bad-name (decimal(40,2)), amt (decimal(40,2)), flag (bool) — cast them"), "{err}");
+        assert!(err.contains("Columns its wire format can't carry: bad-name (decimal(40,2)), amt (decimal(40,2)), flag (bool) — cast or rename them"), "{err}");
         assert_eq!(err.matches("bad-name (decimal(40,2))").count(), 1, "{err}");
         assert!(!err.contains("9 fractional"), "{err}");
         assert!(err.contains("INT64"), "{err}");
         assert!(err.contains("run Resync (mode='replace')"), "{err}");
+    }
+
+    #[test]
+    fn invalid_bq_column_name_suggests_rename_not_cast() {
+        let sink = mk_sink();
+        let single_plan = TablePlan {
+            engine: "postgres",
+            cols: vec![mk_col("order-id", "int8", None, None, Some("bigint"))],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let single_lane = Lane {
+            format: WireFormat::TabSeparated,
+            cols: vec![LaneCol {
+                delivered: Delivered::Int {
+                    bytes: 8,
+                    unsigned: false,
+                },
+                select: "\"order-id\"".into(),
+            }],
+            raw_frames: false,
+            push_where: None,
+        };
+        let err_one = sink.validate_prepare_cols(&single_plan, &single_lane).unwrap_err().to_string();
+        assert!(err_one.contains("order-id (bigint)"), "{err_one}");
+        assert!(err_one.contains("rename it at the source"), "{err_one}");
+        assert!(err_one.contains("[A-Za-z_][A-Za-z0-9_]*"), "{err_one}");
+        assert!(!err_one.contains("cast"), "{err_one}");
+
+        let two_plan = TablePlan {
+            engine: "postgres",
+            cols: vec![
+                mk_col("order-id", "int8", None, None, Some("bigint")),
+                mk_col("1st_col", "text", None, None, Some("text")),
+            ],
+            cursor: None,
+            pk_cols: Vec::new(),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let two_lane = Lane {
+            format: WireFormat::TabSeparated,
+            cols: vec![
+                LaneCol {
+                    delivered: Delivered::Int {
+                        bytes: 8,
+                        unsigned: false,
+                    },
+                    select: "\"order-id\"".into(),
+                },
+                LaneCol {
+                    delivered: Delivered::Text,
+                    select: "\"1st_col\"".into(),
+                },
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        let err_two = sink.validate_prepare_cols(&two_plan, &two_lane).unwrap_err().to_string();
+        assert!(err_two.contains("order-id (bigint)"), "{err_two}");
+        assert!(err_two.contains("1st_col (text)"), "{err_two}");
+        assert!(err_two.contains("rename them at the source"), "{err_two}");
+        assert!(!err_two.contains("cast"), "{err_two}");
     }
 
     #[tokio::test]

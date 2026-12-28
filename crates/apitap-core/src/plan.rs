@@ -102,6 +102,8 @@ pub(crate) struct TablePlan {
 pub(crate) enum ColRemedy {
     /// Column must be cast in a source view (or altered at source for CDC).
     CastInSource,
+    /// Column name is invalid for the destination; rename it at the source.
+    RenameInSource,
     /// Existing destination column type disagrees with this lane; suggest
     /// Resync (replace) or changing the destination column instead of casting.
     ResyncOrAlterDest,
@@ -128,6 +130,19 @@ impl RejectedCol {
             source_type: source_type.into(),
             limit: limit.into(),
             remedy: ColRemedy::CastInSource,
+        }
+    }
+
+    pub(crate) fn rename(
+        name: impl Into<String>,
+        source_type: impl Into<String>,
+        limit: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source_type: source_type.into(),
+            limit: limit.into(),
+            remedy: ColRemedy::RenameInSource,
         }
     }
 
@@ -221,11 +236,13 @@ pub(crate) fn format_wire_rejection(
     let mut entries: Vec<String> = Vec::new();
     let mut limits: Vec<&str> = Vec::new();
     let mut has_cast = false;
+    let mut has_rename = false;
     let mut has_dest_mismatch = false;
 
     for c in cols {
         match c.remedy {
             ColRemedy::CastInSource => has_cast = true,
+            ColRemedy::RenameInSource => has_rename = true,
             ColRemedy::ResyncOrAlterDest => has_dest_mismatch = true,
         }
         if !seen_names.iter().any(|n| *n == c.name.as_str()) {
@@ -239,7 +256,7 @@ pub(crate) fn format_wire_rejection(
 
     const CDC_OUTER_RESERVE: usize = 160;
     const CAP: usize = 595;
-    if has_cast {
+    if has_cast && !has_rename {
         const LEAD: &str = "Columns its wire format can't carry: ";
         const MARK: &str = " — cast them";
         let budget = CAP.saturating_sub(
@@ -259,6 +276,54 @@ pub(crate) fn format_wire_rejection(
         }
         advice.push_str(extra_advice);
         format!("{LEAD}{list}{MARK}{advice}. Limits: {}.", limits.join("; "))
+    } else if has_cast {
+        const LEAD: &str = "Columns its wire format can't carry: ";
+        const MARK: &str = " — cast or rename them";
+        let budget = CAP.saturating_sub(
+            CDC_OUTER_RESERVE
+                + own_prefix_chars
+                + LEAD.chars().count()
+                + MARK.chars().count(),
+        );
+        let list = format_col_list_budgeted(&entries, budget);
+        let mut advice =
+            " in a source view (for CDC, alter or rename the column at the source instead of a view)"
+                .to_string();
+        if has_dest_mismatch {
+            advice.push_str(
+                ", or run Resync (mode='replace') / change the destination column for existing-column mismatches",
+            );
+        }
+        advice.push_str(extra_advice);
+        format!("{LEAD}{list}{MARK}{advice}. Limits: {}.", limits.join("; "))
+    } else if has_rename {
+        let lead = if entries.len() == 1 {
+            "Invalid column name: "
+        } else {
+            "Invalid column names: "
+        };
+        let mark = if entries.len() == 1 {
+            " — rename it at the source"
+        } else {
+            " — rename them at the source"
+        };
+        let budget = CAP.saturating_sub(
+            CDC_OUTER_RESERVE
+                + own_prefix_chars
+                + lead.chars().count()
+                + mark.chars().count(),
+        );
+        let list = format_col_list_budgeted(&entries, budget);
+        let mut advice =
+            " (sheet/CSV header) or alias in a source view (for CDC, rename the column at the source instead of a view)"
+                .to_string();
+        if has_dest_mismatch {
+            advice.push_str(
+                ", or run Resync (mode='replace') / change the destination column for existing-column mismatches",
+            );
+        }
+        advice.push_str(extra_advice);
+        format!("{lead}{list}{mark}{advice}. Limits: {}.", limits.join("; "))
     } else {
         const LEAD: &str = "Destination column mismatch: ";
         const MARK: &str = " — run Resync";
@@ -981,6 +1046,39 @@ mod auto_cursor_tests {
         );
         assert!(mismatch.contains("run Resync (mode='replace')"), "{mismatch}");
         assert!(!mismatch.contains("cast"), "{mismatch}");
+
+        let rename_one = super::format_wire_rejection(
+            &[super::RejectedCol::rename(
+                "order-id",
+                "bigint",
+                "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters",
+            )],
+            "BigQuery: ".chars().count(),
+            "",
+        );
+        assert!(rename_one.contains("Invalid column name: order-id (bigint) — rename it at the source"), "{rename_one}");
+        assert!(!rename_one.contains("cast"), "{rename_one}");
+
+        let rename_two = super::format_wire_rejection(
+            &[
+                super::RejectedCol::rename("order-id", "bigint", "bad name"),
+                super::RejectedCol::rename("1st_col", "text", "bad name"),
+            ],
+            "BigQuery: ".chars().count(),
+            "",
+        );
+        assert!(rename_two.contains("Invalid column names: order-id (bigint), 1st_col (text) — rename them at the source"), "{rename_two}");
+        assert!(!rename_two.contains("cast"), "{rename_two}");
+
+        let mixed = super::format_wire_rejection(
+            &[
+                super::RejectedCol::rename("order-id", "bigint", "bad name"),
+                super::RejectedCol::cast("amt", "decimal(40,2)", "DECIMAL up to 38 digits"),
+            ],
+            "BigQuery: ".chars().count(),
+            "",
+        );
+        assert!(mixed.contains("Columns its wire format can't carry: order-id (bigint), amt (decimal(40,2)) — cast or rename them"), "{mixed}");
 
         // 10 realistic columns with 160-char outer CDC prefix fit completely inside 600 chars.
         let ten: Vec<super::RejectedCol> = [

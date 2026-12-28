@@ -1328,15 +1328,8 @@ async fn run_group(
                 .map(|(c, _)| c)
                 .collect();
             let existing = existing_slots(&src, &[slot_new.as_str(), slot_legacy.as_str()]).await?;
-            let (slot_owned, slot_exists) = if have.is_empty() {
-                (slot_new.clone(), false)
-            } else if existing.iter().any(|(n, _)| n == &slot_new) {
-                (slot_new.clone(), true)
-            } else if existing.iter().any(|(n, _)| n == &slot_legacy) {
-                (slot_legacy.clone(), true)
-            } else {
-                (slot_new.clone(), false)
-            };
+            let (slot_owned, slot_exists) =
+                resolve_ice_pg_slot(&existing, &slot_new, &slot_legacy, have.is_empty());
             let plan = ice_recovery::classify_ice_startup(
                 &member_states,
                 &group_sig,
@@ -1685,9 +1678,9 @@ async fn run_group(
             slot_new.clone()
         } else {
             let existing = existing_slots(&src, &[slot_new.as_str(), slot_legacy.as_str()]).await?;
-            if existing.iter().any(|(n, _)| n == &slot_new) {
+            if existing.iter().any(|s| s.name == slot_new) {
                 slot_new.clone()
-            } else if existing.iter().any(|(n, _)| n == &slot_legacy) {
+            } else if existing.iter().any(|s| s.name == slot_legacy) {
                 slot_legacy.clone()
             } else {
                 // Neither exists: keep the new name and let the drain's own
@@ -2796,18 +2789,74 @@ fn slot_names(ctxs: &[TableCtx], single: bool, dst_origin: &str) -> (String, Str
     }
 }
 
-/// Which of the given slot names exist on the source, and whether each is
-/// active. Read-only: no run ever drops a name it did not compute for itself.
-async fn existing_slots(src: &PgPool, names: &[&str]) -> Result<Vec<(String, bool)>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExistingSlot {
+    name: String,
+    wal_status: Option<String>,
+}
+
+impl ExistingSlot {
+    fn is_usable(&self) -> bool {
+        !self.wal_status.as_deref().is_some_and(slot_status_lost)
+    }
+}
+
+fn resolve_ice_pg_slot(
+    existing: &[ExistingSlot],
+    slot_new: &str,
+    slot_legacy: &str,
+    have_empty: bool,
+) -> (String, bool) {
+    if have_empty {
+        return (slot_new.to_string(), false);
+    }
+    if let Some(s) = existing.iter().find(|s| s.name == slot_new) {
+        (slot_new.to_string(), s.is_usable())
+    } else if let Some(s) = existing.iter().find(|s| s.name == slot_legacy) {
+        (slot_legacy.to_string(), s.is_usable())
+    } else {
+        (slot_new.to_string(), false)
+    }
+}
+
+/// Which of the given slot names exist on the source, plus PG 13+ `wal_status`
+/// when available (falls back cleanly on PG 10-12 without `wal_status`).
+/// Read-only: no run ever drops a name it did not compute for itself.
+async fn existing_slots(src: &PgPool, names: &[&str]) -> Result<Vec<ExistingSlot>> {
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-    let rows: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT slot_name, active FROM pg_replication_slots WHERE slot_name = ANY($1)",
+    match sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT slot_name, CAST(wal_status AS TEXT) FROM pg_replication_slots WHERE slot_name = ANY($1)",
     )
     .bind(&names)
     .fetch_all(src)
     .await
-    .map_err(db_err)?;
-    Ok(rows)
+    {
+        Ok(rows) => Ok(rows
+            .into_iter()
+            .map(|(name, wal_status)| ExistingSlot { name, wal_status })
+            .collect()),
+        Err(e)
+            if e.as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|c| c == "42703") =>
+        {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT slot_name FROM pg_replication_slots WHERE slot_name = ANY($1)",
+            )
+            .bind(&names)
+            .fetch_all(src)
+            .await
+            .map_err(db_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|(name,)| ExistingSlot {
+                    name,
+                    wal_status: None,
+                })
+                .collect())
+        }
+        Err(e) => Err(db_err(e)),
+    }
 }
 
 /// One CPU-bound bootstrap full load at a time in this process. `slots=N`
@@ -5434,6 +5483,128 @@ mod tests {
         assert_eq!(
             wrapped_other,
             "log_based: bootstrap of public.orders failed (group rolled back to no-state; re-run re-bootstraps all): permission denied for table orders"
+        );
+    }
+
+    #[test]
+    fn wal_status_lost_treats_pg_slot_as_unusable_for_iceberg_branch_2c() {
+        use crate::logbased::ice_recovery::{
+            bootstrap_group_sig, classify_ice_startup, IceEngine, IceMemberState, IceStartupPlan,
+        };
+        use crate::sink::iceberg::BootstrapPendingMarker;
+
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 500, 11, "slot_new").to_json();
+        let mk2 = BootstrapPendingMarker::new_pg(&sig, 500, 22, "slot_new").to_json();
+        let pending_members = vec![
+            IceMemberState {
+                dest_table: "t1".into(),
+                qualified: "public.t1".into(),
+                source_id: "s1".into(),
+                watermark: Some(500),
+                raw_pending: Some(mk1),
+                current_relid: Some(11),
+            },
+            IceMemberState {
+                dest_table: "t2".into(),
+                qualified: "public.t2".into(),
+                source_id: "s2".into(),
+                watermark: Some(500),
+                raw_pending: Some(mk2),
+                current_relid: Some(22),
+            },
+        ];
+
+        for lost_status in ["lost", "LOST"] {
+            let existing = vec![ExistingSlot {
+                name: "slot_new".into(),
+                wal_status: Some(lost_status.into()),
+            }];
+            let (slot_owned, slot_exists) =
+                resolve_ice_pg_slot(&existing, "slot_new", "slot_legacy", false);
+            assert_eq!(slot_owned, "slot_new");
+            assert!(!slot_exists, "wal_status={lost_status} must be unusable");
+            let plan = classify_ice_startup(
+                &pending_members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned,
+                    slot_new: "slot_new".into(),
+                    slot_exists,
+                },
+            );
+            assert!(
+                matches!(plan, IceStartupPlan::RecoverByRecopy { .. }),
+                "wal_status={lost_status} must trigger Branch 2c: {plan:?}"
+            );
+        }
+
+        for ok_status in [
+            Some("reserved"),
+            Some("extended"),
+            Some("unreserved"),
+            None,
+        ] {
+            let existing = vec![ExistingSlot {
+                name: "slot_new".into(),
+                wal_status: ok_status.map(str::to_string),
+            }];
+            let (slot_owned, slot_exists) =
+                resolve_ice_pg_slot(&existing, "slot_new", "slot_legacy", false);
+            assert_eq!(slot_owned, "slot_new");
+            assert!(slot_exists, "wal_status={ok_status:?} must be usable");
+            let plan = classify_ice_startup(
+                &pending_members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned,
+                    slot_new: "slot_new".into(),
+                    slot_exists,
+                },
+            );
+            assert_eq!(plan, IceStartupPlan::ResumeAfterPendingBootstrap { lsn: 500 });
+        }
+
+        // Healthy live group (no bootstrap-pending marker) with a lost slot stays on Branch 3
+        // so the drain surfaces its normal lost-slot error instead of auto-recopying live data.
+        let live_members = vec![
+            IceMemberState {
+                dest_table: "t1".into(),
+                qualified: "public.t1".into(),
+                source_id: "s1".into(),
+                watermark: Some(500),
+                raw_pending: None,
+                current_relid: Some(11),
+            },
+            IceMemberState {
+                dest_table: "t2".into(),
+                qualified: "public.t2".into(),
+                source_id: "s2".into(),
+                watermark: Some(500),
+                raw_pending: None,
+                current_relid: Some(22),
+            },
+        ];
+        let existing_lost = vec![ExistingSlot {
+            name: "slot_new".into(),
+            wal_status: Some("lost".into()),
+        }];
+        let (slot_owned, slot_exists) =
+            resolve_ice_pg_slot(&existing_lost, "slot_new", "slot_legacy", false);
+        assert!(!slot_exists);
+        assert_eq!(
+            classify_ice_startup(
+                &live_members,
+                &sig,
+                &IceEngine::Postgres {
+                    slot_owned,
+                    slot_new: "slot_new".into(),
+                    slot_exists,
+                },
+            ),
+            IceStartupPlan::NormalDrain {
+                strip_stale_pending: vec![]
+            }
         );
     }
 }

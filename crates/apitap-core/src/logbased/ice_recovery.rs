@@ -231,7 +231,8 @@ pub(crate) fn classify_ice_startup(
         } else if !same_lsn {
             "member bootstrap watermarks differ across the group".to_string()
         } else {
-            "replication slot is missing or changed after interrupted initial snapshot".to_string()
+            "replication slot is missing, lost, or changed after interrupted initial snapshot"
+                .to_string()
         };
         return IceStartupPlan::RecoverByRecopy { reason, old_slots };
     }
@@ -255,18 +256,35 @@ pub(crate) fn extra_recovery_source_ids_mysql(source_id: &str) -> Vec<String> {
     ]
 }
 
+pub(crate) fn format_old_slots_warning(slot_new: &str, old_slots: &[String]) -> String {
+    format!(
+        "log_based: bootstrap recovery is switching to slot {slot_new}; previous bootstrap slot(s) {} \
+         will NOT be dropped automatically and may retain WAL on Postgres — drop unused old \
+         slots once recovery completes",
+        old_slots.join(", ")
+    )
+}
+
 pub(crate) fn log_old_slots_warning(slot_new: &str, old_slots: &[String]) {
     if old_slots.is_empty() {
         return;
     }
-    let msg = format!(
-        "log_based: B316 recovery is switching to slot {slot_new}; previous bootstrap slot(s) {} \
-         will NOT be dropped automatically and may retain WAL on Postgres (B68) — drop unused old \
-         slots once recovery completes",
-        old_slots.join(", ")
-    );
+    let msg = format_old_slots_warning(slot_new, old_slots);
     crate::progress::warn(&msg);
     eprintln!("[log_based] {msg}");
+}
+
+pub(crate) fn format_recopy_event(
+    engine: &str,
+    table_count: usize,
+    slot: Option<&str>,
+    reason: &str,
+) -> String {
+    let slot_note = slot.map(|s| format!(" (slot {s})")).unwrap_or_default();
+    format!(
+        "log_based: bootstrap recovery ({engine}){slot_note} — re-copying all {table_count} table(s) \
+         from scratch because: {reason}"
+    )
 }
 
 pub(crate) fn log_recopy_event(
@@ -275,13 +293,7 @@ pub(crate) fn log_recopy_event(
     slot: Option<&str>,
     reason: &str,
 ) {
-    let slot_note = slot
-        .map(|s| format!(" (slot {s})"))
-        .unwrap_or_default();
-    let msg = format!(
-        "log_based: B316 recovery ({engine}){slot_note} — re-copying all {table_count} table(s) \
-         from scratch because: {reason}"
-    );
+    let msg = format_recopy_event(engine, table_count, slot, reason);
     crate::progress::note(&msg);
     eprintln!("[log_based] {msg}");
 }
@@ -485,13 +497,13 @@ where
         wait_inactive().await;
         if slot_probe().await? == Some(true) {
             return Err(Error::Transfer(format!(
-                "log_based: slot {slot_new} is still active while attempting B316 recovery — \
+                "log_based: slot {slot_new} is still active while attempting bootstrap recovery — \
                  refusing to clear Iceberg state or touch the slot; retry once the other process exits"
             )));
         }
     }
 
-    // 3. Warn about any old slot names holding WAL (B68) — never drop them.
+    // 3. Warn about any old slot names holding WAL — never drop them.
     log_old_slots_warning(slot_new, old_slots);
     log_recopy_event("postgres", pairs.len(), Some(slot_new), reason);
 
@@ -502,7 +514,7 @@ where
     match slot_probe().await? {
         Some(true) => {
             return Err(Error::Transfer(format!(
-                "log_based: slot {slot_new} became active before drop during B316 recovery — \
+                "log_based: slot {slot_new} became active before drop during bootstrap recovery — \
                  retry on the next cycle"
             )));
         }
@@ -1801,5 +1813,117 @@ mod tests {
             Some(2),
             "post-pause anti-race re-read must bypass meta_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn wal_status_lost_branch_2c_drops_inactive_lost_slot_and_recopies() {
+        let sig = bootstrap_group_sig([("t1", "s1"), ("t2", "s2")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 500, 11, "slot_lost").to_json();
+        let mk2 = BootstrapPendingMarker::new_pg(&sig, 500, 22, "slot_lost").to_json();
+        let mut p1 = wm_props("s1", 500);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1.clone()));
+        let mut p2 = wm_props("s2", 500);
+        p2.push((Box::leak(bootstrap_pending_prop_for("s2").into_boxed_str()), mk2.clone()));
+        let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", p2)]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1"), ("t2", "s2")];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        let members = vec![
+            pg_member("t1", "s1", Some(500), Some(mk1), 11),
+            pg_member("t2", "s2", Some(500), Some(mk2), 22),
+        ];
+        // Lost slot arrives as `slot_exists: false` from `resolve_ice_pg_slot`.
+        let (reason, old_slots) = match classify_ice_startup(
+            &members,
+            &sig,
+            &IceEngine::Postgres {
+                slot_owned: "slot_lost".into(),
+                slot_new: "slot_lost".into(),
+                slot_exists: false,
+            },
+        ) {
+            IceStartupPlan::RecoverByRecopy { reason, old_slots } => (reason, old_slots),
+            other => panic!("expected RecoverByRecopy, got {other:?}"),
+        };
+        assert!(reason.contains("lost"), "{reason}");
+        let clear_items = vec![
+            ("t1".into(), "s1".into(), vec![]),
+            ("t2".into(), "s2".into(), vec![]),
+        ];
+        let dropped = Arc::new(AtomicBool::new(false));
+        let booted = Arc::new(AtomicBool::new(false));
+        let d2 = dropped.clone();
+        let b2 = booted.clone();
+        recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &clear_items,
+            "slot_lost",
+            &reason,
+            &old_slots,
+            Duration::ZERO,
+            || async { Ok(Some(false)) },
+            || async {},
+            || async move {
+                d2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+            || async move {
+                b2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dropped.load(Ordering::SeqCst), "inactive lost slot must be dropped before re-bootstrap");
+        assert!(booted.load(Ordering::SeqCst), "re-bootstrap must run after clearing state and dropping lost slot");
+        assert!(st.lock().unwrap().tables["t1"].is_empty());
+        assert!(st.lock().unwrap().tables["t2"].is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_log_and_error_strings_omit_internal_bug_ids() {
+        let old_warn = format_old_slots_warning("slot_new", &["slot_old_a".into(), "slot_old_b".into()]);
+        assert!(old_warn.contains("slot_old_a, slot_old_b"), "{old_warn}");
+        assert!(old_warn.contains("slot_new"), "{old_warn}");
+        assert!(!old_warn.contains("B316"), "{old_warn}");
+        assert!(!old_warn.contains("B68"), "{old_warn}");
+
+        let recopy = format_recopy_event("postgres", 3, Some("slot_new"), "lost slot");
+        assert!(recopy.contains("re-copying all 3 table(s)"), "{recopy}");
+        assert!(!recopy.contains("B316"), "{recopy}");
+        assert!(!recopy.contains("B68"), "{recopy}");
+
+        let sig = bootstrap_group_sig([("t1", "s1")]);
+        let mk1 = BootstrapPendingMarker::new_pg(&sig, 100, 11, "slot_act").to_json();
+        let mut p1 = wm_props("s1", 100);
+        p1.push((Box::leak(bootstrap_pending_prop_for("s1").into_boxed_str()), mk1));
+        let (url, _st) = mock_ice_catalog(vec![("t1", p1)]).await;
+        let ice = IceDest::connect(&url).await.unwrap();
+        let pairs = [("t1", "s1")];
+        let before = read_snapshot(&ice, &pairs).await.unwrap();
+        let err = recover_pg_group_step(
+            &ice,
+            &pairs,
+            &before,
+            &[("t1".into(), "s1".into(), vec![])],
+            "slot_act",
+            "test",
+            &[],
+            Duration::ZERO,
+            || async { Ok(Some(true)) },
+            || async {},
+            || async { Ok(()) },
+            || async { Ok(()) },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("bootstrap recovery"), "{err}");
+        assert!(!err.contains("B316"), "{err}");
+        assert!(!err.contains("B68"), "{err}");
     }
 }
