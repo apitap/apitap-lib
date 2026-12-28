@@ -1296,6 +1296,10 @@ async fn run_group(
                 .iter()
                 .map(|c| (c.dest_table.clone(), c.source_id.clone()))
                 .collect();
+            let rel_items: Vec<(String, String, u32)> = ctxs
+                .iter()
+                .map(|c| (c.dest_table.clone(), c.source_id.clone(), c.relid))
+                .collect();
             let mut wms = Vec::with_capacity(ctxs.len());
             let mut before = Vec::with_capacity(ctxs.len());
             let mut member_states = Vec::with_capacity(ctxs.len());
@@ -1371,10 +1375,7 @@ async fn run_group(
                         Some((&group_sig, &slot_new)),
                     )
                     .await?;
-                    for c in &ctxs {
-                        dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
-                            .await?;
-                    }
+                    ice_recovery::set_source_rels_parallel(ice, &rel_items).await?;
                     ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
                     return Ok(r);
                 }
@@ -1407,10 +1408,7 @@ async fn run_group(
                         gencols,
                     )
                     .await;
-                    for c in &ctxs {
-                        dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
-                            .await?;
-                    }
+                    ice_recovery::set_source_rels_parallel(ice, &rel_items).await?;
                     ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
                     let _draining = DrainingGuard::enter();
                     let floors: Vec<u64> =
@@ -1544,10 +1542,7 @@ async fn run_group(
                         },
                     )
                     .await?;
-                    for c in &ctxs {
-                        dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
-                            .await?;
-                    }
+                    ice_recovery::set_source_rels_parallel(ice, &rel_items).await?;
                     ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
                     return Ok(r);
                 }
@@ -1930,6 +1925,30 @@ async fn run_group_mysql(
     /// row under a reserved `source_id`. Called only after the run's own state
     /// is durable, so nothing that clears state rows can run after it.
     async fn stamp(tenure: &Tenure<Dest>, adopt: &[(String, String)], server: u64) -> Result<()> {
+        if matches!(tenure.dest(), Dest::Ice(_)) {
+            use futures::stream::StreamExt as _;
+            let conc = crate::logbased::ice_recovery::ice_meta_concurrency(
+                adopt.iter().map(|(t, _)| t.as_str()),
+            );
+            let results: Vec<Result<()>> = futures::stream::iter(adopt.iter())
+                .map(|(table, marker)| async move {
+                    let h = tenure.open(&[table.as_str()]).await?;
+                    let mark = Watermark::Set {
+                        table: table.clone(),
+                        source_id: marker.clone(),
+                        lsn: server,
+                        rows: 0,
+                    };
+                    tenure.close(h, vec![mark]).await
+                })
+                .buffer_unordered(conc)
+                .collect()
+                .await;
+            if let Some(e) = results.into_iter().find_map(Result::err) {
+                return Err(e);
+            }
+            return Ok(());
+        }
         for (table, marker) in adopt {
             let h = tenure.open(&[table.as_str()]).await?;
             let mark = Watermark::Set {
@@ -2000,55 +2019,68 @@ async fn run_group_mysql(
         } else {
             None
         };
-        for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
-            let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
-            let extra = mysnap_mark.clone();
-            let col_state_json =
-                mysource::MyColState::from_cols(&bcols, false, false).to_json();
-            let cols_mark = Watermark::SetText {
-                table: c.dest_table.clone(),
-                source_id: mysource::mysql_cols_source_id(&c.source_id),
-                value: col_state_json,
-            };
-            let finished = async {
-                let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
-                let m = dest
-                    .bootstrap_finish(
-                        &mut h.unit,
-                        &c.dest_table,
-                        &c.source_id,
-                        &c.pk_cols,
-                        mark,
-                        *rows,
-                        opts.changelog,
-                        pb,
-                        ob,
-                    )
-                    .await?;
-                if with_ice_pending {
-                    if let Unit::Ice(iu) = &mut h.unit {
-                        let marker = crate::sink::iceberg::BootstrapPendingMarker::new_mysql(
-                            ice_group_sig,
-                            mark,
-                            server,
-                        );
-                        iu.stage_raw_prop(
-                            &c.dest_table,
-                            crate::sink::iceberg::bootstrap_pending_prop_for(&c.source_id),
-                            marker.to_json(),
-                        );
-                    }
-                }
-                let mut wmarks = Vec::with_capacity(3);
-                wmarks.push(m);
-                wmarks.push(cols_mark);
-                if let Some(ex) = extra {
-                    wmarks.push(ex);
-                }
-                tenure.close(h, wmarks).await
-            }
-            .await;
-            if let Err(e) = finished {
+        if matches!(dest.as_ref(), Dest::Ice(_)) {
+            use futures::stream::StreamExt as _;
+            let conc = crate::logbased::ice_recovery::ice_meta_concurrency(
+                ctxs.iter().map(|c| c.dest_table.as_str()),
+            );
+            let results: Vec<Result<()>> =
+                futures::stream::iter(ctxs.iter().zip(bootstrap_cols).zip(&out))
+                    .map(|((c, bcols), (rows, _))| {
+                        let extra = mysnap_mark.clone();
+                        let col_state_json =
+                            mysource::MyColState::from_cols(&bcols, false, false).to_json();
+                        let cols_mark = Watermark::SetText {
+                            table: c.dest_table.clone(),
+                            source_id: mysource::mysql_cols_source_id(&c.source_id),
+                            value: col_state_json,
+                        };
+                        async move {
+                            let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                            let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
+                            let m = dest
+                                .bootstrap_finish(
+                                    &mut h.unit,
+                                    &c.dest_table,
+                                    &c.source_id,
+                                    &c.pk_cols,
+                                    mark,
+                                    *rows,
+                                    opts.changelog,
+                                    pb,
+                                    ob,
+                                )
+                                .await?;
+                            if with_ice_pending {
+                                if let Unit::Ice(iu) = &mut h.unit {
+                                    let marker =
+                                        crate::sink::iceberg::BootstrapPendingMarker::new_mysql(
+                                            ice_group_sig,
+                                            mark,
+                                            server,
+                                        );
+                                    iu.stage_raw_prop(
+                                        &c.dest_table,
+                                        crate::sink::iceberg::bootstrap_pending_prop_for(
+                                            &c.source_id,
+                                        ),
+                                        marker.to_json(),
+                                    );
+                                }
+                            }
+                            let mut wmarks = Vec::with_capacity(3);
+                            wmarks.push(m);
+                            wmarks.push(cols_mark);
+                            if let Some(ex) = extra {
+                                wmarks.push(ex);
+                            }
+                            tenure.close(h, wmarks).await
+                        }
+                    })
+                    .buffer_unordered(conc)
+                    .collect()
+                    .await;
+            if let Some(e) = results.into_iter().find_map(Result::err) {
                 clear_group(
                     tenure,
                     ctxs.iter()
@@ -2056,6 +2088,51 @@ async fn run_group_mysql(
                 )
                 .await;
                 return Err(e);
+            }
+        } else {
+            for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
+                let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                let extra = mysnap_mark.clone();
+                let col_state_json =
+                    mysource::MyColState::from_cols(&bcols, false, false).to_json();
+                let cols_mark = Watermark::SetText {
+                    table: c.dest_table.clone(),
+                    source_id: mysource::mysql_cols_source_id(&c.source_id),
+                    value: col_state_json,
+                };
+                let finished = async {
+                    let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
+                    let m = dest
+                        .bootstrap_finish(
+                            &mut h.unit,
+                            &c.dest_table,
+                            &c.source_id,
+                            &c.pk_cols,
+                            mark,
+                            *rows,
+                            opts.changelog,
+                            pb,
+                            ob,
+                        )
+                        .await?;
+                    let mut wmarks = Vec::with_capacity(3);
+                    wmarks.push(m);
+                    wmarks.push(cols_mark);
+                    if let Some(ex) = extra {
+                        wmarks.push(ex);
+                    }
+                    tenure.close(h, wmarks).await
+                }
+                .await;
+                if let Err(e) = finished {
+                    clear_group(
+                        tenure,
+                        ctxs.iter()
+                            .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+                    )
+                    .await;
+                    return Err(e);
+                }
             }
         }
         Ok(out)
@@ -3088,6 +3165,15 @@ async fn bootstrap_group(
     // Each finish is a unit of its own: its DDL and its watermark, fenced, and
     // the watermark written only by the unit's close. BigQuery's closes queue
     // on the tenure's commit gate (every one updates the run's fence row).
+    // On `Dest::Ice`, only metadata-only finish commits fan out up to 8 tables;
+    // data loading `concurrency` (`bootstrap_lanes()`) is unchanged.
+    let finish_concurrency = if matches!(dest, Dest::Ice(_)) {
+        crate::logbased::ice_recovery::ice_meta_concurrency(
+            ctxs.iter().map(|c| c.dest_table.as_str()),
+        )
+    } else {
+        concurrency
+    };
     let fins: Vec<Result<()>> =
         futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
             let extra = pgsnap_marks.get(&c.relid).cloned();
@@ -3128,7 +3214,7 @@ async fn bootstrap_group(
                 tenure.close(h, marks).await
             }
         }))
-        .buffered(concurrency)
+        .buffered(finish_concurrency)
         .collect()
         .await;
     if let Some(e) = fins.into_iter().find_map(Result::err) {

@@ -16,6 +16,24 @@ use std::time::Duration;
 /// Never runs on normal pipelines or Branch 2a resumes.
 pub(crate) const RECOVERY_REREAD_DELAY: Duration = Duration::from_secs(10);
 
+/// Maximum concurrent metadata-only Iceberg REST calls per group during B316
+/// bootstrap finish, recovery clear, and marker close. Never raises
+/// `bootstrap_lanes()` (data loading remains serial on `Dest::Ice`).
+pub(crate) const ICE_META_CONCURRENCY: usize = 8;
+
+/// Bounded metadata concurrency for `Dest::Ice`: `ICE_META_CONCURRENCY` when
+/// every bare destination table name is distinct, else `1` to prevent
+/// conflicting concurrent commits on the same table.
+pub(crate) fn ice_meta_concurrency<'a>(tables: impl IntoIterator<Item = &'a str>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for t in tables {
+        if !seen.insert(bare_name(t)) {
+            return 1;
+        }
+    }
+    ICE_META_CONCURRENCY
+}
+
 /// Deterministic SHA-256 hex signature over sorted `(bare_dest_table, source_id)`.
 pub(crate) fn bootstrap_group_sig<'a>(
     members: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -286,12 +304,18 @@ pub(crate) async fn read_snapshot(
     ice: &IceDest,
     members: &[(&str, &str)],
 ) -> Result<Vec<(Option<u64>, Option<String>)>> {
-    let mut out = Vec::with_capacity(members.len());
-    for &(dt, sid) in members {
-        let (wm, pending) = ice.read_bootstrap_member(dt, sid).await?;
-        out.push((wm.map(|w| w.get()), pending));
-    }
-    Ok(out)
+    use futures::stream::StreamExt as _;
+    let conc = ice_meta_concurrency(members.iter().map(|(dt, _)| *dt));
+    let results: Vec<Result<(Option<u64>, Option<String>)>> =
+        futures::stream::iter(members.iter().copied())
+            .map(|(dt, sid)| async move {
+                let (wm, pending) = ice.read_bootstrap_member(dt, sid).await?;
+                Ok((wm.map(|w| w.get()), pending))
+            })
+            .buffered(conc)
+            .collect()
+            .await;
+    results.into_iter().collect()
 }
 
 pub(crate) async fn verify_reread_stable(
@@ -318,8 +342,17 @@ pub(crate) async fn clear_group_strict(
     ice: &IceDest,
     items: &[(String, String, Vec<String>)],
 ) -> Result<()> {
-    for (dt, sid, extras) in items {
-        ice.clear_bootstrap_recovery(dt, sid, extras).await?;
+    use futures::stream::StreamExt as _;
+    let conc = ice_meta_concurrency(items.iter().map(|(dt, _, _)| dt.as_str()));
+    let results: Vec<Result<()>> = futures::stream::iter(items.iter())
+        .map(|(dt, sid, extras)| async move {
+            ice.clear_bootstrap_recovery(dt, sid, extras).await
+        })
+        .buffer_unordered(conc)
+        .collect()
+        .await;
+    if let Some(e) = results.into_iter().find_map(Result::err) {
+        return Err(e);
     }
     Ok(())
 }
@@ -328,8 +361,32 @@ pub(crate) async fn close_bootstrap_pending_strict(
     ice: &IceDest,
     items: &[(String, String)],
 ) -> Result<()> {
-    for (dt, sid) in items {
-        ice.remove_bootstrap_pending(dt, sid).await?;
+    use futures::stream::StreamExt as _;
+    let conc = ice_meta_concurrency(items.iter().map(|(dt, _)| dt.as_str()));
+    let results: Vec<Result<()>> = futures::stream::iter(items.iter())
+        .map(|(dt, sid)| async move { ice.remove_bootstrap_pending(dt, sid).await })
+        .buffer_unordered(conc)
+        .collect()
+        .await;
+    if let Some(e) = results.into_iter().find_map(Result::err) {
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) async fn set_source_rels_parallel(
+    ice: &IceDest,
+    items: &[(String, String, u32)],
+) -> Result<()> {
+    use futures::stream::StreamExt as _;
+    let conc = ice_meta_concurrency(items.iter().map(|(dt, _, _)| dt.as_str()));
+    let results: Vec<Result<()>> = futures::stream::iter(items.iter())
+        .map(|(dt, sid, relid)| async move { ice.store().set_source_rel(dt, sid, *relid).await })
+        .buffer_unordered(conc)
+        .collect()
+        .await;
+    if let Some(e) = results.into_iter().find_map(Result::err) {
+        return Err(e);
     }
     Ok(())
 }
@@ -338,8 +395,17 @@ pub(crate) async fn strip_stale_bootstrap_pending(
     ice: &IceDest,
     items: &[(String, String)],
 ) {
-    for (dt, sid) in items {
-        if let Err(e) = ice.remove_bootstrap_pending(dt, sid).await {
+    use futures::stream::StreamExt as _;
+    let conc = ice_meta_concurrency(items.iter().map(|(dt, _)| dt.as_str()));
+    let results: Vec<(String, Result<()>)> = futures::stream::iter(items.iter())
+        .map(|(dt, sid)| async move {
+            (dt.clone(), ice.remove_bootstrap_pending(dt, sid).await)
+        })
+        .buffer_unordered(conc)
+        .collect()
+        .await;
+    for (dt, r) in results {
+        if let Err(e) = r {
             let msg = format!(
                 "log_based: could not strip stale bootstrap-pending marker on '{dt}' ({e}); \
                  continuing live drain"
@@ -1395,5 +1461,109 @@ mod tests {
         assert!(slot_g1_intact.load(Ordering::SeqCst));
         assert!(g.tables["g2_a"].is_empty(), "group 2 torn watermark must be cleared before recopy");
         assert!(g.tables["g2_b"].is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_ice_meta_commit_and_clear_bounded_at_8_and_propagates_errors() {
+        use futures::stream::StreamExt as _;
+
+        assert_eq!(ice_meta_concurrency(["db1.orders", "db2.orders"]), 1);
+        let names: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();
+        assert_eq!(
+            ice_meta_concurrency(names.iter().map(String::as_str)),
+            ICE_META_CONCURRENCY
+        );
+
+        let initial: Vec<(&str, Vec<(&str, String)>)> = names
+            .iter()
+            .map(|n| (n.as_str(), Vec::new()))
+            .collect();
+        let (url, st) = mock_ice_catalog(initial).await;
+        st.lock().unwrap().post_delay = Duration::from_millis(30);
+        let ice = IceDest::connect(&url).await.unwrap();
+        let dest = Arc::new(Dest::Ice(IceDest::connect(&url).await.unwrap()));
+        let run = RunId::mint_drain("postgres://h/db");
+        let tenure = Tenure::acquire(dest, &names, run).await.unwrap();
+        let sig = bootstrap_group_sig(names.iter().map(|n| (n.as_str(), n.as_str())));
+
+        // 1. Parallel metadata-only bootstrap finish across 12 tables, bounded <= 8.
+        let conc = ice_meta_concurrency(names.iter().map(String::as_str));
+        let fins: Vec<Result<()>> = futures::stream::iter(names.iter())
+            .map(|t| {
+                let tenure = &tenure;
+                let sig = &sig;
+                async move {
+                    let mut h = tenure.open(&[t.as_str()]).await?;
+                    if let crate::logbased::run::Unit::Ice(iu) = &mut h.unit {
+                        let mk = BootstrapPendingMarker::new_pg(sig, 500, 10, "slot_p");
+                        iu.stage_raw_prop(
+                            t,
+                            bootstrap_pending_prop_for(t),
+                            mk.to_json(),
+                        );
+                    }
+                    tenure
+                        .close(
+                            h,
+                            vec![Watermark::Set {
+                                table: t.clone(),
+                                source_id: t.clone(),
+                                lsn: 500,
+                                rows: 1,
+                            }],
+                        )
+                        .await
+                }
+            })
+            .buffer_unordered(conc)
+            .collect()
+            .await;
+        assert!(fins.into_iter().all(|r| r.is_ok()));
+        let peak_fin = st.lock().unwrap().max_inflight.swap(0, Ordering::SeqCst);
+        assert!(
+            (2..=ICE_META_CONCURRENCY).contains(&peak_fin),
+            "expected bounded concurrency 2..=8 on finish, got {peak_fin}"
+        );
+
+        // 2. Parallel marker close across 12 tables, bounded <= 8.
+        let pending_items: Vec<(String, String)> =
+            names.iter().map(|t| (t.clone(), t.clone())).collect();
+        close_bootstrap_pending_strict(&ice, &pending_items)
+            .await
+            .unwrap();
+        let peak_close = st.lock().unwrap().max_inflight.swap(0, Ordering::SeqCst);
+        assert!(
+            (2..=ICE_META_CONCURRENCY).contains(&peak_close),
+            "expected bounded concurrency 2..=8 on marker close, got {peak_close}"
+        );
+        for t in &names {
+            let g = st.lock().unwrap();
+            assert!(!g.tables[t].contains_key(&bootstrap_pending_prop_for(t)));
+            assert_eq!(
+                g.tables[t].get(&format!("apitap.watermark.{t}")).map(String::as_str),
+                Some("500")
+            );
+        }
+
+        // 3. Error propagation on table #7 during parallel close and parallel clear.
+        st.lock().unwrap().tables.get_mut("t07").unwrap().insert(
+            bootstrap_pending_prop_for("t07"),
+            "{}".to_string(),
+        );
+        st.lock().unwrap().fail_remove_table = Some("t07".into());
+        assert!(close_bootstrap_pending_strict(&ice, &pending_items).await.is_err());
+        let clear_items: Vec<(String, String, Vec<String>)> = names
+            .iter()
+            .map(|t| (t.clone(), t.clone(), Vec::new()))
+            .collect();
+        assert!(clear_group_strict(&ice, &clear_items).await.is_err());
+
+        // 4. Clearing the fault lets parallel clear finish all 12 tables cleanly.
+        st.lock().unwrap().fail_remove_table = None;
+        clear_group_strict(&ice, &clear_items).await.unwrap();
+        for t in &names {
+            assert!(st.lock().unwrap().tables[t].is_empty(), "table {t} not cleared");
+        }
+        tenure.release().await;
     }
 }
