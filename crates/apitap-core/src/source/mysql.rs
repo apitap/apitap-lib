@@ -148,6 +148,11 @@ enum PgEnc {
 
 /// (RowBinary decoder, delivery) for one MySQL column. The `unsigned` marker lives in
 /// COLUMN_TYPE, not DATA_TYPE.
+#[cfg(test)]
+pub(crate) fn my_rb_ok_for_test(col: &ColumnPlan) -> bool {
+    my_rb(col).is_ok()
+}
+
 fn my_rb(c: &ColumnPlan) -> Result<(MyRb, Delivered)> {
     let unsigned = c.native_ddl.as_deref().unwrap_or("").contains("unsigned");
     let int = |bytes: u8| Delivered::Int { bytes, unsigned };
@@ -2177,19 +2182,19 @@ impl Source for MySqlSource {
             // Fail fast, reporting every unsupported column at once instead of
             // discovering them one by one at lane planning.
             if my_rb(&col).is_err() {
-                rejected_cols.push(crate::plan::RejectedCol {
-                    name: col.name.clone(),
-                    source_type: col.source_type_display(),
-                    limit: "MySQL source type is not supported yet".to_string(),
-                });
+                rejected_cols.push(crate::plan::RejectedCol::cast(
+                    col.name.clone(),
+                    col.source_type_display(),
+                    format!("mysql type '{}' is not supported yet", col.udt),
+                ));
             }
             cols.push(col);
         }
         if !rejected_cols.is_empty() {
-            return Err(Error::InvalidInput(format!(
-                "mysql source rejected {} column(s): {} — cast them in a source view",
-                rejected_cols.len(),
-                crate::plan::format_rejected_cols(&rejected_cols)
+            return Err(Error::InvalidInput(crate::plan::format_wire_rejection(
+                &rejected_cols,
+                0,
+                "",
             )));
         }
         Ok(TablePlan {

@@ -175,26 +175,22 @@ pub(crate) fn parquet_col_limit(
     }
     let msg = if !parquet_decodable(engine, udt) {
         if dest == "BigQuery" {
-            "BigQuery Parquet/binary lane does not support this column type".to_string()
+            format!("{udt} is not supported on BigQuery")
         } else {
-            format!(
-                "{dest} Parquet lane does not support this column type (the parquet lane can't encode it)"
-            )
+            format!("{udt} is not supported on {dest} Parquet")
         }
     } else if precision.is_none() {
         if dest == "BigQuery" {
-            "BigQuery Parquet/binary lane requires declared DECIMAL/NUMERIC precision 1..=38 digits (unconstrained decimal has no fixed scale; BigQuery NUMERIC max 38 total digits / 9 fractional digits)".to_string()
+            "BigQuery requires explicit DECIMAL/NUMERIC precision up to 38 digits (unconstrained is rejected)".to_string()
         } else {
             format!(
-                "{dest} Parquet lane requires declared DECIMAL/NUMERIC precision 1..=38 digits (unconstrained decimal has no fixed scale; the parquet lane can't encode it)"
+                "{dest} Parquet requires explicit DECIMAL/NUMERIC precision up to 38 digits (unconstrained is rejected)"
             )
         }
     } else if dest == "BigQuery" {
-        "BigQuery Parquet/binary lane supports DECIMAL/NUMERIC precision 1..=38 digits (BigQuery NUMERIC max 38 total digits / 9 fractional digits)".to_string()
+        "BigQuery DECIMAL/NUMERIC precision is up to 38 digits".to_string()
     } else {
-        format!(
-            "{dest} Parquet lane supports DECIMAL/NUMERIC precision 1..=38 digits (max 38 digits; the parquet lane can't encode it)"
-        )
+        format!("{dest} Parquet DECIMAL/NUMERIC precision is up to 38 digits")
     };
     Some(msg)
 }
@@ -209,18 +205,18 @@ pub(crate) fn validate_parquet_cols(
     let mut rejected = Vec::new();
     for c in &plan.cols {
         if let Some(limit) = parquet_col_limit(dest, plan.engine, &c.udt, c.precision) {
-            rejected.push(crate::plan::RejectedCol {
-                name: c.name.clone(),
-                source_type: c.source_type_display(),
+            rejected.push(crate::plan::RejectedCol::cast(
+                c.name.clone(),
+                c.source_type_display(),
                 limit,
-            });
+            ));
         }
     }
     if !rejected.is_empty() {
+        let prefix = format!("{dest}: ");
         return Err(Error::InvalidInput(format!(
-            "{dest} rejected {} column(s): {} — cast them in a source view (e.g. col::text){extra_hint}",
-            rejected.len(),
-            crate::plan::format_rejected_cols(&rejected)
+            "{prefix}{}",
+            crate::plan::format_wire_rejection(&rejected, prefix.chars().count(), extra_hint)
         )));
     }
     Ok(())
@@ -7128,9 +7124,9 @@ mod tests {
         let err_one = validate_parquet_cols("BigQuery", &single, "")
             .unwrap_err()
             .to_string();
-        assert!(err_one.contains("1 column(s)"), "{err_one}");
-        assert!(err_one.contains("amt (decimal(40,2)"), "{err_one}");
-        assert!(err_one.contains("38") && err_one.contains("9"), "{err_one}");
+        assert!(err_one.contains("Columns its wire format can't carry: amt (decimal(40,2)) — cast them"), "{err_one}");
+        assert!(err_one.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{err_one}");
+        assert!(!err_one.contains("9 fractional"), "{err_one}");
 
         let multi = crate::plan::TablePlan {
             engine: "mysql",
@@ -7148,11 +7144,9 @@ mod tests {
         let err_multi = validate_parquet_cols("Iceberg", &multi, "")
             .unwrap_err()
             .to_string();
-        assert!(err_multi.contains("3 column(s)"), "{err_multi}");
-        assert!(err_multi.contains("amt (decimal(40,2)"), "{err_multi}");
-        assert!(err_multi.contains("rate (decimal(65,30)"), "{err_multi}");
-        assert!(err_multi.contains("shape (geometry"), "{err_multi}");
-        assert!(err_multi.contains("max 38 digits"), "{err_multi}");
+        assert!(err_multi.contains("Columns its wire format can't carry: amt (decimal(40,2)), rate (decimal(65,30)), shape (geometry) — cast them"), "{err_multi}");
+        assert_eq!(err_multi.matches("precision is up to 38 digits").count(), 1, "{err_multi}");
+        assert!(err_multi.contains("geometry is not supported on Iceberg Parquet"), "{err_multi}");
 
         let pg_uncon = crate::plan::TablePlan {
             engine: "postgres",
@@ -7168,10 +7162,339 @@ mod tests {
         let err_pg = validate_parquet_cols("GCS", &pg_uncon, " or use format=csv")
             .unwrap_err()
             .to_string();
-        assert!(err_pg.contains("2 column(s)"), "{err_pg}");
-        assert!(err_pg.contains("u (numeric (unconstrained)"), "{err_pg}");
-        assert!(err_pg.contains("ip (inet"), "{err_pg}");
+        assert!(err_pg.contains("Columns its wire format can't carry: u (unconstrained numeric), ip (inet) — cast them"), "{err_pg}");
         assert!(err_pg.contains("or use format=csv"), "{err_pg}");
+    }
+
+    #[test]
+    fn b321_ten_realistic_columns_fit_in_600_chars_with_cdc_prefix() {
+        let mk = |name: &str, udt: &str, p: Option<i32>, s: Option<i32>| crate::plan::ColumnPlan {
+            name: name.into(),
+            nullable: true,
+            int_pk: false,
+            native_ddl: None,
+            udt: udt.into(),
+            precision: p,
+            scale: s,
+            base: None,
+        };
+        let cols: Vec<crate::plan::ColumnPlan> = [
+            ("total_amount_usd", "decimal", Some(40), Some(2)),
+            ("net_tax_rate", "decimal", Some(50), Some(6)),
+            ("gross_revenue_amt", "decimal", Some(45), Some(4)),
+            ("unit_cost_price", "decimal", Some(39), Some(2)),
+            ("discount_amount", "decimal", Some(42), Some(3)),
+            ("freight_charge", "decimal", Some(48), Some(2)),
+            ("handling_fee_usd", "decimal", Some(44), Some(4)),
+            ("invoice_balance", "decimal", Some(55), Some(8)),
+            ("credit_limit_amt", "decimal", Some(60), Some(2)),
+            ("settlement_total", "decimal", Some(65), Some(10)),
+        ]
+        .into_iter()
+        .map(|(n, u, p, s)| mk(n, u, p, s))
+        .collect();
+        let cdc_prefix = "log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        for dest in ["BigQuery", "Iceberg", "S3", "GCS"] {
+            let plan = crate::plan::TablePlan {
+                engine: "mysql",
+                cols: cols.clone(),
+                cursor: None,
+                pk_cols: Vec::new(),
+                cursor_col: None,
+                pg_rel: None,
+            };
+            let msg = validate_parquet_cols(dest, &plan, "").unwrap_err().to_string();
+            let full = format!("{cdc_prefix}{msg}");
+            let first600: String = full.chars().take(600).collect();
+            assert!(first600.contains(" — cast them"), "{dest}: {first600}");
+            assert!(!msg.contains(" more — cast them"), "{dest}: {msg}");
+            for c in &cols {
+                assert!(first600.contains(&c.name), "{dest} missing {}: {first600}", c.name);
+            }
+        }
+        let ice_pf = crate::logbased::dest_ice::preflight_table_schema(
+            "postgres",
+            "public.financial_transactions",
+            &["id".into()],
+            std::iter::once(("id", "int8", None, Some("bigint"))).chain(
+                cols.iter()
+                    .map(|c| (c.name.as_str(), "numeric", c.precision, None)),
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        let pf_full = format!("{cdc_prefix}{ice_pf}");
+        let pf_600: String = pf_full.chars().take(600).collect();
+        assert!(pf_600.contains(" — cast them"), "iceberg preflight: {pf_600}");
+        assert!(!ice_pf.contains(" more — cast them"), "iceberg preflight: {ice_pf}");
+        for c in &cols {
+            assert!(pf_600.contains(&c.name), "iceberg preflight missing {}: {pf_600}", c.name);
+        }
+    }
+
+    #[test]
+    fn qa10_accept_reject_parity_table_matches_07520_rules() {
+        let mk = |name: &str, udt: &str, p: Option<i32>, s: Option<i32>, ddl: Option<&str>| {
+            crate::plan::ColumnPlan {
+                name: name.into(),
+                nullable: true,
+                int_pk: false,
+                native_ddl: ddl.map(str::to_string),
+                udt: udt.into(),
+                precision: p,
+                scale: s,
+                base: None,
+            }
+        };
+
+        // 1. BigQuery / Iceberg / S3 / GCS Parquet column parity (PG & MySQL).
+        for (udt, p, ok) in [
+            ("int2", None, true),
+            ("int4", None, true),
+            ("int8", None, true),
+            ("float4", None, true),
+            ("float8", None, true),
+            ("bool", None, true),
+            ("date", None, true),
+            ("timestamp", None, true),
+            ("timestamptz", None, true),
+            ("uuid", None, true),
+            ("json", None, true),
+            ("jsonb", None, true),
+            ("text", None, true),
+            ("varchar", None, true),
+            ("bpchar", None, true),
+            ("name", None, true),
+            ("bytea", None, true),
+            ("numeric", Some(1), true),
+            ("numeric", Some(38), true),
+            ("numeric", None, false),
+            ("numeric", Some(39), false),
+            ("numeric", Some(65), false),
+            ("inet", None, false),
+            ("cidr", None, false),
+            ("interval", None, false),
+            ("time", None, false),
+            ("timetz", None, false),
+            ("macaddr", None, false),
+            ("money", None, false),
+            ("xml", None, false),
+            ("_int4", None, false),
+            ("point", None, false),
+        ] {
+            assert_eq!(parquet_col_ok("postgres", udt, p), ok, "pg {udt}({p:?})");
+            let plan = crate::plan::TablePlan {
+                engine: "postgres",
+                cols: vec![mk("c", udt, p, p.map(|_| 0), None)],
+                cursor: None,
+                pk_cols: Vec::new(),
+                cursor_col: None,
+                pg_rel: None,
+            };
+            for dest in ["BigQuery", "Iceberg", "S3", "GCS"] {
+                assert_eq!(validate_parquet_cols(dest, &plan, "").is_ok(), ok, "{dest} pg {udt}({p:?})");
+            }
+        }
+        assert!(parquet_col_ok("postgres", "numeric", Some(38))); // decimal(38,10) accepted
+
+        for (udt, p, ok) in [
+            ("tinyint", None, true),
+            ("smallint", None, true),
+            ("mediumint", None, true),
+            ("int", None, true),
+            ("bigint", None, true),
+            ("float", None, true),
+            ("double", None, true),
+            ("decimal", Some(10), true),
+            ("decimal", Some(38), true),
+            ("date", None, true),
+            ("datetime", None, true),
+            ("timestamp", None, true),
+            ("time", None, true),
+            ("year", None, true),
+            ("char", None, true),
+            ("varchar", None, true),
+            ("tinytext", None, true),
+            ("text", None, true),
+            ("mediumtext", None, true),
+            ("longtext", None, true),
+            ("json", None, true),
+            ("enum", None, true),
+            ("set", None, true),
+            ("binary", None, true),
+            ("varbinary", None, true),
+            ("tinyblob", None, true),
+            ("blob", None, true),
+            ("mediumblob", None, true),
+            ("longblob", None, true),
+            ("bit", None, true),
+            ("decimal", None, false),
+            ("decimal", Some(39), false),
+            ("decimal", Some(65), false),
+            ("geometry", None, false),
+            ("point", None, false),
+            ("linestring", None, false),
+            ("polygon", None, false),
+            ("multipoint", None, false),
+            ("multilinestring", None, false),
+            ("multipolygon", None, false),
+            ("geometrycollection", None, false),
+        ] {
+            assert_eq!(parquet_col_ok("mysql", udt, p), ok, "mysql {udt}({p:?})");
+            let plan = crate::plan::TablePlan {
+                engine: "mysql",
+                cols: vec![mk("c", udt, p, p.map(|_| 0), None)],
+                cursor: None,
+                pk_cols: Vec::new(),
+                cursor_col: None,
+                pg_rel: None,
+            };
+            for dest in ["BigQuery", "Iceberg", "S3", "GCS"] {
+                assert_eq!(validate_parquet_cols(dest, &plan, "").is_ok(), ok, "{dest} mysql {udt}({p:?})");
+            }
+        }
+
+        // 2. Iceberg CDC equality-delete PK parity.
+        for (engine, udt, p, ddl, ok) in [
+            ("postgres", "int2", None, None, true),
+            ("postgres", "int4", None, None, true),
+            ("postgres", "int8", None, None, true),
+            ("postgres", "text", None, None, true),
+            ("postgres", "varchar", None, None, true),
+            ("postgres", "bpchar", None, None, true),
+            ("postgres", "name", None, None, true),
+            ("postgres", "uuid", None, None, true),
+            ("postgres", "float4", None, None, false),
+            ("postgres", "float8", None, None, false),
+            ("postgres", "bool", None, None, false),
+            ("postgres", "date", None, None, false),
+            ("postgres", "timestamp", None, None, false),
+            ("postgres", "timestamptz", None, None, false),
+            ("postgres", "numeric", Some(10), None, false),
+            ("postgres", "bytea", None, None, false),
+            ("mysql", "tinyint", None, None, true),
+            ("mysql", "smallint", None, None, true),
+            ("mysql", "mediumint", None, None, true),
+            ("mysql", "int", None, None, true),
+            ("mysql", "bigint", None, Some("bigint unsigned"), true),
+            ("mysql", "year", None, None, true),
+            ("mysql", "char", None, None, true),
+            ("mysql", "varchar", None, None, true),
+            ("mysql", "tinytext", None, None, true),
+            ("mysql", "text", None, None, true),
+            ("mysql", "mediumtext", None, None, true),
+            ("mysql", "longtext", None, None, true),
+            ("mysql", "enum", None, None, true),
+            ("mysql", "set", None, None, true),
+            ("mysql", "time", None, None, true),
+            ("mysql", "float", None, None, false),
+            ("mysql", "double", None, None, false),
+            ("mysql", "decimal", Some(10), None, false),
+            ("mysql", "date", None, None, false),
+            ("mysql", "datetime", None, None, false),
+            ("mysql", "timestamp", None, None, false),
+            ("mysql", "blob", None, None, false),
+            ("mysql", "binary", None, None, false),
+            ("mysql", "json", None, None, false),
+        ] {
+            let res = crate::logbased::dest_ice::preflight_table_schema(
+                engine,
+                "t",
+                &["k".into()],
+                [("k", udt, p, ddl)],
+            );
+            assert_eq!(res.is_ok(), ok, "iceberg pk {engine} {udt}: {res:?}");
+        }
+
+        // 3. Postgres uncovered_cols parity (`MyTsv` and `RowBinary`).
+        for (udt, p, s, ok) in [
+            ("numeric", None, None, true),
+            ("numeric", Some(65), Some(30), true),
+            ("numeric", Some(38), Some(10), true),
+            ("bytea", None, None, true),
+            ("jsonb", None, None, true),
+            ("uuid", None, None, true),
+            ("numeric", Some(66), Some(2), false),
+            ("numeric", Some(40), Some(31), false),
+            ("numeric", Some(5), Some(6), false),
+            ("numeric", Some(10), Some(-1), false),
+            ("inet", None, None, false),
+            ("interval", None, None, false),
+            ("_int4", None, None, false),
+        ] {
+            assert_eq!(
+                crate::wire::pgmytsv::my_tsv_type(udt, p, s).is_some(),
+                ok,
+                "my_tsv {udt}({p:?},{s:?})"
+            );
+        }
+        for (udt, p, s, ok) in [
+            ("numeric", None, None, true),
+            ("numeric", Some(38), Some(9), true),
+            ("numeric", Some(38), Some(10), true),
+            ("json", None, None, true),
+            ("jsonb", None, None, true),
+            ("uuid", None, None, true),
+            ("date", None, None, true),
+            ("timestamptz", None, None, true),
+            ("numeric", Some(39), Some(2), false),
+            ("numeric", Some(39), None, false),
+            ("bytea", None, None, false),
+            ("inet", None, None, false),
+            ("interval", None, None, false),
+            ("_int4", None, None, false),
+        ] {
+            assert_eq!(
+                crate::wire::rowbinary::rb_type(udt, p, s).is_some(),
+                ok,
+                "rb {udt}({p:?},{s:?})"
+            );
+        }
+
+        // 4. MySQL probe (`my_rb`) parity.
+        for (udt, p, s, ok) in [
+            ("tinyint", None, None, true),
+            ("smallint", None, None, true),
+            ("mediumint", None, None, true),
+            ("int", None, None, true),
+            ("bigint", None, None, true),
+            ("float", None, None, true),
+            ("double", None, None, true),
+            ("decimal", Some(65), Some(30), true),
+            ("date", None, None, true),
+            ("datetime", None, None, true),
+            ("timestamp", None, None, true),
+            ("year", None, None, true),
+            ("char", None, None, true),
+            ("varchar", None, None, true),
+            ("tinytext", None, None, true),
+            ("text", None, None, true),
+            ("mediumtext", None, None, true),
+            ("longtext", None, None, true),
+            ("enum", None, None, true),
+            ("set", None, None, true),
+            ("json", None, None, true),
+            ("time", None, None, true),
+            ("binary", None, None, true),
+            ("varbinary", None, None, true),
+            ("tinyblob", None, None, true),
+            ("blob", None, None, true),
+            ("mediumblob", None, None, true),
+            ("longblob", None, None, true),
+            ("bit", None, None, true),
+            ("geometry", None, None, false),
+            ("point", None, None, false),
+            ("linestring", None, None, false),
+            ("polygon", None, None, false),
+            ("multipoint", None, None, false),
+            ("multilinestring", None, None, false),
+            ("multipolygon", None, None, false),
+            ("geometrycollection", None, None, false),
+            ("vector", None, None, false),
+        ] {
+            let c = mk("x", udt, p, s, None);
+            assert_eq!(crate::source::mysql::my_rb_ok_for_test(&c), ok, "mysql probe {udt}");
+        }
     }
 
     #[test]

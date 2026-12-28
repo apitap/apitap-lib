@@ -654,12 +654,13 @@ fn format_negotiation_error(
     rejected: &[crate::plan::RejectedCol],
 ) -> Error {
     if !rejected.is_empty() {
+        let prefix = format!(
+            "no common wire format for {engine} → this destination (it accepts: {}). ",
+            offered.join(", ")
+        );
         return Error::InvalidInput(format!(
-            "no common wire format for {engine} → this destination (it accepts: {}). \
-             Destination rejected {} column(s): {} — cast them in a source view.",
-            offered.join(", "),
-            rejected.len(),
-            crate::plan::format_rejected_cols(rejected)
+            "{prefix}{}",
+            crate::plan::format_wire_rejection(rejected, prefix.chars().count(), "")
         ));
     }
     Error::InvalidInput(format!(
@@ -688,9 +689,7 @@ fn negotiation_error<S: Source, K: Sink>(src: &S, sink: &K, plan: &TablePlan) ->
             Vec::new()
         };
         for col in cols {
-            if !rejected.iter().any(|existing| existing.name == col.name) {
-                rejected.push(col);
-            }
+            rejected.push(col);
         }
     }
     format_negotiation_error(plan.engine, &offered, &rejected)
@@ -1756,42 +1755,41 @@ mod tests {
         let single = super::format_negotiation_error(
             "mysql",
             &["binary COPY"],
-            &[crate::plan::RejectedCol {
-                name: "amt".into(),
-                source_type: "decimal(40,2)".into(),
-                limit: "BigQuery NUMERIC max 38 digits / 9 fractional digits".into(),
-            }],
+            &[crate::plan::RejectedCol::cast(
+                "amt",
+                "decimal(40,2)",
+                "BigQuery DECIMAL/NUMERIC precision is up to 38 digits",
+            )],
         )
         .to_string();
-        assert!(single.contains("1 column(s)"), "{single}");
-        assert!(single.contains("amt (decimal(40,2): BigQuery NUMERIC max 38 digits / 9 fractional digits)"), "{single}");
+        assert!(single.contains("Columns its wire format can't carry: amt (decimal(40,2)) — cast them"), "{single}");
+        assert!(single.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{single}");
+        assert!(!single.contains("9 fractional"), "{single}");
 
         let multi = super::format_negotiation_error(
             "postgres",
             &["MySQL text"],
             &[
-                crate::plan::RejectedCol {
-                    name: "a".into(),
-                    source_type: "numeric(70,2)".into(),
-                    limit: "MySQL DECIMAL limit is precision <= 65, 0 <= scale <= 30, scale <= precision".into(),
-                },
-                crate::plan::RejectedCol {
-                    name: "b".into(),
-                    source_type: "numeric(40,35)".into(),
-                    limit: "MySQL DECIMAL limit is precision <= 65, 0 <= scale <= 30, scale <= precision".into(),
-                },
-                crate::plan::RejectedCol {
-                    name: "dur".into(),
-                    source_type: "interval".into(),
-                    limit: "type is not supported by the MySQL text lane".into(),
-                },
+                crate::plan::RejectedCol::cast(
+                    "a",
+                    "numeric(70,2)",
+                    "MySQL DECIMAL precision is up to 65 digits with scale 0..=30 and scale <= precision",
+                ),
+                crate::plan::RejectedCol::cast(
+                    "b",
+                    "numeric(40,35)",
+                    "MySQL DECIMAL precision is up to 65 digits with scale 0..=30 and scale <= precision",
+                ),
+                crate::plan::RejectedCol::cast(
+                    "dur",
+                    "interval",
+                    "interval is not supported by the MySQL text lane",
+                ),
             ],
         )
         .to_string();
-        assert!(multi.contains("3 column(s)"), "{multi}");
-        assert!(multi.contains("a (numeric(70,2)"), "{multi}");
-        assert!(multi.contains("b (numeric(40,35)"), "{multi}");
-        assert!(multi.contains("dur (interval"), "{multi}");
+        assert!(multi.contains("Columns its wire format can't carry: a (numeric(70,2)), b (numeric(40,35)), dur (interval) — cast them"), "{multi}");
+        assert_eq!(multi.matches("up to 65 digits").count(), 1, "{multi}");
 
         let fallback = super::format_negotiation_error("postgres", &["binary COPY"], &[]).to_string();
         assert!(fallback.contains("Other causes:"), "{fallback}");

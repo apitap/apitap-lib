@@ -3656,11 +3656,11 @@ impl BqSink {
         let mut rejected = Vec::new();
         for (c, lc) in plan.cols.iter().zip(lane.cols.iter()) {
             if check_col_name(&c.name).is_err() {
-                rejected.push(crate::plan::RejectedCol {
-                    name: c.name.clone(),
-                    source_type: c.source_type_display(),
-                    limit: "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters".to_string(),
-                });
+                rejected.push(crate::plan::RejectedCol::cast(
+                    c.name.clone(),
+                    c.source_type_display(),
+                    "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters",
+                ));
             }
             if self.parquet_lane && !bq_parquet_col_ok(plan.engine, c) {
                 let limit = crate::wire::bqparquet::parquet_col_limit(
@@ -3670,29 +3670,29 @@ impl BqSink {
                     c.precision,
                 )
                 .unwrap_or_else(|| {
-                    "BigQuery Parquet/binary lane does not support this column type".to_string()
+                    format!("{} is not supported on BigQuery", c.udt)
                 });
-                rejected.push(crate::plan::RejectedCol {
-                    name: c.name.clone(),
-                    source_type: c.source_type_display(),
+                rejected.push(crate::plan::RejectedCol::cast(
+                    c.name.clone(),
+                    c.source_type_display(),
                     limit,
-                });
+                ));
                 continue;
             }
             match self.col_type(plan.engine, c, &lc.delivered) {
                 Ok(ty) => col_types.push(ty),
-                Err(_) => rejected.push(crate::plan::RejectedCol {
-                    name: c.name.clone(),
-                    source_type: c.source_type_display(),
-                    limit: "existing BigQuery column is INT64 (legacy text lane), while BigQuery binary/Parquet lane writes BOOL — run once with mode='replace' or parallel<=3".to_string(),
-                }),
+                Err(_) => rejected.push(crate::plan::RejectedCol::dest_mismatch(
+                    c.name.clone(),
+                    c.source_type_display(),
+                    "existing BigQuery column is INT64 (legacy text lane) while Parquet/binary lane writes BOOL",
+                )),
             }
         }
         if !rejected.is_empty() {
+            let prefix = "BigQuery: ";
             return Err(Error::InvalidInput(format!(
-                "BigQuery rejected {} column(s): {} — cast or rename them in a source view",
-                rejected.len(),
-                crate::plan::format_rejected_cols(&rejected)
+                "{prefix}{}",
+                crate::plan::format_wire_rejection(&rejected, prefix.chars().count(), "")
             )));
         }
         Ok(col_types)
@@ -4379,11 +4379,11 @@ impl crate::sink::Sink for BqSink {
         let mut out = Vec::new();
         for c in &plan.cols {
             if self.bytes_as_string.contains(&c.name) {
-                out.push(crate::plan::RejectedCol {
-                    name: c.name.clone(),
-                    source_type: c.source_type_display(),
-                    limit: "existing BigQuery destination column is STRING; BigQuery Parquet/binary lane writes BYTES only".to_string(),
-                });
+                out.push(crate::plan::RejectedCol::dest_mismatch(
+                    c.name.clone(),
+                    c.source_type_display(),
+                    "existing BigQuery column is STRING while Parquet/binary lane writes BYTES",
+                ));
             } else if !bq_parquet_col_ok(plan.engine, c) {
                 let limit = crate::wire::bqparquet::parquet_col_limit(
                     "BigQuery",
@@ -4392,13 +4392,13 @@ impl crate::sink::Sink for BqSink {
                     c.precision,
                 )
                 .unwrap_or_else(|| {
-                    "BigQuery Parquet/binary lane does not support this column type".to_string()
+                    format!("{} is not supported on BigQuery", c.udt)
                 });
-                out.push(crate::plan::RejectedCol {
-                    name: c.name.clone(),
-                    source_type: c.source_type_display(),
+                out.push(crate::plan::RejectedCol::cast(
+                    c.name.clone(),
+                    c.source_type_display(),
                     limit,
-                });
+                ));
             }
         }
         out
@@ -6417,7 +6417,7 @@ mod col_rejection_tests {
         assert_eq!(rej_one.len(), 1);
         assert_eq!(rej_one[0].name, "amt");
         assert_eq!(rej_one[0].source_type, "decimal(40,2)");
-        assert!(rej_one[0].limit.contains("38") && rej_one[0].limit.contains("9"), "{rej_one:?}");
+        assert!(rej_one[0].limit.contains("38") && !rej_one[0].limit.contains("9 fractional"), "{rej_one:?}");
 
         sink.bytes_as_string.insert("legacy_bin".to_string());
         let multi = TablePlan {
@@ -6441,18 +6441,23 @@ mod col_rejection_tests {
         assert_eq!(rej[0].source_type, "decimal(40,2)");
         assert_eq!(rej[1].source_type, "decimal(65,30)");
         assert_eq!(rej[2].source_type, "geometry");
+        assert_eq!(rej[3].remedy, crate::plan::ColRemedy::ResyncOrAlterDest);
         assert!(rej[3].limit.contains("STRING") && rej[3].limit.contains("BYTES"));
+
+        let legacy_only = crate::plan::format_wire_rejection(&rej[3..], 10, "");
+        assert!(legacy_only.contains("run Resync (mode='replace')"), "{legacy_only}");
+        assert!(!legacy_only.contains("cast"), "{legacy_only}");
     }
 
     #[test]
-    fn validate_prepare_cols_reports_all_failures_at_once() {
+    fn validate_prepare_cols_reports_all_failures_at_once_and_dedupes_double_reject() {
         let mut sink = mk_sink();
         sink.parquet_lane = true;
         sink.bool_as_int.insert("flag".to_string());
         let plan = TablePlan {
             engine: "mysql",
             cols: vec![
-                mk_col("bad-name", "int", None, None, Some("int")),
+                mk_col("bad-name", "decimal", Some(40), Some(2), Some("decimal(40,2)")),
                 mk_col("amt", "decimal", Some(40), Some(2), Some("decimal(40,2)")),
                 mk_col("flag", "bool", None, None, Some("bool")),
             ],
@@ -6464,7 +6469,7 @@ mod col_rejection_tests {
         let lane = Lane {
             format: WireFormat::PgCopyBinary,
             cols: vec![
-                LaneCol { delivered: Delivered::Int { bytes: 4, unsigned: false }, select: "a".into() },
+                LaneCol { delivered: Delivered::Decimal { p: 40, s: 2 }, select: "a".into() },
                 LaneCol { delivered: Delivered::Decimal { p: 40, s: 2 }, select: "b".into() },
                 LaneCol { delivered: Delivered::Bool, select: "c".into() },
             ],
@@ -6472,11 +6477,10 @@ mod col_rejection_tests {
             push_where: None,
         };
         let err = sink.validate_prepare_cols(&plan, &lane).unwrap_err().to_string();
-        assert!(err.contains("3 column(s)"), "{err}");
-        assert!(err.contains("bad-name (int"), "{err}");
-        assert!(err.contains("amt (decimal(40,2)"), "{err}");
-        assert!(err.contains("38") && err.contains("9"), "{err}");
-        assert!(err.contains("flag (bool"), "{err}");
+        assert!(err.contains("Columns its wire format can't carry: bad-name (decimal(40,2)), amt (decimal(40,2)), flag (bool) — cast them"), "{err}");
+        assert_eq!(err.matches("bad-name (decimal(40,2))").count(), 1, "{err}");
+        assert!(!err.contains("9 fractional"), "{err}");
         assert!(err.contains("INT64"), "{err}");
+        assert!(err.contains("run Resync (mode='replace')"), "{err}");
     }
 }

@@ -1309,11 +1309,11 @@ fn validate_and_resolve_mysql_types(plan: &TablePlan, lane: &Lane) -> Result<Vec
                     ),
                     _ => e.to_string(),
                 };
-                rejected.push(crate::plan::RejectedCol {
-                    name: c.name.clone(),
-                    source_type: c.source_type_display(),
+                rejected.push(crate::plan::RejectedCol::cast(
+                    c.name.clone(),
+                    c.source_type_display(),
                     limit,
-                });
+                ));
                 base_types.push(None);
             }
         }
@@ -1369,22 +1369,22 @@ fn validate_and_resolve_mysql_types(plan: &TablePlan, lane: &Lane) -> Result<Vec
         // utf8mb4 3072-byte index cap — refuse all rejected columns at once
         // with the remedy instead of surfacing the raw DDL error.
         if plan.pk_cols.contains(&c.name) && pk_unindexable(&ty) {
-            rejected.push(crate::plan::RejectedCol {
-                name: c.name.clone(),
-                source_type: c.source_type_display(),
-                limit: format!(
-                    "maps to {ty}, which MySQL cannot index (LONGTEXT/JSON/LONGBLOB unindexable; VARCHAR PK max 768 chars under utf8mb4)"
+            rejected.push(crate::plan::RejectedCol::cast(
+                c.name.clone(),
+                c.source_type_display(),
+                format!(
+                    "MySQL cannot index {ty} primary keys (LONGTEXT/JSON/LONGBLOB unindexable; VARCHAR PK max 768 chars under utf8mb4)"
                 ),
-            });
+            ));
             continue;
         }
         types.push(ty);
     }
     if !rejected.is_empty() {
+        let prefix = "MySQL: ";
         return Err(Error::InvalidInput(format!(
-            "MySQL rejected {} column(s): {} — cast them in a source view",
-            rejected.len(),
-            crate::plan::format_rejected_cols(&rejected)
+            "{prefix}{}",
+            crate::plan::format_wire_rejection(&rejected, prefix.chars().count(), "")
         )));
     }
     Ok(types)
@@ -3459,8 +3459,7 @@ mod b289_tests {
         let err_one = super::validate_and_resolve_mysql_types(&single_plan, &single_lane)
             .unwrap_err()
             .to_string();
-        assert!(err_one.contains("1 column(s)"), "{err_one}");
-        assert!(err_one.contains("d1 (numeric(70,2)"), "{err_one}");
+        assert!(err_one.contains("Columns its wire format can't carry: d1 (numeric(70,2)) — cast them"), "{err_one}");
         assert!(err_one.contains("precision <= 65") && err_one.contains("scale <= 30"), "{err_one}");
 
         let multi_plan = crate::plan::TablePlan {
@@ -3490,11 +3489,58 @@ mod b289_tests {
         let err_multi = super::validate_and_resolve_mysql_types(&multi_plan, &multi_lane)
             .unwrap_err()
             .to_string();
-        assert!(err_multi.contains("4 column(s)"), "{err_multi}");
-        assert!(err_multi.contains("d1 (numeric(70,2)"), "{err_multi}");
-        assert!(err_multi.contains("d2 (numeric(40,35)"), "{err_multi}");
-        assert!(err_multi.contains("k1 (text"), "{err_multi}");
-        assert!(err_multi.contains("k2 (character varying(1000)"), "{err_multi}");
+        assert!(err_multi.contains("Columns its wire format can't carry: d1 (numeric(70,2)), d2 (numeric(40,35)), k1 (text), k2 (character varying(1000)) — cast them"), "{err_multi}");
         assert!(err_multi.contains("LONGTEXT") && err_multi.contains("768"), "{err_multi}");
+
+        // QA #10: MySQL sink PK indexability parity.
+        let ok_plan = crate::plan::TablePlan {
+            engine: "postgres",
+            cols: vec![
+                mk("id", "int8", None, None, Some("bigint")),
+                mk("k_v768", "varchar", None, None, Some("character varying(768)")),
+                mk("body", "text", None, None, Some("text")),
+                mk("doc", "jsonb", None, None, Some("jsonb")),
+                mk("raw", "bytea", None, None, Some("bytea")),
+            ],
+            cursor: None,
+            pk_cols: vec!["id".into(), "k_v768".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let ok_lane = crate::plan::Lane {
+            format: crate::plan::WireFormat::MyTsv,
+            cols: vec![
+                lc(crate::plan::Delivered::Int { bytes: 8, unsigned: false }),
+                lc(crate::plan::Delivered::Text),
+                lc(crate::plan::Delivered::Text),
+                lc(crate::plan::Delivered::Json),
+                lc(crate::plan::Delivered::Bytes),
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        assert!(super::validate_and_resolve_mysql_types(&ok_plan, &ok_lane).is_ok());
+        for (col, udt, ddl, del) in [
+            ("k_txt", "text", "text", crate::plan::Delivered::Text),
+            ("k_json", "jsonb", "jsonb", crate::plan::Delivered::Json),
+            ("k_bin", "bytea", "bytea", crate::plan::Delivered::Bytes),
+            ("k_v769", "varchar", "character varying(769)", crate::plan::Delivered::Text),
+        ] {
+            let p = crate::plan::TablePlan {
+                engine: "postgres",
+                cols: vec![mk(col, udt, None, None, Some(ddl))],
+                cursor: None,
+                pk_cols: vec![col.into()],
+                cursor_col: None,
+                pg_rel: None,
+            };
+            let l = crate::plan::Lane {
+                format: crate::plan::WireFormat::MyTsv,
+                cols: vec![lc(del)],
+                raw_frames: false,
+                push_where: None,
+            };
+            assert!(super::validate_and_resolve_mysql_types(&p, &l).is_err(), "mysql pk {col}");
+        }
     }
 }

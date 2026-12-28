@@ -96,7 +96,7 @@ pub(crate) fn preflight_table_schema<'a>(
             "table {table}: iceberg log_based needs a primary key on the source table"
         )));
     }
-    let mut rejected: Vec<String> = Vec::new();
+    let mut rejected: Vec<crate::plan::RejectedCol> = Vec::new();
     for (col_name, udt, precision, native_ddl) in cols {
         let src_ty = crate::plan::format_source_type(udt, precision, None, native_ddl);
         if !crate::wire::bqparquet::parquet_col_ok(engine, udt, precision) {
@@ -106,20 +106,26 @@ pub(crate) fn preflight_table_schema<'a>(
                 udt,
                 precision,
             )
-            .unwrap_or_else(|| "the parquet lane can't encode it".to_string());
-            rejected.push(format!("column {col_name} ({src_ty}: {limit})"));
+            .unwrap_or_else(|| format!("{udt} is not supported on Iceberg Parquet"));
+            rejected.push(crate::plan::RejectedCol::cast(
+                col_name,
+                src_ty.clone(),
+                limit,
+            ));
         }
         if pk_cols.iter().any(|p| p == col_name) && !ice_eq_delete_pk_ok(engine, udt, native_ddl) {
-            rejected.push(format!(
-                "primary key '{col_name}' ({src_ty}: iceberg equality deletes support integer (including MySQL bigint unsigned), text/varchar and uuid keys)"
+            rejected.push(crate::plan::RejectedCol::cast(
+                col_name,
+                src_ty,
+                "Iceberg equality deletes support integer (including MySQL bigint unsigned), text/varchar, and uuid primary keys",
             ));
         }
     }
     if !rejected.is_empty() {
+        let prefix = format!("table {table}: ");
         return Err(Error::InvalidInput(format!(
-            "table {table}: destination rejected {} column(s): {} — cast unsupported columns in a source view",
-            rejected.len(),
-            rejected.join("; ")
+            "{prefix}{}",
+            crate::plan::format_wire_rejection(&rejected, prefix.chars().count(), "")
         )));
     }
     Ok(())
@@ -2355,7 +2361,7 @@ mod tests {
             .to_string();
             assert!(
                 err.contains(tbl)
-                    && err.contains("iceberg equality deletes support integer (including MySQL bigint unsigned), text/varchar and uuid keys"),
+                    && err.contains("Iceberg equality deletes support integer (including MySQL bigint unsigned), text/varchar, and uuid primary keys"),
                 "unexpected PK type error for {tbl}: {err}"
             );
         }
@@ -2393,7 +2399,9 @@ mod tests {
             .unwrap_err()
             .to_string();
             assert!(
-                err.contains(tbl) && err.contains("the parquet lane can't encode it"),
+                err.contains(tbl)
+                    && (err.contains("is not supported on Iceberg Parquet")
+                        || err.contains("explicit DECIMAL/NUMERIC precision")),
                 "unexpected col error for {tbl}: {err}"
             );
         }
@@ -2428,7 +2436,7 @@ mod tests {
         let err = super::preflight_table_schema(
             "mysql",
             "bench.multi_bad",
-            &["d".into()],
+            &["d".into(), "amt".into()],
             [
                 ("d", "date", None, Some("date")),
                 ("amt", "decimal", Some(40), Some("decimal(40,2)")),
@@ -2438,12 +2446,10 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("bench.multi_bad"), "{err}");
-        assert!(err.contains("3 column(s)"), "{err}");
-        assert!(err.contains("primary key 'd' (date"), "{err}");
-        assert!(err.contains("column amt (decimal(40,2)"), "{err}");
-        assert!(err.contains("column rate (decimal(65,30)"), "{err}");
-        assert!(err.contains("max 38 digits"), "{err}");
-        assert!(err.contains("iceberg equality deletes support"), "{err}");
+        assert!(err.contains("Columns its wire format can't carry: d (date), amt (decimal(40,2)), rate (decimal(65,30)) — cast them"), "{err}");
+        assert_eq!(err.matches("amt (decimal(40,2))").count(), 1, "{err}");
+        assert!(err.contains("up to 38 digits"), "{err}");
+        assert!(err.contains("Iceberg equality deletes support"), "{err}");
     }
 
     /// Stateful mock Iceberg REST catalog for testing multi-window idle watermark

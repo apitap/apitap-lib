@@ -97,6 +97,16 @@ pub(crate) struct TablePlan {
     pub pg_rel: Option<(String, String)>,
 }
 
+/// Suggested user remedy for a rejected column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColRemedy {
+    /// Column must be cast in a source view (or altered at source for CDC).
+    CastInSource,
+    /// Existing destination column type disagrees with this lane; suggest
+    /// Resync (replace) or changing the destination column instead of casting.
+    ResyncOrAlterDest,
+}
+
 /// A column rejected by a destination or wire lane, with exact source type
 /// and the destination/lane limit that ruled it out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +114,35 @@ pub(crate) struct RejectedCol {
     pub name: String,
     pub source_type: String,
     pub limit: String,
+    pub remedy: ColRemedy,
+}
+
+impl RejectedCol {
+    pub(crate) fn cast(
+        name: impl Into<String>,
+        source_type: impl Into<String>,
+        limit: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source_type: source_type.into(),
+            limit: limit.into(),
+            remedy: ColRemedy::CastInSource,
+        }
+    }
+
+    pub(crate) fn dest_mismatch(
+        name: impl Into<String>,
+        source_type: impl Into<String>,
+        limit: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source_type: source_type.into(),
+            limit: limit.into(),
+            remedy: ColRemedy::ResyncOrAlterDest,
+        }
+    }
 }
 
 /// Human-readable source type string preserving precision/scale for decimals
@@ -124,18 +163,115 @@ pub(crate) fn format_source_type(
                 Some(n) if n.contains('(') => n.to_string(),
                 _ => format!("{udt}({p})"),
             },
-            (None, _) => format!("{udt} (unconstrained)"),
+            (None, _) => format!("unconstrained {udt}"),
         },
         _ => clean_native.unwrap_or(udt).to_string(),
     }
 }
 
-/// Format all rejected columns for a table in a single readable list.
-pub(crate) fn format_rejected_cols(cols: &[RejectedCol]) -> String {
-    cols.iter()
-        .map(|c| format!("{} ({}: {})", c.name, c.source_type, c.limit))
-        .collect::<Vec<_>>()
-        .join("; ")
+/// Build a comma-separated list of `name (source_type)` entries fitting within
+/// `list_budget` characters, appending ` and N more` only when truncated.
+fn format_col_list_budgeted(entries: &[String], list_budget: usize) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = entries[0].clone();
+    let mut used = out.chars().count();
+    for (i, entry) in entries.iter().enumerate().skip(1) {
+        let entry_len = entry.chars().count();
+        let rem_after = entries.len() - (i + 1);
+        let tail_len = if rem_after > 0 {
+            format!(" and {rem_after} more").chars().count()
+        } else {
+            0
+        };
+        if used + 2 + entry_len + tail_len <= list_budget {
+            out.push_str(", ");
+            out.push_str(entry);
+            used += 2 + entry_len;
+        } else {
+            let omitted = entries.len() - i;
+            out.push_str(&format!(" and {omitted} more"));
+            break;
+        }
+    }
+    out
+}
+
+/// Format all rejected columns using Lead's canonical B321 template:
+/// `Columns its wire format can't carry: name (source_type), ... [and N more] — cast them ... Limits: ...`
+///
+/// Deduplicates columns by name (counting each rejected column once while
+/// preserving every distinct limit), keeps each entry strictly `name (source_type)`,
+/// writes each shared destination limit once under `Limits:`, and guarantees
+/// ` — cast them` stays inside the first 600 chars even with a ~100-char CDC
+/// bootstrap prefix. When every rejection is an existing-destination mismatch,
+/// suggests Resync / altering the destination column without mentioning "cast".
+pub(crate) fn format_wire_rejection(
+    cols: &[RejectedCol],
+    own_prefix_chars: usize,
+    extra_advice: &str,
+) -> String {
+    if cols.is_empty() {
+        return String::new();
+    }
+    let mut seen_names: Vec<&str> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    let mut limits: Vec<&str> = Vec::new();
+    let mut has_cast = false;
+    let mut has_dest_mismatch = false;
+
+    for c in cols {
+        match c.remedy {
+            ColRemedy::CastInSource => has_cast = true,
+            ColRemedy::ResyncOrAlterDest => has_dest_mismatch = true,
+        }
+        if !seen_names.iter().any(|n| *n == c.name.as_str()) {
+            seen_names.push(c.name.as_str());
+            entries.push(format!("{} ({})", c.name, c.source_type));
+        }
+        if !limits.iter().any(|l| *l == c.limit.as_str()) {
+            limits.push(c.limit.as_str());
+        }
+    }
+
+    const CDC_OUTER_RESERVE: usize = 100;
+    const CAP: usize = 595;
+    if has_cast {
+        const LEAD: &str = "Columns its wire format can't carry: ";
+        const MARK: &str = " — cast them";
+        let budget = CAP.saturating_sub(
+            CDC_OUTER_RESERVE
+                + own_prefix_chars
+                + LEAD.chars().count()
+                + MARK.chars().count(),
+        );
+        let list = format_col_list_budgeted(&entries, budget);
+        let mut advice =
+            " in a source view (for CDC, alter the column type at the source instead of a view)"
+                .to_string();
+        if has_dest_mismatch {
+            advice.push_str(
+                ", or run Resync (mode='replace') / change the destination column for existing-column mismatches",
+            );
+        }
+        advice.push_str(extra_advice);
+        format!("{LEAD}{list}{MARK}{advice}. Limits: {}.", limits.join("; "))
+    } else {
+        const LEAD: &str = "Destination column mismatch: ";
+        const MARK: &str = " — run Resync";
+        let budget = CAP.saturating_sub(
+            CDC_OUTER_RESERVE
+                + own_prefix_chars
+                + LEAD.chars().count()
+                + MARK.chars().count(),
+        );
+        let list = format_col_list_budgeted(&entries, budget);
+        format!(
+            "{LEAD}{list}{MARK} (mode='replace') or change the destination column type (or use parallel<=3 for the text lane){extra_advice}. Limits: {}.",
+            limits.join("; ")
+        )
+    }
 }
 
 impl ColumnPlan {
@@ -802,7 +938,7 @@ mod auto_cursor_tests {
         );
         assert_eq!(
             super::format_source_type("numeric", None, None, None),
-            "numeric (unconstrained)"
+            "unconstrained numeric"
         );
         assert_eq!(
             super::format_source_type(
@@ -817,21 +953,64 @@ mod auto_cursor_tests {
             super::format_source_type("geometry", None, None, None),
             "geometry"
         );
-        let msg = super::format_rejected_cols(&[
-            super::RejectedCol {
-                name: "amt".into(),
-                source_type: "decimal(40,2)".into(),
-                limit: "max 38 digits".into(),
-            },
-            super::RejectedCol {
-                name: "rate".into(),
-                source_type: "decimal(65,30)".into(),
-                limit: "max 38 digits".into(),
-            },
-        ]);
+        let msg = super::format_wire_rejection(
+            &[
+                super::RejectedCol::cast("amt", "decimal(40,2)", "DECIMAL up to 38 digits"),
+                super::RejectedCol::cast("rate", "decimal(65,30)", "DECIMAL up to 38 digits"),
+                super::RejectedCol::cast("amt", "decimal(40,2)", "column name invalid"),
+                super::RejectedCol::cast("shape", "geometry", "geometry is not supported"),
+            ],
+            0,
+            "",
+        );
         assert_eq!(
             msg,
-            "amt (decimal(40,2): max 38 digits); rate (decimal(65,30): max 38 digits)"
+            "Columns its wire format can't carry: amt (decimal(40,2)), rate (decimal(65,30)), shape (geometry) — cast them in a source view (for CDC, alter the column type at the source instead of a view). Limits: DECIMAL up to 38 digits; column name invalid; geometry is not supported."
         );
+        assert_eq!(msg.matches("amt (decimal(40,2))").count(), 1);
+        let mismatch = super::format_wire_rejection(
+            &[super::RejectedCol::dest_mismatch(
+                "flag",
+                "bool",
+                "existing BigQuery column is INT64 while Parquet/binary lane writes BOOL",
+            )],
+            "BigQuery: ".chars().count(),
+            "",
+        );
+        assert!(mismatch.contains("run Resync (mode='replace')"), "{mismatch}");
+        assert!(!mismatch.contains("cast"), "{mismatch}");
+
+        // 10 realistic columns with 104-char CDC bootstrap prefix fit completely inside 600 chars.
+        let ten: Vec<super::RejectedCol> = [
+            ("total_amount_usd", "decimal(40,2)"),
+            ("net_tax_rate", "decimal(50,6)"),
+            ("gross_revenue_amt", "decimal(45,4)"),
+            ("unit_cost_price", "decimal(39,2)"),
+            ("discount_amount", "decimal(42,3)"),
+            ("freight_charge", "decimal(48,2)"),
+            ("handling_fee_usd", "decimal(44,4)"),
+            ("invoice_balance", "decimal(55,8)"),
+            ("credit_limit_amt", "decimal(60,2)"),
+            ("settlement_total", "decimal(65,10)"),
+        ]
+        .into_iter()
+        .map(|(n, t)| super::RejectedCol::cast(n, t, "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"))
+        .collect();
+        let cdc_prefix = "log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
+        let full10 = format!("{cdc_prefix}BigQuery: {}", super::format_wire_rejection(&ten, "BigQuery: ".chars().count(), ""));
+        let first600: String = full10.chars().take(600).collect();
+        assert!(first600.contains(" — cast them"), "{first600}");
+        assert!(!full10.contains(" more — cast them"), "{full10}");
+        for c in &ten {
+            assert!(first600.contains(&c.name), "missing {} in first 600: {first600}", c.name);
+        }
+
+        // 25 columns truncate before ` — cast them`, keeping marker strictly within 600 chars.
+        let many: Vec<super::RejectedCol> = (0..25)
+            .map(|i| super::RejectedCol::cast(format!("very_long_column_name_{i:02}"), "decimal(45,2)", "DECIMAL up to 38 digits"))
+            .collect();
+        let full25 = format!("{cdc_prefix}BigQuery: {}", super::format_wire_rejection(&many, "BigQuery: ".chars().count(), ""));
+        let first600_25: String = full25.chars().take(600).collect();
+        assert!(first600_25.contains(" more — cast them"), "{first600_25}");
     }
 }

@@ -782,11 +782,9 @@ impl Source for PgSource {
         plan: &TablePlan,
         format: WireFormat,
     ) -> Vec<crate::plan::RejectedCol> {
-        let reject = |covered: bool, c: &ColumnPlan, limit: &str| {
-            (!covered).then(|| crate::plan::RejectedCol {
-                name: c.name.clone(),
-                source_type: c.source_type_display(),
-                limit: limit.to_string(),
+        let reject = |covered: bool, c: &ColumnPlan, limit: String| {
+            (!covered).then(|| {
+                crate::plan::RejectedCol::cast(c.name.clone(), c.source_type_display(), limit)
             })
         };
         plan.cols
@@ -794,17 +792,17 @@ impl Source for PgSource {
             .filter_map(|c| match format {
                 WireFormat::MyTsv => {
                     let limit = if c.udt == "numeric" {
-                        "MySQL DECIMAL limit is precision <= 65, 0 <= scale <= 30, scale <= precision"
+                        "MySQL DECIMAL precision is up to 65 digits with scale 0..=30 and scale <= precision".to_string()
                     } else {
-                        "type is not supported by the MySQL text lane"
+                        format!("{} is not supported by the MySQL text lane", c.udt)
                     };
                     reject(my_tsv_type(&c.udt, c.precision, c.scale).is_some(), c, limit)
                 }
                 WireFormat::RowBinary => {
                     let limit = if c.udt == "numeric" {
-                        "RowBinary Decimal128 limit is precision <= 38 digits"
+                        "RowBinary Decimal128 precision is up to 38 digits".to_string()
                     } else {
-                        "type is not supported by the RowBinary lane"
+                        format!("{} is not supported by the RowBinary lane", c.udt)
                     };
                     reject(rb_type(&c.udt, c.precision, c.scale).is_some(), c, limit)
                 }
