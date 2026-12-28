@@ -2139,6 +2139,18 @@ mod store {
     }
 
     impl BqStore {
+        #[cfg(test)]
+        pub(crate) fn mock_for_test(conn: BqConn) -> Self {
+            Self {
+                conn,
+                state_ready: AtomicBool::new(false),
+                pending_ready: AtomicBool::new(false),
+                pending_compacted: AtomicBool::new(false),
+                hint: Default::default(),
+                staging_rot: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
         pub(crate) async fn connect(url: &str) -> Result<Self> {
             Ok(Self {
                 conn: BqConn::parse(url).await?,
@@ -3709,5 +3721,42 @@ WHEN NOT MATCHED BY TARGET AND _apitap_s._apitap_op = 'U' THEN
         );
         assert!(sw.starts_with("IF (SELECT COUNT(*) FROM `p.d`.INFORMATION_SCHEMA.TABLES WHERE table_name = 't_x__apitap_cl') = 1"),
                 "{sw}");
+    }
+
+    #[tokio::test]
+    async fn read_state_and_read_state_texts_treat_missing_dataset_404_as_no_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"message":"Not found: Dataset proj:missing_ds"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let conn = crate::sink::bigquery::BqConn::mock_for_test(
+            format!("http://127.0.0.1:{port}"),
+            "proj",
+            "missing_ds",
+            None,
+        );
+        let store = store::BqStore::mock_for_test(conn);
+        assert!(store.read_state("orders", "src1").await.unwrap().is_none());
+        assert!(store
+            .read_state_texts(&[("orders", "src1")])
+            .await
+            .unwrap()
+            .is_empty());
+        srv.abort();
     }
 }

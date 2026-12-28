@@ -453,8 +453,8 @@ impl BqConn {
     /// to the end and the count is checked against totalRows, so an answer cut
     /// short is an error, never a smaller result.
     async fn query(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        let loc = self.job_location().await?;
-        let body = query_body(sql, &loc);
+        let loc = self.job_location_opt().await?;
+        let body = query_body(sql, loc.as_deref());
         let mut v = self
             .api(
                 reqwest::Method::POST,
@@ -466,18 +466,20 @@ impl BqConn {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let loc = v["jobReference"]["location"]
+        let resp_loc = v["jobReference"]["location"]
             .as_str()
-            .unwrap_or(&loc)
-            .to_string();
+            .map(str::to_string)
+            .or(loc);
         let results = |token: Option<&str>| {
             let mut url = format!(
-                "{}/projects/{}/queries/{}?timeoutMs=60000&location={}",
+                "{}/projects/{}/queries/{}?timeoutMs=60000",
                 self.api_base(),
                 self.project,
                 crate::sink::s3::enc_seg(&job_id),
-                crate::sink::s3::enc_seg(&loc),
             );
+            if let Some(l) = resp_loc.as_deref() {
+                url.push_str(&format!("&location={}", crate::sink::s3::enc_seg(l)));
+            }
             if let Some(t) = token {
                 url.push_str(&format!("&pageToken={}", crate::sink::s3::enc_seg(t)));
             }
@@ -580,7 +582,7 @@ impl BqConn {
     }
 
     async fn load_rows_once(&self, table: &str, ndjson: &[u8]) -> Result<()> {
-        let loc = self.job_location().await?;
+        let loc = self.job_location_opt().await?;
         let load = json!({
             "destinationTable": {
                 "projectId": self.project, "datasetId": self.dataset,
@@ -590,13 +592,19 @@ impl BqConn {
             "writeDisposition": "WRITE_APPEND",
             "maxBadRecords": 0,
         });
-        let config = json!({
-            "jobReference": {
-                "projectId": self.project,
-                "location": loc,
-            },
-            "configuration": { "load": load },
-        });
+        let config = match loc.as_deref() {
+            Some(l) => json!({
+                "jobReference": {
+                    "projectId": self.project,
+                    "jobId": fresh_job_id(),
+                    "location": l,
+                },
+                "configuration": { "load": load },
+            }),
+            None => json!({
+                "configuration": { "load": load },
+            }),
+        };
         let boundary = "apitap_state_boundary";
         let mut body = Vec::new();
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -642,7 +650,7 @@ impl BqConn {
         let resp_loc = v["jobReference"]["location"]
             .as_str()
             .map(str::to_string)
-            .or(Some(loc));
+            .or(loc);
         self.poll_job(&job_id, resp_loc.as_deref()).await.map(|_| ())
     }
 
@@ -761,6 +769,18 @@ impl BqConn {
             })
             .await
             .cloned()
+    }
+
+    /// Like [`job_location`], but falls back to `Ok(None)` when `GET /datasets/{ds}`
+    /// is denied with HTTP 403 (`bigquery.datasets.get` missing), WITHOUT caching
+    /// anything in `job_loc`. HTTP 404 and other errors propagate unchanged (and
+    /// `OnceCell::get_or_try_init` never caches `Err`, so 404 never poisons `job_loc`).
+    async fn job_location_opt(&self) -> Result<Option<String>> {
+        match self.job_location().await {
+            Ok(loc) => Ok(Some(loc)),
+            Err(Error::Transfer(m)) if is_status(&m, 403) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Submit `sql` as one query job under `job_id` and poll it to DONE.
@@ -1290,22 +1310,24 @@ fn fresh_job_id() -> String {
     format!("apitap_cdc_{}", uuid::Uuid::new_v4().simple())
 }
 
-/// The `jobs.query` request body. Always names `location` so table-free
-/// queries (such as `server_now`) run in the dataset's location instead of
-/// defaulting to `US`.
-fn query_body(sql: &str, location: &str) -> Value {
-    json!({
+/// The `jobs.query` request body. Includes `location` whenever known so
+/// table-free queries (such as `server_now`) run in the dataset's location
+/// instead of defaulting to `US`, and omits it on HTTP 403 `datasets.get` fallback.
+fn query_body(sql: &str, location: Option<&str>) -> Value {
+    let mut body = json!({
         "query": sql,
         "useLegacySql": false,
         "timeoutMs": 60_000,
-        "location": location,
-    })
+    });
+    if let Some(loc) = location {
+        body["location"] = json!(loc);
+    }
+    body
 }
 
 /// Ensure a `jobs.insert` / resumable-upload configuration carries
-/// `jobReference.projectId` and `jobReference.location` without clobbering
-/// an existing `jobReference.jobId`.
-fn with_job_location(job_config: &Value, project: &str, location: &str) -> Value {
+/// `jobReference.projectId`, a fresh `jobReference.jobId`, and `jobReference.location`.
+fn with_job_reference(job_config: &Value, project: &str, job_id: &str, location: &str) -> Value {
     let mut cfg = job_config.clone();
     let mut jr = cfg
         .get("jobReference")
@@ -1314,6 +1336,7 @@ fn with_job_location(job_config: &Value, project: &str, location: &str) -> Value
         .unwrap_or_default();
     jr.entry("projectId".to_string())
         .or_insert_with(|| json!(project));
+    jr.insert("jobId".to_string(), json!(job_id));
     jr.insert("location".to_string(), json!(location));
     cfg["jobReference"] = Value::Object(jr);
     cfg
@@ -1572,8 +1595,11 @@ fn adopt_existing_copy(job: &Value, body: &Value) -> bool {
 
 /// Open a resumable load session for `job_config` (its Location URI).
 async fn resumable_begin_once(conn: &BqConn, job_config: &Value) -> Result<String> {
-    let loc = conn.job_location().await?;
-    let cfg = with_job_location(job_config, &conn.project, &loc);
+    let loc = conn.job_location_opt().await?;
+    let cfg = match loc.as_deref() {
+        Some(l) => with_job_reference(job_config, &conn.project, &fresh_job_id(), l),
+        None => job_config.clone(),
+    };
     let url = format!(
         "{}/projects/{}/jobs?uploadType=resumable",
         conn.upload_base(),
@@ -1591,7 +1617,12 @@ async fn resumable_begin_once(conn: &BqConn, job_config: &Value) -> Result<Strin
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(Error::Transfer(format!("bigquery resumable begin {status}: {}", body.trim())));
+        let loc_desc = loc.as_deref().unwrap_or("<omitted>");
+        return Err(Error::Transfer(format!(
+            "bigquery resumable begin {status} (dataset '{}', location '{loc_desc}'): {}",
+            conn.dataset,
+            body.trim()
+        )));
     }
     resp.headers()
         .get("location")
@@ -5711,11 +5742,19 @@ pub async fn live_table_stats(dst_url: &str, tables: &[String]) -> Result<(u64, 
 
 #[cfg(test)]
 mod location_tests {
-    use super::{query_body, resumable_begin_once, with_job_location, BqConn, BqSink};
+    use super::{
+        is_status, lease_get, query_body, resumable_begin_once, upload_whole, with_job_reference,
+        BqConn, BqSink,
+    };
+    use crate::error::Error;
     use crate::naming::{BulkKind, RunId};
     use crate::pipeline::PipeShape;
+    use crate::plan::{ColumnPlan, TablePlan};
+    use crate::sink::Sink;
     use crate::wire::bqparquet::RowGroup;
+    use crate::Mode;
     use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5820,25 +5859,30 @@ mod location_tests {
     }
 
     #[test]
-    fn query_body_and_with_job_location_preserve_fields() {
-        let qb = query_body("SELECT 1", "asia-southeast2");
+    fn query_body_and_with_job_reference_preserve_fields() {
+        let qb = query_body("SELECT 1", Some("asia-southeast2"));
         assert_eq!(qb["query"], "SELECT 1");
         assert_eq!(qb["useLegacySql"], false);
         assert_eq!(qb["timeoutMs"], 60_000);
         assert_eq!(qb["location"], "asia-southeast2");
 
+        let qb_no_loc = query_body("SELECT 1", None);
+        assert_eq!(qb_no_loc["query"], "SELECT 1");
+        assert!(qb_no_loc.get("location").is_none());
+
         let plain = json!({"configuration": {"load": {"maxBadRecords": 0}}});
-        let updated = with_job_location(&plain, "proj", "EU");
+        let updated = with_job_reference(&plain, "proj", "job_1", "EU");
         assert_eq!(updated["jobReference"]["projectId"], "proj");
+        assert_eq!(updated["jobReference"]["jobId"], "job_1");
         assert_eq!(updated["jobReference"]["location"], "EU");
         assert_eq!(updated["configuration"]["load"]["maxBadRecords"], 0);
 
         let with_id = json!({
-            "jobReference": {"jobId": "existing_id"},
+            "jobReference": {"jobId": "old_id"},
             "configuration": {"load": {}}
         });
-        let updated_id = with_job_location(&with_id, "proj", "asia-southeast2");
-        assert_eq!(updated_id["jobReference"]["jobId"], "existing_id");
+        let updated_id = with_job_reference(&with_id, "proj", "fresh_id", "asia-southeast2");
+        assert_eq!(updated_id["jobReference"]["jobId"], "fresh_id");
         assert_eq!(updated_id["jobReference"]["projectId"], "proj");
         assert_eq!(updated_id["jobReference"]["location"], "asia-southeast2");
     }
@@ -5950,6 +5994,348 @@ mod location_tests {
         let res_cfg: Value = serde_json::from_str(res_body).unwrap();
         assert_eq!(res_cfg["jobReference"]["projectId"], "proj");
         assert_eq!(res_cfg["jobReference"]["location"], "asia-southeast2");
+        assert!(
+            mp_cfg["jobReference"]["jobId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("apitap_cdc_")),
+            "multipart load must mint a jobId: {mp_cfg}"
+        );
+        assert!(
+            res_cfg["jobReference"]["jobId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("apitap_cdc_")),
+            "resumable begin must mint a jobId: {res_cfg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_run_nonexistent_dataset_creates_dataset_caches_location_and_succeeds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let exists = Arc::new(AtomicBool::new(false));
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let exists_srv = exists.clone();
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                log_srv.lock().unwrap().push((req_line.clone(), body));
+                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                    if exists_srv.load(Ordering::SeqCst) {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", r#"{"error":{"message":"Not found: Dataset proj:ds"}}"#).await;
+                    }
+                } else if req_line.starts_with("POST /projects/proj/datasets ") {
+                    exists_srv.store(true, Ordering::SeqCst);
+                    write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
+                } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/") {
+                    write_http_response(&mut sock, "404 Not Found", "", r#"{"error":{"message":"Not found: Table"}}"#).await;
+                } else if req_line.starts_with("POST /projects/proj/queries ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "",
+                        r#"{"jobComplete":true,"jobReference":{"jobId":"j1","location":"asia-southeast2"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T00:00:00.123456Z"}]}]}"#,
+                    )
+                    .await;
+                } else {
+                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                }
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", None);
+        let mut sink = BqSink::bind(
+            conn.clone(),
+            "orders",
+            PipeShape {
+                chunk: 4 << 20,
+                row_group: RowGroup::Mib8,
+                pipes: 2,
+            },
+            &RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders"),
+        )
+        .unwrap();
+
+        let err = sink.server_now().await.unwrap_err();
+        match err {
+            Error::Transfer(m) => assert!(is_status(&m, 404), "expected 404: {m}"),
+            other => panic!("expected Transfer 404, got {other:?}"),
+        }
+        assert!(conn.job_loc.get().is_none(), "404 must not poison job_loc");
+
+        let mut plan = TablePlan {
+            engine: "postgres",
+            cols: vec![ColumnPlan {
+                name: "id".into(),
+                nullable: false,
+                int_pk: true,
+                native_ddl: Some("bigint".into()),
+                udt: "int8".into(),
+                precision: None,
+                scale: None,
+                base: None,
+            }],
+            cursor: Some("id".into()),
+            pk_cols: vec!["id".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+        assert!(sink.probe_replace_barrier_time().await.unwrap().is_none());
+        let ds = sink
+            .dest_state(&mut plan, Mode::Append, "id", "src1")
+            .await
+            .unwrap();
+        assert!(!ds.exists && ds.watermark.is_none());
+        assert!(lease_get(&conn, "orders", "tok1").await.unwrap().is_none());
+        assert!(conn.job_loc.get().is_none(), "404 reads must not poison job_loc");
+
+        conn.ensure_dataset().await.unwrap();
+        assert_eq!(conn.job_loc.get().map(String::as_str), Some("asia-southeast2"));
+        let gets_before = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(line, _)| line.starts_with("GET /projects/proj/datasets/ds "))
+            .count();
+
+        let _now = sink.server_now().await.unwrap();
+        srv.abort();
+
+        let seen = log.lock().unwrap();
+        let gets_after = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("GET /projects/proj/datasets/ds "))
+            .count();
+        assert_eq!(gets_after, gets_before, "created dataset location must be cached: {seen:?}");
+        assert!(seen.iter().any(|(line, _)| line.starts_with("POST /projects/proj/datasets ")));
+        let (_, qbody) = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /projects/proj/queries "))
+            .expect("query POST missing");
+        let qv: Value = serde_json::from_str(qbody).unwrap();
+        assert_eq!(qv["location"], "asia-southeast2");
+    }
+
+    #[tokio::test]
+    async fn datasets_get_403_falls_back_without_location_and_does_not_cache() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                log_srv.lock().unwrap().push((req_line.clone(), body));
+                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                    write_http_response(
+                        &mut sock,
+                        "403 Forbidden",
+                        "",
+                        r#"{"error":{"message":"bigquery.datasets.get denied"}}"#,
+                    )
+                    .await;
+                } else if req_line.starts_with("POST /projects/proj/queries ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "",
+                        r#"{"jobComplete":true,"jobReference":{"jobId":"j_403"},"totalRows":"1","rows":[{"f":[{"v":"1"}]}]}"#,
+                    )
+                    .await;
+                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "",
+                        r#"{"jobReference":{"jobId":"j_403_mp"}}"#,
+                    )
+                    .await;
+                } else if req_line.starts_with("GET /projects/proj/jobs/j_403_mp ") {
+                    write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#)
+                        .await;
+                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
+                    let hdr = format!("Location: http://127.0.0.1:{port}/upload-403\r\n");
+                    write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                } else {
+                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                }
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base.clone(), "proj", "ds", None);
+        assert_eq!(conn.query("SELECT 1").await.unwrap().len(), 1);
+        assert_eq!(conn.query("SELECT 1").await.unwrap().len(), 1);
+        conn.load_rows_once("_apitap_state", b"{}\n").await.unwrap();
+        let uri = resumable_begin_once(&conn, &json!({"configuration": {"load": {}}}))
+            .await
+            .unwrap();
+        assert_eq!(uri, format!("{base}/upload-403"));
+        assert!(conn.job_loc.get().is_none(), "403 must never be cached in job_loc");
+        srv.abort();
+
+        let seen = log.lock().unwrap();
+        let ds_gets = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("GET /projects/proj/datasets/ds "))
+            .count();
+        assert_eq!(ds_gets, 4, "403 must not be cached across calls: {seen:?}");
+        for (_, qbody) in seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /projects/proj/queries "))
+        {
+            let v: Value = serde_json::from_str(qbody).unwrap();
+            assert!(v.get("location").is_none(), "403 fallback must omit location: {v}");
+        }
+        let (_, mp_body) = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /projects/proj/jobs?uploadType=multipart "))
+            .unwrap();
+        let mp_cfg_str = mp_body
+            .split("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+            .nth(1)
+            .and_then(|s| s.split("\r\n--apitap_state_boundary").next())
+            .unwrap();
+        let mp_cfg: Value = serde_json::from_str(mp_cfg_str).unwrap();
+        assert!(mp_cfg.get("jobReference").is_none(), "403 multipart must omit jobReference: {mp_cfg}");
+        let (_, res_body) = seen
+            .iter()
+            .find(|(line, _)| line.starts_with("POST /projects/proj/jobs?uploadType=resumable "))
+            .unwrap();
+        let res_cfg: Value = serde_json::from_str(res_body).unwrap();
+        assert!(res_cfg.get("jobReference").is_none(), "403 resumable must omit jobReference: {res_cfg}");
+    }
+
+    #[tokio::test]
+    async fn load_rows_and_resumable_begin_mint_distinct_job_ids_across_retries() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let mp_tries = Arc::new(AtomicUsize::new(0));
+        let res_tries = Arc::new(AtomicUsize::new(0));
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mp_srv = mp_tries.clone();
+        let res_srv = res_tries.clone();
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                    continue;
+                };
+                log_srv.lock().unwrap().push((req_line.clone(), body));
+                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                    write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
+                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                    if mp_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        write_http_response(&mut sock, "503 Service Unavailable", "", "backendError").await;
+                    } else {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobReference":{"jobId":"j_mp_ok","location":"asia-southeast2"}}"#,
+                        )
+                        .await;
+                    }
+                } else if req_line.starts_with("GET /projects/proj/jobs/j_mp_ok?location=asia-southeast2 ") {
+                    write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
+                    if res_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        write_http_response(&mut sock, "503 Service Unavailable", "", "backendError").await;
+                    } else {
+                        let hdr = format!("Location: http://127.0.0.1:{port}/upload-retry\r\n");
+                        write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                    }
+                } else if req_line.starts_with("PUT /upload-retry ") {
+                    write_http_response(
+                        &mut sock,
+                        "200 OK",
+                        "",
+                        r#"{"jobReference":{"jobId":"j_res_ok","location":"asia-southeast2"}}"#,
+                    )
+                    .await;
+                } else {
+                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                }
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", None);
+        conn.load_rows("_apitap_state", b"{}\n".to_vec()).await.unwrap();
+        let _ = upload_whole(&conn, &json!({"configuration": {"load": {}}}), b"x")
+            .await
+            .unwrap();
+        srv.abort();
+
+        let seen = log.lock().unwrap();
+        let mp_ids: Vec<String> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /projects/proj/jobs?uploadType=multipart "))
+            .map(|(_, body)| {
+                let cfg_str = body
+                    .split("Content-Type: application/json; charset=UTF-8\r\n\r\n")
+                    .nth(1)
+                    .and_then(|s| s.split("\r\n--apitap_state_boundary").next())
+                    .unwrap();
+                let v: Value = serde_json::from_str(cfg_str).unwrap();
+                assert_eq!(v["jobReference"]["location"], "asia-southeast2");
+                v["jobReference"]["jobId"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(mp_ids.len(), 2, "expected 2 multipart attempts: {mp_ids:?}");
+        assert!(!mp_ids[0].is_empty() && mp_ids[0] != mp_ids[1], "multipart jobId must change per attempt: {mp_ids:?}");
+
+        let res_ids: Vec<String> = seen
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /projects/proj/jobs?uploadType=resumable "))
+            .map(|(_, body)| {
+                let v: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(v["jobReference"]["location"], "asia-southeast2");
+                v["jobReference"]["jobId"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(res_ids.len(), 2, "expected 2 resumable attempts: {res_ids:?}");
+        assert!(!res_ids[0].is_empty() && res_ids[0] != res_ids[1], "resumable jobId must change per attempt: {res_ids:?}");
+    }
+
+    #[tokio::test]
+    async fn resumable_begin_error_names_dataset_and_location() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_http_request(&mut sock).await;
+            write_http_response(&mut sock, "400 Bad Request", "", "Error: 3848323").await;
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "eu_ds", Some("US".to_string()));
+        let err = resumable_begin_once(&conn, &json!({"configuration": {"load": {}}}))
+            .await
+            .unwrap_err()
+            .to_string();
+        srv.abort();
+        assert!(err.contains("eu_ds"), "{err}");
+        assert!(err.contains("US"), "{err}");
+        assert!(err.contains("Error: 3848323"), "{err}");
     }
 }
 
