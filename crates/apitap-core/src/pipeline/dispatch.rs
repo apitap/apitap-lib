@@ -435,6 +435,9 @@ impl DstScheme for IceTo {
         }
         if let Some(ctrl) = &cfg.bootstrap_ctrl {
             s.attach_bootstrap_ctrl(ctrl.clone());
+            if let Some(gm) = ctrl.group_markers() {
+                s.set_group_markers(gm);
+            }
         }
         Ok(s)
     }
@@ -450,6 +453,9 @@ impl DstScheme for IceTo {
         }
         if let Some(ctrl) = &cfg.bootstrap_ctrl {
             s.attach_bootstrap_ctrl(ctrl.clone());
+            if let Some(gm) = ctrl.group_markers() {
+                s.set_group_markers(gm);
+            }
         }
         Ok(s)
     }

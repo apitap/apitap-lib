@@ -373,20 +373,51 @@ pub(crate) async fn verify_reread_stable(
     Ok(())
 }
 
+/// Return the first error across `results`, ALWAYS preferring `Error::Fenced`
+/// over any earlier normal error so a concurrent failure never shadows fencing.
+pub(crate) fn first_error_prefer_fenced(results: Vec<Result<()>>) -> Option<Error> {
+    let mut first_other: Option<Error> = None;
+    for r in results {
+        if let Err(e) = r {
+            if matches!(&e, Error::Fenced(_)) {
+                return Some(e);
+            }
+            if first_other.is_none() {
+                first_other = Some(e);
+            }
+        }
+    }
+    first_other
+}
+
 pub(crate) async fn clear_group_strict(
     ice: &IceDest,
     items: &[(String, String, Vec<String>)],
+) -> Result<()> {
+    clear_group_strict_fenced(ice, items, None, None).await
+}
+
+pub(crate) async fn clear_group_strict_fenced(
+    ice: &IceDest,
+    items: &[(String, String, Vec<String>)],
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    group_markers: Option<&crate::sink::iceberg::GroupMarkerHandle>,
 ) -> Result<()> {
     use futures::stream::StreamExt as _;
     let conc = ice_meta_concurrency(items.iter().map(|(dt, _, _)| dt.as_str()));
     let results: Vec<Result<()>> = futures::stream::iter(items.iter())
         .map(|(dt, sid, extras)| async move {
-            ice.clear_bootstrap_recovery(dt, sid, extras).await
+            let _cat_guard = match group_markers {
+                Some(gm) => gm.lock_catalog_commit(dt).await,
+                None => None,
+            };
+            ice.clear_bootstrap_recovery_fenced(dt, sid, extras, epoch_lease)
+                .await
         })
         .buffer_unordered(conc)
         .collect()
         .await;
-    if let Some(e) = results.into_iter().find_map(Result::err) {
+    if let Some(e) = first_error_prefer_fenced(results) {
         return Err(e);
     }
     Ok(())
@@ -396,25 +427,30 @@ pub(crate) async fn close_bootstrap_pending_strict(
     ice: &IceDest,
     items: &[(String, String)],
 ) -> Result<()> {
-    close_bootstrap_pending_strict_fenced(ice, items, None).await
+    close_bootstrap_pending_strict_fenced(ice, items, None, None).await
 }
 
 pub(crate) async fn close_bootstrap_pending_strict_fenced(
     ice: &IceDest,
     items: &[(String, String)],
     epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    group_markers: Option<&crate::sink::iceberg::GroupMarkerHandle>,
 ) -> Result<()> {
     use futures::stream::StreamExt as _;
     let conc = ice_meta_concurrency(items.iter().map(|(dt, _)| dt.as_str()));
     let results: Vec<Result<()>> = futures::stream::iter(items.iter())
         .map(|(dt, sid)| async move {
+            let _cat_guard = match group_markers {
+                Some(gm) => gm.lock_catalog_commit(dt).await,
+                None => None,
+            };
             ice.remove_bootstrap_pending_fenced(dt, sid, epoch_lease)
                 .await
         })
         .buffer_unordered(conc)
         .collect()
         .await;
-    if let Some(e) = results.into_iter().find_map(Result::err) {
+    if let Some(e) = first_error_prefer_fenced(results) {
         return Err(e);
     }
     Ok(())
@@ -425,18 +461,23 @@ pub(crate) async fn set_source_rels_parallel(
     ice: &IceDest,
     items: &[(String, String, u32)],
 ) -> Result<()> {
-    set_source_rels_parallel_fenced(ice, items, None).await
+    set_source_rels_parallel_fenced(ice, items, None, None).await
 }
 
 pub(crate) async fn set_source_rels_parallel_fenced(
     ice: &IceDest,
     items: &[(String, String, u32)],
     epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    group_markers: Option<&crate::sink::iceberg::GroupMarkerHandle>,
 ) -> Result<()> {
     use futures::stream::StreamExt as _;
     let conc = ice_meta_concurrency(items.iter().map(|(dt, _, _)| dt.as_str()));
     let results: Vec<Result<()>> = futures::stream::iter(items.iter())
         .map(|(dt, sid, relid)| async move {
+            let _cat_guard = match group_markers {
+                Some(gm) => gm.lock_catalog_commit(dt).await,
+                None => None,
+            };
             ice.store()
                 .set_source_rel_fenced(dt, sid, *relid, epoch_lease)
                 .await
@@ -444,7 +485,7 @@ pub(crate) async fn set_source_rels_parallel_fenced(
         .buffer_unordered(conc)
         .collect()
         .await;
-    if let Some(e) = results.into_iter().find_map(Result::err) {
+    if let Some(e) = first_error_prefer_fenced(results) {
         return Err(e);
     }
     Ok(())
@@ -477,6 +518,7 @@ pub(crate) async fn strip_stale_bootstrap_pending(
 
 /// Full Branch 2c recovery sequence for Postgres -> Iceberg (shared between
 /// `run.rs` and unit tests so every ordering invariant is tested directly).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover_pg_group_step<
     T,
@@ -499,6 +541,68 @@ pub(crate) async fn recover_pg_group_step<
     reason: &str,
     old_slots: &[String],
     reread_delay: Duration,
+    slot_probe: Probe,
+    wait_inactive: Wait,
+    drop_slot_new: DropSlot,
+    ensure_pub_empty_drained: EnsurePub,
+    run_bootstrap: Boot,
+) -> Result<T>
+where
+    Probe: FnMut() -> ProbeFut,
+    ProbeFut: std::future::Future<Output = Result<Option<bool>>>,
+    Wait: FnOnce() -> WaitFut,
+    WaitFut: std::future::Future<Output = ()>,
+    DropSlot: FnOnce() -> DropFut,
+    DropFut: std::future::Future<Output = Result<()>>,
+    EnsurePub: FnOnce() -> EnsurePubFut,
+    EnsurePubFut: std::future::Future<Output = Result<()>>,
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<T>>,
+{
+    recover_pg_group_step_fenced(
+        ice,
+        pairs,
+        before,
+        clear_items,
+        slot_new,
+        reason,
+        old_slots,
+        reread_delay,
+        None,
+        None,
+        slot_probe,
+        wait_inactive,
+        drop_slot_new,
+        ensure_pub_empty_drained,
+        run_bootstrap,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recover_pg_group_step_fenced<
+    T,
+    Probe,
+    ProbeFut,
+    Wait,
+    WaitFut,
+    DropSlot,
+    DropFut,
+    EnsurePub,
+    EnsurePubFut,
+    Boot,
+    BootFut,
+>(
+    ice: &IceDest,
+    pairs: &[(&str, &str)],
+    before: &[(Option<u64>, Option<String>)],
+    clear_items: &[(String, String, Vec<String>)],
+    slot_new: &str,
+    reason: &str,
+    old_slots: &[String],
+    reread_delay: Duration,
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    group_markers: Option<&crate::sink::iceberg::GroupMarkerHandle>,
     mut slot_probe: Probe,
     wait_inactive: Wait,
     drop_slot_new: DropSlot,
@@ -536,8 +640,8 @@ where
     log_old_slots_warning(slot_new, old_slots);
     log_recopy_event("postgres", pairs.len(), Some(slot_new), reason);
 
-    // 4. Strict recovery clear (aborts immediately if ANY table fails).
-    clear_group_strict(ice, clear_items).await?;
+    // 4. Strict recovery clear (aborts immediately if ANY table fails or is fenced).
+    clear_group_strict_fenced(ice, clear_items, epoch_lease, group_markers).await?;
 
     // 5. Drop inactive `slot_new` if still present (never touch active slot).
     match slot_probe().await? {
@@ -557,6 +661,7 @@ where
 }
 
 /// Full Branch 2c recovery sequence for MySQL -> Iceberg.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recover_mysql_group_step<T, Boot, BootFut>(
     ice: &IceDest,
@@ -571,9 +676,39 @@ where
     Boot: FnOnce() -> BootFut,
     BootFut: std::future::Future<Output = Result<T>>,
 {
+    recover_mysql_group_step_fenced(
+        ice,
+        pairs,
+        before,
+        clear_items,
+        reason,
+        reread_delay,
+        None,
+        None,
+        run_bootstrap,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recover_mysql_group_step_fenced<T, Boot, BootFut>(
+    ice: &IceDest,
+    pairs: &[(&str, &str)],
+    before: &[(Option<u64>, Option<String>)],
+    clear_items: &[(String, String, Vec<String>)],
+    reason: &str,
+    reread_delay: Duration,
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    group_markers: Option<&crate::sink::iceberg::GroupMarkerHandle>,
+    run_bootstrap: Boot,
+) -> Result<T>
+where
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<T>>,
+{
     verify_reread_stable(ice, pairs, before, reread_delay).await?;
     log_recopy_event("mysql", pairs.len(), None, reason);
-    clear_group_strict(ice, clear_items).await?;
+    clear_group_strict_fenced(ice, clear_items, epoch_lease, group_markers).await?;
     run_bootstrap().await
 }
 

@@ -270,6 +270,89 @@ pub(crate) async fn check_peers(
     Ok(())
 }
 
+/// One peer blocker returned by [`inspect_peers`] without making any
+/// takeover or deletion decision inside a sink/logbased module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerBlocker {
+    pub(crate) raw: String,
+    pub(crate) is_legacy_name: bool,
+}
+
+/// Read-only peer inspection result produced by [`inspect_peers`].
+pub(crate) struct PeerInspection {
+    pub(crate) blockers: Vec<PeerBlocker>,
+    pub(crate) legacy_refusal: Option<Error>,
+}
+
+/// Read-only peer scan for callers that implement their own v2 lease
+/// observation and atomic takeover protocol (e.g. Iceberg `v:2` run markers).
+/// Keeps every `naming::blockers` / `naming::classify` decision inside
+/// `guard.rs`.
+pub(crate) async fn inspect_peers(
+    s: &dyn GuardStore,
+    bare: &str,
+    run: &RunId,
+) -> Result<PeerInspection> {
+    let kinds = s.scan_kinds();
+    let listed = s.list(bare, kinds).await?;
+    let scan = naming::blockers(
+        bare,
+        s.limit(),
+        run,
+        kinds,
+        listed
+            .iter()
+            .map(|l| (l.canonical.as_str(), l.raw.as_str())),
+    );
+    let dest = s.dest_label(bare);
+    let now = naming::now_unix();
+    let legacy_refusal = scan
+        .blockers
+        .first()
+        .map(|b| naming::blocker_error_all(&dest, b, &scan.blockers, now, None));
+    let blockers = scan
+        .blockers
+        .into_iter()
+        .map(|b| PeerBlocker {
+            raw: b.name().to_string(),
+            is_legacy_name: matches!(b, naming::Blocker::Legacy { .. }),
+        })
+        .collect();
+    Ok(PeerInspection {
+        blockers,
+        legacy_refusal,
+    })
+}
+
+/// Drop only the markers in `a` for which `should_drop(name).await` returns
+/// `true` (used by fenced cleanup so a losing holder never deletes a marker
+/// that a winning holder already replaced).
+pub(crate) async fn release_checked<F, Fut>(
+    s: &dyn GuardStore,
+    mut a: Announced,
+    mut should_drop: F,
+) -> std::result::Result<Released, Announced>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut all = true;
+    for n in &a.names {
+        if should_drop(n.clone()).await && s.drop_object(n).await.is_err() {
+            all = false;
+        }
+    }
+    if !all {
+        return Err(a);
+    }
+    a.done = true;
+    Ok(Released {
+        key: a.key.clone(),
+        token: a.token.clone(),
+        _priv: (),
+    })
+}
+
 /// Drop this run's markers. The proof comes back only when every one is gone;
 /// otherwise the announcement comes back, for the caller to abandon (loudly).
 pub(crate) async fn release(

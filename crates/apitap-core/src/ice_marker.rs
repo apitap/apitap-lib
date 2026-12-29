@@ -35,11 +35,15 @@ pub(crate) const DEAD_RENEWAL_MULTIPLIER: u64 = 10;
 pub(crate) const EPOCH_PROP_KEY: &str = "apitap.epoch";
 
 /// Permanent per-table fencing lease stored in `apitap.epoch` as
-/// `"{epoch}:{holder}"`.
+/// `"{epoch}:{holder}"`. `from_takeover` is process-local metadata indicating
+/// whether this run acquired the lease via dead-holder takeover (so `prepare()`
+/// fences newly-appeared tables without adding extra 0-file snapshots on normal
+/// healthy runs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EpochLease {
     pub(crate) epoch: u64,
     pub(crate) holder: String,
+    pub(crate) from_takeover: bool,
 }
 
 impl EpochLease {
@@ -50,7 +54,23 @@ impl EpochLease {
                 "iceberg epoch lease holder must not be empty".into(),
             ));
         }
-        Ok(Self { epoch, holder })
+        Ok(Self {
+            epoch,
+            holder,
+            from_takeover: false,
+        })
+    }
+
+    pub(crate) fn for_takeover(epoch: u64, holder: impl Into<String>) -> Result<Self> {
+        let mut lease = Self::new(epoch, holder)?;
+        lease.from_takeover = true;
+        Ok(lease)
+    }
+
+    /// Compare wire identity (`epoch` and `holder`), ignoring process-local
+    /// `from_takeover`.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && self.holder == other.holder
     }
 
     pub(crate) fn to_prop_value(&self) -> String {
@@ -84,6 +104,7 @@ impl EpochLease {
         Ok(Self {
             epoch,
             holder: holder.to_string(),
+            from_takeover: false,
         })
     }
 }
@@ -132,7 +153,27 @@ pub(crate) fn check_epoch_props(
 
 pub(crate) fn epoch_hook_for(mine: &EpochLease) -> CatalogEpochHook {
     let mine = mine.clone();
-    Arc::new(move |props| check_epoch_props(props, &mine).map_err(|e| e.to_string()))
+    Arc::new(move |props| check_epoch_props(props, &mine))
+}
+
+/// Active `v:2` lease lock error formatted for `agent-0.75.23`'s
+/// `dead_after + 180s` warning gate and `agent-rs` quiet waiting handover.
+/// Intentionally omits `metadata/apitap-runs/`, `apitap.run.*`, and any manual
+/// deletion instruction so no console delete CTA is ever triggered.
+pub(crate) fn v2_active_lock_error(
+    dest_label: &str,
+    marker: &RunMarkerV2,
+    observed_for: Duration,
+) -> Error {
+    let dead_secs = marker.dead_after().as_secs();
+    let observed_secs = observed_for.as_secs();
+    Error::Locked(format!(
+        "{dest_label}: another apitap run is already loading this table — \
+         iceberg v2 lease active (renew_secs={}, dead_after={dead_secs}s, \
+         observed_unchanged={observed_secs}s). If that run stops renewing, \
+         takeover happens automatically after {dead_secs}s — nothing for you to do.",
+        marker.renew_secs,
+    ))
 }
 
 pub(crate) fn compute_next_epoch(
@@ -192,6 +233,13 @@ impl RunMarkerV2 {
 
     pub(crate) fn is_valid(&self) -> bool {
         self.v == MARKER_VERSION_V2 && !self.holder.trim().is_empty() && self.renew_secs > 0
+    }
+
+    /// Automatic dead-holder takeover is permitted ONLY for `v:2` markers with
+    /// `epoch >= 1`. `epoch == 0` belongs to Append/Merge runs that do not
+    /// check `apitap.epoch` on commit and must stay manual-only.
+    pub(crate) fn is_auto_recoverable(&self) -> bool {
+        self.is_valid() && self.epoch >= 1
     }
 
     pub(crate) fn with_seq(&self, seq: u64) -> Self {
@@ -292,10 +340,11 @@ pub(crate) enum ConditionalPut {
 
 /// Hook evaluated against `TableMetadata::properties()` from the exact same
 /// `meta` read whose `uuid()` and `current_snapshot_id()` are attached to
-/// `TableRequirement`. Returning `Err(reason)` stops renewal with
-/// [`RenewOutcome::Fenced`].
+/// `TableRequirement`. Returning `Err(Error::Fenced(_))` stops renewal with
+/// [`RenewOutcome::Fenced`]; corrupt/non-`Fenced` errors propagate as errors
+/// without falsely claiming takeover.
 pub(crate) type CatalogEpochHook =
-    Arc<dyn Fn(&HashMap<String, String>) -> std::result::Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(&HashMap<String, String>) -> Result<()> + Send + Sync>;
 
 /// Shared early-abort signal tripped strictly on [`RenewOutcome::Fenced`] or
 /// an `Error::Fenced` response from the catalog.
@@ -316,6 +365,16 @@ impl FenceSignal {
             fenced: Arc::new(AtomicBool::new(false)),
             reason: Arc::new(Mutex::new(None)),
             on_fence: Arc::new(Mutex::new(Some(cb))),
+        }
+    }
+
+    pub(crate) fn set_callback(&self, cb: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.on_fence.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb.clone());
+        if self.is_fenced() {
+            let reason = self
+                .reason()
+                .unwrap_or_else(|| "table lease superseded".into());
+            cb(&reason);
         }
     }
 
@@ -855,18 +914,66 @@ mod tests {
         ));
 
         let hook = epoch_hook_for(&lease);
-        assert!(hook(&props).is_err());
+        assert!(matches!(hook(&props), Err(Error::Fenced(_))));
 
         props.insert(EPOCH_PROP_KEY.into(), "malformed".into());
         assert!(matches!(
             check_epoch_props(&props, &lease),
             Err(Error::Transfer(_))
         ));
+        assert!(matches!(hook(&props), Err(Error::Transfer(_))));
+
+        // Takeover flag is process-local and ignored by matches().
+        let takeover = EpochLease::for_takeover(7, "holder-a").unwrap();
+        assert!(takeover.from_takeover);
+        assert!(!lease.from_takeover);
+        assert!(takeover.matches(&lease));
+        assert!(lease.matches(&EpochLease::parse("7:holder-a").unwrap()));
+        assert!(!takeover.matches(&EpochLease::new(7, "other").unwrap()));
+
+        // Only epoch >= 1 markers are auto-recoverable (epoch 0 = Append/Merge).
+        let m0 = RunMarkerV2::new("h", 0, 0, OBJECT_STORE_RENEW_SECS).unwrap();
+        let m1 = RunMarkerV2::new("h", 1, 0, OBJECT_STORE_RENEW_SECS).unwrap();
+        assert!(!m0.is_auto_recoverable());
+        assert!(m1.is_auto_recoverable());
 
         assert_eq!(compute_next_epoch([], []), 1);
         assert_eq!(compute_next_epoch([0, 2, 0], []), 3);
         assert_eq!(compute_next_epoch([2], [5, 1]), 6);
         assert_eq!(compute_next_epoch([u64::MAX], []), u64::MAX);
+    }
+
+    #[test]
+    fn v2_active_lock_error_format_has_lease_tokens_and_no_path_or_delete_cta() {
+        let m_obj = RunMarkerV2::new("h1", 2, 3, OBJECT_STORE_RENEW_SECS).unwrap();
+        let e_obj = v2_active_lock_error("analytics.orders", &m_obj, Duration::from_secs(45));
+        assert!(matches!(e_obj, Error::Locked(_)));
+        let msg_obj = e_obj.to_string();
+        assert!(msg_obj.contains("another apitap run is already loading"));
+        assert!(
+            msg_obj.contains("iceberg v2 lease active (renew_secs=30, dead_after=300s, observed_unchanged=45s)"),
+            "{msg_obj}"
+        );
+        for forbidden in ["metadata/apitap-runs", "apitap.run.", "remove", "delete"] {
+            assert!(
+                !msg_obj.to_ascii_lowercase().contains(forbidden),
+                "forbidden token {forbidden:?} in {msg_obj}"
+            );
+        }
+
+        let m_cat = RunMarkerV2::new("h2", 4, 1, CATALOG_PROPS_RENEW_SECS).unwrap();
+        let msg_cat = v2_active_lock_error("analytics.events", &m_cat, Duration::from_secs(120))
+            .to_string();
+        assert!(
+            msg_cat.contains("iceberg v2 lease active (renew_secs=60, dead_after=600s, observed_unchanged=120s)"),
+            "{msg_cat}"
+        );
+        for forbidden in ["metadata/apitap-runs", "apitap.run.", "remove", "delete"] {
+            assert!(
+                !msg_cat.to_ascii_lowercase().contains(forbidden),
+                "forbidden token {forbidden:?} in {msg_cat}"
+            );
+        }
     }
 
     #[test]

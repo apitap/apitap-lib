@@ -270,9 +270,80 @@ impl IceDest {
         source_id: &str,
         extra_source_ids: &[String],
     ) -> Result<()> {
-        self.store
-            .clear_bootstrap_recovery(dest_table, source_id, extra_source_ids)
+        self.clear_bootstrap_recovery_fenced(dest_table, source_id, extra_source_ids, None)
             .await
+    }
+
+    pub(crate) async fn clear_bootstrap_recovery_fenced(
+        &self,
+        dest_table: &str,
+        source_id: &str,
+        extra_source_ids: &[String],
+        epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    ) -> Result<()> {
+        self.store
+            .clear_bootstrap_recovery_fenced(dest_table, source_id, extra_source_ids, epoch_lease)
+            .await
+    }
+
+    pub(crate) async fn inspect_group_run_markers(
+        &self,
+        dest_tables: &[&str],
+        run: &crate::naming::RunId,
+    ) -> Result<crate::sink::iceberg::GroupMarkerScan> {
+        self.store.inspect_group_run_markers(dest_tables, run).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_group_takeover<CheckWm, DropSlot, DropFut>(
+        &self,
+        run: &crate::naming::RunId,
+        holder: String,
+        existing_tables: Vec<(String, crate::sink::iceberg::LoadedTable)>,
+        dead_markers: Vec<crate::sink::iceberg::DeadMarker>,
+        my_epoch: u64,
+        fence_signal: crate::ice_marker::FenceSignal,
+        check_complete_watermarks: CheckWm,
+        drop_old_slot: DropSlot,
+    ) -> Result<crate::sink::iceberg::TakeoverOutcome>
+    where
+        CheckWm: FnOnce(
+            &std::collections::HashMap<String, crate::sink::iceberg::LoadedTable>,
+        ) -> Result<bool>,
+        DropSlot: FnOnce() -> DropFut,
+        DropFut: std::future::Future<Output = Result<()>>,
+    {
+        self.store
+            .execute_group_takeover(
+                run,
+                holder,
+                existing_tables,
+                dead_markers,
+                my_epoch,
+                fence_signal,
+                check_complete_watermarks,
+                drop_old_slot,
+            )
+            .await
+    }
+
+    pub(crate) async fn start_group_markers(
+        &self,
+        run: &crate::naming::RunId,
+        lease: crate::ice_marker::EpochLease,
+        fence_signal: crate::ice_marker::FenceSignal,
+        existing_tables: &[(String, crate::sink::iceberg::LoadedTable)],
+    ) -> Result<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>> {
+        self.store
+            .start_group_markers(run, lease, fence_signal, existing_tables)
+            .await
+    }
+
+    pub(crate) fn seed_meta_cache(
+        &self,
+        tables: std::collections::HashMap<String, crate::sink::iceberg::LoadedTable>,
+    ) {
+        self.store.seed_meta_cache(tables);
     }
 
     pub(crate) async fn user_columns(&self, dest_table: &str) -> Result<Option<Vec<String>>> {
@@ -992,7 +1063,7 @@ mod store {
     use crate::plan::Delivered;
     use crate::sink::iceberg::{
         cdc_bind_delivered_from_meta, cdc_bind_or_evolve, cdc_bootstrap_pending_from_meta,
-        cdc_clear_bootstrap_recovery, cdc_clear_watermark, cdc_load_table,
+        cdc_clear_bootstrap_recovery_with_epoch, cdc_clear_watermark, cdc_load_table,
         cdc_needs_schema_evolution, cdc_remove_bootstrap_pending_with_epoch,
         cdc_set_watermarks_with_props, cdc_state_from_meta, cdc_watermark_and_rows_from_meta,
         CdcBound, CdcWindow, IcebergConn, LoadedTable, UploadedCdcWindow,
@@ -1622,11 +1693,12 @@ mod store {
             }
         }
 
-        pub(crate) async fn clear_bootstrap_recovery(
+        pub(crate) async fn clear_bootstrap_recovery_fenced(
             &self,
             dest_table: &str,
             source_id: &str,
             extra_source_ids: &[String],
+            epoch_lease: Option<&crate::ice_marker::EpochLease>,
         ) -> Result<()> {
             let bt = bare(dest_table);
             {
@@ -1647,7 +1719,93 @@ mod store {
                 }
             }
             self.invalidate_table(dest_table);
-            cdc_clear_bootstrap_recovery(&self.conn, bt, source_id, extra_source_ids).await
+            cdc_clear_bootstrap_recovery_with_epoch(
+                &self.conn,
+                bt,
+                source_id,
+                extra_source_ids,
+                epoch_lease,
+            )
+            .await
+        }
+
+        pub(crate) async fn inspect_group_run_markers(
+            &self,
+            dest_tables: &[&str],
+            run: &crate::naming::RunId,
+        ) -> Result<crate::sink::iceberg::GroupMarkerScan> {
+            let bare_tables: Vec<&str> = dest_tables.iter().map(|t| bare(t)).collect();
+            crate::sink::iceberg::inspect_group_run_markers(
+                &self.conn,
+                &bare_tables,
+                run,
+                crate::ice_marker::global_proof_of_death(),
+                std::time::Instant::now(),
+            )
+            .await
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn execute_group_takeover<CheckWm, DropSlot, DropFut>(
+            &self,
+            run: &crate::naming::RunId,
+            holder: String,
+            existing_tables: Vec<(String, LoadedTable)>,
+            dead_markers: Vec<crate::sink::iceberg::DeadMarker>,
+            my_epoch: u64,
+            fence_signal: crate::ice_marker::FenceSignal,
+            check_complete_watermarks: CheckWm,
+            drop_old_slot: DropSlot,
+        ) -> Result<crate::sink::iceberg::TakeoverOutcome>
+        where
+            CheckWm: FnOnce(&HashMap<String, LoadedTable>) -> Result<bool>,
+            DropSlot: FnOnce() -> DropFut,
+            DropFut: std::future::Future<Output = Result<()>>,
+        {
+            crate::sink::iceberg::execute_group_takeover(
+                &self.conn,
+                run,
+                holder,
+                existing_tables,
+                dead_markers,
+                my_epoch,
+                crate::ice_marker::global_proof_of_death(),
+                fence_signal,
+                None,
+                check_complete_watermarks,
+                drop_old_slot,
+            )
+            .await
+        }
+
+        pub(crate) async fn start_group_markers(
+            &self,
+            run: &crate::naming::RunId,
+            lease: crate::ice_marker::EpochLease,
+            fence_signal: crate::ice_marker::FenceSignal,
+            existing_tables: &[(String, LoadedTable)],
+        ) -> Result<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>> {
+            let gm = crate::sink::iceberg::GroupMarkerHandle::new(
+                self.conn.clone(),
+                run.clone(),
+                lease,
+                fence_signal,
+            );
+            for (t, loaded) in existing_tables {
+                if let Err(e) = gm.mark_table_loaded(t, loaded).await {
+                    gm.release_all(false).await;
+                    return Err(e);
+                }
+            }
+            Ok(gm)
+        }
+
+        pub(crate) fn seed_meta_cache(&self, tables: HashMap<String, LoadedTable>) {
+            let now = std::time::Instant::now();
+            let mut cache = self.meta_cache.lock().expect("meta cache");
+            for (t, loaded) in tables {
+                cache.insert(bare(&t).to_string(), (Some(loaded), now));
+            }
         }
 
         pub(crate) async fn read_state_texts(

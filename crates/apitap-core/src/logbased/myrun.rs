@@ -381,10 +381,14 @@ where
             let fut = full_load(c.table_arg.clone(), o2);
             async move {
                 let r = fut.await.map_err(|e| {
-                    Error::Transfer(format!(
-                        "log_based: bootstrap of {qualified} failed (no state written; re-run \
-                         re-bootstraps the group): {e}"
-                    ))
+                    if matches!(&e, Error::Fenced(_)) {
+                        e
+                    } else {
+                        Error::Transfer(format!(
+                            "log_based: bootstrap of {qualified} failed (no state written; re-run \
+                             re-bootstraps the group): {e}"
+                        ))
+                    }
                 })?;
                 crate::progress::table_done();
                 Ok(r)

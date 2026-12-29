@@ -728,6 +728,7 @@ pub(crate) struct BootstrapCtrl {
     cancelled: std::sync::atomic::AtomicBool,
     fenced_reason: std::sync::Mutex<Option<String>>,
     iceberg_epoch: std::sync::Mutex<Option<crate::ice_marker::EpochLease>>,
+    group_markers: std::sync::Mutex<Option<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>>>,
     first_err: std::sync::Mutex<Option<(String, String)>>,
     before_release_done: tokio::sync::OnceCell<()>,
     before_release: tokio::sync::Mutex<Option<BeforeReleaseHook>>,
@@ -739,6 +740,7 @@ impl BootstrapCtrl {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             fenced_reason: std::sync::Mutex::new(None),
             iceberg_epoch: std::sync::Mutex::new(None),
+            group_markers: std::sync::Mutex::new(None),
             first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
             before_release: tokio::sync::Mutex::new(None),
@@ -754,10 +756,27 @@ impl BootstrapCtrl {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             fenced_reason: std::sync::Mutex::new(None),
             iceberg_epoch: std::sync::Mutex::new(None),
+            group_markers: std::sync::Mutex::new(None),
             first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
             before_release: tokio::sync::Mutex::new(Some(Box::new(move || Box::pin(hook())))),
         })
+    }
+
+    pub(crate) fn set_group_markers(
+        &self,
+        gm: Option<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>>,
+    ) {
+        *self.group_markers.lock().unwrap_or_else(|e| e.into_inner()) = gm;
+    }
+
+    pub(crate) fn group_markers(
+        &self,
+    ) -> Option<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>> {
+        self.group_markers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn set_iceberg_epoch(&self, lease: Option<crate::ice_marker::EpochLease>) {
