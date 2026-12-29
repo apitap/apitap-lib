@@ -213,14 +213,90 @@ fn format_col_list_budgeted(entries: &[String], list_budget: usize) -> String {
     out
 }
 
+/// Truncate `s` to at most `max_chars` Unicode scalar values, trimming back to
+/// a word boundary when sensible and appending `"..."` if shortened.
+fn truncate_chars_ellipsis(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let target = max_chars - 3;
+    let mut cut: String = s.chars().take(target).collect();
+    if let Some(byte_idx) = cut.rfind(|c: char| c.is_whitespace()) {
+        if cut[..byte_idx].chars().count() >= target / 2 {
+            cut.truncate(byte_idx);
+        }
+    }
+    let trimmed = cut.trim_end_matches(|c: char| c.is_whitespace() || c == ';' || c == ',');
+    format!("{trimmed}...")
+}
+
+fn more_limits_tail(omitted: usize) -> String {
+    if omitted == 1 {
+        "; and 1 more limit".to_string()
+    } else {
+        format!("; and {omitted} more limits")
+    }
+}
+
+/// Build a semicolon-separated list of distinct destination limits fitting
+/// within `budget` characters, keeping at least the first limit (truncated
+/// cleanly only if it alone exceeds budget) and appending `"; and M more limits"`
+/// (or singular `"; and 1 more limit"`) whenever trailing limits are omitted.
+fn format_limits_budgeted(limits: &[&str], budget: usize) -> String {
+    if limits.is_empty() {
+        return String::new();
+    }
+    if limits.len() == 1 {
+        return truncate_chars_ellipsis(limits[0], budget);
+    }
+    let first_len = limits[0].chars().count();
+    let first_tail = more_limits_tail(limits.len() - 1);
+    let first_tail_len = first_tail.chars().count();
+    if first_len + first_tail_len > budget {
+        let head_budget = budget.saturating_sub(first_tail_len);
+        if head_budget == 0 {
+            return truncate_chars_ellipsis(limits[0], budget);
+        }
+        return format!(
+            "{}{first_tail}",
+            truncate_chars_ellipsis(limits[0], head_budget)
+        );
+    }
+    let mut out = limits[0].to_string();
+    let mut used = first_len;
+    for (i, lim) in limits.iter().enumerate().skip(1) {
+        let lim_len = lim.chars().count();
+        let rem_after = limits.len() - (i + 1);
+        let tail_len = if rem_after > 0 {
+            more_limits_tail(rem_after).chars().count()
+        } else {
+            0
+        };
+        if used + 2 + lim_len + tail_len <= budget {
+            out.push_str("; ");
+            out.push_str(lim);
+            used += 2 + lim_len;
+        } else {
+            out.push_str(&more_limits_tail(limits.len() - i));
+            break;
+        }
+    }
+    out
+}
+
 /// Format all rejected columns using Lead's canonical B321 template:
 /// `Columns its wire format can't carry: name (source_type), ... [and N more] — cast them ... Limits: ...`
 ///
 /// Deduplicates columns by name (counting each rejected column once while
 /// preserving every distinct limit), keeps each entry strictly `name (source_type)`,
 /// writes each shared destination limit once under `Limits:`, and guarantees
-/// ` — cast them` stays inside the first 600 chars even with a ~175-char outer
-/// prefix (optional "slot group n/m (...) failed: " + CDC bootstrap prefix +
+/// the ENTIRE message (including the column list, marker, full advice, and
+/// `Limits: ...`) fits inside 600 chars even with a ~175-char outer prefix
+/// (optional "slot group n/m (...) failed: " + CDC bootstrap prefix +
 /// `Error::InvalidInput`'s 15-char `"invalid input: "` Display prefix). When
 /// every rejection is an existing-destination mismatch, suggests Resync /
 /// altering the destination column without mentioning "cast".
@@ -254,18 +330,7 @@ pub(crate) fn format_wire_rejection(
         }
     }
 
-    const CDC_OUTER_RESERVE: usize = 175;
-    const CAP: usize = 595;
-    if has_cast && !has_rename {
-        const LEAD: &str = "Columns its wire format can't carry: ";
-        const MARK: &str = " — cast them";
-        let budget = CAP.saturating_sub(
-            CDC_OUTER_RESERVE
-                + own_prefix_chars
-                + LEAD.chars().count()
-                + MARK.chars().count(),
-        );
-        let list = format_col_list_budgeted(&entries, budget);
+    let (lead, mark, advice) = if has_cast && !has_rename {
         let mut advice =
             " in a source view (for CDC, alter the column type at the source instead of a view)"
                 .to_string();
@@ -275,17 +340,8 @@ pub(crate) fn format_wire_rejection(
             );
         }
         advice.push_str(extra_advice);
-        format!("{LEAD}{list}{MARK}{advice}. Limits: {}.", limits.join("; "))
+        ("Columns its wire format can't carry: ", " — cast them", advice)
     } else if has_cast {
-        const LEAD: &str = "Columns its wire format can't carry: ";
-        const MARK: &str = " — cast or rename them";
-        let budget = CAP.saturating_sub(
-            CDC_OUTER_RESERVE
-                + own_prefix_chars
-                + LEAD.chars().count()
-                + MARK.chars().count(),
-        );
-        let list = format_col_list_budgeted(&entries, budget);
         let mut advice =
             " in a source view (for CDC, alter or rename the column at the source instead of a view)"
                 .to_string();
@@ -295,7 +351,11 @@ pub(crate) fn format_wire_rejection(
             );
         }
         advice.push_str(extra_advice);
-        format!("{LEAD}{list}{MARK}{advice}. Limits: {}.", limits.join("; "))
+        (
+            "Columns its wire format can't carry: ",
+            " — cast or rename them",
+            advice,
+        )
     } else if has_rename {
         let lead = if entries.len() == 1 {
             "Invalid column name: "
@@ -307,13 +367,6 @@ pub(crate) fn format_wire_rejection(
         } else {
             " — rename them at the source"
         };
-        let budget = CAP.saturating_sub(
-            CDC_OUTER_RESERVE
-                + own_prefix_chars
-                + lead.chars().count()
-                + mark.chars().count(),
-        );
-        let list = format_col_list_budgeted(&entries, budget);
         let mut advice =
             " (sheet/CSV header) or alias in a source view (for CDC, rename the column at the source instead of a view)"
                 .to_string();
@@ -323,22 +376,48 @@ pub(crate) fn format_wire_rejection(
             );
         }
         advice.push_str(extra_advice);
-        format!("{lead}{list}{mark}{advice}. Limits: {}.", limits.join("; "))
+        (lead, mark, advice)
     } else {
-        const LEAD: &str = "Destination column mismatch: ";
-        const MARK: &str = " — run Resync";
-        let budget = CAP.saturating_sub(
-            CDC_OUTER_RESERVE
-                + own_prefix_chars
-                + LEAD.chars().count()
-                + MARK.chars().count(),
-        );
-        let list = format_col_list_budgeted(&entries, budget);
-        format!(
-            "{LEAD}{list}{MARK} (mode='replace') or change the destination column type (or use parallel<=3 for the text lane){extra_advice}. Limits: {}.",
-            limits.join("; ")
+        (
+            "Destination column mismatch: ",
+            " — run Resync",
+            format!(
+                " (mode='replace') or change the destination column type (or use parallel<=3 for the text lane){extra_advice}"
+            ),
         )
-    }
+    };
+
+    const CDC_OUTER_RESERVE: usize = 175;
+    const CAP: usize = 600;
+    const MIN_COL_BUDGET: usize = 60;
+    // ". Limits: " (10 chars) + "." (1 char) = 11 chars.
+    const LIMITS_OVERHEAD: usize = 11;
+
+    let base_fixed = CDC_OUTER_RESERVE
+        + own_prefix_chars
+        + lead.chars().count()
+        + mark.chars().count()
+        + advice.chars().count()
+        + LIMITS_OVERHEAD;
+    let remaining = CAP.saturating_sub(base_fixed);
+
+    // Reserve enough room for at least the first column entry (plus " and N more"
+    // when truncated), up to the full column list length when there are few columns.
+    let min_list_needed = if entries.len() <= 1 {
+        entries[0].chars().count()
+    } else {
+        entries[0].chars().count() + format!(" and {} more", entries.len() - 1).chars().count()
+    };
+    let all_entries_len: usize = entries.iter().map(|e| e.chars().count()).sum::<usize>()
+        + 2 * entries.len().saturating_sub(1);
+    let reserved_for_cols = MIN_COL_BUDGET.max(min_list_needed).min(all_entries_len);
+
+    let limits_budget = remaining.saturating_sub(reserved_for_cols);
+    let limits_str = format_limits_budgeted(&limits, limits_budget);
+
+    let list_budget = remaining.saturating_sub(limits_str.chars().count());
+    let list = format_col_list_budgeted(&entries, list_budget);
+    format!("{lead}{list}{mark}{advice}. Limits: {limits_str}.")
 }
 
 impl ColumnPlan {
@@ -1080,7 +1159,7 @@ mod auto_cursor_tests {
         );
         assert!(mixed.contains("Columns its wire format can't carry: order-id (bigint), amt (decimal(40,2)) — cast or rename them"), "{mixed}");
 
-        // 10 realistic columns with 160-char outer CDC prefix fit completely inside 600 chars.
+        // 10 realistic columns with 175-char outer CDC prefix fit ENTIRE message (advice + Limits:) inside 600 chars.
         let ten: Vec<super::RejectedCol> = [
             ("total_amount_usd", "decimal(40,2)"),
             ("net_tax_rate", "decimal(50,6)"),
@@ -1098,20 +1177,168 @@ mod auto_cursor_tests {
         .collect();
         let cdc_prefix = "slot group 1/2 (public.orders_1) failed: invalid input: log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
         assert_eq!(cdc_prefix.chars().count(), 160);
-        let full10 = format!("{cdc_prefix}BigQuery: {}", super::format_wire_rejection(&ten, "BigQuery: ".chars().count(), ""));
-        let first600: String = full10.chars().take(600).collect();
-        assert!(first600.contains(" — cast them"), "{first600}");
-        assert!(!full10.contains(" more — cast them"), "{full10}");
-        for c in &ten {
-            assert!(first600.contains(&c.name), "missing {} in first 600: {first600}", c.name);
+        let msg10 = super::format_wire_rejection(&ten, "BigQuery: ".chars().count(), "");
+        assert!(175 + "BigQuery: ".chars().count() + msg10.chars().count() <= 600, "{msg10}");
+        let full10 = format!("{cdc_prefix}BigQuery: {msg10}");
+        assert!(full10.chars().count() <= 600, "{full10}");
+        assert!(full10.contains(" more — cast them"), "{full10}");
+        assert!(full10.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{full10}");
+        assert!(full10.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{full10}");
+        for c in &ten[..6] {
+            assert!(full10.contains(&c.name), "missing {}: {full10}", c.name);
         }
 
-        // 25 columns truncate before ` — cast them`, keeping marker strictly within 600 chars.
+        // 25 columns truncate before ` — cast them`, keeping ENTIRE message strictly within 600 chars.
         let many: Vec<super::RejectedCol> = (0..25)
             .map(|i| super::RejectedCol::cast(format!("very_long_column_name_{i:02}"), "decimal(45,2)", "DECIMAL up to 38 digits"))
             .collect();
-        let full25 = format!("{cdc_prefix}BigQuery: {}", super::format_wire_rejection(&many, "BigQuery: ".chars().count(), ""));
-        let first600_25: String = full25.chars().take(600).collect();
-        assert!(first600_25.contains(" more — cast them"), "{first600_25}");
+        let msg25 = super::format_wire_rejection(&many, "BigQuery: ".chars().count(), "");
+        assert!(175 + "BigQuery: ".chars().count() + msg25.chars().count() <= 600, "{msg25}");
+        assert!(msg25.contains(" more — cast them"), "{msg25}");
+        assert!(msg25.contains("Limits: DECIMAL up to 38 digits."), "{msg25}");
+    }
+
+    #[test]
+    fn b327_40_bq_cols_one_type_fits_entire_message_in_600() {
+        let cols: Vec<super::RejectedCol> = (0..40)
+            .map(|i| {
+                super::RejectedCol::cast(
+                    format!("col_{i:02}_amount"),
+                    "decimal(40,2)",
+                    "BigQuery DECIMAL/NUMERIC precision is up to 38 digits",
+                )
+            })
+            .collect();
+        let pfx = "BigQuery: ";
+        let msg = super::format_wire_rejection(&cols, pfx.chars().count(), "");
+        let total = 175 + pfx.chars().count() + msg.chars().count();
+        assert!(total <= 600, "total={total}: {msg}");
+        assert!(msg.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{msg}");
+        assert!(msg.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{msg}");
+        assert!(msg.contains(" more — cast them"), "{msg}");
+        assert!(msg.contains("col_00_amount (decimal(40,2))"), "{msg}");
+    }
+
+    #[test]
+    fn b327_40_iceberg_cols_four_types_fits_entire_message_in_600() {
+        let types = [
+            ("decimal(40,2)", "Iceberg DECIMAL precision is up to 38 digits"),
+            ("geometry", "geometry is not supported on Iceberg Parquet"),
+            ("inet", "inet is not supported on Iceberg Parquet"),
+            ("interval", "interval is not supported on Iceberg Parquet"),
+        ];
+        let cols: Vec<super::RejectedCol> = (0..40)
+            .map(|i| {
+                let (ty, lim) = types[i % 4];
+                super::RejectedCol::cast(format!("col_{i:02}"), ty, lim)
+            })
+            .collect();
+        for pfx in ["Iceberg: ", "table public.financial_transactions: "] {
+            let msg = super::format_wire_rejection(&cols, pfx.chars().count(), "");
+            let total = 175 + pfx.chars().count() + msg.chars().count();
+            assert!(total <= 600, "pfx={pfx:?} total={total}: {msg}");
+            assert!(msg.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{pfx:?}: {msg}");
+            assert!(msg.contains("Limits: Iceberg DECIMAL precision is up to 38 digits; geometry is not supported on Iceberg Parquet; inet is not supported on Iceberg Parquet; interval is not supported on Iceberg Parquet."), "{pfx:?}: {msg}");
+            assert!(msg.contains(" more — cast them"), "{pfx:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn b327_long_limits_list_caps_cleanly_within_600() {
+        let cols: Vec<super::RejectedCol> = (0..40)
+            .map(|i| {
+                super::RejectedCol::cast(
+                    format!("col_{i:02}_amount"),
+                    "decimal(40,2)",
+                    format!(
+                        "Destination limit {}: column type variant_{} exceeds supported precision and wire constraints",
+                        i % 8,
+                        i % 8
+                    ),
+                )
+            })
+            .collect();
+        let pfx = "BigQuery: ";
+        let msg = super::format_wire_rejection(&cols, pfx.chars().count(), "");
+        let total = 175 + pfx.chars().count() + msg.chars().count();
+        assert!(total <= 600, "total={total}: {msg}");
+        assert!(msg.contains("col_00_amount (decimal(40,2)) and 39 more — cast them"), "{msg}");
+        assert!(msg.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{msg}");
+        assert!(msg.contains("Limits: Destination limit 0:"), "{msg}");
+        assert!(msg.contains("; and ") && msg.contains(" more limits."), "{msg}");
+
+        // Singular remainder wording when exactly 1 limit is omitted.
+        let two_lim_cols = vec![
+            super::RejectedCol::cast(
+                "col_00_amount",
+                "decimal(40,2)",
+                "First very long destination limit describing precision and scale constraints across binary Parquet writers on CDC pipelines",
+            ),
+            super::RejectedCol::cast(
+                "col_01_shape",
+                "geometry",
+                "Second very long destination limit describing spatial WKB encoding constraints across binary Parquet writers on CDC pipelines",
+            ),
+        ];
+        let msg_two = super::format_wire_rejection(&two_lim_cols, pfx.chars().count(), "");
+        let total_two = 175 + pfx.chars().count() + msg_two.chars().count();
+        assert!(total_two <= 600, "total_two={total_two}: {msg_two}");
+        assert!(msg_two.contains("; and 1 more limit."), "{msg_two}");
+    }
+
+    #[test]
+    fn b327_all_four_branches_fit_entire_message_in_600() {
+        let pfx = "BigQuery: ";
+        let cast_cols: Vec<super::RejectedCol> = (0..30)
+            .map(|i| super::RejectedCol::cast(format!("col_{i:02}"), "decimal(40,2)", "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"))
+            .collect();
+        let rename_cols: Vec<super::RejectedCol> = (0..30)
+            .map(|i| super::RejectedCol::rename(format!("bad-col-{i:02}"), "text", "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters"))
+            .collect();
+        let mut mixed_cols = Vec::new();
+        for i in 0..30 {
+            if i % 2 == 0 {
+                mixed_cols.push(super::RejectedCol::rename(format!("bad-col-{i:02}"), "decimal(40,2)", "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters"));
+            } else {
+                mixed_cols.push(super::RejectedCol::cast(format!("bad-col-{i:02}"), "decimal(40,2)", "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"));
+            }
+        }
+        let dest_cols: Vec<super::RejectedCol> = (0..30)
+            .map(|i| super::RejectedCol::dest_mismatch(format!("col_{i:02}"), "bool", "existing BigQuery column is INT64 (legacy text lane) while Parquet/binary lane writes BOOL"))
+            .collect();
+
+        for (label, cols, expected_mark, expected_advice) in [
+            (
+                "cast",
+                &cast_cols,
+                " — cast them",
+                "in a source view (for CDC, alter the column type at the source instead of a view).",
+            ),
+            (
+                "rename",
+                &rename_cols,
+                " — rename them at the source",
+                "(sheet/CSV header) or alias in a source view (for CDC, rename the column at the source instead of a view).",
+            ),
+            (
+                "mixed",
+                &mixed_cols,
+                " — cast or rename them",
+                "in a source view (for CDC, alter or rename the column at the source instead of a view).",
+            ),
+            (
+                "dest",
+                &dest_cols,
+                " — run Resync",
+                "(mode='replace') or change the destination column type (or use parallel<=3 for the text lane).",
+            ),
+        ] {
+            let msg = super::format_wire_rejection(cols, pfx.chars().count(), "");
+            let total = 175 + pfx.chars().count() + msg.chars().count();
+            assert!(total <= 600, "{label} total={total}: {msg}");
+            assert!(msg.contains(expected_mark), "{label}: {msg}");
+            assert!(msg.contains(expected_advice), "{label}: {msg}");
+            assert!(msg.contains("Limits: "), "{label}: {msg}");
+        }
     }
 }

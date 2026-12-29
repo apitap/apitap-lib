@@ -1304,9 +1304,10 @@ fn validate_and_resolve_mysql_types(plan: &TablePlan, lane: &Lane) -> Result<Vec
             Ok(t) => base_types.push(Some(t)),
             Err(e) => {
                 let limit = match &lc.delivered {
-                    Delivered::Decimal { p, s } if *p > 0 => format!(
-                        "MySQL DECIMAL limit is precision <= 65, scale <= 30, scale <= precision (got ({p},{s}))"
-                    ),
+                    Delivered::Decimal { p, .. } if *p > 0 => {
+                        "MySQL DECIMAL limit is precision <= 65, scale <= 30, scale <= precision"
+                            .to_string()
+                    }
                     _ => e.to_string(),
                 };
                 rejected.push(crate::plan::RejectedCol::cast(
@@ -1372,9 +1373,7 @@ fn validate_and_resolve_mysql_types(plan: &TablePlan, lane: &Lane) -> Result<Vec
             rejected.push(crate::plan::RejectedCol::cast(
                 c.name.clone(),
                 c.source_type_display(),
-                format!(
-                    "MySQL cannot index {ty} primary keys (LONGTEXT/JSON/LONGBLOB unindexable; VARCHAR PK max 768 chars under utf8mb4)"
-                ),
+                "MySQL cannot index LONGTEXT/JSON/LONGBLOB primary keys (VARCHAR PK max 768 chars under utf8mb4)".to_string(),
             ));
             continue;
         }
