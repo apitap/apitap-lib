@@ -53,7 +53,9 @@ impl Latch {
     }
 
     fn cancel_error(&self) -> Error {
-        if self.bootstrap.is_some() && crate::shutdown::process_exit_requested() {
+        if let Some(reason) = self.bootstrap.as_ref().and_then(|c| c.fenced_reason()) {
+            Error::Fenced(reason)
+        } else if self.bootstrap.is_some() && crate::shutdown::process_exit_requested() {
             crate::pipeline::bootstrap_exit_error()
         } else {
             cancelled()

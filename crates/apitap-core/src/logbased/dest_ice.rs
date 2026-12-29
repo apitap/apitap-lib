@@ -236,9 +236,32 @@ impl IceDest {
         dest_table: &str,
         source_id: &str,
     ) -> Result<()> {
-        self.store
-            .remove_bootstrap_pending(dest_table, source_id)
+        self.remove_bootstrap_pending_fenced(dest_table, source_id, None)
             .await
+    }
+
+    pub(crate) async fn remove_bootstrap_pending_fenced(
+        &self,
+        dest_table: &str,
+        source_id: &str,
+        epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    ) -> Result<()> {
+        self.store
+            .remove_bootstrap_pending_fenced(dest_table, source_id, epoch_lease)
+            .await
+    }
+
+    pub(crate) async fn compute_group_next_epoch(&self, dest_tables: &[&str]) -> Result<u64> {
+        self.store.compute_group_next_epoch(dest_tables).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn fence_table_epoch(
+        &self,
+        dest_table: &str,
+        lease: &crate::ice_marker::EpochLease,
+    ) -> Result<()> {
+        self.store.fence_table_epoch(dest_table, lease).await
     }
 
     pub(crate) async fn clear_bootstrap_recovery(
@@ -970,9 +993,9 @@ mod store {
     use crate::sink::iceberg::{
         cdc_bind_delivered_from_meta, cdc_bind_or_evolve, cdc_bootstrap_pending_from_meta,
         cdc_clear_bootstrap_recovery, cdc_clear_watermark, cdc_load_table,
-        cdc_needs_schema_evolution, cdc_remove_bootstrap_pending, cdc_set_watermarks_with_props,
-        cdc_state_from_meta, cdc_watermark_and_rows_from_meta, CdcBound, CdcWindow, IcebergConn,
-        LoadedTable, UploadedCdcWindow,
+        cdc_needs_schema_evolution, cdc_remove_bootstrap_pending_with_epoch,
+        cdc_set_watermarks_with_props, cdc_state_from_meta, cdc_watermark_and_rows_from_meta,
+        CdcBound, CdcWindow, IcebergConn, LoadedTable, UploadedCdcWindow,
     };
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1061,12 +1084,19 @@ mod store {
         /// committed in the exact same `commit_table_meta` POST as the unit's
         /// watermark marks.
         raw_props: Vec<(String, String, String)>,
+        /// Optional `apitap.epoch` lease set ONLY for CDC initial bootstrap
+        /// finish (`None` on steady-state CDC drain).
+        epoch_lease: Option<crate::ice_marker::EpochLease>,
     }
 
     impl IceUnit<'_> {
         /// The destination URL's `int_encoding=delta` opt-in.
         pub(crate) fn int_delta(&self) -> bool {
             self.s.conn.int_delta
+        }
+
+        pub(crate) fn set_epoch_lease(&mut self, lease: crate::ice_marker::EpochLease) {
+            self.epoch_lease = Some(lease);
         }
 
         /// Stage a raw table property to ride the same `commit_table_meta` POST
@@ -1382,7 +1412,9 @@ mod store {
                     })
                     .collect();
                 let wm_results: Vec<Result<()>> = stream::iter(wm_jobs)
-                    .map(|(bt, batch)| async move { self.commit_set_batch(&bt, batch, &[]).await })
+                    .map(|(bt, batch)| async move {
+                        self.commit_set_batch(&bt, batch, &[], None).await
+                    })
                     .buffer_unordered(6)
                     .collect()
                     .await;
@@ -1542,15 +1574,45 @@ mod store {
             parse_bootstrap_member(k, loaded, source_id)
         }
 
-        pub(crate) async fn remove_bootstrap_pending(
+        pub(crate) async fn remove_bootstrap_pending_fenced(
             &self,
             dest_table: &str,
             source_id: &str,
+            epoch_lease: Option<&crate::ice_marker::EpochLease>,
         ) -> Result<()> {
             let bt = bare(dest_table);
-            match cdc_remove_bootstrap_pending(&self.conn, bt, source_id).await {
+            match cdc_remove_bootstrap_pending_with_epoch(&self.conn, bt, source_id, epoch_lease)
+                .await
+            {
                 Ok(new_meta) => {
                     self.update_cached_meta(dest_table, new_meta);
+                    Ok(())
+                }
+                Err(e) => {
+                    self.invalidate_table(dest_table);
+                    Err(e)
+                }
+            }
+        }
+
+        pub(crate) async fn compute_group_next_epoch(&self, dest_tables: &[&str]) -> Result<u64> {
+            let bare_tables: Vec<&str> = dest_tables.iter().map(|t| bare(t)).collect();
+            crate::sink::iceberg::compute_group_next_epoch(&self.conn, &bare_tables).await
+        }
+
+        #[allow(dead_code)]
+        pub(crate) async fn fence_table_epoch(
+            &self,
+            dest_table: &str,
+            lease: &crate::ice_marker::EpochLease,
+        ) -> Result<()> {
+            let bt = bare(dest_table);
+            match crate::sink::iceberg::fence_table_epoch(&self.conn, bt, lease).await {
+                Ok(loaded) => {
+                    self.meta_cache
+                        .lock()
+                        .expect("meta cache")
+                        .insert(bt.to_string(), (Some(loaded), std::time::Instant::now()));
                     Ok(())
                 }
                 Err(e) => {
@@ -1629,9 +1691,26 @@ mod store {
             source_id: &str,
             relid: u32,
         ) -> Result<()> {
-            self.invalidate_table(dest_table);
-            crate::sink::iceberg::cdc_set_source_rel(&self.conn, bare(dest_table), source_id, relid)
+            self.set_source_rel_fenced(dest_table, source_id, relid, None)
                 .await
+        }
+
+        pub(crate) async fn set_source_rel_fenced(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+            relid: u32,
+            epoch_lease: Option<&crate::ice_marker::EpochLease>,
+        ) -> Result<()> {
+            self.invalidate_table(dest_table);
+            crate::sink::iceberg::cdc_set_source_rel(
+                &self.conn,
+                bare(dest_table),
+                source_id,
+                relid,
+                epoch_lease,
+            )
+            .await
         }
     }
 
@@ -1681,6 +1760,7 @@ mod store {
                 s: self,
                 staged: None,
                 raw_props: Vec::new(),
+                epoch_lease: None,
             })
         }
 
@@ -1698,6 +1778,7 @@ mod store {
             let IceUnit {
                 mut staged,
                 mut raw_props,
+                epoch_lease,
                 ..
             } = u;
             let mut take_raw = |bt: &str| -> Vec<(String, String)> {
@@ -1778,7 +1859,8 @@ mod store {
                     } if Some(i) == at => {
                         for (bt, batch) in flush_sets(&mut pending_sets) {
                             let extra_raw = take_raw(&bt);
-                            self.commit_set_batch(&bt, batch, &extra_raw).await?;
+                            self.commit_set_batch(&bt, batch, &extra_raw, epoch_lease.as_ref())
+                                .await?;
                         }
                         let Staged {
                             bound,
@@ -2021,7 +2103,8 @@ mod store {
                     Watermark::Clear { table, source_id } => {
                         for (bt, batch) in flush_sets(&mut pending_sets) {
                             let extra_raw = take_raw(&bt);
-                            self.commit_set_batch(&bt, batch, &extra_raw).await?;
+                            self.commit_set_batch(&bt, batch, &extra_raw, epoch_lease.as_ref())
+                                .await?;
                         }
                         {
                             let bt = bare(&table);
@@ -2045,7 +2128,8 @@ mod store {
             }
             for (bt, batch) in flush_sets(&mut pending_sets) {
                 let extra_raw = take_raw(&bt);
-                self.commit_set_batch(&bt, batch, &extra_raw).await?;
+                self.commit_set_batch(&bt, batch, &extra_raw, epoch_lease.as_ref())
+                    .await?;
             }
             Ok(())
         }
@@ -2057,6 +2141,7 @@ mod store {
             bare_table: &str,
             batch: Vec<(String, String, String, u64)>,
             extra_props: &[(String, String)],
+            epoch_lease: Option<&crate::ice_marker::EpochLease>,
         ) -> Result<()> {
             let cached = self
                 .meta_cache
@@ -2072,8 +2157,15 @@ mod store {
                 .iter()
                 .map(|(_, sid, wm, rows)| (sid.clone(), wm.clone(), *rows))
                 .collect();
-            match cdc_set_watermarks_with_props(&self.conn, bare_table, cached, &args, extra_props)
-                .await
+            match cdc_set_watermarks_with_props(
+                &self.conn,
+                bare_table,
+                cached,
+                &args,
+                extra_props,
+                epoch_lease,
+            )
+            .await
             {
                 Ok(new_meta) => {
                     self.update_cached_meta(bare_table, new_meta);

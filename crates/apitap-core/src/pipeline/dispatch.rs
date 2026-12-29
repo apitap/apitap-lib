@@ -185,6 +185,10 @@ struct SinkCfg {
     /// True ONLY for CDC initial bootstrap runs (`transfer_within`). Never set
     /// for bulk full loads or Resync.
     is_cdc_bootstrap: bool,
+    /// Group-shared `apitap.epoch` lease for Iceberg CDC initial bootstrap.
+    iceberg_epoch: Option<crate::ice_marker::EpochLease>,
+    /// Shared bootstrap controller so Iceberg's keeper can trip `mark_fenced`.
+    bootstrap_ctrl: Option<std::sync::Arc<super::BootstrapCtrl>>,
 }
 /// The run identity every bulk transfer mints, from the source ORIGIN.
 ///
@@ -426,6 +430,12 @@ impl DstScheme for IceTo {
             cfg.explicit_parallel,
         )?;
         s.is_cdc_bootstrap = cfg.is_cdc_bootstrap;
+        if let Some(lease) = &cfg.iceberg_epoch {
+            s.set_epoch_lease(lease.clone());
+        }
+        if let Some(ctrl) = &cfg.bootstrap_ctrl {
+            s.attach_bootstrap_ctrl(ctrl.clone());
+        }
         Ok(s)
     }
     async fn shared(url: &str, _cfg: &SinkCfg) -> Result<IcebergConn> {
@@ -435,6 +445,12 @@ impl DstScheme for IceTo {
         let mut s =
             IcebergSink::bind_with_cap(shared, table, cfg.shape, &cfg.run, cfg.explicit_parallel)?;
         s.is_cdc_bootstrap = cfg.is_cdc_bootstrap;
+        if let Some(lease) = &cfg.iceberg_epoch {
+            s.set_epoch_lease(lease.clone());
+        }
+        if let Some(ctrl) = &cfg.bootstrap_ctrl {
+            s.attach_bootstrap_ctrl(ctrl.clone());
+        }
         Ok(s)
     }
 }
@@ -520,6 +536,8 @@ async fn one<S: SrcScheme, D: DstScheme>(
         bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
         is_cdc_bootstrap: bootstrap.is_some(),
+        iceberg_epoch: bootstrap.as_ref().and_then(|c| c.iceberg_epoch()),
+        bootstrap_ctrl: bootstrap.clone(),
     };
     let (src, sink) = tokio::try_join!(
         S::connect(src_url, reader_pipes + 1),
@@ -574,6 +592,8 @@ async fn many<S: SrcScheme, D: DstScheme>(
         bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
         is_cdc_bootstrap: false,
+        iceberg_epoch: None,
+        bootstrap_ctrl: None,
     };
     let src = S::connect(src_url, budget.max(fan_in_budget) + 8).await?;
     let jobs = jobs_for(&src, &sel, D::BARE_DEST).await?;

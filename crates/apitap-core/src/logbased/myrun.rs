@@ -398,6 +398,11 @@ where
     {
         crate::logbased::run::BoundedOutcome::Done(out) => Ok((mark, bootstrap_cols, out)),
         crate::logbased::run::BoundedOutcome::Failed(_, e) => {
+            if matches!(&e, Error::Fenced(_)) || ctrl.is_fenced() {
+                return Err(Error::Fenced(
+                    ctrl.fenced_reason().unwrap_or_else(|| e.to_string()),
+                ));
+            }
             if let Some((first_tbl, first_msg)) = ctrl.first_err() {
                 let qualified = ctxs
                     .iter()

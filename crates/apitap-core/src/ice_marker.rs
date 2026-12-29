@@ -1,9 +1,11 @@
-//! Structured `v:2` Iceberg run markers, background lease renewal (`MarkerKeeper`),
-//! and process-local monotonic proof-of-death observation (`ProofOfDeath`).
+//! Structured `v:2` Iceberg run markers, permanent `apitap.epoch` table leases,
+//! background lease renewal (`MarkerKeeper`), and process-local monotonic
+//! proof-of-death observation (`ProofOfDeath`).
 //!
-//! B328 part B (0.75.23) Commit 1 introduces this foundation without changing
-//! 0.75.22 refusal or publish semantics. Commits 2 and 3 wire `apitap.epoch`
-//! table fencing and automatic takeover on top of these primitives.
+//! B328 part B (0.75.23) Commit 1 introduced the `v:2` marker, keeper, and
+//! observer primitives. Commit 2 adds permanent per-table `apitap.epoch`
+//! fencing, typed renewal outcomes (`Fenced` vs `MarkerRemoved`), bounded
+//! renewal/stop timeouts, and outage-safe `ProofOfDeath`.
 
 use crate::error::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +28,124 @@ pub(crate) const CATALOG_PROPS_RENEW_SECS: u64 = 60;
 /// Number of missed renewal intervals required before a fresh read proves a
 /// holder dead on the observer's monotonic clock.
 pub(crate) const DEAD_RENEWAL_MULTIPLIER: u64 = 10;
+
+/// Single permanent per-table Iceberg property key carrying the fencing lease.
+/// Never carries `source_id` or `<group_key>` because `Mode::Replace` clears
+/// every source's state on the table. Never deleted.
+pub(crate) const EPOCH_PROP_KEY: &str = "apitap.epoch";
+
+/// Permanent per-table fencing lease stored in `apitap.epoch` as
+/// `"{epoch}:{holder}"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EpochLease {
+    pub(crate) epoch: u64,
+    pub(crate) holder: String,
+}
+
+impl EpochLease {
+    pub(crate) fn new(epoch: u64, holder: impl Into<String>) -> Result<Self> {
+        let holder = holder.into();
+        if holder.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "iceberg epoch lease holder must not be empty".into(),
+            ));
+        }
+        Ok(Self { epoch, holder })
+    }
+
+    pub(crate) fn to_prop_value(&self) -> String {
+        format!("{}:{}", self.epoch, self.holder)
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        let (epoch_str, holder) = raw.split_once(':').ok_or_else(|| {
+            Error::Transfer(format!(
+                "iceberg: malformed {EPOCH_PROP_KEY} value '{raw}' (expected '<epoch>:<holder>')"
+            ))
+        })?;
+        if epoch_str.is_empty()
+            || epoch_str.trim() != epoch_str
+            || !epoch_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::Transfer(format!(
+                "iceberg: malformed {EPOCH_PROP_KEY} epoch in '{raw}'"
+            )));
+        }
+        let epoch = epoch_str.parse::<u64>().map_err(|e| {
+            Error::Transfer(format!(
+                "iceberg: invalid {EPOCH_PROP_KEY} epoch in '{raw}': {e}"
+            ))
+        })?;
+        if holder.trim().is_empty() {
+            return Err(Error::Transfer(format!(
+                "iceberg: empty {EPOCH_PROP_KEY} holder in '{raw}'"
+            )));
+        }
+        Ok(Self {
+            epoch,
+            holder: holder.to_string(),
+        })
+    }
+}
+
+/// Loss rule for `apitap.epoch`: returns `true` when `(meta_epoch, meta_holder)`
+/// supersedes `(my_epoch, my_holder)`.
+pub(crate) fn is_fenced_by(
+    meta_epoch: u64,
+    meta_holder: &str,
+    my_epoch: u64,
+    my_holder: &str,
+) -> bool {
+    meta_epoch > my_epoch || (meta_epoch == my_epoch && meta_holder != my_holder)
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_table_epoch(props: &HashMap<String, String>) -> Option<EpochLease> {
+    props
+        .get(EPOCH_PROP_KEY)
+        .and_then(|raw| EpochLease::parse(raw).ok())
+}
+
+pub(crate) fn parse_table_epoch_strict(
+    props: &HashMap<String, String>,
+) -> Result<Option<EpochLease>> {
+    match props.get(EPOCH_PROP_KEY) {
+        None => Ok(None),
+        Some(raw) => EpochLease::parse(raw).map(Some),
+    }
+}
+
+pub(crate) fn check_epoch_props(
+    props: &HashMap<String, String>,
+    mine: &EpochLease,
+) -> Result<()> {
+    if let Some(cur) = parse_table_epoch_strict(props)? {
+        if is_fenced_by(cur.epoch, &cur.holder, mine.epoch, &mine.holder) {
+            return Err(Error::Fenced(format!(
+                "table {EPOCH_PROP_KEY} advanced to {}:{} (ours is {}:{})",
+                cur.epoch, cur.holder, mine.epoch, mine.holder
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn epoch_hook_for(mine: &EpochLease) -> CatalogEpochHook {
+    let mine = mine.clone();
+    Arc::new(move |props| check_epoch_props(props, &mine).map_err(|e| e.to_string()))
+}
+
+pub(crate) fn compute_next_epoch(
+    table_epochs: impl IntoIterator<Item = u64>,
+    marker_epochs: impl IntoIterator<Item = u64>,
+) -> u64 {
+    table_epochs
+        .into_iter()
+        .chain(marker_epochs)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
 
 /// Structured `v:2` marker payload written to `metadata/apitap-runs/<marker>`
 /// (ObjectStore) or `apitap.run.<marker>` (CatalogProperties).
@@ -170,47 +290,135 @@ pub(crate) enum ConditionalPut {
     Unsupported,
 }
 
-/// Commit 2 hook evaluated against `TableMetadata::properties()` from the
-/// exact same `meta` read whose `uuid()` and `current_snapshot_id()` are
-/// attached to `TableRequirement`. Returning `Err(reason)` stops renewal with
-/// [`RenewOutcome::Lost`].
+/// Hook evaluated against `TableMetadata::properties()` from the exact same
+/// `meta` read whose `uuid()` and `current_snapshot_id()` are attached to
+/// `TableRequirement`. Returning `Err(reason)` stops renewal with
+/// [`RenewOutcome::Fenced`].
 pub(crate) type CatalogEpochHook =
     Arc<dyn Fn(&HashMap<String, String>) -> std::result::Result<(), String> + Send + Sync>;
+
+/// Shared early-abort signal tripped strictly on [`RenewOutcome::Fenced`] or
+/// an `Error::Fenced` response from the catalog.
+#[derive(Clone, Default)]
+pub(crate) struct FenceSignal {
+    fenced: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<String>>>,
+    on_fence: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>,
+}
+
+impl FenceSignal {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_callback(cb: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self {
+            fenced: Arc::new(AtomicBool::new(false)),
+            reason: Arc::new(Mutex::new(None)),
+            on_fence: Arc::new(Mutex::new(Some(cb))),
+        }
+    }
+
+    pub(crate) fn trip(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        let effective = {
+            let mut slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(msg);
+            }
+            slot.clone().unwrap_or_default()
+        };
+        self.fenced.store(true, Ordering::Release);
+        let cb = self
+            .on_fence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = cb {
+            f(&effective);
+        }
+    }
+
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reason(&self) -> Option<String> {
+        self.reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.is_fenced() {
+            return Err(Error::Fenced(
+                self.reason()
+                    .unwrap_or_else(|| "table lease superseded".into()),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Outcome of one renewal tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RenewOutcome {
     Renewed,
-    /// Marker was deleted, superseded by another holder/epoch, or rejected by
-    /// the catalog epoch hook. Stops the keeper immediately.
-    Lost(String),
+    /// Table `apitap.epoch` lost or marker superseded by another holder/epoch.
+    /// Stops renewal AND trips [`FenceSignal`] to abort the copy early with
+    /// [`Error::Fenced`].
+    Fenced(String),
+    /// Marker object/property (or table) vanished without epoch loss (e.g.
+    /// deleted manually). Stops renewal without aborting the copy early.
+    MarkerRemoved(String),
 }
 
 #[async_trait::async_trait]
 pub(crate) trait MarkerRenewer: Send + Sync + 'static {
     async fn renew(&self, seq: u64) -> Result<RenewOutcome>;
+
+    /// Called when a renewal tick hits the per-renewal timeout so backends
+    /// with cached precondition tokens (e.g. S3 ETags / GCS generations) can
+    /// clear them and force a fresh read on the next tick.
+    async fn reset_uncertain(&self) {}
 }
 
-/// Background marker renewal task with deterministic `stop().await`.
+/// Background marker renewal task with bounded per-renewal timeout and
+/// deterministic bounded `stop().await`.
 ///
-/// Callers MUST await [`MarkerKeeper::stop`] before the final commit and before
-/// releasing the marker so no late `PutObject` or `SetProperties` lands after
-/// release and no self-renewal 409 burns `commit_inner`'s retry budget.
+/// On both `ObjectStore` and `CatalogProperties`, the keeper runs through the
+/// final commit (`CatalogProperties` serializes individual `commit_table`
+/// attempts with renewals via a shared per-attempt mutex) and is stopped and
+/// joined before releasing the marker.
 pub(crate) struct MarkerKeeper {
+    every: Duration,
     stop_tx: tokio::sync::watch::Sender<bool>,
     handle: Option<tokio::task::JoinHandle<()>>,
-    lost: Arc<AtomicBool>,
+    fence_signal: FenceSignal,
+    marker_removed: Arc<AtomicBool>,
     last_seq: Arc<AtomicU64>,
 }
 
 impl MarkerKeeper {
     const EXIT_STOP_CAP: Duration = Duration::from_millis(2000);
+    const NORMAL_STOP_MAX: Duration = Duration::from_secs(30);
 
+    #[allow(dead_code)]
     pub(crate) fn start(every: Duration, renewer: Arc<dyn MarkerRenewer>) -> Self {
+        Self::start_with_signal(every, renewer, FenceSignal::new())
+    }
+
+    pub(crate) fn start_with_signal(
+        every: Duration,
+        renewer: Arc<dyn MarkerRenewer>,
+        fence_signal: FenceSignal,
+    ) -> Self {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        let lost = Arc::new(AtomicBool::new(false));
+        let marker_removed = Arc::new(AtomicBool::new(false));
         let last_seq = Arc::new(AtomicU64::new(0));
-        let lost_bg = Arc::clone(&lost);
+        let fence_bg = fence_signal.clone();
+        let removed_bg = Arc::clone(&marker_removed);
         let last_seq_bg = Arc::clone(&last_seq);
         let handle = tokio::spawn(async move {
             let mut seq = 0u64;
@@ -228,20 +436,35 @@ impl MarkerKeeper {
                     break;
                 }
                 seq = seq.saturating_add(1);
-                match renewer.renew(seq).await {
-                    Ok(RenewOutcome::Renewed) => {
+                match tokio::time::timeout(every, renewer.renew(seq)).await {
+                    Ok(Ok(RenewOutcome::Renewed)) => {
                         last_seq_bg.store(seq, Ordering::Release);
                     }
-                    Ok(RenewOutcome::Lost(reason)) => {
-                        lost_bg.store(true, Ordering::Release);
+                    Ok(Ok(RenewOutcome::Fenced(reason))) => {
+                        fence_bg.trip(reason.clone());
                         if std::env::var("APITAP_DEBUG").is_ok() {
-                            eprintln!("[ice_marker] renewal stopped (lost): {reason}");
+                            eprintln!("[ice_marker] renewal stopped (fenced): {reason}");
                         }
                         break;
                     }
-                    Err(e) => {
+                    Ok(Ok(RenewOutcome::MarkerRemoved(reason))) => {
+                        removed_bg.store(true, Ordering::Release);
+                        if std::env::var("APITAP_DEBUG").is_ok() {
+                            eprintln!("[ice_marker] renewal stopped (marker removed): {reason}");
+                        }
+                        break;
+                    }
+                    Ok(Err(e)) => {
                         if std::env::var("APITAP_DEBUG").is_ok() {
                             eprintln!("[ice_marker] renewal failed, retrying next tick: {e}");
+                        }
+                    }
+                    Err(_) => {
+                        renewer.reset_uncertain().await;
+                        if std::env::var("APITAP_DEBUG").is_ok() {
+                            eprintln!(
+                                "[ice_marker] renewal timed out after {every:?}, clearing uncertain state"
+                            );
                         }
                     }
                 }
@@ -251,33 +474,40 @@ impl MarkerKeeper {
             }
         });
         Self {
+            every,
             stop_tx,
             handle: Some(handle),
-            lost,
+            fence_signal,
+            marker_removed,
             last_seq,
         }
     }
 
     /// Signal the renewal task to stop and wait for its `JoinHandle` to exit.
-    /// When process exit has been requested (or fires while waiting), bounds
-    /// the join by [`crate::shutdown::exit_remaining`] before aborting.
+    /// Always bounded: by [`crate::shutdown::exit_remaining`] when process
+    /// exit has been requested (or fires during wait), and by
+    /// `min(every, 30s)` otherwise so a blackholed renewal socket can never
+    /// hang `finalize()`.
     pub(crate) async fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
         let Some(mut handle) = self.handle.take() else {
             return;
         };
-        if crate::shutdown::process_exit_requested() {
-            let budget = crate::shutdown::exit_remaining(Self::EXIT_STOP_CAP);
-            if budget.is_zero() || tokio::time::timeout(budget, &mut handle).await.is_err() {
-                handle.abort();
-                let _ = handle.await;
+        let exited_during_stop = if crate::shutdown::process_exit_requested() {
+            true
+        } else {
+            let normal_budget = self.every.min(Self::NORMAL_STOP_MAX);
+            tokio::select! {
+                biased;
+                res = tokio::time::timeout(normal_budget, &mut handle) => {
+                    if res.is_err() {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                    return;
+                }
+                _ = crate::shutdown::wait_process_exit() => true,
             }
-            return;
-        }
-        let exited_during_stop = tokio::select! {
-            biased;
-            _ = &mut handle => false,
-            _ = crate::shutdown::wait_process_exit() => true,
         };
         if exited_during_stop {
             let budget = crate::shutdown::exit_remaining(Self::EXIT_STOP_CAP);
@@ -289,8 +519,26 @@ impl MarkerKeeper {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire)
+    pub(crate) fn is_fenced(&self) -> Option<String> {
+        if self.fence_signal.is_fenced() {
+            Some(
+                self.fence_signal
+                    .reason()
+                    .unwrap_or_else(|| "table lease superseded".into()),
+            )
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_marker_removed(&self) -> bool {
+        self.marker_removed.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn fence_signal(&self) -> FenceSignal {
+        self.fence_signal.clone()
     }
 
     #[allow(dead_code)]
@@ -316,6 +564,7 @@ pub(crate) struct MarkerObservation {
     pub(crate) seq: u64,
     pub(crate) renew_secs: u64,
     pub(crate) first_observed_at: Instant,
+    pub(crate) last_observed_at: Instant,
 }
 
 /// Liveness verdict produced strictly from fresh reads and monotonic `Instant`.
@@ -374,12 +623,23 @@ impl ProofOfDeath {
             return LivenessVerdict::LegacyManualOnly;
         }
         let dead_after = marker.dead_after();
-        if let Some(prev) = entries.get(key) {
+        if let Some(prev) = entries.get_mut(key) {
             if prev.holder == marker.holder
                 && prev.epoch == marker.epoch
                 && prev.seq == marker.seq
                 && prev.renew_secs == marker.renew_secs
             {
+                let gap = now.saturating_duration_since(prev.last_observed_at);
+                if gap > dead_after / 2 {
+                    prev.first_observed_at = now;
+                    prev.last_observed_at = now;
+                    return LivenessVerdict::Alive {
+                        marker: marker.clone(),
+                        observed_for: Duration::ZERO,
+                        dead_after,
+                    };
+                }
+                prev.last_observed_at = now;
                 let observed_for = now.saturating_duration_since(prev.first_observed_at);
                 return if observed_for >= dead_after {
                     LivenessVerdict::ProvenDead {
@@ -404,6 +664,7 @@ impl ProofOfDeath {
                 seq: marker.seq,
                 renew_secs: marker.renew_secs,
                 first_observed_at: now,
+                last_observed_at: now,
             },
         );
         LivenessVerdict::Alive {
@@ -553,6 +814,62 @@ mod tests {
     }
 
     #[test]
+    fn epoch_lease_parse_format_loss_rule_and_compute_next_epoch() {
+        let lease = EpochLease::new(7, "holder-a").unwrap();
+        assert_eq!(lease.to_prop_value(), "7:holder-a");
+        assert_eq!(EpochLease::parse("7:holder-a").unwrap(), lease);
+        // Holder containing ':' round-trips cleanly.
+        let colon_holder = EpochLease::new(12, "node:1:run").unwrap();
+        assert_eq!(
+            EpochLease::parse(&colon_holder.to_prop_value()).unwrap(),
+            colon_holder
+        );
+        assert!(EpochLease::new(1, "").is_err());
+        assert!(EpochLease::new(1, "   ").is_err());
+        for bad in ["", "7", ":holder", "abc:holder", " 7:holder", "7: ", "7:"] {
+            assert!(EpochLease::parse(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        // Loss rule: meta > mine || (meta == mine && holder != mine)
+        assert!(is_fenced_by(8, "h1", 7, "h1"));
+        assert!(is_fenced_by(7, "h2", 7, "h1"));
+        assert!(!is_fenced_by(7, "h1", 7, "h1"));
+        assert!(!is_fenced_by(6, "h2", 7, "h1"));
+
+        let mut props = HashMap::new();
+        assert!(check_epoch_props(&props, &lease).is_ok());
+        assert_eq!(parse_table_epoch(&props), None);
+        props.insert(EPOCH_PROP_KEY.into(), "6:old".into());
+        assert!(check_epoch_props(&props, &lease).is_ok());
+        props.insert(EPOCH_PROP_KEY.into(), "7:holder-a".into());
+        assert!(check_epoch_props(&props, &lease).is_ok());
+        props.insert(EPOCH_PROP_KEY.into(), "7:other".into());
+        assert!(matches!(
+            check_epoch_props(&props, &lease),
+            Err(Error::Fenced(_))
+        ));
+        props.insert(EPOCH_PROP_KEY.into(), "8:holder-a".into());
+        assert!(matches!(
+            check_epoch_props(&props, &lease),
+            Err(Error::Fenced(_))
+        ));
+
+        let hook = epoch_hook_for(&lease);
+        assert!(hook(&props).is_err());
+
+        props.insert(EPOCH_PROP_KEY.into(), "malformed".into());
+        assert!(matches!(
+            check_epoch_props(&props, &lease),
+            Err(Error::Transfer(_))
+        ));
+
+        assert_eq!(compute_next_epoch([], []), 1);
+        assert_eq!(compute_next_epoch([0, 2, 0], []), 3);
+        assert_eq!(compute_next_epoch([2], [5, 1]), 6);
+        assert_eq!(compute_next_epoch([u64::MAX], []), u64::MAX);
+    }
+
+    #[test]
     fn proof_of_death_state_machine_object_store_and_catalog_props() {
         let obs = ProofOfDeath::new();
         let t0 = Instant::now();
@@ -567,12 +884,14 @@ mod tests {
                 dead_after: Duration::from_secs(300),
             }
         );
-        assert!(matches!(
-            obs.observe_at(&key_obj, &m_obj, t0 + Duration::from_secs(299)),
-            LivenessVerdict::Alive { .. }
-        ));
+        for step in [60u64, 120, 180, 240, 299] {
+            assert!(matches!(
+                obs.observe_at(&key_obj, &m_obj, t0 + Duration::from_secs(step)),
+                LivenessVerdict::Alive { .. }
+            ));
+        }
 
-        // seq advances at 9 * renew_secs -> resets first_observed_at
+        // seq advances at 9 * renew_secs -> resets first_observed_at / last_observed_at
         let m_seq1 = m_obj.with_seq(1);
         let t_seq1 = t0 + Duration::from_secs(270);
         assert_eq!(
@@ -583,12 +902,14 @@ mod tests {
                 dead_after: Duration::from_secs(300),
             }
         );
-        assert!(matches!(
-            obs.observe_at(&key_obj, &m_seq1, t_seq1 + Duration::from_secs(299)),
-            LivenessVerdict::Alive { .. }
-        ));
+        for step in [60u64, 120, 180, 240, 299] {
+            assert!(matches!(
+                obs.observe_at(&key_obj, &m_seq1, t_seq1 + Duration::from_secs(step)),
+                LivenessVerdict::Alive { .. }
+            ));
+        }
 
-        // holder changes -> resets first_observed_at
+        // holder changes -> resets first_observed_at / last_observed_at
         let m_h2 = RunMarkerV2::new("h2", 2, 1, OBJECT_STORE_RENEW_SECS).unwrap();
         let t_h2 = t_seq1 + Duration::from_secs(299);
         assert_eq!(
@@ -599,10 +920,12 @@ mod tests {
                 dead_after: Duration::from_secs(300),
             }
         );
-        assert!(matches!(
-            obs.observe_at(&key_obj, &m_h2, t_h2 + Duration::from_secs(299)),
-            LivenessVerdict::Alive { .. }
-        ));
+        for step in [60u64, 120, 180, 240, 299] {
+            assert!(matches!(
+                obs.observe_at(&key_obj, &m_h2, t_h2 + Duration::from_secs(step)),
+                LivenessVerdict::Alive { .. }
+            ));
+        }
         assert_eq!(
             obs.observe_at(&key_obj, &m_h2, t_h2 + Duration::from_secs(300)),
             LivenessVerdict::ProvenDead {
@@ -612,23 +935,81 @@ mod tests {
             }
         );
 
-        // CatalogProperties renew_secs = 60 -> 10x = 600s
+        // CatalogProperties renew_secs = 60 -> 10x = 600s, steps <= 300s (dead_after / 2)
         let key_cat = observer_key("cat1", "analytics.events", "m_cat");
         let m_cat = RunMarkerV2::new("hc", 3, 5, CATALOG_PROPS_RENEW_SECS).unwrap();
         assert!(matches!(
             obs.observe_at(&key_cat, &m_cat, t0),
             LivenessVerdict::Alive { .. }
         ));
-        assert!(matches!(
-            obs.observe_at(&key_cat, &m_cat, t0 + Duration::from_secs(599)),
-            LivenessVerdict::Alive { .. }
-        ));
+        for step in [150u64, 300, 450, 599] {
+            assert!(matches!(
+                obs.observe_at(&key_cat, &m_cat, t0 + Duration::from_secs(step)),
+                LivenessVerdict::Alive { .. }
+            ));
+        }
         assert_eq!(
             obs.observe_at(&key_cat, &m_cat, t0 + Duration::from_secs(600)),
             LivenessVerdict::ProvenDead {
                 marker: m_cat,
                 observed_for: Duration::from_secs(600),
                 dead_after: Duration::from_secs(600),
+            }
+        );
+    }
+
+    #[test]
+    fn proof_of_death_resets_clock_on_outage_or_host_freeze_gap() {
+        let obs = ProofOfDeath::new();
+        let t0 = Instant::now();
+        let key = observer_key("cat1", "analytics.orders", "m_gap");
+        let m = RunMarkerV2::new("h1", 1, 0, OBJECT_STORE_RENEW_SECS).unwrap();
+
+        // Jump straight from t=0 to t=400s (> dead_after=300s): gap 400s > 150s
+        // resets the observer clock and returns Alive with observed_for == 0.
+        assert_eq!(
+            obs.observe_at(&key, &m, t0),
+            LivenessVerdict::Alive {
+                marker: m.clone(),
+                observed_for: Duration::ZERO,
+                dead_after: Duration::from_secs(300),
+            }
+        );
+        assert_eq!(
+            obs.observe_at(&key, &m, t0 + Duration::from_secs(400)),
+            LivenessVerdict::Alive {
+                marker: m.clone(),
+                observed_for: Duration::ZERO,
+                dead_after: Duration::from_secs(300),
+            }
+        );
+
+        // Prior progress (0 -> 60 -> 120) followed by gap 151s (> 150s) resets at 271.
+        let key2 = observer_key("cat1", "analytics.orders", "m_gap2");
+        let _ = obs.observe_at(&key2, &m, t0);
+        let _ = obs.observe_at(&key2, &m, t0 + Duration::from_secs(60));
+        let _ = obs.observe_at(&key2, &m, t0 + Duration::from_secs(120));
+        assert_eq!(
+            obs.observe_at(&key2, &m, t0 + Duration::from_secs(271)),
+            LivenessVerdict::Alive {
+                marker: m.clone(),
+                observed_for: Duration::ZERO,
+                dead_after: Duration::from_secs(300),
+            }
+        );
+        // Consecutive reads spaced 60s apart from 271 reach ProvenDead at 571.
+        for step in [331u64, 391, 451, 511] {
+            assert!(matches!(
+                obs.observe_at(&key2, &m, t0 + Duration::from_secs(step)),
+                LivenessVerdict::Alive { .. }
+            ));
+        }
+        assert_eq!(
+            obs.observe_at(&key2, &m, t0 + Duration::from_secs(571)),
+            LivenessVerdict::ProvenDead {
+                marker: m,
+                observed_for: Duration::from_secs(300),
+                dead_after: Duration::from_secs(300),
             }
         );
     }
@@ -770,7 +1151,8 @@ mod tests {
             let expected: Vec<u64> = (1..=after_stop.len() as u64).collect();
             assert_eq!(after_stop, expected);
             assert_eq!(keeper.last_seq(), after_stop.len() as u64);
-            assert!(!keeper.is_lost());
+            assert!(keeper.is_fenced().is_none());
+            assert!(!keeper.is_marker_removed());
 
             tokio::time::sleep(Duration::from_millis(40)).await;
             assert_eq!(*seqs.lock().unwrap(), after_stop);
@@ -807,7 +1189,7 @@ mod tests {
                 calls: Arc::new(AtomicU64::new(0)),
             });
             let mut keeper = MarkerKeeper::start(
-                Duration::from_millis(5),
+                Duration::from_millis(150),
                 Arc::clone(&renewer) as Arc<dyn MarkerRenewer>,
             );
             renewer.started.notified().await;
@@ -827,41 +1209,147 @@ mod tests {
         });
     }
 
-    struct LoseOnSecondRenewer {
+    struct OutcomeOnSecondRenewer {
+        outcome: RenewOutcome,
         calls: Arc<AtomicU64>,
         done: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
-    impl MarkerRenewer for LoseOnSecondRenewer {
+    impl MarkerRenewer for OutcomeOnSecondRenewer {
         async fn renew(&self, seq: u64) -> Result<RenewOutcome> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if seq == 2 {
                 self.done.notify_one();
-                return Ok(RenewOutcome::Lost("superseded".into()));
+                return Ok(self.outcome.clone());
             }
             Ok(RenewOutcome::Renewed)
         }
     }
 
     #[test]
-    fn keeper_stops_immediately_on_renew_outcome_lost() {
+    fn keeper_distinguishes_fenced_vs_marker_removed() {
         rt().block_on(async {
+            // Fenced trips FenceSignal and is_fenced().
             let calls = Arc::new(AtomicU64::new(0));
-            let renewer = Arc::new(LoseOnSecondRenewer {
+            let cb_hit = Arc::new(AtomicBool::new(false));
+            let cb_hit_c = Arc::clone(&cb_hit);
+            let signal = FenceSignal::with_callback(Arc::new(move |_| {
+                cb_hit_c.store(true, Ordering::Release);
+            }));
+            let renewer = Arc::new(OutcomeOnSecondRenewer {
+                outcome: RenewOutcome::Fenced("superseded".into()),
                 calls: Arc::clone(&calls),
                 done: tokio::sync::Notify::new(),
             });
-            let mut keeper = MarkerKeeper::start(
-                Duration::from_millis(5),
+            let mut keeper = MarkerKeeper::start_with_signal(
+                Duration::from_millis(10),
                 Arc::clone(&renewer) as Arc<dyn MarkerRenewer>,
+                signal.clone(),
             );
             renewer.done.notified().await;
             tokio::time::sleep(Duration::from_millis(30)).await;
             keeper.stop().await;
-            assert!(keeper.is_lost());
+            assert_eq!(keeper.is_fenced().as_deref(), Some("superseded"));
+            assert!(!keeper.is_marker_removed());
+            assert!(signal.is_fenced());
+            assert!(cb_hit.load(Ordering::Acquire));
+            assert!(matches!(signal.check(), Err(Error::Fenced(_))));
             assert_eq!(keeper.last_seq(), 1);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            // MarkerRemoved stops renewing without tripping FenceSignal.
+            let calls2 = Arc::new(AtomicU64::new(0));
+            let signal2 = FenceSignal::new();
+            let renewer2 = Arc::new(OutcomeOnSecondRenewer {
+                outcome: RenewOutcome::MarkerRemoved("deleted".into()),
+                calls: Arc::clone(&calls2),
+                done: tokio::sync::Notify::new(),
+            });
+            let mut keeper2 = MarkerKeeper::start_with_signal(
+                Duration::from_millis(10),
+                Arc::clone(&renewer2) as Arc<dyn MarkerRenewer>,
+                signal2.clone(),
+            );
+            renewer2.done.notified().await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            keeper2.stop().await;
+            assert!(keeper2.is_fenced().is_none());
+            assert!(keeper2.is_marker_removed());
+            assert!(!signal2.is_fenced());
+            assert!(signal2.check().is_ok());
+            assert_eq!(keeper2.last_seq(), 1);
+            assert_eq!(calls2.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    struct TimeoutThenOkThenHangRenewer {
+        calls: Arc<AtomicU64>,
+        resets: Arc<AtomicU64>,
+        seqs: Arc<Mutex<Vec<u64>>>,
+        second_ok: tokio::sync::Notify,
+        third_started: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl MarkerRenewer for TimeoutThenOkThenHangRenewer {
+        async fn renew(&self, seq: u64) -> Result<RenewOutcome> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seqs.lock().unwrap().push(seq);
+            match call {
+                1 => {
+                    std::future::pending::<()>().await;
+                    Ok(RenewOutcome::Renewed)
+                }
+                2 => {
+                    self.second_ok.notify_one();
+                    Ok(RenewOutcome::Renewed)
+                }
+                _ => {
+                    self.third_started.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(RenewOutcome::Renewed)
+                }
+            }
+        }
+
+        async fn reset_uncertain(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn keeper_timeout_resets_uncertain_and_stop_is_bounded() {
+        rt().block_on(async {
+            let calls = Arc::new(AtomicU64::new(0));
+            let resets = Arc::new(AtomicU64::new(0));
+            let seqs = Arc::new(Mutex::new(Vec::new()));
+            let renewer = Arc::new(TimeoutThenOkThenHangRenewer {
+                calls: Arc::clone(&calls),
+                resets: Arc::clone(&resets),
+                seqs: Arc::clone(&seqs),
+                second_ok: tokio::sync::Notify::new(),
+                third_started: tokio::sync::Notify::new(),
+            });
+            let mut keeper = MarkerKeeper::start(
+                Duration::from_millis(25),
+                Arc::clone(&renewer) as Arc<dyn MarkerRenewer>,
+            );
+            renewer.second_ok.notified().await;
+            assert_eq!(resets.load(Ordering::SeqCst), 1);
+            assert_eq!(*seqs.lock().unwrap(), vec![1, 2]);
+            renewer.third_started.notified().await;
+
+            // Normal (non-exit) stop().await must stay bounded even while call 3 hangs.
+            let t0 = Instant::now();
+            keeper.stop().await;
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "non-exit keeper stop hung: {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(keeper.last_seq(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
         });
     }
 
@@ -886,7 +1374,7 @@ mod tests {
                 started: tokio::sync::Notify::new(),
             });
             let mut keeper = MarkerKeeper::start(
-                Duration::from_millis(5),
+                Duration::from_millis(200),
                 Arc::clone(&renewer) as Arc<dyn MarkerRenewer>,
             );
             renewer.started.notified().await;

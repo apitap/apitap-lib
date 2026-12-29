@@ -726,6 +726,8 @@ type BeforeReleaseHook = Box<
 /// (c) release destination marker -> (d) best-effort run-id file cleanup.
 pub(crate) struct BootstrapCtrl {
     cancelled: std::sync::atomic::AtomicBool,
+    fenced_reason: std::sync::Mutex<Option<String>>,
+    iceberg_epoch: std::sync::Mutex<Option<crate::ice_marker::EpochLease>>,
     first_err: std::sync::Mutex<Option<(String, String)>>,
     before_release_done: tokio::sync::OnceCell<()>,
     before_release: tokio::sync::Mutex<Option<BeforeReleaseHook>>,
@@ -735,6 +737,8 @@ impl BootstrapCtrl {
     pub(crate) fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            fenced_reason: std::sync::Mutex::new(None),
+            iceberg_epoch: std::sync::Mutex::new(None),
             first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
             before_release: tokio::sync::Mutex::new(None),
@@ -748,10 +752,47 @@ impl BootstrapCtrl {
     {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            fenced_reason: std::sync::Mutex::new(None),
+            iceberg_epoch: std::sync::Mutex::new(None),
             first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
             before_release: tokio::sync::Mutex::new(Some(Box::new(move || Box::pin(hook())))),
         })
+    }
+
+    pub(crate) fn set_iceberg_epoch(&self, lease: Option<crate::ice_marker::EpochLease>) {
+        *self.iceberg_epoch.lock().unwrap_or_else(|e| e.into_inner()) = lease;
+    }
+
+    pub(crate) fn iceberg_epoch(&self) -> Option<crate::ice_marker::EpochLease> {
+        self.iceberg_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn mark_fenced(&self, reason: &str) {
+        {
+            let mut slot = self.fenced_reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(reason.to_string());
+            }
+        }
+        self.cancel();
+    }
+
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.fenced_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub(crate) fn fenced_reason(&self) -> Option<String> {
+        self.fenced_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Record the first real table failure BEFORE cancelling siblings or
@@ -785,7 +826,9 @@ impl BootstrapCtrl {
     }
 
     pub(crate) fn cancel_error(&self) -> Error {
-        if crate::shutdown::process_exit_requested() {
+        if let Some(reason) = self.fenced_reason() {
+            Error::Fenced(reason)
+        } else if crate::shutdown::process_exit_requested() {
             bootstrap_exit_error()
         } else {
             Error::Transfer(
@@ -965,9 +1008,15 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         // announcement back, or the next run of this table refuses over a run
         // that never started — see `Sink::release_lock`.
         if let Some(ctrl) = &bootstrap {
-            ctrl.record_first_err(table, &e.to_string());
-            ctrl.cancel();
-            ctrl.run_before_release().await;
+            if matches!(&e, Error::Fenced(_)) {
+                ctrl.mark_fenced(&e.to_string());
+            } else {
+                ctrl.record_first_err(table, &e.to_string());
+                ctrl.cancel();
+                if !ctrl.is_fenced() {
+                    ctrl.run_before_release().await;
+                }
+            }
         }
         sink.release_lock().await;
         return Err(e);
@@ -989,9 +1038,15 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             Ok(st) => st,
             Err(e) => {
                 if let Some(ctrl) = &bootstrap {
-                    ctrl.record_first_err(table, &e.to_string());
-                    ctrl.cancel();
-                    ctrl.run_before_release().await;
+                    if matches!(&e, Error::Fenced(_)) {
+                        ctrl.mark_fenced(&e.to_string());
+                    } else {
+                        ctrl.record_first_err(table, &e.to_string());
+                        ctrl.cancel();
+                        if !ctrl.is_fenced() {
+                            ctrl.run_before_release().await;
+                        }
+                    }
                 }
                 abandon_staging(&sink, table).await;
                 return Err(e);
@@ -1010,7 +1065,9 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             if let Some(ctrl) = &bootstrap {
                 ctrl.record_first_err(table, &err.to_string());
                 ctrl.cancel();
-                ctrl.run_before_release().await;
+                if !ctrl.is_fenced() {
+                    ctrl.run_before_release().await;
+                }
             }
             abandon_staging(&sink, table).await;
             return Err(err);
@@ -1075,9 +1132,15 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             // The cleanup failing is still worth a line, because it is the
             // difference between "re-run" and "drop this object first".
             if let Some(ctrl) = &bootstrap {
-                ctrl.record_first_err(table, &e.to_string());
-                ctrl.cancel();
-                ctrl.run_before_release().await;
+                if matches!(&e, Error::Fenced(_)) {
+                    ctrl.mark_fenced(&e.to_string());
+                } else {
+                    ctrl.record_first_err(table, &e.to_string());
+                    ctrl.cancel();
+                    if !ctrl.is_fenced() {
+                        ctrl.run_before_release().await;
+                    }
+                }
             }
             if let Err(d) = sink.discard().await {
                 crate::progress::note(&format!(

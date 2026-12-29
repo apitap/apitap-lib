@@ -89,11 +89,6 @@ fn decode_component(s: &str) -> Result<String> {
         .map_err(|e| Error::InvalidInput(format!("s3 url path is not UTF-8: {e}")))
 }
 
-/// Minimal XML tag extraction — S3's response surface here is flat elements
-/// with no attributes or nesting ambiguity, and the tree has no XML crate.
-/// Element text is entity-decoded: AWS escapes `& < >` in a `<Key>` and MinIO
-/// also `' "` and control characters, so a key under a prefix holding `&` came
-/// back as `&amp;`, and every copy, delete and peer check on it missed (P2).
 fn header_etag(r: &reqwest::Response) -> Option<String> {
     r.headers()
         .get(reqwest::header::ETAG)
@@ -103,6 +98,11 @@ fn header_etag(r: &reqwest::Response) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Minimal XML tag extraction — S3's response surface here is flat elements
+/// with no attributes or nesting ambiguity, and the tree has no XML crate.
+/// Element text is entity-decoded: AWS escapes `& < >` in a `<Key>` and MinIO
+/// also `' "` and control characters, so a key under a prefix holding `&` came
+/// back as `&amp;`, and every copy, delete and peer check on it missed (P2).
 fn xml_tag(body: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");

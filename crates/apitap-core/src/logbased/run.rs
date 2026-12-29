@@ -1361,6 +1361,11 @@ async fn run_group(
                         ctxs.iter().map(|c| c.dest_table.as_str()).collect();
                     dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
                         .await?;
+                    let my_epoch = ice.compute_group_next_epoch(&dest_tables).await?;
+                    let group_lease = crate::ice_marker::EpochLease::new(
+                        my_epoch,
+                        uuid::Uuid::new_v4().simple().to_string(),
+                    )?;
                     preflight_pg_bootstrap(&src, &dest, &ctxs).await?;
                     ensure_publication(&src, &publication, &qualified_all, &[], gencols).await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
@@ -1384,10 +1389,21 @@ async fn run_group(
                         &ctxs,
                         budget_denom,
                         Some((&group_sig, &slot_new)),
+                        Some(&group_lease),
                     )
                     .await?;
-                    ice_recovery::set_source_rels_parallel(ice, &rel_items).await?;
-                    ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
+                    ice_recovery::set_source_rels_parallel_fenced(
+                        ice,
+                        &rel_items,
+                        Some(&group_lease),
+                    )
+                    .await?;
+                    ice_recovery::close_bootstrap_pending_strict_fenced(
+                        ice,
+                        &pending_pairs,
+                        Some(&group_lease),
+                    )
+                    .await?;
                     return Ok(r);
                 }
                 ice_recovery::IceStartupPlan::SourceIdentityMismatch(
@@ -1498,7 +1514,7 @@ async fn run_group(
                     let group_sig_ref: &str = group_sig.as_str();
                     let slot_new_ref = slot_new.as_str();
                     let new_pub_ref = new_pub.as_str();
-                    let r = ice_recovery::recover_pg_group_step(
+                    let (r, group_lease) = ice_recovery::recover_pg_group_step(
                         ice,
                         &pairs,
                         &before,
@@ -1541,8 +1557,15 @@ async fn run_group(
                             .await;
                             Ok(())
                         },
-                        || {
-                            bootstrap_group(
+                        || async move {
+                            let dts: Vec<&str> =
+                                ctxs_ref.iter().map(|c| c.dest_table.as_str()).collect();
+                            let my_epoch = ice.compute_group_next_epoch(&dts).await?;
+                            let lease = crate::ice_marker::EpochLease::new(
+                                my_epoch,
+                                uuid::Uuid::new_v4().simple().to_string(),
+                            )?;
+                            let r = bootstrap_group(
                                 src_url,
                                 dst_url,
                                 opts,
@@ -1553,12 +1576,25 @@ async fn run_group(
                                 ctxs_ref,
                                 budget_denom,
                                 Some((group_sig_ref, slot_new_ref)),
+                                Some(&lease),
                             )
+                            .await?;
+                            Ok((r, lease))
                         },
                     )
                     .await?;
-                    ice_recovery::set_source_rels_parallel(ice, &rel_items).await?;
-                    ice_recovery::close_bootstrap_pending_strict(ice, &pending_pairs).await?;
+                    ice_recovery::set_source_rels_parallel_fenced(
+                        ice,
+                        &rel_items,
+                        Some(&group_lease),
+                    )
+                    .await?;
+                    ice_recovery::close_bootstrap_pending_strict_fenced(
+                        ice,
+                        &pending_pairs,
+                        Some(&group_lease),
+                    )
+                    .await?;
                     return Ok(r);
                 }
                 ice_recovery::IceStartupPlan::NormalDrain {
@@ -1768,6 +1804,7 @@ async fn run_group(
                 &ctxs,
                 budget_denom,
                 None,
+                None,
             )
             .await?;
             for c in &ctxs {
@@ -1942,7 +1979,12 @@ async fn run_group_mysql(
     /// a unit per table, whose close writes the marker as an ordinary state
     /// row under a reserved `source_id`. Called only after the run's own state
     /// is durable, so nothing that clears state rows can run after it.
-    async fn stamp(tenure: &Tenure<Dest>, adopt: &[(String, String)], server: u64) -> Result<()> {
+    async fn stamp(
+        tenure: &Tenure<Dest>,
+        adopt: &[(String, String)],
+        server: u64,
+        ice_epoch: Option<&crate::ice_marker::EpochLease>,
+    ) -> Result<()> {
         if matches!(tenure.dest(), Dest::Ice(_)) {
             use futures::stream::StreamExt as _;
             let conc = crate::logbased::ice_recovery::ice_meta_concurrency(
@@ -1950,7 +1992,10 @@ async fn run_group_mysql(
             );
             let results: Vec<Result<()>> = futures::stream::iter(adopt.iter())
                 .map(|(table, marker)| async move {
-                    let h = tenure.open(&[table.as_str()]).await?;
+                    let mut h = tenure.open(&[table.as_str()]).await?;
+                    if let (Some(lease), Unit::Ice(iu)) = (ice_epoch, &mut h.unit) {
+                        iu.set_epoch_lease(lease.clone());
+                    }
                     let mark = Watermark::Set {
                         table: table.clone(),
                         source_id: marker.clone(),
@@ -1992,6 +2037,7 @@ async fn run_group_mysql(
         server: u64,
         ice_group_sig: &str,
         with_ice_pending: bool,
+        ice_epoch: Option<&crate::ice_marker::EpochLease>,
     ) -> Result<Vec<(u64, usize)>> {
         let dest_tables: Vec<&str> = ctxs.iter().map(|c| c.dest_table.as_str()).collect();
         dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
@@ -2004,6 +2050,7 @@ async fn run_group_mysql(
         let du = dst_url.to_string();
         let run_c = tenure.run().clone();
         let ctrl = crate::pipeline::BootstrapCtrl::new();
+        ctrl.set_iceberg_epoch(ice_epoch.cloned());
         let ctrl_ref = &ctrl;
         let (mark, bootstrap_cols, out) =
             myrun::bootstrap(pool, ctxs, opts, ctrl_ref, |table_arg, mut o2| {
@@ -2089,6 +2136,9 @@ async fn run_group_mysql(
                                     ob,
                                 )
                                 .await?;
+                            if let (Some(lease), Unit::Ice(iu)) = (ice_epoch, &mut h.unit) {
+                                iu.set_epoch_lease(lease.clone());
+                            }
                             if with_ice_pending {
                                 if let Unit::Ice(iu) = &mut h.unit {
                                     let marker =
@@ -2119,9 +2169,10 @@ async fn run_group_mysql(
                     .collect()
                     .await;
             if let Some(e) = results.into_iter().find_map(Result::err) {
-                if !crate::shutdown::process_exit_requested() {
+                if !matches!(&e, Error::Fenced(_)) && !crate::shutdown::process_exit_requested() {
                     // Preserve written watermarks on Iceberg during process
                     // exit so 0.75.21 B316 recovery resumes without re-copying.
+                    // Never clear shared group state when fenced.
                     clear_group(
                         tenure,
                         ctxs.iter()
@@ -2259,6 +2310,13 @@ async fn run_group_mysql(
             use crate::logbased::ice_recovery;
             match plan {
                 ice_recovery::IceStartupPlan::NormalBootstrap => {
+                    let dest_tables: Vec<&str> =
+                        ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+                    let my_epoch = ice.compute_group_next_epoch(&dest_tables).await?;
+                    let group_lease = crate::ice_marker::EpochLease::new(
+                        my_epoch,
+                        uuid::Uuid::new_v4().simple().to_string(),
+                    )?;
                     let out = run_mysql_bootstrap(
                         src_url,
                         dst_url,
@@ -2270,10 +2328,16 @@ async fn run_group_mysql(
                         server,
                         &ice_group_sig,
                         true,
+                        Some(&group_lease),
                     )
                     .await?;
-                    stamp(&tenure, &adopt, server).await?;
-                    ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
+                    stamp(&tenure, &adopt, server, Some(&group_lease)).await?;
+                    ice_recovery::close_bootstrap_pending_strict_fenced(
+                        ice,
+                        &ice_pending_pairs,
+                        Some(&group_lease),
+                    )
+                    .await?;
                     return Ok(out);
                 }
                 ice_recovery::IceStartupPlan::SourceIdentityMismatch(
@@ -2292,7 +2356,7 @@ async fn run_group_mysql(
                     return Err(recreated(&qualified, &dest_table, was, now));
                 }
                 ice_recovery::IceStartupPlan::ResumeAfterPendingBootstrap { .. } => {
-                    stamp(&tenure, &adopt, server).await?;
+                    stamp(&tenure, &adopt, server, None).await?;
                     ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
                 }
                 ice_recovery::IceStartupPlan::RecoverByRecopy { reason, .. } => {
@@ -2319,15 +2383,22 @@ async fn run_group_mysql(
                     let tenure_ref = &tenure;
                     let ctxs_ref: &[myrun::MyCtx] = &ctxs;
                     let sig_ref: &str = ice_group_sig.as_str();
-                    let out = ice_recovery::recover_mysql_group_step(
+                    let (out, group_lease) = ice_recovery::recover_mysql_group_step(
                         ice,
                         &pairs,
                         &ice_before,
                         &clear_items,
                         &reason,
                         ice_recovery::RECOVERY_REREAD_DELAY,
-                        || {
-                            run_mysql_bootstrap(
+                        || async move {
+                            let dts: Vec<&str> =
+                                ctxs_ref.iter().map(|c| c.dest_table.as_str()).collect();
+                            let my_epoch = ice.compute_group_next_epoch(&dts).await?;
+                            let lease = crate::ice_marker::EpochLease::new(
+                                my_epoch,
+                                uuid::Uuid::new_v4().simple().to_string(),
+                            )?;
+                            let out = run_mysql_bootstrap(
                                 src_url,
                                 dst_url,
                                 opts,
@@ -2338,7 +2409,10 @@ async fn run_group_mysql(
                                 server,
                                 sig_ref,
                                 true,
+                                Some(&lease),
                             )
+                            .await?;
+                            Ok((out, lease))
                         },
                     )
                     .await?;
@@ -2351,8 +2425,13 @@ async fn run_group_mysql(
                             )
                         })
                         .collect();
-                    stamp(&tenure, &adopt_all, server).await?;
-                    ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
+                    stamp(&tenure, &adopt_all, server, Some(&group_lease)).await?;
+                    ice_recovery::close_bootstrap_pending_strict_fenced(
+                        ice,
+                        &ice_pending_pairs,
+                        Some(&group_lease),
+                    )
+                    .await?;
                     return Ok(out);
                 }
                 ice_recovery::IceStartupPlan::NormalDrain {
@@ -2401,9 +2480,10 @@ async fn run_group_mysql(
                     server,
                     &ice_group_sig,
                     false,
+                    None,
                 )
                 .await?;
-                stamp(&tenure, &adopt, server).await?;
+                stamp(&tenure, &adopt, server, None).await?;
                 return Ok(out);
             }
         }
@@ -2529,7 +2609,7 @@ async fn run_group_mysql(
                 ))
                 .await?
                 {
-                    stamp(&tenure, &adopt, server).await?;
+                    stamp(&tenure, &adopt, server, None).await?;
                     let merged: Vec<(u64, usize)> = total_rows
                         .into_iter()
                         .zip(res)
@@ -2551,7 +2631,7 @@ async fn run_group_mysql(
                 ))
                 .await?
                 {
-                    stamp(&tenure, &adopt, server).await?;
+                    stamp(&tenure, &adopt, server, None).await?;
                     let merged: Vec<(u64, usize)> = total_rows
                         .into_iter()
                         .zip(res)
@@ -2732,7 +2812,7 @@ async fn run_group_mysql(
             }
         }
 
-        stamp(&tenure, &adopt, server).await?;
+        stamp(&tenure, &adopt, server, None).await?;
         Ok::<Vec<(u64, usize)>, Error>(total_rows.into_iter().map(|r| (r, 1)).collect())
     }
     .await;
@@ -3282,6 +3362,7 @@ async fn bootstrap_group(
     ctxs: &[TableCtx],
     budget_denom: usize,
     ice_pending: Option<(&str, &str)>,
+    ice_epoch: Option<&crate::ice_marker::EpochLease>,
 ) -> Result<Vec<(u64, usize)>> {
     let (dest, run) = (tenure.dest(), tenure.run());
     if crate::shutdown::process_exit_requested() {
@@ -3356,6 +3437,7 @@ async fn bootstrap_group(
     let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(move || {
         close_ws_and_drop_slot_conditional(ws_for_hook, src_for_hook, slot_for_hook, cp_for_hook)
     });
+    ctrl.set_iceberg_epoch(ice_epoch.cloned());
     if crate::shutdown::process_exit_requested() {
         ctrl.run_before_release().await;
         return Err(crate::pipeline::bootstrap_exit_error());
@@ -3453,6 +3535,16 @@ async fn bootstrap_group(
     {
         BoundedOutcome::Done(v) => v,
         BoundedOutcome::Failed(idx, e) => {
+            if matches!(&e, Error::Fenced(_)) || ctrl.is_fenced() {
+                // Fenced holder must NEVER drop the slot or clear shared group
+                // state: only close our own walsender handle and return Fenced.
+                if let Some(mut w) = ws_slot.lock().await.take() {
+                    let _ = w.stop_replication().await;
+                }
+                return Err(Error::Fenced(
+                    ctrl.fenced_reason().unwrap_or_else(|| e.to_string()),
+                ));
+            }
             // Failed bootstrap leaves no STATE behind: close walsender and
             // conditionally drop our slot (idempotent if a sibling's cleanup
             // already ran it before releasing its destination marker).
@@ -3475,6 +3567,15 @@ async fn bootstrap_group(
             )));
         }
         BoundedOutcome::Stopped => {
+            if ctrl.is_fenced() {
+                if let Some(mut w) = ws_slot.lock().await.take() {
+                    let _ = w.stop_replication().await;
+                }
+                return Err(Error::Fenced(
+                    ctrl.fenced_reason()
+                        .unwrap_or_else(|| "table lease superseded".into()),
+                ));
+            }
             ctrl.run_before_release().await;
             return Err(crate::pipeline::bootstrap_exit_error());
         }
@@ -3538,6 +3639,9 @@ async fn bootstrap_group(
                         ob,
                     )
                     .await?;
+                if let (Some(lease), Unit::Ice(iu)) = (ice_epoch, &mut h.unit) {
+                    iu.set_epoch_lease(lease.clone());
+                }
                 if let (Some((group_sig, slot_name)), Unit::Ice(iu)) = (ice_pending, &mut h.unit) {
                     let marker = crate::sink::iceberg::BootstrapPendingMarker::new_pg(
                         group_sig,
@@ -3563,6 +3667,9 @@ async fn bootstrap_group(
         .collect()
         .await;
     if let Some(e) = fins.into_iter().find_map(Result::err) {
+        if matches!(&e, Error::Fenced(_)) {
+            return Err(e);
+        }
         if matches!(dest, Dest::Ice(_)) && crate::shutdown::process_exit_requested() {
             // Iceberg has 0.75.21 B316 bootstrap-pending recovery: preserve
             // written watermarks and slot on process exit so the next run

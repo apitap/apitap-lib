@@ -8,6 +8,10 @@ pub enum Error {
     /// message it has to regex-match is not an interface.
     #[error("locked: {0}")]
     Locked(String),
+    /// Another writer advanced the table's `apitap.epoch` lease past ours.
+    /// Terminal: never retry and never touch shared resources (slots, state, tables).
+    #[error("fenced: {0}")]
+    Fenced(String),
     #[error("connect: {0}")]
     Connect(String),
     /// A failure inside the transfer itself (COPY stream, staging DDL, swap).

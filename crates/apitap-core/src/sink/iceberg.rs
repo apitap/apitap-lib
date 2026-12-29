@@ -727,6 +727,11 @@ fn parse_iceberg_url_parts(url: &str) -> Result<ParsedIceUrl> {
     })
 }
 
+enum CreateTableOutcome {
+    Created(LoadedTable),
+    AlreadyExists(LoadedTable),
+}
+
 impl IcebergConn {
     pub(crate) async fn parse(url: &str) -> Result<Self> {
         let p = parse_iceberg_url_parts(url)?;
@@ -1286,23 +1291,33 @@ impl IcebergConn {
         }
     }
 
-    async fn create_table(&self, table: &str, schema: &Schema) -> Result<LoadedTable> {
+    async fn create_table(
+        &self,
+        table: &str,
+        schema: &Schema,
+        epoch_lease: Option<&crate::ice_marker::EpochLease>,
+    ) -> Result<CreateTableOutcome> {
         let base_loc = self.effective_base_location();
         if base_loc.is_none() && self.is_aws_glue_datacatalog() {
             return Err(self.missing_glue_location_err(table, None));
+        }
+        let mut props = serde_json::json!({
+            "write.parquet.compression-codec": "snappy",
+            "created-by": "apitap",
+            // Never the catalog's default: apitap writes v2 manifests and
+            // snapshots, which a v3 table would reject or mis-take (P2).
+            "format-version": "2",
+        });
+        if let Some(lease) = epoch_lease {
+            props[crate::ice_marker::EPOCH_PROP_KEY] =
+                serde_json::Value::String(lease.to_prop_value());
         }
         let mut body = serde_json::json!({
             "name": table,
             "schema": serde_json::to_value(schema)
                 .map_err(|e| Error::Transfer(format!("iceberg: schema serialize: {e}")))?,
             "stage-create": false,
-            "properties": {
-                "write.parquet.compression-codec": "snappy",
-                "created-by": "apitap",
-                // Never the catalog's default: apitap writes v2 manifests and
-                // snapshots, which a v3 table would reject or mis-take (P2).
-                "format-version": "2",
-            },
+            "properties": props,
         });
         if let Some(base) = &base_loc {
             body["location"] =
@@ -1318,10 +1333,11 @@ impl IcebergConn {
             )
             .await?;
         if r.status().as_u16() == 409 {
-            // Raced another creator — load what won.
-            return self.load_table(table).await?.ok_or_else(|| {
+            // Raced another creator — caller inspects `apitap.epoch` and fences or aborts.
+            let loaded = self.load_table(table).await?.ok_or_else(|| {
                 Error::Transfer("iceberg: create raced but table then vanished".into())
-            });
+            })?;
+            return Ok(CreateTableOutcome::AlreadyExists(loaded));
         }
         let status = r.status();
         let text = r.text().await.unwrap_or_default();
@@ -1346,13 +1362,13 @@ impl IcebergConn {
             .map_err(|e| Error::Transfer(format!("iceberg catalog create table: bad JSON: {e}")))?;
         let parsed: TableRestResp = serde_json::from_value(v)
             .map_err(|e| Error::Transfer(format!("iceberg: created metadata didn't parse: {e}")))?;
-        Ok(LoadedTable {
+        Ok(CreateTableOutcome::Created(LoadedTable {
             metadata: parsed.metadata,
             vended: VendedConfig {
                 config: parsed.config,
                 storage_credentials: parsed.storage_credentials,
             },
-        })
+        }))
     }
 
     /// One optimistic-concurrency commit attempt. The three outcomes the
@@ -1736,8 +1752,12 @@ async fn evolve_or_conform_table(
     mut loaded: LoadedTable,
     names: &[String],
     delivered: &[Delivered],
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
 ) -> Result<(LoadedTable, Vec<i32>, Vec<bool>, bool)> {
     for attempt in 0..3u32 {
+        if let Some(lease) = epoch_lease {
+            crate::ice_marker::check_epoch_props(loaded.metadata.properties(), lease)?;
+        }
         match plan_schema_evolution(&loaded.metadata, names, delivered)? {
             SchemaPlan::Conforms { ids, required } => {
                 return Ok((loaded, ids, required, attempt > 0));
@@ -1747,7 +1767,7 @@ async fn evolve_or_conform_table(
                 ids,
                 required,
             } => {
-                let reqs = vec![
+                let mut reqs = vec![
                     TableRequirement::UuidMatch {
                         uuid: loaded.metadata.uuid(),
                     },
@@ -1755,6 +1775,12 @@ async fn evolve_or_conform_table(
                         current_schema_id: loaded.metadata.current_schema_id(),
                     },
                 ];
+                if epoch_lease.is_some() {
+                    reqs.push(TableRequirement::RefSnapshotIdMatch {
+                        r#ref: MAIN_BRANCH.to_string(),
+                        snapshot_id: loaded.metadata.current_snapshot_id(),
+                    });
+                }
                 let updates = vec![
                     TableUpdate::AddSchema { schema: new_schema },
                     TableUpdate::SetCurrentSchema { schema_id: -1 },
@@ -1770,6 +1796,12 @@ async fn evolve_or_conform_table(
                                 "iceberg: table '{table}' vanished after schema evolution"
                             ))
                         })?;
+                        if let Some(lease) = epoch_lease {
+                            crate::ice_marker::check_epoch_props(
+                                fresh.metadata.properties(),
+                                lease,
+                            )?;
+                        }
                         loaded = fresh;
                         return Ok((loaded, ids, required, true));
                     }
@@ -1779,6 +1811,12 @@ async fn evolve_or_conform_table(
                                 "iceberg: table '{table}' vanished during schema evolution"
                             ))
                         })?;
+                        if let Some(lease) = epoch_lease {
+                            crate::ice_marker::check_epoch_props(
+                                loaded.metadata.properties(),
+                                lease,
+                            )?;
+                        }
                         continue;
                     }
                     CommitTryMeta::Unknown(e) => {
@@ -1787,6 +1825,12 @@ async fn evolve_or_conform_table(
                                 "iceberg: table '{table}' vanished after ambiguous schema evolution"
                             ))
                         })?;
+                        if let Some(lease) = epoch_lease {
+                            crate::ice_marker::check_epoch_props(
+                                fresh.metadata.properties(),
+                                lease,
+                            )?;
+                        }
                         loaded = fresh;
                         if matches!(
                             plan_schema_evolution(&loaded.metadata, names, delivered)?,
@@ -2471,6 +2515,9 @@ enum IceGuardBackend {
     CatalogProperties {
         conn: IcebergConn,
         table: String,
+        /// Per-attempt mutex shared with `IcebergSink`'s `commit_table` calls
+        /// ONLY on `CatalogProperties` (NEVER on `ObjectStore`).
+        commit_mu: Option<Arc<tokio::sync::Mutex<()>>>,
     },
 }
 
@@ -2482,6 +2529,10 @@ pub(crate) struct IceGuard {
     #[allow(dead_code)]
     catalog_scope: String,
     created_etags: Arc<Mutex<HashMap<String, String>>>,
+    /// Optional catalog handle used on `ObjectStore` ONLY when a marker
+    /// disappears, to distinguish takeover (`Fenced`) from manual deletion
+    /// (`MarkerRemoved`) without extra catalog reads on healthy renewals.
+    epoch_conn: Option<(IcebergConn, String)>,
 }
 
 enum IceMarkerRenewerBackend {
@@ -2489,12 +2540,14 @@ enum IceMarkerRenewerBackend {
         s3: IceStorage,
         targets: Vec<(String, tokio::sync::Mutex<Option<String>>)>,
         use_if_match: std::sync::atomic::AtomicBool,
+        catalog_epoch_check: Option<(IcebergConn, String, crate::ice_marker::CatalogEpochHook)>,
     },
     CatalogProperties {
         conn: IcebergConn,
         table: String,
         prop_keys: Vec<String>,
         epoch_hook: Option<crate::ice_marker::CatalogEpochHook>,
+        commit_mu: Option<Arc<tokio::sync::Mutex<()>>>,
     },
 }
 
@@ -2529,10 +2582,36 @@ impl IceMarkerRenewer {
             }
         }
     }
+
+    async fn classify_deleted_marker(
+        &self,
+        key: &str,
+        catalog_epoch_check: &Option<(IcebergConn, String, crate::ice_marker::CatalogEpochHook)>,
+    ) -> crate::ice_marker::RenewOutcome {
+        if let Some((conn, table, hook)) = catalog_epoch_check {
+            if let Ok(Some(loaded)) = conn.load_table(table).await {
+                if let Err(reason) = hook(loaded.metadata.properties()) {
+                    return crate::ice_marker::RenewOutcome::Fenced(reason);
+                }
+            }
+        }
+        crate::ice_marker::RenewOutcome::MarkerRemoved(format!(
+            "{}: marker {key} was deleted",
+            self.label
+        ))
+    }
 }
 
 #[async_trait::async_trait]
 impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
+    async fn reset_uncertain(&self) {
+        if let IceMarkerRenewerBackend::ObjectStore { targets, .. } = &self.backend {
+            for (_, etag_mu) in targets {
+                *etag_mu.lock().await = None;
+            }
+        }
+    }
+
     async fn renew(&self, seq: u64) -> Result<crate::ice_marker::RenewOutcome> {
         use crate::ice_marker::{ConditionalPut, RenewOutcome};
         match &self.backend {
@@ -2540,6 +2619,7 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                 s3,
                 targets,
                 use_if_match,
+                catalog_epoch_check,
             } => {
                 let mut write_seq = seq.max(self.seq_floor.load(Ordering::Acquire).saturating_add(1));
                 for (key, etag_mu) in targets {
@@ -2547,14 +2627,13 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                     if use_if_match.load(Ordering::Acquire) {
                         if etag_guard.is_none() {
                             let Some((bytes, fresh_etag)) = s3.get_object_with_etag(key).await? else {
-                                return Ok(RenewOutcome::Lost(format!(
-                                    "{}: marker {key} was deleted",
-                                    self.label
-                                )));
+                                return Ok(self
+                                    .classify_deleted_marker(key, catalog_epoch_check)
+                                    .await);
                             };
                             let existing = match self.check_owned_marker(key, &bytes) {
                                 Ok(m) => m,
-                                Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                Err(msg) => return Ok(RenewOutcome::Fenced(msg)),
                             };
                             write_seq = write_seq.max(existing.seq.saturating_add(1));
                             *etag_guard = fresh_etag;
@@ -2569,14 +2648,13 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                                     let Some((bytes, fresh_etag)) =
                                         s3.get_object_with_etag(key).await?
                                     else {
-                                        return Ok(RenewOutcome::Lost(format!(
-                                            "{}: marker {key} was deleted",
-                                            self.label
-                                        )));
+                                        return Ok(self
+                                            .classify_deleted_marker(key, catalog_epoch_check)
+                                            .await);
                                     };
                                     let existing = match self.check_owned_marker(key, &bytes) {
                                         Ok(m) => m,
-                                        Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                        Err(msg) => return Ok(RenewOutcome::Fenced(msg)),
                                     };
                                     let retry_seq = write_seq.max(existing.seq.saturating_add(1));
                                     write_seq = retry_seq;
@@ -2588,8 +2666,24 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                                                 *etag_guard = etag;
                                             }
                                             ConditionalPut::PreconditionFailed => {
-                                                return Ok(RenewOutcome::Lost(format!(
-                                                    "{}: marker {key} changed concurrently on retry",
+                                                *etag_guard = None;
+                                                let Some((bytes2, _)) =
+                                                    s3.get_object_with_etag(key).await?
+                                                else {
+                                                    return Ok(self
+                                                        .classify_deleted_marker(
+                                                            key,
+                                                            catalog_epoch_check,
+                                                        )
+                                                        .await);
+                                                };
+                                                if let Err(msg) =
+                                                    self.check_owned_marker(key, &bytes2)
+                                                {
+                                                    return Ok(RenewOutcome::Fenced(msg));
+                                                }
+                                                return Err(Error::Transfer(format!(
+                                                    "{}: marker {key} etag changed concurrently on retry",
                                                     self.label
                                                 )));
                                             }
@@ -2614,14 +2708,13 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                                     use_if_match.store(false, Ordering::Release);
                                     let Some((bytes, _)) = s3.get_object_with_etag(key).await?
                                     else {
-                                        return Ok(RenewOutcome::Lost(format!(
-                                            "{}: marker {key} was deleted",
-                                            self.label
-                                        )));
+                                        return Ok(self
+                                            .classify_deleted_marker(key, catalog_epoch_check)
+                                            .await);
                                     };
                                     let existing = match self.check_owned_marker(key, &bytes) {
                                         Ok(m) => m,
-                                        Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                        Err(msg) => return Ok(RenewOutcome::Fenced(msg)),
                                     };
                                     write_seq = write_seq.max(existing.seq.saturating_add(1));
                                     *etag_guard = s3
@@ -2636,14 +2729,13 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                         }
                     }
                     let Some((bytes, _)) = s3.get_object_with_etag(key).await? else {
-                        return Ok(RenewOutcome::Lost(format!(
-                            "{}: marker {key} was deleted",
-                            self.label
-                        )));
+                        return Ok(self
+                            .classify_deleted_marker(key, catalog_epoch_check)
+                            .await);
                     };
                     let existing = match self.check_owned_marker(key, &bytes) {
                         Ok(m) => m,
-                        Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                        Err(msg) => return Ok(RenewOutcome::Fenced(msg)),
                     };
                     write_seq = write_seq.max(existing.seq.saturating_add(1));
                     *etag_guard = s3
@@ -2661,84 +2753,91 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                 table,
                 prop_keys,
                 epoch_hook,
+                commit_mu,
             } => {
                 let mut last_err: Option<Error> = None;
                 for attempt in 0..3u32 {
-                    let Some(loaded) = conn.load_table(table).await? else {
-                        return Ok(RenewOutcome::Lost(format!(
-                            "{}: table '{table}' vanished during marker renewal",
-                            self.label
-                        )));
-                    };
-                    let props = loaded.metadata.properties();
-                    let mut max_seen_seq = 0u64;
-                    for pk in prop_keys {
-                        let Some(raw) = props.get(pk) else {
-                            return Ok(RenewOutcome::Lost(format!(
-                                "{}: marker property '{pk}' was removed",
+                    let outcome: Option<Result<RenewOutcome>> = {
+                        let _cat_guard = match commit_mu {
+                            Some(mu) => Some(mu.lock().await),
+                            None => None,
+                        };
+                        let Some(loaded) = conn.load_table(table).await? else {
+                            return Ok(RenewOutcome::MarkerRemoved(format!(
+                                "{}: table '{table}' vanished during marker renewal",
                                 self.label
                             )));
                         };
-                        let existing = match self.check_owned_marker(pk, raw.as_bytes()) {
-                            Ok(m) => m,
-                            Err(msg) => return Ok(RenewOutcome::Lost(msg)),
-                        };
-                        max_seen_seq = max_seen_seq.max(existing.seq);
-                    }
-                    if let Some(hook) = epoch_hook {
-                        if let Err(reason) = hook(props) {
-                            return Ok(RenewOutcome::Lost(reason));
+                        let props = loaded.metadata.properties();
+                        // Check `apitap.epoch` FIRST before checking missing marker keys,
+                        // so a takeover that removed our marker returns `Fenced` (not
+                        // `MarkerRemoved`) and aborts the copy early.
+                        if let Some(hook) = epoch_hook {
+                            if let Err(reason) = hook(props) {
+                                return Ok(RenewOutcome::Fenced(reason));
+                            }
                         }
-                    }
-                    let write_seq = seq
-                        .max(self.seq_floor.load(Ordering::Acquire).saturating_add(1))
-                        .max(max_seen_seq.saturating_add(1));
-                    let marker_json = self.base_marker.with_seq(write_seq).to_json();
-                    let mut updates_map = HashMap::with_capacity(prop_keys.len());
-                    for pk in prop_keys {
-                        updates_map.insert(pk.clone(), marker_json.clone());
-                    }
-                    let reqs = vec![
-                        TableRequirement::UuidMatch {
-                            uuid: loaded.metadata.uuid(),
-                        },
-                        TableRequirement::RefSnapshotIdMatch {
-                            r#ref: MAIN_BRANCH.to_string(),
-                            snapshot_id: loaded.metadata.current_snapshot_id(),
-                        },
-                    ];
-                    let upds = vec![TableUpdate::SetProperties {
-                        updates: updates_map,
-                    }];
-                    match conn.commit_table(table, &reqs, &upds).await? {
-                        CommitTry::Done => {
-                            self.seq_floor.fetch_max(write_seq, Ordering::AcqRel);
-                            return Ok(RenewOutcome::Renewed);
+                        let mut max_seen_seq = 0u64;
+                        for pk in prop_keys {
+                            let Some(raw) = props.get(pk) else {
+                                return Ok(RenewOutcome::MarkerRemoved(format!(
+                                    "{}: marker property '{pk}' was removed",
+                                    self.label
+                                )));
+                            };
+                            let existing = match self.check_owned_marker(pk, raw.as_bytes()) {
+                                Ok(m) => m,
+                                Err(msg) => return Ok(RenewOutcome::Fenced(msg)),
+                            };
+                            max_seen_seq = max_seen_seq.max(existing.seq);
                         }
-                        CommitTry::Conflict => {
-                            last_err = Some(Error::Transfer(format!(
-                                "iceberg: run claim renewal conflict on '{table}'"
-                            )));
+                        let write_seq = seq
+                            .max(self.seq_floor.load(Ordering::Acquire).saturating_add(1))
+                            .max(max_seen_seq.saturating_add(1));
+                        let marker_json = self.base_marker.with_seq(write_seq).to_json();
+                        let mut updates_map = HashMap::with_capacity(prop_keys.len());
+                        for pk in prop_keys {
+                            updates_map.insert(pk.clone(), marker_json.clone());
                         }
-                        CommitTry::Unknown(e) => {
-                            match conn.load_table(table).await {
-                                Ok(None) => {
-                                    return Ok(RenewOutcome::Lost(format!(
-                                        "{}: table '{table}' vanished after ambiguous renewal",
-                                        self.label
-                                    )));
-                                }
+                        let reqs = vec![
+                            TableRequirement::UuidMatch {
+                                uuid: loaded.metadata.uuid(),
+                            },
+                            TableRequirement::RefSnapshotIdMatch {
+                                r#ref: MAIN_BRANCH.to_string(),
+                                snapshot_id: loaded.metadata.current_snapshot_id(),
+                            },
+                        ];
+                        let upds = vec![TableUpdate::SetProperties {
+                            updates: updates_map,
+                        }];
+                        match conn.commit_table(table, &reqs, &upds).await? {
+                            CommitTry::Done => {
+                                self.seq_floor.fetch_max(write_seq, Ordering::AcqRel);
+                                Some(Ok(RenewOutcome::Renewed))
+                            }
+                            CommitTry::Conflict => {
+                                last_err = Some(Error::Transfer(format!(
+                                    "iceberg: run claim renewal conflict on '{table}'"
+                                )));
+                                None
+                            }
+                            CommitTry::Unknown(e) => match conn.load_table(table).await {
+                                Ok(None) => Some(Ok(RenewOutcome::MarkerRemoved(format!(
+                                    "{}: table '{table}' vanished after ambiguous renewal",
+                                    self.label
+                                )))),
                                 Ok(Some(fresh)) => {
                                     let fprops = fresh.metadata.properties();
                                     if let Some(hook) = epoch_hook {
                                         if let Err(reason) = hook(fprops) {
-                                            return Ok(RenewOutcome::Lost(reason));
+                                            return Ok(RenewOutcome::Fenced(reason));
                                         }
                                     }
                                     let mut all_landed = true;
                                     for pk in prop_keys {
                                         let Some(raw) = fprops.get(pk) else {
-                                            return Ok(RenewOutcome::Lost(format!(
+                                            return Ok(RenewOutcome::MarkerRemoved(format!(
                                                 "{}: marker property '{pk}' was removed",
                                                 self.label
                                             )));
@@ -2746,7 +2845,7 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                                         let existing =
                                             match self.check_owned_marker(pk, raw.as_bytes()) {
                                                 Ok(m) => m,
-                                                Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                                Err(msg) => return Ok(RenewOutcome::Fenced(msg)),
                                             };
                                         if existing.seq < write_seq {
                                             all_landed = false;
@@ -2754,13 +2853,17 @@ impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
                                     }
                                     if all_landed {
                                         self.seq_floor.fetch_max(write_seq, Ordering::AcqRel);
-                                        return Ok(RenewOutcome::Renewed);
+                                        Some(Ok(RenewOutcome::Renewed))
+                                    } else {
+                                        Some(Err(e))
                                     }
-                                    return Err(e);
                                 }
-                                Err(_) => return Err(e),
-                            }
+                                Err(_) => Some(Err(e)),
+                            },
                         }
+                    };
+                    if let Some(res) = outcome {
+                        return res;
                     }
                     if attempt < 2 {
                         tokio::time::sleep(std::time::Duration::from_millis(50u64 << attempt))
@@ -2822,13 +2925,22 @@ impl IceGuard {
                         (key, tokio::sync::Mutex::new(etag))
                     })
                     .collect();
+                let catalog_epoch_check = match (&self.epoch_conn, epoch_hook) {
+                    (Some((conn, table)), Some(hook)) => Some((conn.clone(), table.clone(), hook)),
+                    _ => None,
+                };
                 IceMarkerRenewerBackend::ObjectStore {
                     s3: s3.clone(),
                     targets,
                     use_if_match: std::sync::atomic::AtomicBool::new(true),
+                    catalog_epoch_check,
                 }
             }
-            IceGuardBackend::CatalogProperties { conn, table } => {
+            IceGuardBackend::CatalogProperties {
+                conn,
+                table,
+                commit_mu,
+            } => {
                 let prop_keys = unique
                     .into_iter()
                     .map(|name| {
@@ -2841,6 +2953,7 @@ impl IceGuard {
                     table: table.clone(),
                     prop_keys,
                     epoch_hook,
+                    commit_mu: commit_mu.clone(),
                 }
             }
         };
@@ -2852,15 +2965,20 @@ impl IceGuard {
         }))
     }
 
-    fn start_keeper(
+    fn start_keeper_with(
         &self,
         names: &[String],
         epoch_hook: Option<crate::ice_marker::CatalogEpochHook>,
+        fence_signal: crate::ice_marker::FenceSignal,
+        interval_override: Option<std::time::Duration>,
     ) -> Option<crate::ice_marker::MarkerKeeper> {
         let renewer = self.make_renewer(names, epoch_hook)?;
-        Some(crate::ice_marker::MarkerKeeper::start(
-            std::time::Duration::from_secs(self.renew_secs()),
+        let every = interval_override
+            .unwrap_or_else(|| std::time::Duration::from_secs(self.renew_secs()));
+        Some(crate::ice_marker::MarkerKeeper::start_with_signal(
+            every,
             renewer,
+            fence_signal,
         ))
     }
 
@@ -2875,7 +2993,7 @@ impl IceGuard {
                 };
                 Ok(s3.get_object_with_etag(&key).await?.map(|(b, _)| b))
             }
-            IceGuardBackend::CatalogProperties { conn, table } => {
+            IceGuardBackend::CatalogProperties { conn, table, .. } => {
                 let marker = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
                 let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker}");
                 let Some(loaded) = conn.load_table(table).await? else {
@@ -2947,7 +3065,7 @@ impl crate::guard::GuardStore for IceGuard {
                     raw: key,
                 })
                 .collect()),
-            IceGuardBackend::CatalogProperties { conn, table } => {
+            IceGuardBackend::CatalogProperties { conn, table, .. } => {
                 let Some(loaded) = conn.load_table(table).await? else {
                     return Ok(Vec::new());
                 };
@@ -2979,7 +3097,7 @@ impl crate::guard::GuardStore for IceGuard {
                 }
                 Ok(())
             }
-            IceGuardBackend::CatalogProperties { conn, table } => {
+            IceGuardBackend::CatalogProperties { conn, table, .. } => {
                 let marker_name = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
                 let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker_name}");
                 let prop_val = marker.to_json();
@@ -3034,7 +3152,7 @@ impl crate::guard::GuardStore for IceGuard {
                 };
                 s3.delete(&key).await
             }
-            IceGuardBackend::CatalogProperties { conn, table } => {
+            IceGuardBackend::CatalogProperties { conn, table, .. } => {
                 let marker = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
                 let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker}");
                 let mut last_err: Option<Error> = None;
@@ -3166,10 +3284,23 @@ pub(crate) struct IcebergSink {
     commit_unknown: std::sync::atomic::AtomicBool,
     /// Unique holder identity written into `v:2` run markers.
     marker_holder: String,
-    /// Table epoch carried in `v:2` run markers (`0` until Commit 2 wires fencing).
+    /// Table epoch carried in `v:2` run markers.
     marker_epoch: u64,
-    /// Background renewal loop; MUST be stopped and joined before commit/release.
+    /// Permanent `apitap.epoch` lease enforced on this sink (`Some` for
+    /// standalone `Mode::Replace` and CDC initial bootstrap; `None` otherwise).
+    epoch_lease: Option<crate::ice_marker::EpochLease>,
+    /// Early-abort signal tripped strictly on `RenewOutcome::Fenced` or
+    /// `Error::Fenced` from the catalog.
+    fence_signal: crate::ice_marker::FenceSignal,
+    /// Per-attempt mutex shared with `IceMarkerRenewer` ONLY on
+    /// `CatalogProperties` (`s3_tables_managed == true`). NEVER locked on
+    /// `ObjectStore` so slow catalog commits never block S3/GCS renewals.
+    cat_commit_mu: Arc<tokio::sync::Mutex<()>>,
+    /// Background renewal loop; runs through final commit and is stopped and
+    /// joined before releasing the marker.
     keeper: tokio::sync::Mutex<Option<crate::ice_marker::MarkerKeeper>>,
+    #[cfg(test)]
+    keeper_interval_override: Option<std::time::Duration>,
 }
 
 impl IcebergSink {
@@ -3203,7 +3334,12 @@ impl IcebergSink {
             table: bare.to_string(),
             marker_holder: run_id.clone(),
             marker_epoch: 0,
+            epoch_lease: None,
+            fence_signal: crate::ice_marker::FenceSignal::new(),
+            cat_commit_mu: Arc::new(tokio::sync::Mutex::new(())),
             keeper: tokio::sync::Mutex::new(None),
+            #[cfg(test)]
+            keeper_interval_override: None,
             run_id,
             run: run.clone(),
             announced: std::sync::Mutex::new(None),
@@ -3236,6 +3372,19 @@ impl IcebergSink {
         })
     }
 
+    pub(crate) fn set_epoch_lease(&mut self, lease: crate::ice_marker::EpochLease) {
+        self.marker_holder = lease.holder.clone();
+        self.marker_epoch = lease.epoch;
+        self.epoch_lease = Some(lease);
+    }
+
+    pub(crate) fn attach_bootstrap_ctrl(&mut self, ctrl: Arc<crate::pipeline::BootstrapCtrl>) {
+        self.fence_signal =
+            crate::ice_marker::FenceSignal::with_callback(Arc::new(move |reason| {
+                ctrl.mark_fenced(reason);
+            }));
+    }
+
     async fn ensure_namespace_once(&mut self) -> Result<()> {
         if !self.ns_ok {
             self.conn.ensure_namespace().await?;
@@ -3261,6 +3410,7 @@ impl IcebergSink {
             IceGuardBackend::CatalogProperties {
                 conn: self.conn.clone(),
                 table: self.table.clone(),
+                commit_mu: Some(Arc::clone(&self.cat_commit_mu)),
             }
         } else {
             IceGuardBackend::ObjectStore {
@@ -3275,6 +3425,7 @@ impl IcebergSink {
             epoch: self.marker_epoch,
             catalog_scope: self.conn.catalog_scope(),
             created_etags: Arc::new(Mutex::new(HashMap::new())),
+            epoch_conn: Some((self.conn.clone(), self.table.clone())),
         }
     }
 
@@ -3345,6 +3496,255 @@ impl IcebergSink {
     fn uri_to_key(&self, uri: &str) -> Result<String> {
         uri_key(uri)
     }
+}
+
+/// Isolated single-attempt atomic 0-file fence commit: `AddSnapshot` (0 data
+/// files, `Operation::Append`, carrying over existing manifests when populated)
+/// + `SetSnapshotRef("main")` + `SetProperties { "apitap.epoch" }`, guarded by
+/// `UuidMatch` + `RefSnapshotIdMatch` from the exact `meta` whose
+/// `apitap.epoch` was just checked. Kept self-contained so it can be swapped
+/// cleanly if a catalog (e.g. S3 Tables) rejects 0-file snapshots.
+#[allow(clippy::too_many_arguments)]
+async fn commit_epoch_fence_once(
+    conn: &IcebergConn,
+    table: &str,
+    s3: &IceStorage,
+    location: &str,
+    key_prefix: &str,
+    meta: &TableMetadata,
+    lease: &crate::ice_marker::EpochLease,
+    attempt: u32,
+) -> Result<(CommitTryMeta, i64, Option<String>)> {
+    let snapshot_id = fresh_snapshot_id(meta);
+    let seq = meta.next_sequence_number();
+    let parent = meta.current_snapshot_id();
+    let mut manifests: Vec<ManifestFile> = Vec::new();
+    if let Some(snap) = meta.current_snapshot() {
+        let list_key = uri_key(snap.manifest_list())?;
+        let bytes = s3.get_object(&list_key).await?;
+        let list = ManifestList::parse_with_version(&bytes, meta.format_version())
+            .map_err(|e| Error::Transfer(format!("iceberg: fence manifest list parse: {e}")))?;
+        manifests.extend(list.consume_entries());
+    }
+    let list_buf = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut lw = ManifestListWriter::v2(
+            Box::new(SharedWrite(list_buf.clone())),
+            snapshot_id,
+            parent,
+            seq,
+        );
+        lw.add_manifests(manifests.into_iter())
+            .map_err(|e| Error::Transfer(format!("iceberg: fence manifest list write: {e}")))?;
+        lw.close()
+            .await
+            .map_err(|e| Error::Transfer(format!("iceberg: fence manifest list close: {e}")))?;
+    }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let list_key = format!("{key_prefix}metadata/snap-{snapshot_id}-fence-a{attempt}-{nonce}.avro");
+    let list_path = format!("{location}/metadata/snap-{snapshot_id}-fence-a{attempt}-{nonce}.avro");
+    let list_bytes = std::mem::take(&mut *list_buf.lock().expect("fence list buf"));
+    s3.put_object(&list_key, list_bytes).await?;
+
+    let snapshot = Snapshot::builder()
+        .with_manifest_list(list_path)
+        .with_snapshot_id(snapshot_id)
+        .with_parent_snapshot_id(parent)
+        .with_sequence_number(seq)
+        .with_summary(Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([
+                ("added-data-files".to_string(), "0".to_string()),
+                ("added-records".to_string(), "0".to_string()),
+                ("added-files-size".to_string(), "0".to_string()),
+            ]),
+        })
+        .with_schema_id(meta.current_schema_id())
+        .with_timestamp_ms(snapshot_ts(meta))
+        .build();
+    let reqs = vec![
+        TableRequirement::UuidMatch { uuid: meta.uuid() },
+        TableRequirement::RefSnapshotIdMatch {
+            r#ref: MAIN_BRANCH.to_string(),
+            snapshot_id: parent,
+        },
+    ];
+    let upds = vec![
+        TableUpdate::AddSnapshot { snapshot },
+        TableUpdate::SetSnapshotRef {
+            ref_name: MAIN_BRANCH.to_string(),
+            reference: SnapshotReference::new(
+                snapshot_id,
+                SnapshotRetention::branch(None, None, None),
+            ),
+        },
+        TableUpdate::SetProperties {
+            updates: HashMap::from([(
+                crate::ice_marker::EPOCH_PROP_KEY.to_string(),
+                lease.to_prop_value(),
+            )]),
+        },
+    ];
+    match conn.commit_table_meta(table, &reqs, &upds).await {
+        Ok(res) => Ok((res, snapshot_id, Some(list_key))),
+        Err(e) => {
+            let _ = s3.delete(&list_key).await;
+            Err(e)
+        }
+    }
+}
+
+/// Atomically fence an already-loaded table with `lease` using the single-`meta`
+/// check/commit invariant. Returns the resulting [`LoadedTable`] so callers can
+/// inspect watermarks and properties from that exact metadata.
+async fn fence_table_epoch_loaded(
+    conn: &IcebergConn,
+    table: &str,
+    mut loaded: LoadedTable,
+    lease: &crate::ice_marker::EpochLease,
+) -> Result<LoadedTable> {
+    let mut tried: Vec<i64> = Vec::new();
+    for attempt in 0..3u32 {
+        crate::ice_marker::check_epoch_props(loaded.metadata.properties(), lease)?;
+        if crate::ice_marker::parse_table_epoch_strict(loaded.metadata.properties())?
+            == Some(lease.clone())
+        {
+            return Ok(loaded);
+        }
+        let (s3, location, key_prefix, _) = storage_for(conn, &loaded.metadata, &loaded.vended)?;
+        let (res, snap_id, list_key) = commit_epoch_fence_once(
+            conn,
+            table,
+            &s3,
+            &location,
+            &key_prefix,
+            &loaded.metadata,
+            lease,
+            attempt,
+        )
+        .await?;
+        tried.push(snap_id);
+        match res {
+            CommitTryMeta::Done(Some(new_meta)) => {
+                loaded.metadata = new_meta;
+                return Ok(loaded);
+            }
+            CommitTryMeta::Done(None) => {
+                let fresh = conn.load_table(table).await?.ok_or_else(|| {
+                    Error::Transfer(format!("iceberg: table '{table}' vanished after epoch fence"))
+                })?;
+                crate::ice_marker::check_epoch_props(fresh.metadata.properties(), lease)?;
+                return Ok(fresh);
+            }
+            CommitTryMeta::Conflict => {
+                if let Some(k) = &list_key {
+                    let _ = s3.delete(k).await;
+                }
+                loaded = conn.load_table(table).await?.ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "iceberg: table '{table}' vanished during epoch fence conflict"
+                    ))
+                })?;
+                crate::ice_marker::check_epoch_props(loaded.metadata.properties(), lease)?;
+                if tried.iter().any(|id| snapshot_landed(&loaded.metadata, *id)) {
+                    return Ok(loaded);
+                }
+            }
+            CommitTryMeta::Unknown(e) => {
+                let fresh = conn.load_table(table).await?.ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "iceberg: table '{table}' vanished after ambiguous epoch fence"
+                    ))
+                })?;
+                crate::ice_marker::check_epoch_props(fresh.metadata.properties(), lease)?;
+                if tried.iter().any(|id| snapshot_landed(&fresh.metadata, *id))
+                    || crate::ice_marker::parse_table_epoch_strict(fresh.metadata.properties())?
+                        == Some(lease.clone())
+                {
+                    return Ok(fresh);
+                }
+                if attempt == 2 {
+                    return Err(e);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250u64 << attempt)).await;
+                loaded = fresh;
+            }
+        }
+    }
+    Err(Error::Transfer(format!(
+        "iceberg: epoch fence on '{table}' conflicted 3 times — re-run"
+    )))
+}
+
+pub(crate) async fn fence_table_epoch(
+    conn: &IcebergConn,
+    table: &str,
+    lease: &crate::ice_marker::EpochLease,
+) -> Result<LoadedTable> {
+    let bare = table.rsplit_once('.').map_or(table, |(_, t)| t);
+    let loaded = conn.load_table(bare).await?.ok_or_else(|| {
+        Error::Transfer(format!("iceberg: table '{bare}' does not exist to fence"))
+    })?;
+    fence_table_epoch_loaded(conn, bare, loaded, lease).await
+}
+
+/// Read a table's current `apitap.epoch` value (0 if absent) and all `v:2`
+/// marker epochs currently present on either `CatalogProperties` or
+/// `ObjectStore`.
+async fn read_loaded_table_epochs(
+    conn: &IcebergConn,
+    loaded: &LoadedTable,
+) -> Result<(u64, Vec<u64>)> {
+    let table_epoch = crate::ice_marker::parse_table_epoch_strict(loaded.metadata.properties())?
+        .map(|l| l.epoch)
+        .unwrap_or(0);
+    let mut marker_epochs = Vec::new();
+    let (s3, _location, key_prefix, s3_tables_managed) =
+        storage_for(conn, &loaded.metadata, &loaded.vended)?;
+    if s3_tables_managed {
+        for (k, v) in loaded.metadata.properties() {
+            if k.starts_with(RUN_CLAIM_PROP_PREFIX) {
+                if let crate::ice_marker::ParsedRunMarker::V2(m) =
+                    crate::ice_marker::parse_run_marker(v)
+                {
+                    marker_epochs.push(m.epoch);
+                }
+            }
+        }
+    } else {
+        let prefix = format!("{key_prefix}metadata/apitap-runs/");
+        for key in s3.list(&prefix).await? {
+            if let Some((bytes, _)) = s3.get_object_with_etag(&key).await? {
+                if let crate::ice_marker::ParsedRunMarker::V2(m) =
+                    crate::ice_marker::parse_run_marker_bytes(&bytes)
+                {
+                    marker_epochs.push(m.epoch);
+                }
+            }
+        }
+    }
+    Ok((table_epoch, marker_epochs))
+}
+
+/// Compute `max(all table apitap.epoch (missing = 0), all v:2 marker epochs) + 1`
+/// across a group of destination tables.
+pub(crate) async fn compute_group_next_epoch(conn: &IcebergConn, tables: &[&str]) -> Result<u64> {
+    let mut table_epochs = Vec::with_capacity(tables.len());
+    let mut marker_epochs = Vec::new();
+    for &raw in tables {
+        let bare = raw.rsplit_once('.').map_or(raw, |(_, t)| t);
+        let Some(loaded) = conn.load_table(bare).await? else {
+            table_epochs.push(0);
+            continue;
+        };
+        let (te, mes) = read_loaded_table_epochs(conn, &loaded).await?;
+        table_epochs.push(te);
+        marker_epochs.extend(mes);
+    }
+    Ok(crate::ice_marker::compute_next_epoch(
+        table_epochs,
+        marker_epochs,
+    ))
 }
 
 fn wm_prop_for(source_id: &str) -> String {
@@ -3985,7 +4385,7 @@ impl crate::sink::Sink for IcebergSink {
             Some(m) => Some(m),
             None => self.conn.load_table(&self.table).await?,
         };
-        let loaded = match found {
+        let (loaded, created_fresh) = match found {
             Some(m) => {
                 // The bulk commit writes `partition(Struct::empty())`; an
                 // EXISTING partitioned table would instead fail inside
@@ -3999,17 +4399,120 @@ impl crate::sink::Sink for IcebergSink {
                         self.table
                     )));
                 }
-                m
+                if mode == Mode::Replace && self.epoch_lease.is_none() {
+                    let (te, mes) = read_loaded_table_epochs(&self.conn, &m).await?;
+                    let my_epoch = crate::ice_marker::compute_next_epoch([te], mes);
+                    self.set_epoch_lease(crate::ice_marker::EpochLease::new(
+                        my_epoch,
+                        self.marker_holder.clone(),
+                    )?);
+                }
+                if let Some(lease) = &self.epoch_lease {
+                    if let Err(e) =
+                        crate::ice_marker::check_epoch_props(m.metadata.properties(), lease)
+                    {
+                        if matches!(&e, Error::Fenced(_)) {
+                            self.fence_signal.trip(e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+                (m, false)
             }
             None => {
+                if mode == Mode::Replace && self.epoch_lease.is_none() {
+                    self.set_epoch_lease(crate::ice_marker::EpochLease::new(
+                        1,
+                        self.marker_holder.clone(),
+                    )?);
+                }
                 let schema = build_schema(&names, &delivered)?;
-                let m = self.conn.create_table(&self.table, &schema).await?;
-                self.created = Some(m.metadata.uuid());
-                m
+                match self
+                    .conn
+                    .create_table(&self.table, &schema, self.epoch_lease.as_ref())
+                    .await?
+                {
+                    CreateTableOutcome::Created(m) => {
+                        self.created = Some(m.metadata.uuid());
+                        (m, true)
+                    }
+                    CreateTableOutcome::AlreadyExists(m) => {
+                        if !m.metadata.default_partition_spec().is_unpartitioned() {
+                            return Err(Error::InvalidInput(format!(
+                                "iceberg table '{}' is partitioned — apitap writes unpartitioned tables only; land into an unpartitioned table, or export and partition it on the warehouse side",
+                                self.table
+                            )));
+                        }
+                        let settled = if let Some(lease) = self.epoch_lease.clone() {
+                            let cur = crate::ice_marker::parse_table_epoch_strict(
+                                m.metadata.properties(),
+                            )?;
+                            match cur {
+                                Some(c) if c == lease => m,
+                                Some(c)
+                                    if crate::ice_marker::is_fenced_by(
+                                        c.epoch,
+                                        &c.holder,
+                                        lease.epoch,
+                                        &lease.holder,
+                                    ) =>
+                                {
+                                    let e = Error::Fenced(format!(
+                                        "table {} advanced to {}:{} (ours is {}:{})",
+                                        crate::ice_marker::EPOCH_PROP_KEY,
+                                        c.epoch,
+                                        c.holder,
+                                        lease.epoch,
+                                        lease.holder
+                                    ));
+                                    self.fence_signal.trip(e.to_string());
+                                    return Err(e);
+                                }
+                                Some(_) | None => {
+                                    match fence_table_epoch_loaded(
+                                        &self.conn,
+                                        &self.table,
+                                        m,
+                                        &lease,
+                                    )
+                                    .await
+                                    {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            if matches!(&e, Error::Fenced(_)) {
+                                                self.fence_signal.trip(e.to_string());
+                                            }
+                                            return Err(e);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            m
+                        };
+                        (settled, false)
+                    }
+                }
             }
         };
-        let (loaded, ids, required, _evolved) =
-            evolve_or_conform_table(&self.conn, &self.table, loaded, &names, &delivered).await?;
+        let (loaded, ids, required, _evolved) = match evolve_or_conform_table(
+            &self.conn,
+            &self.table,
+            loaded,
+            &names,
+            &delivered,
+            self.epoch_lease.as_ref(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(&e, Error::Fenced(_)) {
+                    self.fence_signal.trip(e.to_string());
+                }
+                return Err(e);
+            }
+        };
         // The encoder tracks the cursor max per ROW (render + compare), and
         // only a run that stores a watermark needs it: a replace names the
         // single int PK as its cursor just to split its read, and paid that
@@ -4057,8 +4560,46 @@ impl crate::sink::Sink for IcebergSink {
         *self.announced.lock().expect("announcement") = Some(a);
         crate::guard::check_peers(&guard, &self.table, &self.run, crate::guard::Mine::Keep)
             .await?;
+        if !created_fresh {
+            if let Some(lease) = self.epoch_lease.clone() {
+                let already_ours = self
+                    .meta
+                    .as_ref()
+                    .map(|m| crate::ice_marker::parse_table_epoch_strict(m.properties()))
+                    .transpose()?
+                    .flatten()
+                    == Some(lease.clone());
+                if !already_ours {
+                    let fenced =
+                        match fence_table_epoch(&self.conn, &self.table, &lease).await {
+                            Ok(f) => f,
+                            Err(e) => {
+                                if matches!(&e, Error::Fenced(_)) {
+                                    self.fence_signal.trip(e.to_string());
+                                }
+                                return Err(e);
+                            }
+                        };
+                    self.bind_storage(&fenced)?;
+                }
+            }
+        }
+        let guard = self.guard();
+        let epoch_hook = self
+            .epoch_lease
+            .as_ref()
+            .map(crate::ice_marker::epoch_hook_for);
+        #[cfg(test)]
+        let interval_override = self.keeper_interval_override;
+        #[cfg(not(test))]
+        let interval_override = None;
         self.stop_keeper().await;
-        *self.keeper.lock().await = guard.start_keeper(&marker_names, None);
+        *self.keeper.lock().await = guard.start_keeper_with(
+            &marker_names,
+            epoch_hook,
+            self.fence_signal.clone(),
+            interval_override,
+        );
         self.names = Arc::new(names);
         self.delivered = Arc::new(delivered);
         self.field_ids = Arc::new(ids);
@@ -4134,6 +4675,7 @@ impl crate::sink::Sink for IcebergSink {
                 aborted: std::sync::atomic::AtomicBool::new(false),
                 tie_on,
                 done: self.done.clone(),
+                fence_signal: self.fence_signal.clone(),
             });
             slots.push(slot.clone());
             Ok(IcebergLoader {
@@ -4223,6 +4765,7 @@ impl crate::sink::Sink for IcebergSink {
         // an incomplete one has no completed object for `sweep` to reach.
         let prefix = format!("{}data/{}-", self.key_prefix, self.run_id);
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
+        let is_fenced = self.fence_signal.is_fenced();
         if self.is_cdc_bootstrap {
             if crate::shutdown::process_exit_requested() {
                 // Skip `drop_table` on shutdown: an empty 0-snapshot table is
@@ -4245,10 +4788,12 @@ impl crate::sink::Sink for IcebergSink {
                 }
                 return Ok(());
             }
-            if let Some(uuid) = self.created {
-                if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
-                    if m.metadata.uuid() == uuid && m.metadata.snapshots().next().is_none() {
-                        let _ = self.conn.drop_table(&self.table).await;
+            if !is_fenced {
+                if let Some(uuid) = self.created {
+                    if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
+                        if m.metadata.uuid() == uuid && m.metadata.snapshots().next().is_none() {
+                            let _ = self.conn.drop_table(&self.table).await;
+                        }
                     }
                 }
             }
@@ -4259,13 +4804,15 @@ impl crate::sink::Sink for IcebergSink {
         }
         s3.abort_stale_uploads(&prefix).await;
         sweep(&s3, &files).await;
-        if let Some(uuid) = self.created {
-            // Still ours (same uuid) and zero snapshots (ruling 6): this
-            // run's claim is held until the release below, so no peer can
-            // have committed into it. Best-effort, like the sweep.
-            if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
-                if m.metadata.uuid() == uuid && m.metadata.snapshots().next().is_none() {
-                    let _ = self.conn.drop_table(&self.table).await;
+        if !is_fenced {
+            if let Some(uuid) = self.created {
+                // Still ours (same uuid) and zero snapshots (ruling 6): this
+                // run's claim is held until the release below, so no peer can
+                // have committed into it. Best-effort, like the sweep.
+                if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
+                    if m.metadata.uuid() == uuid && m.metadata.snapshots().next().is_none() {
+                        let _ = self.conn.drop_table(&self.table).await;
+                    }
                 }
             }
         }
@@ -4274,9 +4821,20 @@ impl crate::sink::Sink for IcebergSink {
     }
 
     async fn finalize(&self, rows: u64, mode: Mode) -> Result<()> {
-        self.stop_keeper().await;
+        // Keep `MarkerKeeper` running through final commit on BOTH
+        // `ObjectStore` and `CatalogProperties`; `release()` / `discard()`
+        // stop and join it strictly before releasing the marker.
         let s3 = self.s3.clone().expect("prepare ran");
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
+        if let Err(e) = self.fence_signal.check() {
+            if self.is_cdc_bootstrap {
+                *self.done.lock().expect("done list") = files;
+            } else {
+                sweep(&s3, &files).await;
+                self.release().await;
+            }
+            return Err(e);
+        }
         if rows == 0 {
             if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
                 self.release_bounded(crate::shutdown::exit_remaining(
@@ -4344,13 +4902,16 @@ impl crate::sink::Sink for IcebergSink {
                 // The catalog might have landed the snapshot: sweeping its
                 // files would corrupt a live table. Orphans are the cheaper
                 // risk; a re-run settles it (review P0-5).
+                self.commit_unknown.store(true, Ordering::Release);
                 Err(e)
             }
             Err(e) => {
-                // The commit never happened — no snapshot references these
-                // objects; sweep them so a failed run leaves no stray bytes.
-                // (0.56.0 never swept the one merge delete object here.)
-                sweep(&s3, &files).await;
+                if !matches!(&e, Error::Fenced(_)) || !self.commit_unknown.load(Ordering::Acquire) {
+                    // The commit never happened — no snapshot references these
+                    // objects; sweep them so a failed run leaves no stray bytes.
+                    // (0.56.0 never swept the one merge delete object here.)
+                    sweep(&s3, &files).await;
+                }
                 Err(e)
             }
         };
@@ -4386,7 +4947,17 @@ impl IcebergSink {
                 snapshot_id: meta.current_snapshot_id(),
             },
         ];
-        match self.conn.commit_table(&self.table, &requirements, &updates).await {
+        let commit_try = {
+            let _cat_guard = if self.s3_tables_managed {
+                Some(self.cat_commit_mu.lock().await)
+            } else {
+                None
+            };
+            self.conn
+                .commit_table(&self.table, &requirements, &updates)
+                .await
+        };
+        match commit_try {
             Ok(CommitTry::Done) | Ok(CommitTry::Conflict) => {}
             Ok(CommitTry::Unknown(e)) | Err(e) => crate::progress::note(&format!(
                 "iceberg: could not store the bootstrapped watermark of {} ({e}); \
@@ -4434,6 +5005,13 @@ impl IcebergSink {
     async fn commit(&self, s3: &IceStorage, files: &[FileDone], mode: Mode) -> Result<CommitEnd> {
         let mut ambiguous = false;
         match self.commit_inner(s3, files, mode, &mut ambiguous).await {
+            Err(e @ Error::Fenced(_)) => {
+                self.fence_signal.trip(e.to_string());
+                if ambiguous {
+                    self.commit_unknown.store(true, Ordering::Release);
+                }
+                Err(e)
+            }
             Err(e) if ambiguous => Ok(CommitEnd::Unknown(e)),
             other => other,
         }
@@ -4502,6 +5080,15 @@ impl IcebergSink {
         // stays Unknown so the sweep never touches its files (round-2 §1.2).
         // The flag is the caller's, so a `?` exit is judged by it too (M-14).
         for attempt in 0..3u32 {
+            self.fence_signal.check()?;
+            if let Some(lease) = &self.epoch_lease {
+                if let Err(e) = crate::ice_marker::check_epoch_props(meta.properties(), lease) {
+                    if matches!(&e, Error::Fenced(_)) {
+                        self.fence_signal.trip(e.to_string());
+                    }
+                    return Err(e);
+                }
+            }
             // The files were written with the schema and spec the load began
             // with; another writer that evolved either since (a drop and a
             // re-add gives the column a new field id) would have readers see
@@ -4722,21 +5309,28 @@ impl IcebergSink {
             // A flipped bootstrap is a first incremental run: it seeds its own
             // state like any append, or run 2 must rebuild the watermark from
             // footer statistics — which a decimal cursor could not (M-34).
+            let mut set_props: HashMap<String, String> = HashMap::new();
             if mode != Mode::Replace || flipped {
                 if let Some(wm) = &new_wm {
                     let cursor_name = self
                         .cursor
                         .map(|(i, _)| self.names[i].clone())
                         .unwrap_or_default();
-                    let mut set = HashMap::from([
-                        (self.wm_prop(), wm.clone()),
-                        (self.cur_prop(), cursor_name),
-                    ]);
+                    set_props.insert(self.wm_prop(), wm.clone());
+                    set_props.insert(self.cur_prop(), cursor_name);
                     if mode == Mode::Merge {
-                        set.insert(self.tie_prop(), tie_render(merged_tie(files, numeric).1));
+                        set_props.insert(self.tie_prop(), tie_render(merged_tie(files, numeric).1));
                     }
-                    updates.push(TableUpdate::SetProperties { updates: set });
                 }
+            }
+            if let Some(lease) = &self.epoch_lease {
+                set_props.insert(
+                    crate::ice_marker::EPOCH_PROP_KEY.to_string(),
+                    lease.to_prop_value(),
+                );
+            }
+            if !set_props.is_empty() {
+                updates.push(TableUpdate::SetProperties { updates: set_props });
             }
             let requirements = vec![
                 TableRequirement::UuidMatch { uuid: meta.uuid() },
@@ -4752,11 +5346,22 @@ impl IcebergSink {
                 },
             ];
 
-            let commit_try = match self
-                .conn
-                .commit_table(&self.table, &requirements, &updates)
-                .await
-            {
+            // Serialize ONLY `CatalogProperties` (`s3_tables_managed`) commit
+            // attempts with marker renewals, releasing the mutex strictly
+            // before cleanup, reload, or retry backoff. `ObjectStore` never
+            // acquires this mutex so slow catalog commits never block S3/GCS
+            // marker renewals.
+            let commit_res = {
+                let _cat_guard = if self.s3_tables_managed {
+                    Some(self.cat_commit_mu.lock().await)
+                } else {
+                    None
+                };
+                self.conn
+                    .commit_table(&self.table, &requirements, &updates)
+                    .await
+            };
+            let commit_try = match commit_res {
                 Ok(t) => t,
                 Err(e) => {
                     // A definite refusal: THIS attempt did not land.
@@ -4801,6 +5406,16 @@ impl IcebergSink {
                         return Ok(CommitEnd::Done);
                     }
                     *ambiguous = true;
+                    if let Some(lease) = &self.epoch_lease {
+                        if let Err(fe) =
+                            crate::ice_marker::check_epoch_props(fresh.properties(), lease)
+                        {
+                            if matches!(&fe, Error::Fenced(_)) {
+                                self.fence_signal.trip(fe.to_string());
+                            }
+                            return Err(fe);
+                        }
+                    }
                     if attempt == 2 {
                         return Ok(CommitEnd::Unknown(e));
                     }
@@ -4823,6 +5438,14 @@ impl IcebergSink {
             // late-504 double-commit, review P0-5c).
             if tried.iter().any(|id| snapshot_landed(&meta, *id)) {
                 return Ok(CommitEnd::Done);
+            }
+            if let Some(lease) = &self.epoch_lease {
+                if let Err(fe) = crate::ice_marker::check_epoch_props(meta.properties(), lease) {
+                    if matches!(&fe, Error::Fenced(_)) {
+                        self.fence_signal.trip(fe.to_string());
+                    }
+                    return Err(fe);
+                }
             }
         }
         if *ambiguous {
@@ -5236,6 +5859,7 @@ pub(crate) async fn cdc_check_run_markers(
         IceGuardBackend::CatalogProperties {
             conn: conn.clone(),
             table: bare.to_string(),
+            commit_mu: None,
         }
     } else {
         IceGuardBackend::ObjectStore {
@@ -5250,6 +5874,7 @@ pub(crate) async fn cdc_check_run_markers(
         epoch: 0,
         catalog_scope: conn.catalog_scope(),
         created_etags: Arc::new(Mutex::new(HashMap::new())),
+        epoch_conn: None,
     };
     crate::guard::check_peers(&guard, bare, run, crate::guard::Mine::Keep).await
 }
@@ -5519,86 +6144,139 @@ pub(crate) async fn cdc_remove_bootstrap_pending(
     table: &str,
     source_id: &str,
 ) -> Result<Option<TableMetadata>> {
-    let Some(loaded) = conn.load_table(table).await? else {
-        return Ok(None);
-    };
-    let meta = loaded.metadata;
+    cdc_remove_bootstrap_pending_with_epoch(conn, table, source_id, None).await
+}
+
+pub(crate) async fn cdc_remove_bootstrap_pending_with_epoch(
+    conn: &IcebergConn,
+    table: &str,
+    source_id: &str,
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
+) -> Result<Option<TableMetadata>> {
     let key = bootstrap_pending_prop_for(source_id);
-    if meta
-        .properties()
-        .get(&key)
-        .is_none_or(|v| is_bootstrap_pending_closed(v))
-    {
-        return Ok(Some(meta));
-    }
-    let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
-    match conn
-        .commit_table_meta_status(
-            table,
-            &requirements,
-            &[TableUpdate::RemoveProperties {
-                removals: vec![key.clone()],
-            }],
-        )
-        .await?
-    {
-        CommitTryMetaStatus::Done(new_meta) => Ok(new_meta),
-        CommitTryMetaStatus::Conflict => Err(Error::Transfer(format!(
-            "log_based: iceberg bootstrap-pending close for '{table}' conflicted — \
-             was the table modified by another writer?"
-        ))),
-        CommitTryMetaStatus::Unknown { status: None, err } => Err(err),
-        CommitTryMetaStatus::Unknown {
-            status: Some(status),
-            err,
+    let max_attempts = if epoch_lease.is_some() { 3u32 } else { 1u32 };
+    let mut loaded_opt = conn.load_table(table).await?;
+    for attempt in 0..max_attempts {
+        let Some(loaded) = loaded_opt.take() else {
+            return Ok(None);
+        };
+        let meta = loaded.metadata;
+        if let Some(lease) = epoch_lease {
+            crate::ice_marker::check_epoch_props(meta.properties(), lease)?;
         }
-        | CommitTryMetaStatus::Rejected { status, err } => {
-            if !is_remove_props_permanent_4xx(status) {
-                return Err(err);
-            }
-            let mut updates = HashMap::with_capacity(1);
-            updates.insert(key, BOOTSTRAP_PENDING_CLOSED.to_string());
-            match conn
-                .commit_table_meta(table, &requirements, &[TableUpdate::SetProperties { updates }])
-                .await?
-            {
-                CommitTryMeta::Done(new_meta) => Ok(new_meta),
-                CommitTryMeta::Conflict => Err(Error::Transfer(format!(
-                    "log_based: iceberg bootstrap-pending close fallback for '{table}' conflicted — \
+        if meta
+            .properties()
+            .get(&key)
+            .is_none_or(|v| is_bootstrap_pending_closed(v))
+        {
+            return Ok(Some(meta));
+        }
+        let mut requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
+        if epoch_lease.is_some() {
+            requirements.push(TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: meta.current_snapshot_id(),
+            });
+        }
+        match conn
+            .commit_table_meta_status(
+                table,
+                &requirements,
+                &[TableUpdate::RemoveProperties {
+                    removals: vec![key.clone()],
+                }],
+            )
+            .await?
+        {
+            CommitTryMetaStatus::Done(new_meta) => return Ok(new_meta),
+            CommitTryMetaStatus::Conflict => {
+                if let Some(lease) = epoch_lease {
+                    let fresh = conn.load_table(table).await?.ok_or_else(|| {
+                        Error::Transfer(format!(
+                            "log_based: iceberg table '{table}' vanished during bootstrap-pending close"
+                        ))
+                    })?;
+                    crate::ice_marker::check_epoch_props(fresh.metadata.properties(), lease)?;
+                    if attempt + 1 < max_attempts {
+                        loaded_opt = Some(fresh);
+                        continue;
+                    }
+                }
+                return Err(Error::Transfer(format!(
+                    "log_based: iceberg bootstrap-pending close for '{table}' conflicted — \
                      was the table modified by another writer?"
-                ))),
-                CommitTryMeta::Unknown(e) => Err(e),
+                )));
+            }
+            CommitTryMetaStatus::Unknown { status: None, err } => return Err(err),
+            CommitTryMetaStatus::Unknown {
+                status: Some(status),
+                err,
+            }
+            | CommitTryMetaStatus::Rejected { status, err } => {
+                if !is_remove_props_permanent_4xx(status) {
+                    return Err(err);
+                }
+                let mut updates = HashMap::with_capacity(1);
+                updates.insert(key.clone(), BOOTSTRAP_PENDING_CLOSED.to_string());
+                match conn
+                    .commit_table_meta(
+                        table,
+                        &requirements,
+                        &[TableUpdate::SetProperties { updates }],
+                    )
+                    .await?
+                {
+                    CommitTryMeta::Done(new_meta) => return Ok(new_meta),
+                    CommitTryMeta::Conflict => {
+                        if let Some(lease) = epoch_lease {
+                            let fresh = conn.load_table(table).await?.ok_or_else(|| {
+                                Error::Transfer(format!(
+                                    "log_based: iceberg table '{table}' vanished during bootstrap-pending close fallback"
+                                ))
+                            })?;
+                            crate::ice_marker::check_epoch_props(
+                                fresh.metadata.properties(),
+                                lease,
+                            )?;
+                            if attempt + 1 < max_attempts {
+                                loaded_opt = Some(fresh);
+                                continue;
+                            }
+                        }
+                        return Err(Error::Transfer(format!(
+                            "log_based: iceberg bootstrap-pending close fallback for '{table}' conflicted — \
+                             was the table modified by another writer?"
+                        )));
+                    }
+                    CommitTryMeta::Unknown(e) => return Err(e),
+                }
             }
         }
     }
+    Err(Error::Transfer(format!(
+        "log_based: iceberg bootstrap-pending close for '{table}' conflicted 3 times"
+    )))
 }
 
 /// Batched props-only watermark commit for one Iceberg table — collapses
 /// bootstrap's `(main, mysnap-meta, mysql-cols, bootstrap-pending)` or
 /// multi-source marks into ONE catalog POST.
+///
+/// Steady-state CDC drain passes `epoch_lease = None` and NEVER checks
+/// `apitap.epoch`. Bootstrap finish passes `Some(lease)` and enforces the
+/// single-`meta` check + `RefSnapshotIdMatch` invariant with immediate
+/// `Error::Fenced` on epoch loss after 409 reload.
 pub(crate) async fn cdc_set_watermarks_with_props(
     conn: &IcebergConn,
     table: &str,
-    cached: Option<TableMetadata>,
+    mut cached: Option<TableMetadata>,
     marks: &[(String, String, u64)],
     extra_props: &[(String, String)],
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
 ) -> Result<Option<TableMetadata>> {
     if marks.is_empty() && extra_props.is_empty() {
         return Ok(None);
     }
-    let meta = match cached {
-        Some(m) => m,
-        None => conn
-            .load_table(table)
-            .await?
-            .map(|l| l.metadata)
-            .ok_or_else(|| {
-                Error::Transfer(format!(
-                    "log_based: iceberg table '{table}' is GONE — dropped mid-run? \
-                     The next run re-bootstraps with a full load"
-                ))
-            })?,
-    };
     let mut prop_updates = HashMap::with_capacity(marks.len() * 3 + extra_props.len());
     for (source_id, watermark, rows) in marks {
         prop_updates.insert(wm_prop_for(source_id), watermark.clone());
@@ -5611,21 +6289,65 @@ pub(crate) async fn cdc_set_watermarks_with_props(
     let updates = vec![TableUpdate::SetProperties {
         updates: prop_updates,
     }];
-    let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
-    match conn.commit_table_meta(table, &requirements, &updates).await? {
-        CommitTryMeta::Done(new_meta) => Ok(new_meta),
-        CommitTryMeta::Conflict => {
-            // UuidMatch only fails when the table was dropped and recreated —
-            // stamping an LSN onto a stranger's table would corrupt it.
-            Err(Error::Transfer(format!(
-                "log_based: iceberg watermark commit for '{table}' conflicted — \
-                 was the table replaced by another writer?"
-            )))
+    let max_attempts = if epoch_lease.is_some() { 3u32 } else { 1u32 };
+    for attempt in 0..max_attempts {
+        let meta = match cached.take() {
+            Some(m) => m,
+            None => conn
+                .load_table(table)
+                .await?
+                .map(|l| l.metadata)
+                .ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "log_based: iceberg table '{table}' is GONE — dropped mid-run? \
+                         The next run re-bootstraps with a full load"
+                    ))
+                })?,
+        };
+        if let Some(lease) = epoch_lease {
+            crate::ice_marker::check_epoch_props(meta.properties(), lease)?;
         }
-        // Props-only commit: no snapshot id exists to settle an ambiguous
-        // answer. Fail loudly; the caller's next run retries the stamp.
-        CommitTryMeta::Unknown(e) => Err(e),
+        let mut requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
+        if epoch_lease.is_some() {
+            requirements.push(TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: meta.current_snapshot_id(),
+            });
+        }
+        match conn.commit_table_meta(table, &requirements, &updates).await? {
+            CommitTryMeta::Done(new_meta) => return Ok(new_meta),
+            CommitTryMeta::Conflict => {
+                if let Some(lease) = epoch_lease {
+                    let fresh = conn
+                        .load_table(table)
+                        .await?
+                        .map(|l| l.metadata)
+                        .ok_or_else(|| {
+                            Error::Transfer(format!(
+                                "log_based: iceberg table '{table}' is GONE — dropped mid-run?"
+                            ))
+                        })?;
+                    crate::ice_marker::check_epoch_props(fresh.properties(), lease)?;
+                    if attempt + 1 < max_attempts {
+                        cached = Some(fresh);
+                        continue;
+                    }
+                }
+                // UuidMatch only fails when the table was dropped and recreated —
+                // stamping an LSN onto a stranger's table would corrupt it.
+                return Err(Error::Transfer(format!(
+                    "log_based: iceberg watermark commit for '{table}' conflicted — \
+                     was the table replaced by another writer?"
+                )));
+            }
+            // Props-only commit: no snapshot id exists to settle an ambiguous
+            // answer. Fail loudly; the caller's next run retries the stamp.
+            CommitTryMeta::Unknown(e) => return Err(e),
+        }
     }
+    Err(Error::Transfer(format!(
+        "log_based: iceberg watermark commit for '{table}' conflicted 3 times"
+    )))
 }
 
 pub(crate) async fn cdc_set_watermarks(
@@ -5634,7 +6356,7 @@ pub(crate) async fn cdc_set_watermarks(
     cached: Option<TableMetadata>,
     marks: &[(String, String, u64)],
 ) -> Result<Option<TableMetadata>> {
-    cdc_set_watermarks_with_props(conn, table, cached, marks, &[]).await
+    cdc_set_watermarks_with_props(conn, table, cached, marks, &[], None).await
 }
 
 #[allow(dead_code)]
@@ -5680,28 +6402,66 @@ pub(crate) async fn cdc_set_source_rel(
     table: &str,
     source_id: &str,
     relid: u32,
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
 ) -> Result<()> {
-    let meta = conn
-        .load_table(table)
-        .await?
-        .map(|l| l.metadata)
-        .ok_or_else(|| {
-            Error::Transfer(format!(
-                "log_based: iceberg table '{table}' is GONE — dropped mid-run?"
-            ))
-        })?;
     let updates = vec![TableUpdate::SetProperties {
         updates: HashMap::from([(relid_prop_for(source_id), relid.to_string())]),
     }];
-    let requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
-    match conn.commit_table(table, &requirements, &updates).await? {
-        CommitTry::Done => Ok(()),
-        CommitTry::Conflict => Err(Error::Transfer(format!(
-            "log_based: iceberg source-relid commit for '{table}' conflicted — \
-             was the table replaced by another writer?"
-        ))),
-        CommitTry::Unknown(e) => Err(e),
+    let max_attempts = if epoch_lease.is_some() { 3u32 } else { 1u32 };
+    let mut cached: Option<TableMetadata> = None;
+    for attempt in 0..max_attempts {
+        let meta = match cached.take() {
+            Some(m) => m,
+            None => conn
+                .load_table(table)
+                .await?
+                .map(|l| l.metadata)
+                .ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "log_based: iceberg table '{table}' is GONE — dropped mid-run?"
+                    ))
+                })?,
+        };
+        if let Some(lease) = epoch_lease {
+            crate::ice_marker::check_epoch_props(meta.properties(), lease)?;
+        }
+        let mut requirements = vec![TableRequirement::UuidMatch { uuid: meta.uuid() }];
+        if epoch_lease.is_some() {
+            requirements.push(TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: meta.current_snapshot_id(),
+            });
+        }
+        match conn.commit_table(table, &requirements, &updates).await? {
+            CommitTry::Done => return Ok(()),
+            CommitTry::Conflict => {
+                if let Some(lease) = epoch_lease {
+                    let fresh = conn
+                        .load_table(table)
+                        .await?
+                        .map(|l| l.metadata)
+                        .ok_or_else(|| {
+                            Error::Transfer(format!(
+                                "log_based: iceberg table '{table}' is GONE — dropped mid-run?"
+                            ))
+                        })?;
+                    crate::ice_marker::check_epoch_props(fresh.properties(), lease)?;
+                    if attempt + 1 < max_attempts {
+                        cached = Some(fresh);
+                        continue;
+                    }
+                }
+                return Err(Error::Transfer(format!(
+                    "log_based: iceberg source-relid commit for '{table}' conflicted — \
+                     was the table replaced by another writer?"
+                )));
+            }
+            CommitTry::Unknown(e) => return Err(e),
+        }
     }
+    Err(Error::Transfer(format!(
+        "log_based: iceberg source-relid commit for '{table}' conflicted 3 times"
+    )))
 }
 
 /// [`Delivered`] for a WAL column by its Postgres type OID — MUST agree with
@@ -5886,7 +6646,7 @@ pub(crate) async fn cdc_bind_or_evolve(
     let delivered =
         resolve_cdc_delivered(loaded.metadata.current_schema(), wal_cols, wal_oids, wal_delivered)?;
     let (updated, field_ids, field_required, evolved) =
-        evolve_or_conform_table(conn, table, loaded, wal_cols, &delivered).await?;
+        evolve_or_conform_table(conn, table, loaded, wal_cols, &delivered, None).await?;
     let LoadedTable {
         metadata: meta,
         vended,
@@ -7293,10 +8053,12 @@ pub(crate) struct SharedIceWriter {
     aborted: std::sync::atomic::AtomicBool,
     tie_on: bool,
     done: Arc<Mutex<Vec<FileDone>>>,
+    fence_signal: crate::ice_marker::FenceSignal,
 }
 
 impl SharedIceWriter {
     async fn drain_parts(&self) -> Result<()> {
+        self.fence_signal.check()?;
         let data_ready = self.data_out.has_ready();
         let key_ready = self.key_out.as_ref().is_some_and(|k| k.has_ready());
         if !data_ready && !key_ready {
@@ -7477,6 +8239,7 @@ impl crate::sink::Loader for IcebergLoader {
         &mut self,
         win: &[u8],
     ) -> Result<(usize, crate::wire::arrowcol::FramedPush)> {
+        self.slot.fence_signal.check()?;
         if let Some(plan) = &self.slot.pg_plan {
             use crate::wire::arrowcol::FramedPush;
             use crate::wire::bqparquet::PgStageStop;
@@ -7531,6 +8294,7 @@ impl crate::sink::Loader for IcebergLoader {
         &mut self,
         f: impl FnOnce(&mut ParquetEncoder) -> Result<(u64, R)>,
     ) -> Result<R> {
+        self.slot.fence_signal.check()?;
         let mut pq = self.slot.enc.lock().expect("iceberg parquet enc");
         let (rows, out) = f(&mut pq)?;
         drop(pq);
@@ -7539,10 +8303,12 @@ impl crate::sink::Loader for IcebergLoader {
     }
 
     async fn flush_parquet_parts(&mut self) -> Result<()> {
+        self.slot.fence_signal.check()?;
         self.slot.drain_parts().await
     }
 
     async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
+        self.slot.fence_signal.check()?;
         let rows = {
             let mut pq = self.slot.enc.lock().expect("iceberg parquet enc");
             pq.push_via_cursor(&mut self.cursor, &buf)?
@@ -7552,6 +8318,17 @@ impl crate::sink::Loader for IcebergLoader {
     }
 
     async fn finish(self) -> Result<u64> {
+        if let Err(e) = self.slot.fence_signal.check() {
+            self.slot.aborted.store(true, Ordering::Release);
+            let prev = self
+                .slot
+                .active_loaders
+                .fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                self.slot.abort_uploads().await;
+            }
+            return Err(e);
+        }
         self.slot
             .total_rows
             .fetch_add(self.own_rows, Ordering::AcqRel);
@@ -11073,6 +11850,7 @@ mod tests {
             epoch: 0,
             catalog_scope: "mock".into(),
             created_etags: Arc::new(Mutex::new(HashMap::new())),
+            epoch_conn: None,
         };
 
         let raw_name = "m1".to_string();
@@ -11111,10 +11889,14 @@ mod tests {
         objs.lock().unwrap().remove(full_key);
         let lost = renewer.renew(4).await.unwrap();
         assert!(
-            matches!(lost, RenewOutcome::Lost(_)),
-            "expected Lost after delete, got {lost:?}"
+            matches!(lost, RenewOutcome::MarkerRemoved(_)),
+            "expected MarkerRemoved after delete, got {lost:?}"
         );
-        assert_eq!(puts.lock().unwrap().len(), 5, "Lost must not resurrect marker");
+        assert_eq!(
+            puts.lock().unwrap().len(),
+            5,
+            "MarkerRemoved must not resurrect marker"
+        );
         assert!(!objs.lock().unwrap().contains_key(full_key));
 
         s3_task.abort();
@@ -11225,12 +12007,14 @@ mod tests {
             backend: IceGuardBackend::CatalogProperties {
                 conn: conn.clone(),
                 table: "orders".into(),
+                commit_mu: None,
             },
             label: "analytics.orders".into(),
             holder: "holder-cat".into(),
             epoch: 5,
             catalog_scope: conn.catalog_scope(),
             created_etags: Arc::new(Mutex::new(HashMap::new())),
+            epoch_conn: None,
         };
 
         let raw_name = "m1".to_string();
@@ -11277,7 +12061,7 @@ mod tests {
         let hook: CatalogEpochHook = Arc::new(|_props| Err("fenced by epoch 2".into()));
         let fenced_renewer = guard.make_renewer(&[raw_name], Some(hook)).unwrap();
         let outcome = fenced_renewer.renew(2).await.unwrap();
-        assert_eq!(outcome, RenewOutcome::Lost("fenced by epoch 2".into()));
+        assert_eq!(outcome, RenewOutcome::Fenced("fenced by epoch 2".into()));
         assert_eq!(
             commit_reqs.lock().unwrap().len(),
             commits_before,
@@ -11285,5 +12069,943 @@ mod tests {
         );
 
         cat_task.abort();
+    }
+
+    type MockTblState = (Vec<serde_json::Value>, Option<i64>, HashMap<String, String>);
+
+    #[derive(Clone, Default)]
+    struct MockConflictHook {
+        /// When set, the next `POST /tables/{t}` returns 409 and runs this state change.
+        kind: Arc<Mutex<Option<MockConflictKind>>>,
+    }
+
+    #[derive(Clone)]
+    enum MockConflictKind {
+        AdvanceEpoch(String),
+        AdvanceMainSnapshot { new_snap_id: i64 },
+    }
+
+    struct Commit2Mock {
+        cat_url: String,
+        s3_objs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        tables: Arc<Mutex<HashMap<String, MockTblState>>>,
+        events: Arc<Mutex<Vec<String>>>,
+        commit_bodies: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        commit_conflicts: Arc<AtomicU64>,
+        max_concurrent_commits: Arc<std::sync::atomic::AtomicUsize>,
+        commit_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        s3_renewals_during_commit: Arc<AtomicU64>,
+        conflict_hook: MockConflictHook,
+        create_409_props: Arc<Mutex<Option<HashMap<String, String>>>>,
+        commit_delay: Arc<Mutex<std::time::Duration>>,
+        fail_concurrent_commit_409: Arc<std::sync::atomic::AtomicBool>,
+        cat_task: tokio::task::JoinHandle<()>,
+        s3_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Commit2Mock {
+        fn drop(&mut self) {
+            self.cat_task.abort();
+            self.s3_task.abort();
+        }
+    }
+
+    async fn spawn_commit2_mock(bucket: &str) -> Commit2Mock {
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_port = s3_listener.local_addr().unwrap().port();
+        let s3_ep = format!("http://127.0.0.1:{s3_port}");
+        let s3_objs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let commit_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s3_renewals_during_commit = Arc::new(AtomicU64::new(0));
+        let etag_seq = Arc::new(AtomicU64::new(1));
+
+        let s3_objs_srv = Arc::clone(&s3_objs);
+        let s3_ev = Arc::clone(&events);
+        let s3_cif = Arc::clone(&commit_in_flight);
+        let s3_rdc = Arc::clone(&s3_renewals_during_commit);
+        let s3_etag = Arc::clone(&etag_seq);
+        let s3_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = s3_listener.accept().await {
+                let objs = Arc::clone(&s3_objs_srv);
+                let ev = Arc::clone(&s3_ev);
+                let cif = Arc::clone(&s3_cif);
+                let rdc = Arc::clone(&s3_rdc);
+                let eseq = Arc::clone(&s3_etag);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, query) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    let key = path.trim_start_matches('/');
+                    match req.method.as_str() {
+                        "GET" if query.contains("uploads") => {
+                            write_http_resp(
+                                &mut sock,
+                                "200 OK",
+                                &[],
+                                b"<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>",
+                            )
+                            .await;
+                        }
+                        "GET" if query.contains("list-type=2") => {
+                            let prefix = query
+                                .split('&')
+                                .find_map(|p| p.strip_prefix("prefix="))
+                                .and_then(|v| dec(v).ok())
+                                .unwrap_or_default();
+                            let bkt = key.trim_end_matches('/');
+                            let full_prefix = format!("{bkt}/{prefix}");
+                            let keys: Vec<String> = objs
+                                .lock()
+                                .unwrap()
+                                .keys()
+                                .filter(|k| k.starts_with(&full_prefix))
+                                .map(|k| {
+                                    k.strip_prefix(&format!("{bkt}/")).unwrap_or(k).to_string()
+                                })
+                                .collect();
+                            let mut xml =
+                                String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                            for k in keys {
+                                xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+                            }
+                            xml.push_str("</ListBucketResult>");
+                            write_http_resp(&mut sock, "200 OK", &[], xml.as_bytes()).await;
+                        }
+                        "GET" => {
+                            let found = objs.lock().unwrap().get(key).cloned();
+                            match found {
+                                Some(body) => {
+                                    let slice = if let Some(r) = req
+                                        .headers
+                                        .get("range")
+                                        .and_then(|v| v.strip_prefix("bytes="))
+                                        .and_then(|v| v.split_once('-'))
+                                    {
+                                        let start = r.0.parse::<usize>().unwrap_or(0).min(body.len());
+                                        let end = r
+                                            .1
+                                            .parse::<usize>()
+                                            .map(|e| (e + 1).min(body.len()))
+                                            .unwrap_or(body.len());
+                                        if start <= end {
+                                            &body[start..end]
+                                        } else {
+                                            &body[..]
+                                        }
+                                    } else {
+                                        &body[..]
+                                    };
+                                    write_http_resp(
+                                        &mut sock,
+                                        "200 OK",
+                                        &[("ETag", "\"etag-cur\"")],
+                                        slice,
+                                    )
+                                    .await;
+                                }
+                                None => {
+                                    write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                                }
+                            }
+                        }
+                        "PUT" => {
+                            ev.lock().unwrap().push(format!("S3 PUT {key}"));
+                            if key.contains("metadata/apitap-runs/")
+                                && cif.load(Ordering::SeqCst) > 0
+                            {
+                                rdc.fetch_add(1, Ordering::SeqCst);
+                            }
+                            objs.lock().unwrap().insert(key.to_string(), req.body);
+                            let n = eseq.fetch_add(1, Ordering::SeqCst);
+                            let etag = format!("\"etag-{n}\"");
+                            write_http_resp(&mut sock, "200 OK", &[("ETag", &etag)], b"").await;
+                        }
+                        "DELETE" => {
+                            ev.lock().unwrap().push(format!("S3 DELETE {key}"));
+                            objs.lock().unwrap().remove(key);
+                            write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                        }
+                        _ => {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cat_port = cat_listener.local_addr().unwrap().port();
+        let tables: Arc<Mutex<HashMap<String, MockTblState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let commit_bodies: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let commit_conflicts = Arc::new(AtomicU64::new(0));
+        let max_concurrent_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conflict_hook = MockConflictHook::default();
+        let create_409_props: Arc<Mutex<Option<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(None));
+        let commit_delay = Arc::new(Mutex::new(std::time::Duration::ZERO));
+        let fail_concurrent_commit_409 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bucket_s = bucket.to_string();
+
+        let tbl_srv = Arc::clone(&tables);
+        let ev_srv = Arc::clone(&events);
+        let cb_srv = Arc::clone(&commit_bodies);
+        let cc_srv = Arc::clone(&commit_conflicts);
+        let max_srv = Arc::clone(&max_concurrent_commits);
+        let cif_srv = Arc::clone(&commit_in_flight);
+        let ch_srv = conflict_hook.clone();
+        let c409_srv = Arc::clone(&create_409_props);
+        let delay_srv = Arc::clone(&commit_delay);
+        let fc_srv = Arc::clone(&fail_concurrent_commit_409);
+        let s3_ep_srv = s3_ep.clone();
+        let cat_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = cat_listener.accept().await {
+                let tbls = Arc::clone(&tbl_srv);
+                let ev = Arc::clone(&ev_srv);
+                let cb = Arc::clone(&cb_srv);
+                let cc = Arc::clone(&cc_srv);
+                let max_c = Arc::clone(&max_srv);
+                let cif = Arc::clone(&cif_srv);
+                let ch = ch_srv.clone();
+                let c409 = Arc::clone(&c409_srv);
+                let delay = Arc::clone(&delay_srv);
+                let fc = Arc::clone(&fc_srv);
+                let bkt = bucket_s.clone();
+                let s3_endpoint = s3_ep_srv.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, _q) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    let uuid_for = |t: &str| {
+                        let mut h: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+                        for b in t.bytes() {
+                            h = h.wrapping_mul(1099511628211).wrapping_add(b as u128);
+                        }
+                        uuid::Uuid::from_u128(h).to_string()
+                    };
+                    let cfg_json = serde_json::json!({
+                        "s3.endpoint": s3_endpoint,
+                        "s3.access-key-id": "AK",
+                        "s3.secret-access-key": "SK",
+                        "client.region": "us-east-1"
+                    });
+                    if req.method == "GET" && path.ends_with("/v1/config") {
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            b"{\"defaults\":{},\"overrides\":{}}",
+                        )
+                        .await;
+                    } else if req.method == "GET" && path.ends_with("/namespaces/analytics") {
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            b"{\"namespace\":[\"analytics\"]}",
+                        )
+                        .await;
+                    } else if req.method == "POST" && path.ends_with("/tables") {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let tname = v["name"].as_str().unwrap_or("orders").to_string();
+                        if let Some(existing_props) = c409.lock().unwrap().take() {
+                            ev.lock().unwrap().push(format!("CAT CREATE 409 {tname}"));
+                            tbls.lock()
+                                .unwrap()
+                                .insert(tname, (Vec::new(), None, existing_props));
+                            write_http_resp(
+                                &mut sock,
+                                "409 Conflict",
+                                &[("Content-Type", "application/json")],
+                                b"{\"error\":{\"code\":409,\"message\":\"already exists\"}}",
+                            )
+                            .await;
+                            return;
+                        }
+                        let mut props = HashMap::new();
+                        if let Some(obj) = v["properties"].as_object() {
+                            for (k, val) in obj {
+                                if let Some(s) = val.as_str() {
+                                    props.insert(k.clone(), s.to_string());
+                                }
+                            }
+                        }
+                        let loc = format!("s3://{bkt}/wh/{tname}");
+                        let uid = uuid_for(&tname);
+                        tbls.lock()
+                            .unwrap()
+                            .insert(tname.clone(), (Vec::new(), None, props.clone()));
+                        ev.lock().unwrap().push(format!("CAT CREATE {tname}"));
+                        let resp = serde_json::json!({
+                            "metadata": make_table_metadata_json(&loc, &uid, &[], None, &props),
+                            "config": cfg_json
+                        })
+                        .to_string();
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else if let Some(idx) = path.find("/tables/") {
+                        let tname = &path[idx + "/tables/".len()..];
+                        let loc = format!("s3://{bkt}/wh/{tname}");
+                        let uid = uuid_for(tname);
+                        match req.method.as_str() {
+                            "GET" => {
+                                let found = tbls.lock().unwrap().get(tname).cloned();
+                                match found {
+                                    Some(s) => {
+                                        let resp = serde_json::json!({
+                                            "metadata": make_table_metadata_json(&loc, &uid, &s.0, s.1, &s.2),
+                                            "config": cfg_json
+                                        })
+                                        .to_string();
+                                        write_http_resp(
+                                            &mut sock,
+                                            "200 OK",
+                                            &[("Content-Type", "application/json")],
+                                            resp.as_bytes(),
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}")
+                                            .await;
+                                    }
+                                }
+                            }
+                            "POST" => {
+                                let cur = cif.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_c.fetch_max(cur, Ordering::SeqCst);
+                                let d = *delay.lock().unwrap();
+                                if !d.is_zero() {
+                                    tokio::time::sleep(d).await;
+                                }
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&req.body).unwrap();
+                                cb.lock().unwrap().push((tname.to_string(), v.clone()));
+                                ev.lock().unwrap().push(format!("CAT POST {tname}"));
+                                if fc.load(Ordering::SeqCst) && cur > 1 {
+                                    cc.fetch_add(1, Ordering::SeqCst);
+                                    cif.fetch_sub(1, Ordering::SeqCst);
+                                    write_http_resp(
+                                        &mut sock,
+                                        "409 Conflict",
+                                        &[("Content-Type", "application/json")],
+                                        b"{\"error\":{\"code\":409,\"message\":\"concurrent commit\"}}",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let injected = ch.kind.lock().unwrap().take();
+                                if let Some(kind) = injected {
+                                    let mut map = tbls.lock().unwrap();
+                                    if let Some(s) = map.get_mut(tname) {
+                                        match kind {
+                                            MockConflictKind::AdvanceEpoch(val) => {
+                                                s.2.insert(
+                                                    crate::ice_marker::EPOCH_PROP_KEY.into(),
+                                                    val,
+                                                );
+                                            }
+                                            MockConflictKind::AdvanceMainSnapshot {
+                                                new_snap_id,
+                                            } => {
+                                                let mut snap = s.0.last().cloned().unwrap();
+                                                snap["snapshot-id"] =
+                                                    serde_json::json!(new_snap_id);
+                                                s.0.push(snap);
+                                                s.1 = Some(new_snap_id);
+                                            }
+                                        }
+                                    }
+                                    drop(map);
+                                    cc.fetch_add(1, Ordering::SeqCst);
+                                    cif.fetch_sub(1, Ordering::SeqCst);
+                                    write_http_resp(
+                                        &mut sock,
+                                        "409 Conflict",
+                                        &[("Content-Type", "application/json")],
+                                        b"{\"error\":{\"code\":409,\"message\":\"conflict\"}}",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let resp = {
+                                    let mut map = tbls.lock().unwrap();
+                                    let s = map.entry(tname.to_string()).or_default();
+                                    apply_mock_commit(s, &req.body);
+                                    serde_json::json!({
+                                        "metadata": make_table_metadata_json(&loc, &uid, &s.0, s.1, &s.2)
+                                    })
+                                    .to_string()
+                                };
+                                cif.fetch_sub(1, Ordering::SeqCst);
+                                write_http_resp(
+                                    &mut sock,
+                                    "200 OK",
+                                    &[("Content-Type", "application/json")],
+                                    resp.as_bytes(),
+                                )
+                                .await;
+                            }
+                            "DELETE" => {
+                                ev.lock().unwrap().push(format!("CAT DELETE {tname}"));
+                                tbls.lock().unwrap().remove(tname);
+                                write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                            }
+                            _ => write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await,
+                        }
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    }
+                });
+            }
+        });
+
+        Commit2Mock {
+            cat_url: format!("iceberg+http://127.0.0.1:{cat_port}/analytics?auth=none"),
+            s3_objs,
+            tables,
+            events,
+            commit_bodies,
+            commit_conflicts,
+            max_concurrent_commits,
+            commit_in_flight,
+            s3_renewals_during_commit,
+            conflict_hook,
+            create_409_props,
+            commit_delay,
+            fail_concurrent_commit_409,
+            cat_task,
+            s3_task,
+        }
+    }
+
+    #[tokio::test]
+    async fn epoch_fence_commit_on_empty_and_populated_table_and_409_semantics() {
+        use crate::ice_marker::{EpochLease, RunMarkerV2, EPOCH_PROP_KEY, OBJECT_STORE_RENEW_SECS};
+        use crate::sink::{Loader, Sink};
+
+        let mock = spawn_commit2_mock("my-bkt").await;
+        let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let (plan, lane) = simple_ice_plan_and_lane();
+
+        // A. Empty 0-snapshot table.
+        mock.tables
+            .lock()
+            .unwrap()
+            .insert("t_empty".into(), (Vec::new(), None, HashMap::new()));
+        let lease_empty = EpochLease::new(2, "h-new").unwrap();
+        let fenced_empty = fence_table_epoch(&conn, "t_empty", &lease_empty)
+            .await
+            .unwrap();
+        assert_eq!(
+            fenced_empty.metadata.properties().get(EPOCH_PROP_KEY).map(String::as_str),
+            Some("2:h-new")
+        );
+        {
+            let bodies = mock.commit_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0].0, "t_empty");
+            let reqs = bodies[0].1["requirements"].as_array().unwrap();
+            assert!(reqs.iter().any(|r| r["type"] == "assert-table-uuid"));
+            let ref_req = reqs
+                .iter()
+                .find(|r| r["type"] == "assert-ref-snapshot-id")
+                .expect("RefSnapshotIdMatch required");
+            assert_eq!(ref_req["ref"], "main");
+            assert!(ref_req.get("snapshot-id").is_none_or(|v| v.is_null()));
+            let upds = bodies[0].1["updates"].as_array().unwrap();
+            let add_snap = upds
+                .iter()
+                .find(|u| u["action"] == "add-snapshot")
+                .expect("AddSnapshot required");
+            assert_eq!(add_snap["snapshot"]["summary"]["operation"], "append");
+            assert_eq!(
+                add_snap["snapshot"]["summary"]["added-data-files"],
+                "0"
+            );
+            assert!(upds.iter().any(|u| u["action"] == "set-snapshot-ref"));
+            let set_p = upds
+                .iter()
+                .find(|u| u["action"] == "set-properties")
+                .expect("SetProperties required");
+            assert_eq!(set_p["updates"][EPOCH_PROP_KEY], "2:h-new");
+        }
+
+        // B. Populated table (1 real data snapshot -> manifest preserved).
+        let run1 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink = IcebergSink::bind(conn.clone(), "t_pop", shape, &run1).unwrap();
+        sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut loader = sink.loader().await.unwrap();
+        loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+        assert_eq!(loader.finish().await.unwrap(), 1);
+        sink.finalize(1, Mode::Replace).await.unwrap();
+        let snap1_id = mock.tables.lock().unwrap()["t_pop"].1.unwrap();
+
+        let bodies_before_pop_fence = mock.commit_bodies.lock().unwrap().len();
+        let lease_pop = EpochLease::new(3, "h-pop").unwrap();
+        let fenced_pop = fence_table_epoch(&conn, "t_pop", &lease_pop)
+            .await
+            .unwrap();
+        let fence_snap = fenced_pop.metadata.current_snapshot().unwrap();
+        let fence_list_key = uri_key(fence_snap.manifest_list()).unwrap();
+        let fence_list_bytes = mock.s3_objs.lock().unwrap()[&format!("my-bkt/{fence_list_key}")].clone();
+        let parsed_list =
+            ManifestList::parse_with_version(&fence_list_bytes, fenced_pop.metadata.format_version())
+                .unwrap();
+        assert_eq!(parsed_list.entries().len(), 1, "existing manifest must be carried over");
+        {
+            let bodies = mock.commit_bodies.lock().unwrap();
+            let reqs = bodies[bodies_before_pop_fence].1["requirements"].as_array().unwrap();
+            let ref_req = reqs
+                .iter()
+                .find(|r| r["type"] == "assert-ref-snapshot-id")
+                .unwrap();
+            assert_eq!(ref_req["snapshot-id"], serde_json::json!(snap1_id));
+        }
+
+        // C. 409 Conflict where rival advanced apitap.epoch -> immediate Error::Fenced, NO retry.
+        let bodies_before_c = mock.commit_bodies.lock().unwrap().len();
+        *mock.conflict_hook.kind.lock().unwrap() =
+            Some(MockConflictKind::AdvanceEpoch("99:rival".into()));
+        let err = fence_table_epoch(&conn, "t_pop", &EpochLease::new(4, "h-lose").unwrap())
+            .await
+            .err()
+            .expect("must fence");
+        assert!(matches!(err, Error::Fenced(_)), "expected Fenced, got {err:?}");
+        assert_eq!(
+            mock.commit_bodies.lock().unwrap().len(),
+            bodies_before_c + 1,
+            "fenced 409 must not issue a second commit retry"
+        );
+
+        // D. 409 Conflict where main advanced WITHOUT losing apitap.epoch -> reload & retry succeeds.
+        mock.tables
+            .lock()
+            .unwrap()
+            .get_mut("t_pop")
+            .unwrap()
+            .2
+            .insert(EPOCH_PROP_KEY.into(), "3:h-pop".into());
+        let bodies_before_d = mock.commit_bodies.lock().unwrap().len();
+        *mock.conflict_hook.kind.lock().unwrap() =
+            Some(MockConflictKind::AdvanceMainSnapshot { new_snap_id: 9999 });
+        let fenced_retry = fence_table_epoch(&conn, "t_pop", &EpochLease::new(4, "h-win").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            fenced_retry.metadata.properties().get(EPOCH_PROP_KEY).map(String::as_str),
+            Some("4:h-win")
+        );
+        {
+            let bodies = mock.commit_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), bodies_before_d + 2);
+            let retry_reqs = bodies[bodies_before_d + 1].1["requirements"].as_array().unwrap();
+            let ref_req = retry_reqs
+                .iter()
+                .find(|r| r["type"] == "assert-ref-snapshot-id")
+                .unwrap();
+            assert_eq!(ref_req["snapshot-id"], serde_json::json!(9999));
+        }
+
+        // E. compute_group_next_epoch across existing tables, missing table (=0), and v:2 marker.
+        let m7 = RunMarkerV2::new("other", 7, 1, OBJECT_STORE_RENEW_SECS).unwrap();
+        mock.s3_objs.lock().unwrap().insert(
+            "my-bkt/wh/t_empty/metadata/apitap-runs/m1".into(),
+            m7.to_json_bytes(),
+        );
+        let next = compute_group_next_epoch(&conn, &["t_pop", "t_missing", "t_empty"])
+            .await
+            .unwrap();
+        assert_eq!(next, 8);
+    }
+
+    #[tokio::test]
+    async fn create_table_409_own_holder_fenced_and_won_paths() {
+        use crate::ice_marker::{EpochLease, EPOCH_PROP_KEY};
+        use crate::sink::{Loader, Sink};
+
+        let mock = spawn_commit2_mock("my-bkt").await;
+        let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let (plan, lane) = simple_ice_plan_and_lane();
+
+        // (a) Own (epoch, holder) on 409 -> proceeds without extra fence commit.
+        *mock.create_409_props.lock().unwrap() =
+            Some(HashMap::from([(EPOCH_PROP_KEY.into(), "5:own-holder".into())]));
+        let run_a = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink_a = IcebergSink::bind(conn.clone(), "t_own", shape, &run_a).unwrap();
+        sink_a.set_epoch_lease(EpochLease::new(5, "own-holder").unwrap());
+        sink_a.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut la = sink_a.loader().await.unwrap();
+        la.send(pgcopy_int_text_rows(&[(1, "a")])).await.unwrap();
+        assert_eq!(la.finish().await.unwrap(), 1);
+        sink_a.finalize(1, Mode::Replace).await.unwrap();
+        assert_eq!(
+            mock.tables.lock().unwrap()["t_own"].0.len(),
+            1,
+            "own-holder 409 must not add a redundant fence snapshot"
+        );
+
+        // (b) Higher or equal other holder on 409 -> immediate Error::Fenced, zero copy/drop.
+        for rival in ["6:rival", "5:rival"] {
+            mock.events.lock().unwrap().clear();
+            *mock.create_409_props.lock().unwrap() =
+                Some(HashMap::from([(EPOCH_PROP_KEY.into(), rival.into())]));
+            let run_b = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+            let tbl = if rival.starts_with('6') { "t_hi" } else { "t_eq" };
+            let mut sink_b = IcebergSink::bind(conn.clone(), tbl, shape, &run_b).unwrap();
+            sink_b.set_epoch_lease(EpochLease::new(5, "me").unwrap());
+            let err = sink_b
+                .prepare(&plan, &lane, false, Mode::Replace)
+                .await
+                .err()
+                .expect("rival 409 must fence");
+            assert!(matches!(err, Error::Fenced(_)), "expected Fenced for {rival}, got {err:?}");
+            let ev = mock.events.lock().unwrap().clone();
+            assert!(!ev.iter().any(|e| e.starts_with("S3 PUT")), "{ev:?}");
+            assert!(!ev.iter().any(|e| e.starts_with("CAT DELETE")), "{ev:?}");
+        }
+
+        // (c) Lower/absent epoch on 409 -> fence commit runs BEFORE own marker & copy.
+        mock.events.lock().unwrap().clear();
+        *mock.create_409_props.lock().unwrap() =
+            Some(HashMap::from([(EPOCH_PROP_KEY.into(), "3:old".into())]));
+        let run_c = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink_c = IcebergSink::bind(conn.clone(), "t_won", shape, &run_c).unwrap();
+        sink_c.set_epoch_lease(EpochLease::new(5, "winner").unwrap());
+        sink_c.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut lc = sink_c.loader().await.unwrap();
+        lc.send(pgcopy_int_text_rows(&[(2, "b")])).await.unwrap();
+        assert_eq!(lc.finish().await.unwrap(), 1);
+        sink_c.finalize(1, Mode::Replace).await.unwrap();
+
+        let ev = mock.events.lock().unwrap().clone();
+        let fence_pos = ev.iter().position(|e| e == "CAT POST t_won").unwrap();
+        let marker_pos = ev
+            .iter()
+            .position(|e| e.starts_with("S3 PUT ") && e.contains("t_won/metadata/apitap-runs/"))
+            .unwrap();
+        assert!(
+            fence_pos < marker_pos,
+            "fence must precede own marker write: {ev:?}"
+        );
+        let tbls = mock.tables.lock().unwrap();
+        let st = &tbls["t_won"];
+        assert_eq!(st.0.len(), 2, "fence snapshot + data snapshot");
+        assert_eq!(st.2.get(EPOCH_PROP_KEY).map(String::as_str), Some("5:winner"));
+    }
+
+    #[tokio::test]
+    async fn keeper_fenced_aborts_inflight_loader_early_while_marker_removed_does_not() {
+        use crate::ice_marker::EPOCH_PROP_KEY;
+        use crate::sink::{Loader, Sink};
+
+        let mock = spawn_commit2_mock("mock--table-s3").await;
+        let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let (plan, lane) = simple_ice_plan_and_lane();
+
+        // Part A: apitap.epoch superseded -> keeper trips FenceSignal -> loader aborts early with Fenced.
+        let run_a = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink_a = IcebergSink::bind(conn.clone(), "t_fence", shape, &run_a).unwrap();
+        sink_a.keeper_interval_override = Some(std::time::Duration::from_millis(12));
+        sink_a.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut la = sink_a.loader().await.unwrap();
+        mock.tables
+            .lock()
+            .unwrap()
+            .get_mut("t_fence")
+            .unwrap()
+            .2
+            .insert(EPOCH_PROP_KEY.into(), "99:taker".into());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !sink_a.fence_signal.is_fenced() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(sink_a.fence_signal.is_fenced(), "keeper must trip fence_signal");
+        let err = la
+            .send(pgcopy_int_text_rows(&[(1, "late")]))
+            .await
+            .expect_err("loader must abort early when fenced");
+        assert!(matches!(err, Error::Fenced(_)), "expected Fenced, got {err:?}");
+        let _ = la.abort(err).await;
+        sink_a.discard().await.unwrap();
+        assert!(
+            !mock
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == "CAT DELETE t_fence"),
+            "fenced discard must never drop table"
+        );
+
+        // Part B: marker property removed WITHOUT epoch loss -> copy continues and commits cleanly.
+        let run_b = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink_b = IcebergSink::bind(conn, "t_rm", shape, &run_b).unwrap();
+        sink_b.keeper_interval_override = Some(std::time::Duration::from_millis(12));
+        sink_b.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut lb = sink_b.loader().await.unwrap();
+        mock.tables
+            .lock()
+            .unwrap()
+            .get_mut("t_rm")
+            .unwrap()
+            .2
+            .retain(|k, _| !k.starts_with(RUN_CLAIM_PROP_PREFIX));
+        let deadline_b = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let removed = sink_b
+                .keeper
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|k| k.is_marker_removed());
+            if removed || tokio::time::Instant::now() >= deadline_b {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!sink_b.fence_signal.is_fenced(), "MarkerRemoved must not fence copy");
+        lb.send(pgcopy_int_text_rows(&[(1, "ok")])).await.unwrap();
+        assert_eq!(lb.finish().await.unwrap(), 1);
+        sink_b.finalize(1, Mode::Replace).await.unwrap();
+        assert_eq!(mock.tables.lock().unwrap()["t_rm"].0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn catalog_properties_renewals_succeed_across_replace_append_and_merge() {
+        use crate::ice_marker::{parse_run_marker, EPOCH_PROP_KEY};
+        use crate::sink::{Loader, Sink};
+
+        let mock = spawn_commit2_mock("mock--table-s3").await;
+        let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let (mut plan, lane) = simple_ice_plan_and_lane();
+        mock.fail_concurrent_commit_409.store(true, Ordering::SeqCst);
+
+        let wait_renew = |tables: Arc<Mutex<HashMap<String, MockTblState>>>| async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let renewed = tables
+                    .lock()
+                    .unwrap()
+                    .get("orders")
+                    .is_some_and(|s| {
+                        s.2.iter().any(|(k, v)| {
+                            k.starts_with(RUN_CLAIM_PROP_PREFIX)
+                                && parse_run_marker(v).as_v2().is_some_and(|m| m.seq >= 1)
+                        })
+                    });
+                if renewed {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for CatalogProperties renewal"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+
+        // Full load (Mode::Replace)
+        let r1 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut s1 = IcebergSink::bind(conn.clone(), "orders", shape, &r1).unwrap();
+        s1.keeper_interval_override = Some(std::time::Duration::from_millis(12));
+        s1.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        wait_renew(Arc::clone(&mock.tables)).await;
+        let mut l1 = s1.loader().await.unwrap();
+        l1.send(pgcopy_int_text_rows(&[(1, "a"), (2, "b")])).await.unwrap();
+        assert_eq!(l1.finish().await.unwrap(), 2);
+        s1.finalize(2, Mode::Replace).await.unwrap();
+        let saved_epoch = mock.tables.lock().unwrap()["orders"]
+            .2
+            .get(EPOCH_PROP_KEY)
+            .cloned()
+            .expect("Replace must persist apitap.epoch");
+
+        // Append (Mode::Append)
+        let r2 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+        let mut s2 = IcebergSink::bind(conn.clone(), "orders", shape, &r2).unwrap();
+        s2.keeper_interval_override = Some(std::time::Duration::from_millis(12));
+        let ds2 = s2.dest_state(&mut plan, Mode::Append, "id", "src1").await.unwrap();
+        assert_eq!(ds2.watermark.as_deref(), Some("2"));
+        s2.prepare(&plan, &lane, false, Mode::Append).await.unwrap();
+        wait_renew(Arc::clone(&mock.tables)).await;
+        let mut l2 = s2.loader().await.unwrap();
+        l2.send(pgcopy_int_text_rows(&[(3, "c")])).await.unwrap();
+        assert_eq!(l2.finish().await.unwrap(), 1);
+        s2.finalize(1, Mode::Append).await.unwrap();
+
+        // Merge (Mode::Merge)
+        let r3 = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+        let mut s3 = IcebergSink::bind(conn, "orders", shape, &r3).unwrap();
+        s3.keeper_interval_override = Some(std::time::Duration::from_millis(12));
+        let ds3 = s3.dest_state(&mut plan, Mode::Merge, "id", "src1").await.unwrap();
+        assert_eq!(ds3.watermark.as_deref(), Some("3"));
+        s3.prepare(&plan, &lane, false, Mode::Merge).await.unwrap();
+        wait_renew(Arc::clone(&mock.tables)).await;
+        let mut l3 = s3.loader().await.unwrap();
+        l3.send(pgcopy_int_text_rows(&[(3, "c2"), (4, "d")])).await.unwrap();
+        assert_eq!(l3.finish().await.unwrap(), 2);
+        s3.finalize(2, Mode::Merge).await.unwrap();
+
+        let tbls = mock.tables.lock().unwrap();
+        let st = &tbls["orders"];
+        assert_eq!(st.0.len(), 3);
+        assert_eq!(st.2.get(EPOCH_PROP_KEY), Some(&saved_epoch));
+        assert!(!st.2.keys().any(|k| k.starts_with(RUN_CLAIM_PROP_PREFIX)));
+        assert_eq!(mock.commit_conflicts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn steady_state_cdc_drain_ignores_higher_apitap_epoch() {
+        use crate::ice_marker::{EpochLease, EPOCH_PROP_KEY};
+
+        let mock = spawn_commit2_mock("my-bkt").await;
+        mock.tables.lock().unwrap().insert(
+            "orders".into(),
+            (
+                Vec::new(),
+                None,
+                HashMap::from([(EPOCH_PROP_KEY.into(), "99:resync-holder".into())]),
+            ),
+        );
+        let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
+
+        // Steady-state CDC (`epoch_lease = None`) MUST succeed despite higher epoch.
+        cdc_set_watermarks_with_props(
+            &conn,
+            "orders",
+            None,
+            &[("src1".into(), "100".into(), 5)],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        cdc_set_source_rel(&conn, "orders", "src1", 12345, None)
+            .await
+            .unwrap();
+
+        // Bootstrap finish carrying an older epoch MUST fail immediately with Error::Fenced.
+        let old = EpochLease::new(5, "old-boot").unwrap();
+        let err = cdc_set_watermarks_with_props(
+            &conn,
+            "orders",
+            None,
+            &[("src1".into(), "101".into(), 6)],
+            &[],
+            Some(&old),
+        )
+        .await
+        .expect_err("old bootstrap lease must be fenced");
+        assert!(matches!(err, Error::Fenced(_)), "expected Fenced, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn catalog_props_mutex_serializes_without_409_and_object_store_unblocked_during_slow_commit() {
+        use crate::sink::{Loader, Sink};
+
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let (plan, lane) = simple_ice_plan_and_lane();
+
+        // Part A: CatalogProperties serializes per-attempt commit_table and renewal with zero 409s.
+        // Keep keeper interval (60ms) > 2 * commit_delay (15ms) so a renewal waiting on
+        // the per-attempt mutex never hits its own per-renewal timeout.
+        let mock_cat = spawn_commit2_mock("mock--table-s3").await;
+        mock_cat.fail_concurrent_commit_409.store(true, Ordering::SeqCst);
+        *mock_cat.commit_delay.lock().unwrap() = std::time::Duration::from_millis(15);
+        let conn_cat = IcebergConn::parse(&mock_cat.cat_url).await.unwrap();
+        let run_cat = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink_cat = IcebergSink::bind(conn_cat, "orders", shape, &run_cat).unwrap();
+        sink_cat.keeper_interval_override = Some(std::time::Duration::from_millis(60));
+        sink_cat.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut lc = sink_cat.loader().await.unwrap();
+        lc.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+        assert_eq!(lc.finish().await.unwrap(), 1);
+        let renew_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mock_cat.commit_bodies.lock().unwrap().len() < 2
+            && tokio::time::Instant::now() < renew_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(mock_cat.commit_bodies.lock().unwrap().len() >= 2);
+        // Sleep ~45ms so the second renewal tick overlaps with finalize()'s commit_table.
+        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+        sink_cat.finalize(1, Mode::Replace).await.unwrap();
+        assert_eq!(mock_cat.commit_conflicts.load(Ordering::SeqCst), 0);
+        assert_eq!(mock_cat.max_concurrent_commits.load(Ordering::SeqCst), 1);
+        assert!(mock_cat.commit_bodies.lock().unwrap().len() >= 3);
+        assert!(sink_cat.keeper.lock().await.is_none());
+        assert!(
+            !mock_cat.tables.lock().unwrap()["orders"]
+                .2
+                .keys()
+                .any(|k| k.starts_with(RUN_CLAIM_PROP_PREFIX))
+        );
+
+        // Part B: ObjectStore marker renewals proceed unimpeded during a slow catalog commit.
+        let mock_obj = spawn_commit2_mock("my-bkt").await;
+        *mock_obj.commit_delay.lock().unwrap() = std::time::Duration::from_millis(150);
+        let conn_obj = IcebergConn::parse(&mock_obj.cat_url).await.unwrap();
+        let run_obj = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let mut sink_obj = IcebergSink::bind(conn_obj, "orders", shape, &run_obj).unwrap();
+        sink_obj.keeper_interval_override = Some(std::time::Duration::from_millis(15));
+        sink_obj.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut lo = sink_obj.loader().await.unwrap();
+        lo.send(pgcopy_int_text_rows(&[(1, "beta")])).await.unwrap();
+        assert_eq!(lo.finish().await.unwrap(), 1);
+        sink_obj.finalize(1, Mode::Replace).await.unwrap();
+        assert!(
+            mock_obj.s3_renewals_during_commit.load(Ordering::SeqCst) >= 2,
+            "ObjectStore renewals must not be blocked by slow catalog commits (got {})",
+            mock_obj.s3_renewals_during_commit.load(Ordering::SeqCst)
+        );
+        assert!(sink_obj.keeper.lock().await.is_none());
+        assert!(
+            !mock_obj
+                .s3_objs
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| k.contains("metadata/apitap-runs/"))
+        );
     }
 }

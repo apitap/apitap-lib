@@ -396,10 +396,21 @@ pub(crate) async fn close_bootstrap_pending_strict(
     ice: &IceDest,
     items: &[(String, String)],
 ) -> Result<()> {
+    close_bootstrap_pending_strict_fenced(ice, items, None).await
+}
+
+pub(crate) async fn close_bootstrap_pending_strict_fenced(
+    ice: &IceDest,
+    items: &[(String, String)],
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
+) -> Result<()> {
     use futures::stream::StreamExt as _;
     let conc = ice_meta_concurrency(items.iter().map(|(dt, _)| dt.as_str()));
     let results: Vec<Result<()>> = futures::stream::iter(items.iter())
-        .map(|(dt, sid)| async move { ice.remove_bootstrap_pending(dt, sid).await })
+        .map(|(dt, sid)| async move {
+            ice.remove_bootstrap_pending_fenced(dt, sid, epoch_lease)
+                .await
+        })
         .buffer_unordered(conc)
         .collect()
         .await;
@@ -409,14 +420,27 @@ pub(crate) async fn close_bootstrap_pending_strict(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) async fn set_source_rels_parallel(
     ice: &IceDest,
     items: &[(String, String, u32)],
 ) -> Result<()> {
+    set_source_rels_parallel_fenced(ice, items, None).await
+}
+
+pub(crate) async fn set_source_rels_parallel_fenced(
+    ice: &IceDest,
+    items: &[(String, String, u32)],
+    epoch_lease: Option<&crate::ice_marker::EpochLease>,
+) -> Result<()> {
     use futures::stream::StreamExt as _;
     let conc = ice_meta_concurrency(items.iter().map(|(dt, _, _)| dt.as_str()));
     let results: Vec<Result<()>> = futures::stream::iter(items.iter())
-        .map(|(dt, sid, relid)| async move { ice.store().set_source_rel(dt, sid, *relid).await })
+        .map(|(dt, sid, relid)| async move {
+            ice.store()
+                .set_source_rel_fenced(dt, sid, *relid, epoch_lease)
+                .await
+        })
         .buffer_unordered(conc)
         .collect()
         .await;
