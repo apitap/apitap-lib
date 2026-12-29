@@ -492,7 +492,7 @@ impl<L: Loader> Pipes<L> {
         Fut: Future<Output = Result<L>>,
     {
         let latch = Latch::with_bootstrap(bootstrap);
-        let mut pipes = Vec::with_capacity(n);
+        let mut pipes: Vec<Pipe<L>> = Vec::with_capacity(n);
         for _ in 0..n {
             if latch.is_set() {
                 for mut p in pipes {

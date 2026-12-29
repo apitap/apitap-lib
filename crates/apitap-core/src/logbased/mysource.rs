@@ -4336,7 +4336,7 @@ fn filter_applicability_result<E: std::fmt::Display>(
 /// Load `ID -> CHARACTER_SET_NAME` from `information_schema.collations` (and
 /// `information_schema.COLLATION_CHARACTER_SET_APPLICABILITY` on MariaDB 11.4+
 /// where `uca1400` mappings carry `ID`).
-pub(crate) async fn load_collation_cache(pool: &MySqlPool) -> Result<HashMap<u32, String>> {
+pub(crate) async fn load_collation_cache(pool: &sqlx::MySqlPool) -> Result<HashMap<u32, String>> {
     let rows: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
         "SELECT CAST(ID AS SIGNED), CAST(CHARACTER_SET_NAME AS CHAR) \
          FROM information_schema.collations \
@@ -4503,7 +4503,7 @@ fn apply_raw_charset_tlv_with_cache(
 /// continue cleanly as in `0.75.21`.
 async fn stamp_table_map_charsets(
     sess: &mut MySession,
-    pool: &MySqlPool,
+    pool: &sqlx::MySqlPool,
     q: &str,
     map: &mut bl::TableMap,
     schema_names: &[String],
@@ -11526,7 +11526,7 @@ mod tests {
             file: start_file.clone(),
             tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
             raw_binlog: true,
-            is_mariadb,
+            is_mariadb: false,
             ..Default::default()
         };
         let out = drain_binlog(&mut w, &pool, &mut sess, start_u, stop_u, 30, 16 << 20, false, None)
@@ -11602,7 +11602,7 @@ mod tests {
             file: alt_file.clone(),
             tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
             raw_binlog: true,
-            is_mariadb,
+            is_mariadb: false,
             ..Default::default()
         };
         sess2.live_cols.insert(
@@ -11894,7 +11894,7 @@ mod tests {
             raw_binlog: true,
             ..Default::default()
         };
-        let ev39_err = drain_binlog(
+        let ev39_err = match drain_binlog(
             &mut w3,
             &pool,
             &mut sess3,
@@ -11906,8 +11906,10 @@ mod tests {
             None,
         )
         .await
-        .expect_err("drain_binlog must refuse PARTIAL_UPDATE_ROWS_EVENT (39)")
-        .to_string();
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("drain_binlog must refuse PARTIAL_UPDATE_ROWS_EVENT (39)"),
+        };
         assert!(
             ev39_err.contains("event type 39") && ev39_err.contains("partial JSON"),
             "unexpected event 39 error: {ev39_err}"
