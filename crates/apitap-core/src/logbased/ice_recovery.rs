@@ -1140,9 +1140,15 @@ mod tests {
         p2.push((Box::leak(bootstrap_pending_prop_for("s2").into_boxed_str()), mk2));
         let (url, st) = mock_ice_catalog(vec![("t1", p1), ("t2", p2)]).await;
         let ice = IceDest::connect(&url).await.unwrap();
+        let p1_raw = st.lock().unwrap().tables["t1"]
+            .get(&bootstrap_pending_prop_for("s1"))
+            .cloned();
+        let p2_raw = st.lock().unwrap().tables["t2"]
+            .get(&bootstrap_pending_prop_for("s2"))
+            .cloned();
         let members = vec![
-            pg_member("t1", "s1", Some(250), st.lock().unwrap().tables["t1"].get(&bootstrap_pending_prop_for("s1")).cloned(), 11),
-            pg_member("t2", "s2", Some(100), st.lock().unwrap().tables["t2"].get(&bootstrap_pending_prop_for("s2")).cloned(), 22),
+            pg_member("t1", "s1", Some(250), p1_raw, 11),
+            pg_member("t2", "s2", Some(100), p2_raw, 22),
         ];
         match classify_ice_startup(
             &members,
