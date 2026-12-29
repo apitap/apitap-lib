@@ -3072,11 +3072,13 @@ pub(crate) fn compile_binlog_rb_ops(
             | bl::MT_TINY_BLOB
             | bl::MT_MEDIUM_BLOB
             | bl::MT_LONG_BLOB
-            | bl::MT_JSON
                 if matches!(ty, TextRb::String) =>
             {
                 BinlogRbOp::BlobStr(c.meta as u8)
             }
+            // Binary JSON envelopes must never pass through raw to ClickHouse;
+            // force the decoded text path so `mybinlog_json::decode_json_into` runs.
+            bl::MT_JSON => return None,
             _ => return None,
         };
         ops.push((op, nullable));
@@ -7372,6 +7374,55 @@ mod chunk_by_bytes_tests {
                 .iter()
                 .any(|q| q.contains("CREATE TABLE") || q.contains("EXCHANGE TABLES")),
             "must fail before any table rebuild, got: {sqls:?}"
+        );
+    }
+
+    #[test]
+    fn compile_binlog_rb_ops_and_raw_plan_refuse_json() {
+        use super::{compile_binlog_rb_ops, TextRb};
+        use crate::wire::mybinlog as bl;
+
+        let cols = vec![
+            bl::ColDef {
+                kind: bl::MT_LONGLONG,
+                meta: 0,
+                nullable: false,
+                unsigned: false,
+                binary: false,
+                labels: None,
+            },
+            bl::ColDef {
+                kind: bl::MT_JSON,
+                meta: 4,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: None,
+            },
+        ];
+        assert!(
+            bl::BinlogRawPlan::new(&cols, &[0]).is_none(),
+            "BinlogRawPlan::new must refuse MT_JSON so raw binary JSON never bypasses decoding"
+        );
+
+        // Even if a BinlogRawPlan containing MT_JSON were constructed directly,
+        // compile_binlog_rb_ops must still refuse it.
+        let manual_plan = bl::BinlogRawPlan {
+            cols,
+            skips: vec![bl::ColSkip::Fixed(8), bl::ColSkip::Blob4],
+            steps_before_pk: vec![],
+            steps_after_pk: vec![bl::ColSkip::Blob4],
+            fixed_before_pk: Some(0),
+            fixed_after_pk: None,
+            pk_col: 0,
+            pk_kind: bl::PkIntKind::I64,
+            nullbm_len: 1,
+            tail_null_mask: 0x03,
+        };
+        let trt = [(TextRb::I64, false), (TextRb::String, true)];
+        assert!(
+            compile_binlog_rb_ops(&manual_plan, &trt).is_none(),
+            "compile_binlog_rb_ops must return None for MT_JSON"
         );
     }
 }

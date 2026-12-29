@@ -320,6 +320,44 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     }
 }
 
+/// Refuse non-empty `binlog_row_value_options` (e.g. `PARTIAL_JSON`), checking
+/// BOTH `@@global` and `@@session` so a `SET GLOBAL ...` enabled mid-run after
+/// a pool connection opened is still caught.
+pub(crate) async fn check_binlog_row_value_options(pool: &sqlx::MySqlPool) -> Result<()> {
+    if let Ok((global_v, session_v)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT CAST(IFNULL(@@global.binlog_row_value_options, '') AS CHAR), \
+                CAST(IFNULL(@@session.binlog_row_value_options, '') AS CHAR)",
+    )
+    .fetch_one(pool)
+    .await
+    {
+        for v in [global_v.as_str(), session_v.as_str()] {
+            if !v.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "log_based: binlog_row_value_options={v} ships JSON diffs — set it empty"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    for stmt in [
+        "SHOW GLOBAL VARIABLES LIKE 'binlog_row_value_options'",
+        "SHOW VARIABLES LIKE 'binlog_row_value_options'",
+    ] {
+        if let Ok(Some((_, v))) = sqlx::query_as::<_, (String, String)>(stmt)
+            .fetch_optional(pool)
+            .await
+        {
+            if !v.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "log_based: binlog_row_value_options={v} ships JSON diffs — set it empty"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse loudly the server settings that would silently corrupt a CDC
 /// stream, instead of decoding garbage.
 pub(crate) async fn precheck(pool: &sqlx::MySqlPool) -> Result<()> {
@@ -334,7 +372,10 @@ pub(crate) async fn precheck(pool: &sqlx::MySqlPool) -> Result<()> {
                 IF(@@log_bin, 'ON', 'OFF'), \
                 CAST(@@binlog_format AS CHAR), \
                 CAST(@@binlog_row_image AS CHAR), \
-                CAST(IFNULL(@@binlog_row_value_options, '') AS CHAR), \
+                COALESCE( \
+                    NULLIF(CAST(IFNULL(@@global.binlog_row_value_options, '') AS CHAR), ''), \
+                    CAST(IFNULL(@@session.binlog_row_value_options, '') AS CHAR) \
+                ), \
                 IF(@@binlog_transaction_compression, 'ON', 'OFF')",
     )
     .fetch_one(pool)
@@ -431,17 +472,7 @@ pub(crate) async fn precheck(pool: &sqlx::MySqlPool) -> Result<()> {
     // Row images must carry the key columns; MINIMAL only ships the PK for
     // before-images, which the collapse layer handles, but NOBLOB/PARTIAL
     // JSON diffs would arrive unreadable.
-    if let Ok((_, v)) =
-        sqlx::query_as::<_, (String, String)>("SHOW VARIABLES LIKE 'binlog_row_value_options'")
-            .fetch_one(pool)
-            .await
-    {
-        if !v.is_empty() {
-            return Err(Error::InvalidInput(format!(
-                "log_based: binlog_row_value_options={v} ships JSON diffs — set it empty"
-            )));
-        }
-    }
+    check_binlog_row_value_options(pool).await?;
     if let Ok((_, v)) = sqlx::query_as::<_, (String, String)>(
         "SHOW VARIABLES LIKE 'binlog_transaction_compression'",
     )
@@ -505,15 +536,6 @@ pub(crate) async fn fetch_schema(
     if rows.is_empty() {
         return Err(dropped_mid_backlog(db, table));
     }
-    // MySQL stores JSON as a BINARY envelope and the binlog ships that
-    // envelope verbatim, while a bootstrap SELECT returns the document as
-    // text. The same column would then read {"a": 1} after a full load and a
-    // run of control bytes after a CDC update — measured on MySQL 8.0. Until
-    // that encoding is rendered, the table is refused instead.
-    //
-    // The test is the catalog's own DATA_TYPE, which needs no version probe:
-    // MariaDB's JSON is an alias for LONGTEXT and reports `longtext`, so only
-    // a server with real binary JSON answers `json` here.
     // A string column in a non-UTF-8 charset ships its bytes RAW in the
     // binlog, while the bootstrap reads the same column through a utf8mb4
     // connection (decoded) — the destination would hold a mix of encodings
@@ -538,21 +560,12 @@ pub(crate) async fn fetch_schema(
                 .join(", ")
         )));
     }
-    let json_cols: Vec<&str> = rows
-        .iter()
-        .filter(|r| r.3.eq_ignore_ascii_case("json"))
-        .map(|r| r.0.as_str())
-        .collect();
-    if !json_cols.is_empty() {
-        return Err(Error::InvalidInput(format!(
-            "log_based: {db}.{table} has JSON column(s) {} and apitap cannot yet \
-             render MySQL's binary JSON encoding from the binlog. A CDC update \
-             would write the raw envelope where the full load wrote the document, \
-             so the run refuses instead of corrupting the column. Use mode='replace' \
-             or 'append' for this table, or store the document in a text column. \
-             (MariaDB is unaffected — its JSON is LONGTEXT.)",
-            json_cols.join(", ")
-        )));
+    // Re-check `binlog_row_value_options` (global + session) whenever a table
+    // has a MySQL binary `json` column (MariaDB aliases JSON to `longtext`),
+    // catching `SET GLOBAL binlog_row_value_options='PARTIAL_JSON'` enabled
+    // mid-run before `ALTER TABLE ADD COLUMN j JSON` or on window-cut refresh.
+    if rows.iter().any(|r| r.3.eq_ignore_ascii_case("json")) {
+        check_binlog_row_value_options(pool).await?;
     }
     // COLUMN_KEY='PRI' marks primary-key members.
     Ok(TableSchema {
@@ -10185,5 +10198,377 @@ mod tests {
             .await;
         let _ = ch.exec(&format!("DROP TABLE IF EXISTS `{tbl}`")).await;
         let _ = ch.exec(&format!("DROP VIEW IF EXISTS `{tbl}__current`")).await;
+    }
+
+    /// Live MySQL 8.0/8.4 oracle: inserts every JSON scalar, container, opaque
+    /// temporal/decimal/binary, and `ALTER TABLE ADD COLUMN j JSON` value,
+    /// drains through `drain_binlog` with `raw_binlog: true`, asserts decoded
+    /// text matches `CAST(doc AS CHAR)` byte-for-byte, and verifies both
+    /// `fetch_schema` and event type `39` refuse `PARTIAL_JSON`.
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.0/8.4 via TEST_MY_DSN"]
+    async fn real_mysql_json_binlog_matches_server_cast_char() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let my_db = my_dsn
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        let ver: String = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if ver.to_ascii_lowercase().contains("mariadb") {
+            eprintln!("[mysql-json] skipping on MariaDB ({ver})");
+            return;
+        }
+        sqlx::query("SET SESSION time_zone = '+00:00'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let tag = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 100_000
+        );
+        let tbl = format!("json_oracle_{tag}");
+        let ts_tbl = format!("json_oracle_ts_{tag}");
+        let q = format!("{my_db}.{tbl}");
+        let wire_url = crate::dialect::mysql::secure_url(&my_dsn);
+        let global_checksum: String =
+            sqlx::query_scalar("SELECT CAST(@@global.binlog_checksum AS CHAR)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let no_checksum = global_checksum.eq_ignore_ascii_case("NONE");
+
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{ts_tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{ts_tbl}` (ts TIMESTAMP(6) NOT NULL)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{ts_tbl}` VALUES ('2024-01-15 10:20:30.654321')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{tbl}` (id INT PRIMARY KEY, doc JSON, note VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (start_file, start_pos) = master_position(&pool).await.unwrap();
+
+        let inserts = [
+            format!("INSERT INTO `{my_db}`.`{tbl}` VALUES (1, NULL, 'sql_null')"),
+            format!("INSERT INTO `{my_db}`.`{tbl}` VALUES (2, CAST('null' AS JSON), 'lit_null')"),
+            format!("INSERT INTO `{my_db}`.`{tbl}` VALUES (3, CAST('true' AS JSON), 'lit_true')"),
+            format!("INSERT INTO `{my_db}`.`{tbl}` VALUES (4, CAST('false' AS JSON), 'lit_false')"),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (5, JSON_OBJECT(\
+                    'i16_min', -32768, 'i16_max', 32767, 'u16_max', 65535, \
+                    'i32_min', -2147483648, 'u32_max', 4294967295, \
+                    'i64_min', -9223372036854775808, 'i64_max', 9223372036854775807, \
+                    'u64_max', CAST(18446744073709551615 AS UNSIGNED)\
+                ), 'ints')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (6, JSON_OBJECT(\
+                    'd0', 0.0e0, 'dn0', -0.0e0, 'd1', 1.0e0, 'dm42', -42.0e0, \
+                    'd15', 1.5e0, 'pi', 3.141592653589793e0, \
+                    'e_m4', 1e-4, 'e_m5', 1e-5, 'e_m6', 1e-6, \
+                    'e_m15', 1e-15, 'e_m16', 1e-16, \
+                    'e_14', 1e14, 'e_15', 1e15, 'e_20', 1e20\
+                ), 'doubles')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (7, JSON_OBJECT(\
+                    '', 1, 'slash', 'a/b', 'utf8', '日本語🎉é', \
+                    'esc', CONCAT('\"', CHAR(92, 8, 12, 10, 13, 9 USING utf8mb4)), \
+                    'ctrl', CONVERT(UNHEX('00011F') USING utf8mb4), \
+                    'aa', 'sorted_by_len_then_memcmp'\
+                ), 'strings')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (8, JSON_OBJECT(\
+                    'z', CAST(0.00 AS DECIMAL(3,2)), \
+                    'p', CAST(1.20 AS DECIMAL(5,2)), \
+                    'n', CAST(-123456.789 AS DECIMAL(10,3)), \
+                    'big', CAST(123456789012345678901234567890.1234567890 AS DECIMAL(40,10))\
+                ), 'decimals')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (9, JSON_OBJECT(\
+                    'd', CAST('2024-02-29' AS DATE), \
+                    't0', CAST('12:34:56' AS TIME(0)), \
+                    't6', CAST('12:34:56.120000' AS TIME(6)), \
+                    'tn', CAST('-123:45:56.000005' AS TIME(6)), \
+                    'dt0', CAST('2024-01-15 10:20:30' AS DATETIME(0)), \
+                    'dt6', CAST('2024-01-15 10:20:30.654321' AS DATETIME(6)), \
+                    'ts', (SELECT ts FROM `{my_db}`.`{ts_tbl}` LIMIT 1)\
+                ), 'temporals')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (10, JSON_OBJECT(\
+                    'bin6', CAST(UNHEX('DEADBEEF') AS BINARY(6)), \
+                    'varbin', UNHEX('DEADBEEF'), \
+                    'bits', b'101101'\
+                ), 'binary')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (11, JSON_OBJECT(\
+                    'empty_obj', JSON_OBJECT(), 'empty_arr', JSON_ARRAY(), \
+                    'nested', JSON_ARRAY(JSON_OBJECT('k', true), JSON_ARRAY(1, 'two', NULL))\
+                ), 'nested')"
+            ),
+            format!(
+                "UPDATE `{my_db}`.`{tbl}` SET note = 'nested_upd', \
+                 doc = JSON_SET(doc, '$.updated', true) WHERE id = 11"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (12, JSON_OBJECT(\
+                    'pad', REPEAT('x', 70000), 'i16', -123, 'i32', -123456, \
+                    'u32', 3000000000, 'flag', true\
+                ), 'large_obj')"
+            ),
+            format!(
+                "INSERT INTO `{my_db}`.`{tbl}` VALUES (13, JSON_ARRAY(\
+                    REPEAT('y', 70000), -123, -123456, 3000000000, NULL, false\
+                ), 'large_arr')"
+            ),
+        ];
+        for sql in &inserts {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+
+        let expected: Vec<(i32, Option<String>, Option<String>)> = sqlx::query_as(&format!(
+            "SELECT id, CAST(doc AS CHAR), note FROM `{my_db}`.`{tbl}` ORDER BY id"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let (end_file, end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(start_file, end_file, "binlog rotated mid-test");
+        let start_u = pack_pos(&start_file, start_pos);
+        let stop_u = pack_pos(&end_file, end_pos);
+
+        let mut w = MyWire::connect(&wire_url).await.unwrap();
+        w.binlog_dump(920_001, &start_file, start_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess = MySession {
+            no_checksum,
+            file: start_file.clone(),
+            tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        let out = drain_binlog(&mut w, &pool, &mut sess, start_u, stop_u, 30, 16 << 20, false, None)
+            .await
+            .expect("drain JSON oracle rows");
+        let bodies = match out.bodies {
+            crate::logbased::window::Bodies::Replica(m) => m,
+            _ => panic!("expected replica bodies"),
+        };
+        let tw = bodies.get(&q).expect("table window present");
+        let mut got: Vec<(i32, Option<String>, Option<String>)> = tw
+            .body()
+            .upserts
+            .iter()
+            .map(|row| {
+                assert!(
+                    row.binlog_raw().is_none(),
+                    "JSON table must never use BinlogRaw pass-through"
+                );
+                let id = match row.view(0) {
+                    crate::wire::pgoutput::Cellv::Text(b) => {
+                        std::str::from_utf8(b).unwrap().parse::<i32>().unwrap()
+                    }
+                    other => panic!("unexpected id cell: {other:?}"),
+                };
+                let doc = match row.view(1) {
+                    crate::wire::pgoutput::Cellv::Null => None,
+                    crate::wire::pgoutput::Cellv::Text(b) => {
+                        Some(std::str::from_utf8(b).unwrap().to_string())
+                    }
+                    other => panic!("unexpected doc cell: {other:?}"),
+                };
+                let note = match row.view(2) {
+                    crate::wire::pgoutput::Cellv::Null => None,
+                    crate::wire::pgoutput::Cellv::Text(b) => {
+                        Some(std::str::from_utf8(b).unwrap().to_string())
+                    }
+                    other => panic!("unexpected note cell: {other:?}"),
+                };
+                (id, doc, note)
+            })
+            .collect();
+        got.sort_by_key(|r| r.0);
+        assert_eq!(got, expected, "decoded binary JSON must match CAST(doc AS CHAR) byte-for-byte");
+
+        // ALTER TABLE ADD COLUMN j2 JSON DEFAULT (JSON_OBJECT())
+        let (alt_file, alt_pos) = master_position(&pool).await.unwrap();
+        let pre_alt_schema = fetch_schema(&pool, &my_db, &tbl).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{tbl}` ADD COLUMN j2 JSON DEFAULT (JSON_OBJECT())"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, doc, note, j2) VALUES \
+             (999, JSON_OBJECT('k', 1), 'after_alter', JSON_OBJECT('added', 1))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (alt_end_file, alt_end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(alt_file, alt_end_file, "binlog rotated mid-ALTER");
+        let alt_stop_u = pack_pos(&alt_end_file, alt_end_pos);
+        let mut alt_cur = pack_pos(&alt_file, alt_pos);
+
+        let mut w2 = MyWire::connect(&wire_url).await.unwrap();
+        w2.binlog_dump(920_002, &alt_file, alt_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess2 = MySession {
+            no_checksum,
+            file: alt_file.clone(),
+            tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        sess2.live_cols.insert(
+            q.clone(),
+            LiveColState::Exact(pre_alt_schema.names.clone()),
+        );
+        let mut found_j2: Option<String> = None;
+        for _ in 0..5 {
+            if alt_cur >= alt_stop_u {
+                break;
+            }
+            let out2 = drain_binlog(
+                &mut w2,
+                &pool,
+                &mut sess2,
+                alt_cur,
+                alt_stop_u,
+                15,
+                16 << 20,
+                false,
+                None,
+            )
+            .await
+            .expect("drain post-ALTER JSON row");
+            alt_cur = out2.id.end();
+            if let crate::logbased::window::Bodies::Replica(m) = out2.bodies {
+                if let Some(tw2) = m.get(&q) {
+                    for row in &tw2.body().upserts {
+                        if let crate::wire::pgoutput::Cellv::Text(b) = row.view(0) {
+                            if b == b"999" {
+                                if let crate::wire::pgoutput::Cellv::Text(j2b) = row.view(3) {
+                                    found_j2 = Some(std::str::from_utf8(j2b).unwrap().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(found_j2.as_deref(), Some("{\"added\": 1}"));
+
+        // PARTIAL_JSON rejection without mutating global server state.
+        let partial_pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        sqlx::query("SET SESSION binlog_row_value_options = 'PARTIAL_JSON'")
+            .execute(&partial_pool)
+            .await
+            .unwrap();
+        let schema_err = fetch_schema(&partial_pool, &my_db, &tbl)
+            .await
+            .expect_err("fetch_schema must refuse session PARTIAL_JSON")
+            .to_string();
+        assert!(
+            schema_err.contains("binlog_row_value_options")
+                && schema_err.contains("PARTIAL_JSON"),
+            "unexpected fetch_schema PARTIAL_JSON error: {schema_err}"
+        );
+
+        let (p_file, p_pos) = master_position(&pool).await.unwrap();
+        sqlx::query(&format!(
+            "UPDATE `{my_db}`.`{tbl}` SET doc = JSON_SET(doc, '$.patched', 99) WHERE id = 12"
+        ))
+        .execute(&partial_pool)
+        .await
+        .unwrap();
+        let (p_end_file, p_end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(p_file, p_end_file, "binlog rotated mid-PARTIAL_JSON");
+        let p_start_u = pack_pos(&p_file, p_pos);
+        let p_stop_u = pack_pos(&p_end_file, p_end_pos);
+        let mut w3 = MyWire::connect(&wire_url).await.unwrap();
+        w3.binlog_dump(920_003, &p_file, p_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess3 = MySession {
+            no_checksum,
+            file: p_file.clone(),
+            tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        let ev39_err = drain_binlog(
+            &mut w3,
+            &pool,
+            &mut sess3,
+            p_start_u,
+            p_stop_u,
+            15,
+            16 << 20,
+            false,
+            None,
+        )
+        .await
+        .expect_err("drain_binlog must refuse PARTIAL_UPDATE_ROWS_EVENT (39)")
+        .to_string();
+        assert!(
+            ev39_err.contains("event type 39") && ev39_err.contains("partial JSON"),
+            "unexpected event 39 error: {ev39_err}"
+        );
+
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tbl}`"))
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{ts_tbl}`"))
+            .execute(&pool)
+            .await;
     }
 }

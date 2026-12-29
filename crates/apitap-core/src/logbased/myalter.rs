@@ -1359,4 +1359,94 @@ mod tests {
         .unwrap();
         assert_eq!(r_move, vec!["id", "note", "EMAIL"]);
     }
+
+    #[test]
+    fn add_json_column_with_default_expressions_parses_as_add() {
+        let cases = [
+            (
+                "ALTER TABLE t ADD COLUMN j JSON",
+                ColOp::Add {
+                    name: "j".into(),
+                    pos: ColPos::End,
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN j JSON DEFAULT (JSON_OBJECT())",
+                ColOp::Add {
+                    name: "j".into(),
+                    pos: ColPos::End,
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN j JSON DEFAULT (JSON_ARRAY()) AFTER a",
+                ColOp::Add {
+                    name: "j".into(),
+                    pos: ColPos::After("a".into()),
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN j JSON NOT NULL DEFAULT (JSON_OBJECT('first', 1, 'after', 2)) FIRST",
+                ColOp::Add {
+                    name: "j".into(),
+                    pos: ColPos::First,
+                    if_not_exists: false,
+                },
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN j JSON DEFAULT (CAST('{\"a\":1}' AS JSON)), ALGORITHM=INSTANT",
+                ColOp::Add {
+                    name: "j".into(),
+                    pos: ColPos::End,
+                    if_not_exists: false,
+                },
+            ),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(
+                parse_mysql_alter_table(sql, "app"),
+                AlterParseResult::Parsed {
+                    target: "app.t".into(),
+                    actions: AlterActions::ColumnOps(vec![want]),
+                },
+                "failed for `{sql}`"
+            );
+        }
+
+        let paren = parse_mysql_alter_table(
+            "ALTER TABLE t ADD (j1 JSON, j2 JSON DEFAULT (JSON_OBJECT()))",
+            "app",
+        );
+        assert_eq!(
+            paren,
+            AlterParseResult::Parsed {
+                target: "app.t".into(),
+                actions: AlterActions::ColumnOps(vec![
+                    ColOp::Add {
+                        name: "j1".into(),
+                        pos: ColPos::End,
+                        if_not_exists: false,
+                    },
+                    ColOp::Add {
+                        name: "j2".into(),
+                        pos: ColPos::End,
+                        if_not_exists: false,
+                    },
+                ]),
+            }
+        );
+
+        let replayed = replay(
+            &["id", "a", "b"],
+            &[
+                "ALTER TABLE t ADD COLUMN j1 JSON DEFAULT (JSON_ARRAY()) AFTER a",
+                "ALTER TABLE t ADD COLUMN j2 JSON NOT NULL DEFAULT (JSON_OBJECT('first', 1, 'after', 2)) FIRST",
+                "ALTER TABLE t ADD COLUMN j3 JSON DEFAULT (JSON_OBJECT()), ALGORITHM=INSTANT",
+            ],
+        )
+        .unwrap();
+        assert_eq!(replayed, vec!["j2", "id", "a", "j1", "b", "j3"]);
+    }
 }

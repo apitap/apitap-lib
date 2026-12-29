@@ -696,8 +696,8 @@ async fn run_binlog_worker(
                     }
                 }
             }
-            _ => {
-                // GTID / ANONYMOUS_GTID / PREVIOUS_GTIDS / etc.
+            t if bl::skippable(t) => {
+                // GTID / ANONYMOUS_GTID / PREVIOUS_GTIDS / ROWS_QUERY / etc.
                 if state != TxState::OwnedTx {
                     if let Some(hi) = hi_cut {
                         if ev_start >= hi {
@@ -705,6 +705,13 @@ async fn run_binlog_worker(
                         }
                     }
                 }
+            }
+            // Any unhandled event — notably MySQL 8 `PARTIAL_UPDATE_ROWS_EVENT` (39),
+            // INCIDENT (26), XA_PREPARE (38), or MariaDB compressed events — must abort
+            // parallel catch-up so sequential `drain_windows` raises `bl::unhandled(t)`.
+            _ => {
+                coll.set_abort();
+                return None;
             }
         }
     }
@@ -1425,5 +1432,40 @@ mod tests {
             assert_eq!(par_ups, ref_ups, "upserts mismatch for cuts={cuts:?}");
             assert_eq!(par_dels, ref_dels, "deletes mismatch for cuts={cuts:?}");
         }
+    }
+
+    #[test]
+    fn validate_and_plan_table_map_rejects_json_table() {
+        // TABLE_MAP body: table_id=1 (6B LE), flags=0 (2B), db="app", table="docs",
+        // ncols=2, kinds=[MT_LONG, MT_JSON], meta_len=1, meta=[4], null_bitmap=[0x02].
+        let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            4, b'd', b'o', b'c', b's', 0,
+            2,
+            bl::MT_LONG, bl::MT_JSON,
+            1, 4,
+            0x02,
+        ]);
+        let schema = bl::TableSchema {
+            names: vec!["id".into(), "doc".into()],
+            kinds: vec![Some((bl::MT_LONG, None)), Some((bl::MT_JSON, None))],
+            binaries: vec![false, false],
+            key: vec![true, false],
+            unsigned: vec![false, false],
+            labels: vec![None, None],
+            cols: vec![],
+        };
+        let layout = Layout::for_test(&["id", "doc"], &[], &["id"]);
+        assert!(
+            validate_and_plan_table_map(&body, "app.docs", &schema, &layout).is_none(),
+            "parallel binlog catch-up must refuse tables containing MT_JSON"
+        );
+    }
+
+    #[test]
+    fn partial_update_rows_event_39_is_not_skippable_in_mypar() {
+        assert!(!bl::skippable(39));
+        assert!(!bl::is_rows(39));
     }
 }
