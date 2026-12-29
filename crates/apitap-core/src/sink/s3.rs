@@ -94,6 +94,15 @@ fn decode_component(s: &str) -> Result<String> {
 /// Element text is entity-decoded: AWS escapes `& < >` in a `<Key>` and MinIO
 /// also `' "` and control characters, so a key under a prefix holding `&` came
 /// back as `&amp;`, and every copy, delete and peer check on it missed (P2).
+fn header_etag(r: &reqwest::Response) -> Option<String> {
+    r.headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn xml_tag(body: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -379,6 +388,101 @@ impl S3Conn {
             .request(reqwest::Method::PUT, &uri, &[], body, &hash, &[])
             .await?;
         Self::check(r, "put object").await.map(|_| ())
+    }
+
+    /// Single-request PUT that returns the response `ETag` header when present.
+    pub(crate) async fn put_object_etag(
+        &self,
+        object: &str,
+        body: Vec<u8>,
+    ) -> Result<Option<String>> {
+        let uri = self.uri_for(object);
+        let hash = payload_hash(&body);
+        let r = self
+            .request(reqwest::Method::PUT, &uri, &[], body, &hash, &[])
+            .await?;
+        let etag = header_etag(&r);
+        Self::check(r, "put object").await?;
+        Ok(etag)
+    }
+
+    /// Conditional PUT guarded by `If-Match: <if_match>`. Uses lowercase
+    /// `"if-match"` because `sigv4_headers` sorts extra headers as given.
+    pub(crate) async fn put_object_if_match(
+        &self,
+        object: &str,
+        body: Vec<u8>,
+        if_match: &str,
+    ) -> Result<crate::ice_marker::ConditionalPut> {
+        let uri = self.uri_for(object);
+        let hash = payload_hash(&body);
+        let extra = [("if-match", if_match.to_string())];
+        let r = self
+            .request(reqwest::Method::PUT, &uri, &[], body, &hash, &extra)
+            .await?;
+        let status = r.status();
+        if status.is_success() {
+            let etag = header_etag(&r);
+            Self::check(r, "put object if-match").await?;
+            return Ok(crate::ice_marker::ConditionalPut::Written { etag });
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::PRECONDITION_FAILED
+                | reqwest::StatusCode::CONFLICT
+                | reqwest::StatusCode::NOT_FOUND
+        ) {
+            return Ok(crate::ice_marker::ConditionalPut::PreconditionFailed);
+        }
+        if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+            return Ok(crate::ice_marker::ConditionalPut::Unsupported);
+        }
+        let text = r.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && text.contains("<Code>NotImplemented</Code>")
+        {
+            return Ok(crate::ice_marker::ConditionalPut::Unsupported);
+        }
+        let excerpt = super::char_excerpt(&text, 400);
+        Err(Error::Transfer(format!(
+            "s3 put object if-match: {status} {excerpt}"
+        )))
+    }
+
+    /// Whole-object GET returning `Ok(None)` on 404, else `(bytes, etag)`.
+    pub(crate) async fn get_object_with_etag(
+        &self,
+        object: &str,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        let uri = self.uri_for(object);
+        let r = self
+            .request(
+                reqwest::Method::GET,
+                &uri,
+                &[],
+                Vec::new(),
+                &payload_hash(b""),
+                &[],
+            )
+            .await?;
+        let status = r.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = r.text().await.unwrap_or_default();
+            let excerpt = super::char_excerpt(&body, 200);
+            return Err(Error::Transfer(format!(
+                "s3 get {object}: {status} {excerpt}"
+            )));
+        }
+        let etag = header_etag(&r);
+        let bytes = r
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| Error::Transfer(format!("s3 get {object}: {}", crate::http::why(e))))?;
+        Ok(Some((bytes, etag)))
     }
 
     /// Single-request PUT using `UNSIGNED-PAYLOAD` (matching multipart part
@@ -798,6 +902,7 @@ impl S3Conn {
             let wait = match req.body(body.clone()).send().await {
                 Ok(r)
                     if crate::http::store_retryable(r.status())
+                        && r.status() != reqwest::StatusCode::NOT_IMPLEMENTED
                         && attempt < crate::http::STORE_ATTEMPTS =>
                 {
                     last = Some(Error::Transfer(format!(

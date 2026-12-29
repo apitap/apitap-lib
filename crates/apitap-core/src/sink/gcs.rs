@@ -65,6 +65,25 @@ pub(crate) struct GcsConn {
     format: GcsFormat,
 }
 
+fn header_gcs_generation(r: &reqwest::Response) -> Option<String> {
+    r.headers()
+        .get("x-goog-generation")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn json_gcs_generation(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let g = v.get("generation")?;
+    match g {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => n.as_u64().map(|u| u.to_string()),
+        _ => None,
+    }
+}
+
 /// RFC 3986 percent-encode for one URL component ('/' included — object names
 /// ride as a single path component in the JSON API).
 fn enc(s: &str) -> String {
@@ -254,6 +273,7 @@ impl GcsConn {
             match build().send().await {
                 Ok(resp)
                     if crate::http::store_retryable(resp.status())
+                        && resp.status() != reqwest::StatusCode::NOT_IMPLEMENTED
                         && attempt < crate::http::STORE_ATTEMPTS =>
                 {
                     let wait = crate::http::store_backoff(
@@ -313,6 +333,124 @@ impl GcsConn {
             )
             .await?;
         Self::check(resp, "upload").await.map(|_| ())
+    }
+
+    /// Media upload returning the GCS object generation when present (from the
+    /// `x-goog-generation` header or JSON metadata body).
+    pub(crate) async fn simple_upload_etag(
+        &self,
+        object: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Option<String>> {
+        let url = format!(
+            "{}/b/{}/o?uploadType=media&name={}",
+            self.upload_url(),
+            self.bucket,
+            enc(object)
+        );
+        let tok = self.bearer().await?;
+        let body = bytes::Bytes::from(bytes);
+        let resp = self
+            .send_retry(
+                || {
+                    self.client
+                        .post(&url)
+                        .bearer_auth(&tok)
+                        .header("content-type", "application/octet-stream")
+                        .header("content-length", body.len().to_string())
+                        .body(body.clone())
+                },
+                "upload",
+            )
+            .await?;
+        let resp = Self::check(resp, "upload").await?;
+        let hdr_gen = header_gcs_generation(&resp);
+        let resp_body = resp.bytes().await.unwrap_or_default();
+        Ok(hdr_gen.or_else(|| json_gcs_generation(&resp_body)))
+    }
+
+    /// Conditional media upload guarded by `ifGenerationMatch=<if_gen>`.
+    pub(crate) async fn simple_upload_if_generation_match(
+        &self,
+        object: &str,
+        bytes: Vec<u8>,
+        if_gen: &str,
+    ) -> Result<crate::ice_marker::ConditionalPut> {
+        let url = format!(
+            "{}/b/{}/o?uploadType=media&name={}&ifGenerationMatch={}",
+            self.upload_url(),
+            self.bucket,
+            enc(object),
+            enc(if_gen)
+        );
+        let tok = self.bearer().await?;
+        let body = bytes::Bytes::from(bytes);
+        let resp = self
+            .send_retry(
+                || {
+                    self.client
+                        .post(&url)
+                        .bearer_auth(&tok)
+                        .header("content-type", "application/octet-stream")
+                        .header("content-length", body.len().to_string())
+                        .body(body.clone())
+                },
+                "upload if-generation-match",
+            )
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            let hdr_gen = header_gcs_generation(&resp);
+            let resp_body = resp.bytes().await.unwrap_or_default();
+            return Ok(crate::ice_marker::ConditionalPut::Written {
+                etag: hdr_gen.or_else(|| json_gcs_generation(&resp_body)),
+            });
+        }
+        if matches!(
+            status,
+            reqwest::StatusCode::PRECONDITION_FAILED
+                | reqwest::StatusCode::CONFLICT
+                | reqwest::StatusCode::NOT_FOUND
+        ) {
+            return Ok(crate::ice_marker::ConditionalPut::PreconditionFailed);
+        }
+        if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+            return Ok(crate::ice_marker::ConditionalPut::Unsupported);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        Err(Error::Transfer(format!(
+            "gcs upload if-generation-match ({status}): {}",
+            text.chars().take(400).collect::<String>().trim()
+        )))
+    }
+
+    /// Whole-object GET returning `Ok(None)` on 404, else `(bytes, generation)`.
+    pub(crate) async fn get_object_with_generation(
+        &self,
+        object: &str,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        let url = format!(
+            "{}/b/{}/o/{}?alt=media",
+            self.api_url(),
+            self.bucket,
+            enc(object)
+        );
+        let tok = self.bearer().await?;
+        let resp = self
+            .send_retry(|| self.client.get(&url).bearer_auth(&tok), "get")
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = Self::check(resp, "get").await?;
+        let hdr_gen = header_gcs_generation(&resp);
+        let bytes = resp
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| Error::Transfer(format!("gcs get {object}: {}", crate::http::why(e))))?;
+        Ok(Some((bytes, hdr_gen)))
     }
 
     pub(crate) async fn simple_upload_recycle(

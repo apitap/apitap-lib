@@ -837,6 +837,17 @@ impl IcebergConn {
         self.namespace.join(".")
     }
 
+    /// Stable process-local scope identifying this catalog endpoint, warehouse,
+    /// and namespace for `ProofOfDeath` observation keys.
+    pub(crate) fn catalog_scope(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.base,
+            self.warehouse.as_deref().unwrap_or(""),
+            self.namespace_display()
+        )
+    }
+
     fn namespace_path_for(&self, levels: &[String]) -> String {
         let sep_enc = if self.ns_sep.starts_with('%') && self.ns_sep.len() == 3 {
             self.ns_sep.clone()
@@ -2032,6 +2043,44 @@ impl IceStorage {
         }
     }
 
+    pub(crate) async fn put_object_etag(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<Option<String>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.put_object_etag(key, body).await,
+            IceStorage::Gcs(gcs) => gcs.simple_upload_etag(key, body).await,
+        }
+    }
+
+    pub(crate) async fn put_object_if_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        if_match: &str,
+    ) -> Result<crate::ice_marker::ConditionalPut> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => {
+                s3.put_object_if_match(key, body, if_match).await
+            }
+            IceStorage::Gcs(gcs) => {
+                gcs.simple_upload_if_generation_match(key, body, if_match)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn get_object_with_etag(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        match self {
+            IceStorage::S3 { conn: s3, .. } => s3.get_object_with_etag(key).await,
+            IceStorage::Gcs(gcs) => gcs.get_object_with_generation(key).await,
+        }
+    }
+
     pub(crate) async fn put_object_unsigned(&self, key: &str, body: Vec<u8>) -> Result<()> {
         match self {
             IceStorage::S3 { conn: s3, .. } => s3.put_object_unsigned(key, body).await,
@@ -2428,6 +2477,440 @@ enum IceGuardBackend {
 pub(crate) struct IceGuard {
     backend: IceGuardBackend,
     label: String,
+    holder: String,
+    epoch: u64,
+    #[allow(dead_code)]
+    catalog_scope: String,
+    created_etags: Arc<Mutex<HashMap<String, String>>>,
+}
+
+enum IceMarkerRenewerBackend {
+    ObjectStore {
+        s3: IceStorage,
+        targets: Vec<(String, tokio::sync::Mutex<Option<String>>)>,
+        use_if_match: std::sync::atomic::AtomicBool,
+    },
+    CatalogProperties {
+        conn: IcebergConn,
+        table: String,
+        prop_keys: Vec<String>,
+        epoch_hook: Option<crate::ice_marker::CatalogEpochHook>,
+    },
+}
+
+struct IceMarkerRenewer {
+    backend: IceMarkerRenewerBackend,
+    label: String,
+    base_marker: crate::ice_marker::RunMarkerV2,
+    seq_floor: AtomicU64,
+}
+
+impl IceMarkerRenewer {
+    fn check_owned_marker(
+        &self,
+        name: &str,
+        raw: &[u8],
+    ) -> std::result::Result<crate::ice_marker::RunMarkerV2, String> {
+        match crate::ice_marker::parse_run_marker_bytes(raw) {
+            crate::ice_marker::ParsedRunMarker::V2(m)
+                if m.holder == self.base_marker.holder && m.epoch == self.base_marker.epoch =>
+            {
+                Ok(m)
+            }
+            crate::ice_marker::ParsedRunMarker::V2(m) => Err(format!(
+                "{}: marker {name} superseded by holder '{}' epoch {}",
+                self.label, m.holder, m.epoch
+            )),
+            crate::ice_marker::ParsedRunMarker::Legacy => {
+                Err(format!("{}: marker {name} replaced by legacy marker", self.label))
+            }
+            crate::ice_marker::ParsedRunMarker::Invalid(why) => {
+                Err(format!("{}: marker {name} became invalid ({why})", self.label))
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ice_marker::MarkerRenewer for IceMarkerRenewer {
+    async fn renew(&self, seq: u64) -> Result<crate::ice_marker::RenewOutcome> {
+        use crate::ice_marker::{ConditionalPut, RenewOutcome};
+        match &self.backend {
+            IceMarkerRenewerBackend::ObjectStore {
+                s3,
+                targets,
+                use_if_match,
+            } => {
+                let mut write_seq = seq.max(self.seq_floor.load(Ordering::Acquire).saturating_add(1));
+                for (key, etag_mu) in targets {
+                    let mut etag_guard = etag_mu.lock().await;
+                    if use_if_match.load(Ordering::Acquire) {
+                        if etag_guard.is_none() {
+                            let Some((bytes, fresh_etag)) = s3.get_object_with_etag(key).await? else {
+                                return Ok(RenewOutcome::Lost(format!(
+                                    "{}: marker {key} was deleted",
+                                    self.label
+                                )));
+                            };
+                            let existing = match self.check_owned_marker(key, &bytes) {
+                                Ok(m) => m,
+                                Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                            };
+                            write_seq = write_seq.max(existing.seq.saturating_add(1));
+                            *etag_guard = fresh_etag;
+                        }
+                        if let Some(prev_etag) = etag_guard.clone() {
+                            let body = self.base_marker.with_seq(write_seq).to_json_bytes();
+                            match s3.put_object_if_match(key, body, &prev_etag).await? {
+                                ConditionalPut::Written { etag } => {
+                                    *etag_guard = etag;
+                                }
+                                ConditionalPut::PreconditionFailed => {
+                                    let Some((bytes, fresh_etag)) =
+                                        s3.get_object_with_etag(key).await?
+                                    else {
+                                        return Ok(RenewOutcome::Lost(format!(
+                                            "{}: marker {key} was deleted",
+                                            self.label
+                                        )));
+                                    };
+                                    let existing = match self.check_owned_marker(key, &bytes) {
+                                        Ok(m) => m,
+                                        Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                    };
+                                    let retry_seq = write_seq.max(existing.seq.saturating_add(1));
+                                    write_seq = retry_seq;
+                                    let retry_body =
+                                        self.base_marker.with_seq(retry_seq).to_json_bytes();
+                                    if let Some(fe) = fresh_etag {
+                                        match s3.put_object_if_match(key, retry_body, &fe).await? {
+                                            ConditionalPut::Written { etag } => {
+                                                *etag_guard = etag;
+                                            }
+                                            ConditionalPut::PreconditionFailed => {
+                                                return Ok(RenewOutcome::Lost(format!(
+                                                    "{}: marker {key} changed concurrently on retry",
+                                                    self.label
+                                                )));
+                                            }
+                                            ConditionalPut::Unsupported => {
+                                                use_if_match.store(false, Ordering::Release);
+                                                *etag_guard = s3
+                                                    .put_object_etag(
+                                                        key,
+                                                        self.base_marker
+                                                            .with_seq(retry_seq)
+                                                            .to_json_bytes(),
+                                                    )
+                                                    .await?;
+                                            }
+                                        }
+                                    } else {
+                                        *etag_guard =
+                                            s3.put_object_etag(key, retry_body).await?;
+                                    }
+                                }
+                                ConditionalPut::Unsupported => {
+                                    use_if_match.store(false, Ordering::Release);
+                                    let Some((bytes, _)) = s3.get_object_with_etag(key).await?
+                                    else {
+                                        return Ok(RenewOutcome::Lost(format!(
+                                            "{}: marker {key} was deleted",
+                                            self.label
+                                        )));
+                                    };
+                                    let existing = match self.check_owned_marker(key, &bytes) {
+                                        Ok(m) => m,
+                                        Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                    };
+                                    write_seq = write_seq.max(existing.seq.saturating_add(1));
+                                    *etag_guard = s3
+                                        .put_object_etag(
+                                            key,
+                                            self.base_marker.with_seq(write_seq).to_json_bytes(),
+                                        )
+                                        .await?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let Some((bytes, _)) = s3.get_object_with_etag(key).await? else {
+                        return Ok(RenewOutcome::Lost(format!(
+                            "{}: marker {key} was deleted",
+                            self.label
+                        )));
+                    };
+                    let existing = match self.check_owned_marker(key, &bytes) {
+                        Ok(m) => m,
+                        Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                    };
+                    write_seq = write_seq.max(existing.seq.saturating_add(1));
+                    *etag_guard = s3
+                        .put_object_etag(
+                            key,
+                            self.base_marker.with_seq(write_seq).to_json_bytes(),
+                        )
+                        .await?;
+                }
+                self.seq_floor.fetch_max(write_seq, Ordering::AcqRel);
+                Ok(RenewOutcome::Renewed)
+            }
+            IceMarkerRenewerBackend::CatalogProperties {
+                conn,
+                table,
+                prop_keys,
+                epoch_hook,
+            } => {
+                let mut last_err: Option<Error> = None;
+                for attempt in 0..3u32 {
+                    let Some(loaded) = conn.load_table(table).await? else {
+                        return Ok(RenewOutcome::Lost(format!(
+                            "{}: table '{table}' vanished during marker renewal",
+                            self.label
+                        )));
+                    };
+                    let props = loaded.metadata.properties();
+                    let mut max_seen_seq = 0u64;
+                    for pk in prop_keys {
+                        let Some(raw) = props.get(pk) else {
+                            return Ok(RenewOutcome::Lost(format!(
+                                "{}: marker property '{pk}' was removed",
+                                self.label
+                            )));
+                        };
+                        let existing = match self.check_owned_marker(pk, raw.as_bytes()) {
+                            Ok(m) => m,
+                            Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                        };
+                        max_seen_seq = max_seen_seq.max(existing.seq);
+                    }
+                    if let Some(hook) = epoch_hook {
+                        if let Err(reason) = hook(props) {
+                            return Ok(RenewOutcome::Lost(reason));
+                        }
+                    }
+                    let write_seq = seq
+                        .max(self.seq_floor.load(Ordering::Acquire).saturating_add(1))
+                        .max(max_seen_seq.saturating_add(1));
+                    let marker_json = self.base_marker.with_seq(write_seq).to_json();
+                    let mut updates_map = HashMap::with_capacity(prop_keys.len());
+                    for pk in prop_keys {
+                        updates_map.insert(pk.clone(), marker_json.clone());
+                    }
+                    let reqs = vec![
+                        TableRequirement::UuidMatch {
+                            uuid: loaded.metadata.uuid(),
+                        },
+                        TableRequirement::RefSnapshotIdMatch {
+                            r#ref: MAIN_BRANCH.to_string(),
+                            snapshot_id: loaded.metadata.current_snapshot_id(),
+                        },
+                    ];
+                    let upds = vec![TableUpdate::SetProperties {
+                        updates: updates_map,
+                    }];
+                    match conn.commit_table(table, &reqs, &upds).await? {
+                        CommitTry::Done => {
+                            self.seq_floor.fetch_max(write_seq, Ordering::AcqRel);
+                            return Ok(RenewOutcome::Renewed);
+                        }
+                        CommitTry::Conflict => {
+                            last_err = Some(Error::Transfer(format!(
+                                "iceberg: run claim renewal conflict on '{table}'"
+                            )));
+                        }
+                        CommitTry::Unknown(e) => {
+                            match conn.load_table(table).await {
+                                Ok(None) => {
+                                    return Ok(RenewOutcome::Lost(format!(
+                                        "{}: table '{table}' vanished after ambiguous renewal",
+                                        self.label
+                                    )));
+                                }
+                                Ok(Some(fresh)) => {
+                                    let fprops = fresh.metadata.properties();
+                                    if let Some(hook) = epoch_hook {
+                                        if let Err(reason) = hook(fprops) {
+                                            return Ok(RenewOutcome::Lost(reason));
+                                        }
+                                    }
+                                    let mut all_landed = true;
+                                    for pk in prop_keys {
+                                        let Some(raw) = fprops.get(pk) else {
+                                            return Ok(RenewOutcome::Lost(format!(
+                                                "{}: marker property '{pk}' was removed",
+                                                self.label
+                                            )));
+                                        };
+                                        let existing =
+                                            match self.check_owned_marker(pk, raw.as_bytes()) {
+                                                Ok(m) => m,
+                                                Err(msg) => return Ok(RenewOutcome::Lost(msg)),
+                                            };
+                                        if existing.seq < write_seq {
+                                            all_landed = false;
+                                        }
+                                    }
+                                    if all_landed {
+                                        self.seq_floor.fetch_max(write_seq, Ordering::AcqRel);
+                                        return Ok(RenewOutcome::Renewed);
+                                    }
+                                    return Err(e);
+                                }
+                                Err(_) => return Err(e),
+                            }
+                        }
+                    }
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(50u64 << attempt))
+                            .await;
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    Error::Transfer(format!("iceberg: could not renew run claim on '{table}'"))
+                }))
+            }
+        }
+    }
+}
+
+impl IceGuard {
+    fn renew_secs(&self) -> u64 {
+        match &self.backend {
+            IceGuardBackend::ObjectStore { .. } => crate::ice_marker::OBJECT_STORE_RENEW_SECS,
+            IceGuardBackend::CatalogProperties { .. } => {
+                crate::ice_marker::CATALOG_PROPS_RENEW_SECS
+            }
+        }
+    }
+
+    fn initial_marker(&self) -> crate::ice_marker::RunMarkerV2 {
+        crate::ice_marker::RunMarkerV2::new(&self.holder, self.epoch, 0, self.renew_secs())
+            .expect("valid IceGuard v2 marker")
+    }
+
+    fn make_renewer(
+        &self,
+        names: &[String],
+        epoch_hook: Option<crate::ice_marker::CatalogEpochHook>,
+    ) -> Option<Arc<IceMarkerRenewer>> {
+        let mut unique: Vec<String> = Vec::with_capacity(names.len());
+        for n in names {
+            if !unique.iter().any(|x| x == n) {
+                unique.push(n.clone());
+            }
+        }
+        if unique.is_empty() {
+            return None;
+        }
+        let backend = match &self.backend {
+            IceGuardBackend::ObjectStore { s3, prefix } => {
+                let etags = self
+                    .created_etags
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let targets = unique
+                    .into_iter()
+                    .map(|name| {
+                        let key = if name.starts_with(prefix) {
+                            name.clone()
+                        } else {
+                            format!("{prefix}{name}")
+                        };
+                        let etag = etags.get(&name).cloned();
+                        (key, tokio::sync::Mutex::new(etag))
+                    })
+                    .collect();
+                IceMarkerRenewerBackend::ObjectStore {
+                    s3: s3.clone(),
+                    targets,
+                    use_if_match: std::sync::atomic::AtomicBool::new(true),
+                }
+            }
+            IceGuardBackend::CatalogProperties { conn, table } => {
+                let prop_keys = unique
+                    .into_iter()
+                    .map(|name| {
+                        let marker = name.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(&name);
+                        format!("{RUN_CLAIM_PROP_PREFIX}{marker}")
+                    })
+                    .collect();
+                IceMarkerRenewerBackend::CatalogProperties {
+                    conn: conn.clone(),
+                    table: table.clone(),
+                    prop_keys,
+                    epoch_hook,
+                }
+            }
+        };
+        Some(Arc::new(IceMarkerRenewer {
+            backend,
+            label: self.label.clone(),
+            base_marker: self.initial_marker(),
+            seq_floor: AtomicU64::new(0),
+        }))
+    }
+
+    fn start_keeper(
+        &self,
+        names: &[String],
+        epoch_hook: Option<crate::ice_marker::CatalogEpochHook>,
+    ) -> Option<crate::ice_marker::MarkerKeeper> {
+        let renewer = self.make_renewer(names, epoch_hook)?;
+        Some(crate::ice_marker::MarkerKeeper::start(
+            std::time::Duration::from_secs(self.renew_secs()),
+            renewer,
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn read_marker_raw(&self, raw: &str) -> Result<Option<Vec<u8>>> {
+        match &self.backend {
+            IceGuardBackend::ObjectStore { s3, prefix } => {
+                let key = if raw.starts_with(prefix) {
+                    raw.to_string()
+                } else {
+                    format!("{prefix}{raw}")
+                };
+                Ok(s3.get_object_with_etag(&key).await?.map(|(b, _)| b))
+            }
+            IceGuardBackend::CatalogProperties { conn, table } => {
+                let marker = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
+                let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker}");
+                let Some(loaded) = conn.load_table(table).await? else {
+                    return Ok(None);
+                };
+                Ok(loaded
+                    .metadata
+                    .properties()
+                    .get(&prop_key)
+                    .map(|v| v.as_bytes().to_vec()))
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn observe_marker(
+        &self,
+        observer: &crate::ice_marker::ProofOfDeath,
+        raw: &str,
+    ) -> Result<Option<crate::ice_marker::LivenessVerdict>> {
+        let marker_name = match &self.backend {
+            IceGuardBackend::ObjectStore { prefix, .. } => raw.strip_prefix(prefix).unwrap_or(raw),
+            IceGuardBackend::CatalogProperties { .. } => {
+                raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw)
+            }
+        };
+        let key = crate::ice_marker::observer_key(&self.catalog_scope, &self.label, marker_name);
+        match self.read_marker_raw(raw).await? {
+            None => {
+                observer.clear(&key);
+                Ok(None)
+            }
+            Some(bytes) => Ok(Some(observer.observe_raw(&key, &bytes))),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -2479,28 +2962,27 @@ impl crate::guard::GuardStore for IceGuard {
         }
     }
 
-    /// A one-line marker whose NAME is the claim; the body/value only tells a
-    /// human who finds one what it is.
+    /// Write a structured `v:2` claim marker (`seq = 0`) and record its ETag
+    /// for conditional renewals on direct object stores.
     async fn create_marker(&self, raw: &str) -> Result<()> {
+        let marker = self.initial_marker();
         match &self.backend {
             IceGuardBackend::ObjectStore { s3, prefix } => {
-                s3.put_object(
-                    &format!("{prefix}{raw}"),
-                    format!(
-                        "apitap run claim for {} — safe to delete once no run is loading this table\n",
-                        self.label
-                    )
-                    .into_bytes(),
-                )
-                .await
+                let etag = s3
+                    .put_object_etag(&format!("{prefix}{raw}"), marker.to_json_bytes())
+                    .await?;
+                if let Some(etag) = etag {
+                    self.created_etags
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(raw.to_string(), etag);
+                }
+                Ok(())
             }
             IceGuardBackend::CatalogProperties { conn, table } => {
-                let marker = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
-                let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker}");
-                let prop_val = format!(
-                    "apitap run claim for {} — safe to unset once no run is loading this table",
-                    self.label
-                );
+                let marker_name = raw.strip_prefix(RUN_CLAIM_PROP_PREFIX).unwrap_or(raw);
+                let prop_key = format!("{RUN_CLAIM_PROP_PREFIX}{marker_name}");
+                let prop_val = marker.to_json();
                 let mut last_err: Option<Error> = None;
                 for attempt in 0..4u32 {
                     let loaded = conn.load_table(table).await?.ok_or_else(|| {
@@ -2682,6 +3164,12 @@ pub(crate) struct IcebergSink {
     /// shutdown grace expiry) so `discard()` leaves files, table, and marker
     /// untouched.
     commit_unknown: std::sync::atomic::AtomicBool,
+    /// Unique holder identity written into `v:2` run markers.
+    marker_holder: String,
+    /// Table epoch carried in `v:2` run markers (`0` until Commit 2 wires fencing).
+    marker_epoch: u64,
+    /// Background renewal loop; MUST be stopped and joined before commit/release.
+    keeper: tokio::sync::Mutex<Option<crate::ice_marker::MarkerKeeper>>,
 }
 
 impl IcebergSink {
@@ -2709,10 +3197,14 @@ impl IcebergSink {
         } else {
             shape.pipes.max(1)
         };
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
         Ok(Self {
             conn,
             table: bare.to_string(),
-            run_id: uuid::Uuid::new_v4().simple().to_string(),
+            marker_holder: run_id.clone(),
+            marker_epoch: 0,
+            keeper: tokio::sync::Mutex::new(None),
+            run_id,
             run: run.clone(),
             announced: std::sync::Mutex::new(None),
             meta: None,
@@ -2776,13 +3268,28 @@ impl IcebergSink {
                 prefix: self.claim_prefix(),
             }
         };
-        IceGuard { backend, label }
+        IceGuard {
+            backend,
+            label,
+            holder: self.marker_holder.clone(),
+            epoch: self.marker_epoch,
+            catalog_scope: self.conn.catalog_scope(),
+            created_etags: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn stop_keeper(&self) {
+        let keeper = { self.keeper.lock().await.take() };
+        if let Some(mut k) = keeper {
+            k.stop().await;
+        }
     }
 
     /// Drop this run's claim. Best effort on purpose: the transfer is already
     /// decided by the time this runs, and a marker left behind is named by the
     /// next run's refusal rather than turned into a failure of this one.
     async fn release(&self) {
+        self.stop_keeper().await;
         let a = self.announced.lock().expect("announcement").take();
         if let Some(a) = a {
             if self.s3.is_some() {
@@ -2796,10 +3303,12 @@ impl IcebergSink {
     }
 
     async fn release_bounded(&self, limit: std::time::Duration) {
+        self.stop_keeper().await;
         let a = self.announced.lock().expect("announcement").take();
         if let Some(a) = a {
             if self.s3.is_some() {
-                if let Err(a) = crate::guard::release_with_timeout(&self.guard(), a, limit).await {
+                let rem = crate::shutdown::exit_remaining(limit);
+                if let Err(a) = crate::guard::release_with_timeout(&self.guard(), a, rem).await {
                     a.abandon();
                 }
             } else {
@@ -3542,15 +4051,14 @@ impl crate::sink::Sink for IcebergSink {
         self.bind_storage(&loaded)?;
         // Before a single byte moves, and after storage is bound (the marker
         // lives under the table's own location, which only the catalog knows).
-        let a = crate::guard::announce(&self.guard(), &self.table, &self.run).await?;
+        let guard = self.guard();
+        let a = crate::guard::announce(&guard, &self.table, &self.run).await?;
+        let marker_names: Vec<String> = a.names().to_vec();
         *self.announced.lock().expect("announcement") = Some(a);
-        crate::guard::check_peers(
-            &self.guard(),
-            &self.table,
-            &self.run,
-            crate::guard::Mine::Keep,
-        )
-        .await?;
+        crate::guard::check_peers(&guard, &self.table, &self.run, crate::guard::Mine::Keep)
+            .await?;
+        self.stop_keeper().await;
+        *self.keeper.lock().await = guard.start_keeper(&marker_names, None);
         self.names = Arc::new(names);
         self.delivered = Arc::new(delivered);
         self.field_ids = Arc::new(ids);
@@ -3690,6 +4198,7 @@ impl crate::sink::Sink for IcebergSink {
     }
 
     async fn discard(&self) -> Result<()> {
+        self.stop_keeper().await;
         if self.commit_unknown.load(Ordering::Acquire) {
             // Commit outcome was uncertain (or shutdown grace elapsed while
             // commit was still in flight): NEVER sweep data files and NEVER
@@ -3765,6 +4274,7 @@ impl crate::sink::Sink for IcebergSink {
     }
 
     async fn finalize(&self, rows: u64, mode: Mode) -> Result<()> {
+        self.stop_keeper().await;
         let s3 = self.s3.clone().expect("prepare ran");
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
         if rows == 0 {
@@ -4733,7 +5243,14 @@ pub(crate) async fn cdc_check_run_markers(
             prefix: format!("{key_prefix}metadata/apitap-runs/"),
         }
     };
-    let guard = IceGuard { backend, label };
+    let guard = IceGuard {
+        backend,
+        label,
+        holder: run.token().to_string(),
+        epoch: 0,
+        catalog_scope: conn.catalog_scope(),
+        created_etags: Arc::new(Mutex::new(HashMap::new())),
+    };
     crate::guard::check_peers(&guard, bare, run, crate::guard::Mine::Keep).await
 }
 
@@ -10440,5 +10957,333 @@ mod tests {
 
         cat_task.abort();
         s3_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ice_marker_v2_object_store_if_match_501_fallback_and_deleted_loss() {
+        use crate::guard::GuardStore;
+        use crate::ice_marker::{
+            parse_run_marker_bytes, MarkerRenewer, ParsedRunMarker, RenewOutcome,
+            OBJECT_STORE_RENEW_SECS,
+        };
+
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_port = s3_listener.local_addr().unwrap().port();
+        let objs: Arc<Mutex<HashMap<String, (Vec<u8>, String)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let puts: Arc<Mutex<Vec<(Option<String>, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let etag_seq = Arc::new(AtomicU64::new(0));
+        let objs_srv = Arc::clone(&objs);
+        let puts_srv = Arc::clone(&puts);
+        let etag_srv = Arc::clone(&etag_seq);
+        let s3_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = s3_listener.accept().await {
+                let objs = Arc::clone(&objs_srv);
+                let puts = Arc::clone(&puts_srv);
+                let eseq = Arc::clone(&etag_srv);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, _q) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    let key = path.trim_start_matches('/');
+                    match req.method.as_str() {
+                        "PUT" => {
+                            let if_match = req.headers.get("if-match").cloned();
+                            puts.lock().unwrap().push((if_match.clone(), req.body.clone()));
+                            if if_match.as_deref() == Some("\"etag-1\"") {
+                                write_http_resp(&mut sock, "501 Not Implemented", &[], b"").await;
+                                return;
+                            }
+                            if let Some(expected) = if_match.as_deref() {
+                                let cur = objs
+                                    .lock()
+                                    .unwrap()
+                                    .get(key)
+                                    .map(|(_, e)| e.clone());
+                                if cur.as_deref() != Some(expected) {
+                                    write_http_resp(
+                                        &mut sock,
+                                        "412 Precondition Failed",
+                                        &[],
+                                        b"",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                            let n = eseq.fetch_add(1, Ordering::SeqCst);
+                            let etag = format!("\"etag-{n}\"");
+                            objs.lock()
+                                .unwrap()
+                                .insert(key.to_string(), (req.body, etag.clone()));
+                            write_http_resp(&mut sock, "200 OK", &[("ETag", &etag)], b"").await;
+                        }
+                        "GET" => {
+                            let found = objs.lock().unwrap().get(key).cloned();
+                            match found {
+                                Some((body, etag)) => {
+                                    write_http_resp(
+                                        &mut sock,
+                                        "200 OK",
+                                        &[("ETag", &etag)],
+                                        &body,
+                                    )
+                                    .await;
+                                }
+                                None => {
+                                    write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                                }
+                            }
+                        }
+                        _ => {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let creds = AwsCreds {
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+            session_token: None,
+        };
+        let s3 = IceStorage::S3 {
+            conn: S3Conn::from_parts_with_client(
+                "my-bkt".into(),
+                Some(format!("http://127.0.0.1:{s3_port}")),
+                "us-east-1".into(),
+                creds,
+                crate::http::client(),
+            )
+            .unwrap(),
+            delete_supported: true,
+        };
+        let guard = IceGuard {
+            backend: IceGuardBackend::ObjectStore {
+                s3,
+                prefix: "wh/orders/metadata/apitap-runs/".into(),
+            },
+            label: "analytics.orders".into(),
+            holder: "holder-1".into(),
+            epoch: 0,
+            catalog_scope: "mock".into(),
+            created_etags: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let raw_name = "m1".to_string();
+        guard.create_marker(&raw_name).await.unwrap();
+        let full_key = "my-bkt/wh/orders/metadata/apitap-runs/m1";
+        let initial_bytes = objs.lock().unwrap()[full_key].0.clone();
+        match parse_run_marker_bytes(&initial_bytes) {
+            ParsedRunMarker::V2(m) => {
+                assert_eq!(m.holder, "holder-1");
+                assert_eq!(m.epoch, 0);
+                assert_eq!(m.seq, 0);
+                assert_eq!(m.renew_secs, OBJECT_STORE_RENEW_SECS);
+            }
+            other => panic!("expected V2 marker, got {other:?}"),
+        }
+
+        let renewer = guard.make_renewer(&[raw_name], None).unwrap();
+        assert_eq!(renewer.renew(1).await.unwrap(), RenewOutcome::Renewed);
+        assert_eq!(renewer.renew(2).await.unwrap(), RenewOutcome::Renewed);
+        assert_eq!(renewer.renew(3).await.unwrap(), RenewOutcome::Renewed);
+
+        {
+            let recorded = puts.lock().unwrap();
+            assert_eq!(recorded.len(), 5, "create + if-match(1) + 501(2) + fallback(2) + uncond(3)");
+            assert_eq!(recorded[0].0, None);
+            assert_eq!(recorded[1].0.as_deref(), Some("\"etag-0\""));
+            assert_eq!(recorded[2].0.as_deref(), Some("\"etag-1\""));
+            assert_eq!(recorded[3].0, None);
+            assert_eq!(recorded[4].0, None);
+            assert_eq!(
+                parse_run_marker_bytes(&recorded[4].1).as_v2().map(|m| m.seq),
+                Some(3)
+            );
+        }
+
+        objs.lock().unwrap().remove(full_key);
+        let lost = renewer.renew(4).await.unwrap();
+        assert!(
+            matches!(lost, RenewOutcome::Lost(_)),
+            "expected Lost after delete, got {lost:?}"
+        );
+        assert_eq!(puts.lock().unwrap().len(), 5, "Lost must not resurrect marker");
+        assert!(!objs.lock().unwrap().contains_key(full_key));
+
+        s3_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ice_marker_v2_catalog_properties_single_meta_reqs_and_epoch_hook() {
+        use crate::guard::GuardStore;
+        use crate::ice_marker::{
+            parse_run_marker, CatalogEpochHook, MarkerRenewer, ParsedRunMarker, RenewOutcome,
+            CATALOG_PROPS_RENEW_SECS,
+        };
+
+        let uuid_str = "11111111-2222-3333-4444-555555555555";
+        let snap = Snapshot::builder()
+            .with_manifest_list("s3://my-bkt/wh/orders/metadata/snap-42.avro".to_string())
+            .with_snapshot_id(42)
+            .with_sequence_number(1)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .with_schema_id(0)
+            .with_timestamp_ms(1_700_000_000_000)
+            .build();
+        let snap_json = serde_json::to_value(&TableUpdate::AddSnapshot { snapshot: snap })
+            .unwrap()["snapshot"]
+            .clone();
+        let state = Arc::new(Mutex::new((
+            vec![snap_json],
+            Some(42i64),
+            HashMap::<String, String>::new(),
+        )));
+        let commit_reqs: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cat_port = cat_listener.local_addr().unwrap().port();
+        let st_srv = Arc::clone(&state);
+        let reqs_srv = Arc::clone(&commit_reqs);
+        let cat_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = cat_listener.accept().await {
+                let st = Arc::clone(&st_srv);
+                let reqs_log = Arc::clone(&reqs_srv);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, _q) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    let loc = "s3://my-bkt/wh/orders";
+                    if req.method == "GET" && path.ends_with("/v1/config") {
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            b"{\"defaults\":{},\"overrides\":{}}",
+                        )
+                        .await;
+                    } else if req.method == "GET" && path.ends_with("/tables/orders") {
+                        let resp = {
+                            let s = st.lock().unwrap();
+                            serde_json::json!({
+                                "metadata": make_table_metadata_json(loc, uuid_str, &s.0, s.1, &s.2),
+                                "config": {}
+                            })
+                            .to_string()
+                        };
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else if req.method == "POST" && path.ends_with("/tables/orders") {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        reqs_log.lock().unwrap().push(v["requirements"].clone());
+                        let resp = {
+                            let mut s = st.lock().unwrap();
+                            apply_mock_commit(&mut s, &req.body);
+                            serde_json::json!({
+                                "metadata": make_table_metadata_json(loc, uuid_str, &s.0, s.1, &s.2)
+                            })
+                            .to_string()
+                        };
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    }
+                });
+            }
+        });
+
+        let conn = IcebergConn::parse(&format!(
+            "iceberg+http://127.0.0.1:{cat_port}/analytics?auth=none"
+        ))
+        .await
+        .unwrap();
+        let guard = IceGuard {
+            backend: IceGuardBackend::CatalogProperties {
+                conn: conn.clone(),
+                table: "orders".into(),
+            },
+            label: "analytics.orders".into(),
+            holder: "holder-cat".into(),
+            epoch: 5,
+            catalog_scope: conn.catalog_scope(),
+            created_etags: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let raw_name = "m1".to_string();
+        guard.create_marker(&raw_name).await.unwrap();
+        {
+            let s = state.lock().unwrap();
+            let raw_val = s.2.get("apitap.run.m1").unwrap();
+            match parse_run_marker(raw_val) {
+                ParsedRunMarker::V2(m) => {
+                    assert_eq!(m.holder, "holder-cat");
+                    assert_eq!(m.epoch, 5);
+                    assert_eq!(m.seq, 0);
+                    assert_eq!(m.renew_secs, CATALOG_PROPS_RENEW_SECS);
+                }
+                other => panic!("expected V2 catalog marker, got {other:?}"),
+            }
+        }
+
+        let renewer = guard.make_renewer(&[raw_name.clone()], None).unwrap();
+        assert_eq!(renewer.renew(1).await.unwrap(), RenewOutcome::Renewed);
+        {
+            let expected_reqs = serde_json::to_value([
+                TableRequirement::UuidMatch {
+                    uuid: uuid::Uuid::parse_str(uuid_str).unwrap(),
+                },
+                TableRequirement::RefSnapshotIdMatch {
+                    r#ref: MAIN_BRANCH.to_string(),
+                    snapshot_id: Some(42),
+                },
+            ])
+            .unwrap();
+            let reqs = commit_reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 2, "create + renew(1)");
+            assert_eq!(reqs[1], expected_reqs);
+        }
+        assert_eq!(
+            parse_run_marker(state.lock().unwrap().2.get("apitap.run.m1").unwrap())
+                .as_v2()
+                .map(|m| m.seq),
+            Some(1)
+        );
+
+        let commits_before = commit_reqs.lock().unwrap().len();
+        let hook: CatalogEpochHook = Arc::new(|_props| Err("fenced by epoch 2".into()));
+        let fenced_renewer = guard.make_renewer(&[raw_name], Some(hook)).unwrap();
+        let outcome = fenced_renewer.renew(2).await.unwrap();
+        assert_eq!(outcome, RenewOutcome::Lost("fenced by epoch 2".into()));
+        assert_eq!(
+            commit_reqs.lock().unwrap().len(),
+            commits_before,
+            "epoch hook failure must abort before POST commit_table"
+        );
+
+        cat_task.abort();
     }
 }
