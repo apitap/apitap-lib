@@ -2122,7 +2122,7 @@ async fn run_group_mysql(
                 if !crate::shutdown::process_exit_requested() {
                     // Preserve written watermarks on Iceberg during process
                     // exit so 0.75.21 B316 recovery resumes without re-copying.
-                    clear_group(
+                    clear_group_with_shutdown_grace(
                         tenure,
                         ctxs.iter()
                             .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
@@ -2171,22 +2171,14 @@ async fn run_group_mysql(
                 if let Err(e) = finished {
                     // Non-Iceberg destinations have no B316 recovery, so always
                     // roll back partial state (bounded by the shared exit
-                    // budget during shutdown) to prevent a torn group.
-                    let clear_fut = clear_group(
+                    // budget minus the 1.5s reserve, including when exit fires
+                    // mid-rollback) to prevent a torn group.
+                    clear_group_with_shutdown_grace(
                         tenure,
                         ctxs.iter()
                             .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
-                    );
-                    if crate::shutdown::process_exit_requested() {
-                        let rem = crate::shutdown::exit_remaining(
-                            std::time::Duration::from_millis(2500),
-                        );
-                        if !rem.is_zero() {
-                            let _ = tokio::time::timeout(rem, clear_fut).await;
-                        }
-                    } else {
-                        clear_fut.await;
-                    }
+                    )
+                    .await;
                     return Err(e);
                 }
             }
@@ -2763,6 +2755,30 @@ async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&
             let _ = tenure.close(h, marks).await;
         }
     }
+}
+
+/// Reserve kept inside [`crate::shutdown::PROCESS_EXIT_BUDGET`] after
+/// `clear_group` rollback so `ctrl.run_before_release()` (walsender close +
+/// conditional `drop_slot`) and closing cleanup retain budget before SIGKILL.
+const CLEAR_GROUP_EXIT_RESERVE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+async fn run_clear_group_with_shutdown_grace<F>(fut: F) -> std::result::Result<(), ()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    crate::pipeline::await_with_shutdown_grace_reserved(
+        fut,
+        crate::shutdown::PROCESS_EXIT_BUDGET,
+        CLEAR_GROUP_EXIT_RESERVE,
+    )
+    .await
+}
+
+async fn clear_group_with_shutdown_grace<'a>(
+    tenure: &Tenure<Dest>,
+    members: impl Iterator<Item = (&'a str, &'a str)>,
+) {
+    let _ = run_clear_group_with_shutdown_grace(clear_group(tenure, members)).await;
 }
 
 /// The slot/publication names a group may use: `(current, legacy)`.
@@ -3571,20 +3587,15 @@ async fn bootstrap_group(
         }
         // PG/MySQL/CH/BQ (and non-shutdown Iceberg errors) must roll back
         // partial state so the group never wedges with "the group has state
-        // for N of M tables".
-        let clear_fut = clear_group(
+        // for N of M tables". Bound rollback by the shared exit budget minus
+        // the 1.5s reserve both when exit was already requested and when it
+        // fires mid-rollback.
+        clear_group_with_shutdown_grace(
             tenure,
             ctxs.iter()
                 .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
-        );
-        if crate::shutdown::process_exit_requested() {
-            let rem = crate::shutdown::exit_remaining(std::time::Duration::from_millis(2500));
-            if !rem.is_zero() {
-                let _ = tokio::time::timeout(rem, clear_fut).await;
-            }
-        } else {
-            clear_fut.await;
-        }
+        )
+        .await;
         ctrl.run_before_release().await;
         return Err(e);
     }
@@ -6102,5 +6113,109 @@ mod tests {
             ctrl2.first_err(),
             Some(("public.a".to_string(), "bigquery quota exceeded".to_string()))
         );
+    }
+
+    #[test]
+    fn clear_group_shutdown_grace_bounds_when_exit_already_requested() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Part A: ~1.6s left in shared 7.5s budget -> ~100ms left after 1.5s reserve.
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                Instant::now() - Duration::from_millis(5900),
+            );
+            let t0 = Instant::now();
+            let res = run_clear_group_with_shutdown_grace(std::future::pending::<()>()).await;
+            assert_eq!(res, Err(()));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "rollback must abort promptly once post-reserve budget expires: {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
+                    >= Duration::from_millis(1000),
+                "1.5s reserve must remain for run_before_release"
+            );
+
+            // Part B: ~1.3s left <= 1.5s reserve -> 0ms budget, future is never polled.
+            let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let polled_fut = polled.clone();
+            crate::shutdown::set_process_exit_at_for_test(
+                Instant::now() - Duration::from_millis(6200),
+            );
+            let res = run_clear_group_with_shutdown_grace(async move {
+                polled_fut.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await;
+            assert_eq!(res, Err(()));
+            assert!(
+                !polled.load(std::sync::atomic::Ordering::SeqCst),
+                "rollback future must not be polled when post-reserve budget is zero"
+            );
+        });
+    }
+
+    #[test]
+    fn clear_group_shutdown_grace_aborts_hung_rollback_when_exit_fires_mid_flight() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let s_fut = started.clone();
+            let s_trig = started.clone();
+            let trigger = tokio::spawn(async move {
+                s_trig.notified().await;
+                crate::shutdown::request_process_exit();
+                crate::shutdown::set_process_exit_at_for_test(
+                    Instant::now() - Duration::from_millis(5900),
+                );
+            });
+            let t0 = Instant::now();
+            let res = run_clear_group_with_shutdown_grace(async move {
+                s_fut.notify_one();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            trigger.await.unwrap();
+            assert_eq!(res, Err(()));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "mid-flight process exit must abort hung rollback promptly: {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
+                    >= Duration::from_millis(1000),
+                "1.5s reserve must remain for run_before_release"
+            );
+        });
+    }
+
+    #[test]
+    fn clear_group_shutdown_grace_completes_normally_without_process_exit() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let completed_fut = completed.clone();
+            let res = run_clear_group_with_shutdown_grace(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                completed_fut.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await;
+            assert_eq!(res, Ok(()));
+            assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        });
     }
 }
