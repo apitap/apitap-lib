@@ -26,7 +26,7 @@ use crate::logbased::resolve::{resolve_window, Image, Source};
 use crate::logbased::rowtext::{decode_bytea, strip_utc_offset};
 use crate::logbased::window::TableWindow;
 use crate::plan::Delivered;
-use crate::sink::iceberg::{cdc_check_run_markers, CdcWindow, DeleteCol};
+use crate::sink::iceberg::{CdcWindow, DeleteCol};
 use crate::wire::bqparquet::{ParquetEncoder, RowGroup};
 use crate::wire::pgcopy as pgc;
 use crate::wire::pgoutput::{Cell, Cellv, Tuple};
@@ -1603,7 +1603,7 @@ mod store {
                     let conn = self.conn.clone();
                     let bt = bare(t).to_string();
                     let run = run.clone();
-                    async move { cdc_check_run_markers(&conn, &bt, &run).await }
+                    async move { crate::sink::iceberg::cdc_check_run_markers(&conn, &bt, &run).await }
                 })
                 .buffered(conc)
                 .collect()
