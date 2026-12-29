@@ -1375,7 +1375,7 @@ impl IcebergConn {
         {
             CommitTryMetaStatus::Done(meta) => Ok(CommitTryMeta::Done(meta)),
             CommitTryMetaStatus::Conflict => Ok(CommitTryMeta::Conflict),
-            CommitTryMetaStatus::Unknown(e) => Ok(CommitTryMeta::Unknown(e)),
+            CommitTryMetaStatus::Unknown { err, .. } => Ok(CommitTryMeta::Unknown(err)),
             CommitTryMetaStatus::Rejected { err, .. } => Err(err),
         }
     }
@@ -1428,9 +1428,10 @@ impl IcebergConn {
             // case: the request may have been applied. The caller settles it
             // against the table's own metadata, never by assuming failure.
             Err(e) => {
-                return Ok(CommitTryMetaStatus::Unknown(Error::Transfer(format!(
-                    "iceberg commit: {e}"
-                ))))
+                return Ok(CommitTryMetaStatus::Unknown {
+                    status: None,
+                    err: Error::Transfer(format!("iceberg commit: {e}")),
+                })
             }
         };
         let status = r.status().as_u16();
@@ -1448,9 +1449,10 @@ impl IcebergConn {
                 Ok(CommitTryMetaStatus::Done(meta))
             }
             CommitClass::Conflict => Ok(CommitTryMetaStatus::Conflict),
-            CommitClass::Unknown => Ok(CommitTryMetaStatus::Unknown(
-                Self::body_ok(r, "commit").await.unwrap_err(),
-            )),
+            CommitClass::Unknown => Ok(CommitTryMetaStatus::Unknown {
+                status: Some(status),
+                err: Self::body_ok(r, "commit").await.unwrap_err(),
+            }),
             CommitClass::Failed => match Self::body_ok(r, "commit").await {
                 Ok(_) => Ok(CommitTryMetaStatus::Done(None)),
                 Err(err) => Ok(CommitTryMetaStatus::Rejected { status, err }),
@@ -1492,7 +1494,7 @@ enum CommitTryMeta {
 enum CommitTryMetaStatus {
     Done(Option<TableMetadata>),
     Conflict,
-    Unknown(Error),
+    Unknown { status: Option<u16>, err: Error },
     Rejected { status: u16, err: Error },
 }
 
@@ -4620,12 +4622,14 @@ pub(crate) fn is_bootstrap_pending_closed(val: &str) -> bool {
     val == BOOTSTRAP_PENDING_CLOSED
 }
 
-/// True ONLY for permanent 4xx rejections of `RemoveProperties` where falling
-/// back to `SetProperties(apitap.bootstrap-pending.<sid> = "closed")` is safe.
-/// Excludes auth (401/403), timeout (408), conflict (409/412), throttle (429),
-/// and all non-4xx codes.
+/// True for permanent 4xx rejections (including 403 Forbidden) and 501 Not
+/// Implemented on `RemoveProperties`, where falling back to
+/// `SetProperties(apitap.bootstrap-pending.<sid> = "closed")` is safe.
+/// Excludes 401 (unauthenticated), 408 (timeout), 409/412 (conflict),
+/// 429 (throttle), and all other 5xx codes (500, 502, 503, 504).
 pub(crate) fn is_remove_props_permanent_4xx(status: u16) -> bool {
-    (400..500).contains(&status) && !matches!(status, 401 | 403 | 408 | 409 | 412 | 429)
+    status == 501
+        || ((400..500).contains(&status) && !matches!(status, 401 | 408 | 409 | 412 | 429))
 }
 
 /// Proof payload stored under [`bootstrap_pending_prop_for`] during an initial
@@ -4799,7 +4803,7 @@ pub(crate) async fn cdc_clear_bootstrap_recovery(
             "log_based: iceberg bootstrap recovery clear for '{table}' conflicted — \
              was the table modified by another writer?"
         ))),
-        CommitTryMetaStatus::Unknown(e) => Err(e),
+        CommitTryMetaStatus::Unknown { err, .. } => Err(err),
         CommitTryMetaStatus::Rejected { status, err } => {
             if !pending_only || !is_remove_props_permanent_4xx(status) {
                 return Err(err);
@@ -4823,9 +4827,10 @@ pub(crate) async fn cdc_clear_bootstrap_recovery(
 
 /// Strictly close `apitap.bootstrap-pending.<source_id>` on `table` once
 /// bootstrap (and source-identity stamping) has completed across the group.
-/// If the catalog rejects `RemoveProperties` with a permanent 4xx (excluding
-/// 401/403/408/409/412/429), falls back to setting the property to `"closed"`
-/// using the exact same `UuidMatch` requirement without touching watermarks.
+/// If the catalog rejects `RemoveProperties` with a permanent 4xx (including
+/// 403) or 501 Not Implemented (excluding 401/408/409/412/429 and other 5xx),
+/// falls back to setting the property to `"closed"` using the exact same
+/// `UuidMatch` requirement without touching watermarks.
 pub(crate) async fn cdc_remove_bootstrap_pending(
     conn: &IcebergConn,
     table: &str,
@@ -4859,8 +4864,12 @@ pub(crate) async fn cdc_remove_bootstrap_pending(
             "log_based: iceberg bootstrap-pending close for '{table}' conflicted — \
              was the table modified by another writer?"
         ))),
-        CommitTryMetaStatus::Unknown(e) => Err(e),
-        CommitTryMetaStatus::Rejected { status, err } => {
+        CommitTryMetaStatus::Unknown { status: None, err } => Err(err),
+        CommitTryMetaStatus::Unknown {
+            status: Some(status),
+            err,
+        }
+        | CommitTryMetaStatus::Rejected { status, err } => {
             if !is_remove_props_permanent_4xx(status) {
                 return Err(err);
             }
