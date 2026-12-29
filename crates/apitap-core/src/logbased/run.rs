@@ -4112,6 +4112,67 @@ fn verify_pg_slot_lsn_matches(
     }
 }
 
+/// Retry schedule for transient SQL/connection errors during the pre-watermark
+/// slot LSN verification (3 attempts total: initial + 250ms + 500ms).
+const VERIFY_SLOT_LSN_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+];
+
+async fn verify_pg_slot_lsn_with_retry<F, Fut>(
+    slot: &str,
+    expected_lsn: &str,
+    delays: &[std::time::Duration],
+    mut query: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Option<String>, sqlx::Error>>,
+{
+    for attempt in 0..=delays.len() {
+        let res = if crate::shutdown::process_exit_requested() {
+            let rem = crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET);
+            if rem.is_zero() {
+                return Err(Error::Transfer(format!(
+                    "log_based: slot {slot} verification cancelled at process exit budget"
+                )));
+            }
+            match tokio::time::timeout(rem, query()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    return Err(Error::Transfer(format!(
+                        "log_based: slot {slot} verification timed out within process exit budget"
+                    )));
+                }
+            }
+        } else {
+            query().await
+        };
+        match res {
+            Ok(observed_lsn) => {
+                // Clean query result (matched, missing, or LSN mismatch):
+                // fail or succeed immediately with zero retries.
+                return verify_pg_slot_lsn_matches(slot, expected_lsn, observed_lsn.as_deref());
+            }
+            Err(e) => {
+                if attempt == delays.len() {
+                    return Err(db_err(e));
+                }
+                let mut wait = delays[attempt];
+                if crate::shutdown::process_exit_requested() {
+                    let rem = crate::shutdown::exit_remaining(wait);
+                    if rem.is_zero() {
+                        return Err(db_err(e));
+                    }
+                    wait = rem;
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+    unreachable!("retry loop always returns on the final attempt")
+}
+
 /// Read-only `confirmed_flush_lsn` lookup before Step 2 fencing so Step 6 can
 /// conditionally drop ONLY that exact old Postgres slot. Never inspects
 /// `active` or `active_pid` for liveness decisions.
@@ -4559,13 +4620,20 @@ async fn bootstrap_group(
                     .unwrap_or_else(|| "table lease superseded".into()),
             ));
         }
-        let observed_lsn: Option<String> = sqlx::query_scalar(VERIFY_SLOT_LSN_SQL)
-            .bind(slot)
-            .bind(&consistent_point)
-            .fetch_optional(src)
-            .await
-            .map_err(db_err)?;
-        verify_pg_slot_lsn_matches(slot, &consistent_point, observed_lsn.as_deref())?;
+        verify_pg_slot_lsn_with_retry(
+            slot,
+            &consistent_point,
+            VERIFY_SLOT_LSN_RETRY_DELAYS,
+            || async {
+                let observed: Option<String> = sqlx::query_scalar(VERIFY_SLOT_LSN_SQL)
+                    .bind(slot)
+                    .bind(&consistent_point)
+                    .fetch_optional(src)
+                    .await?;
+                Ok(observed)
+            },
+        )
+        .await?;
     }
 
     // Each finish is a unit of its own: its DDL and its watermark, fenced, and
@@ -7188,7 +7256,7 @@ mod tests {
             "expected Fenced to win over earlier normal error, got {err:?}"
         );
 
-        let err2 = crate::logbased::ice_recovery::first_error_prefer_fenced(vec![
+        let err2 = crate::logbased::ice_recovery::first_error_prefer_fenced::<()>(vec![
             Err(Error::Transfer("mysql finish boom".into())),
             Err(Error::Fenced("mysql superseded".into())),
         ])
@@ -7409,5 +7477,107 @@ mod tests {
             matches!(missing, Error::Transfer(ref m) if m.contains("missing or confirmed_flush_lsn changed")),
             "expected non-Fenced Error::Transfer, got {missing:?}"
         );
+    }
+
+    #[test]
+    fn verify_pg_slot_lsn_retries_transient_errors_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let short_delays = [Duration::from_millis(1), Duration::from_millis(1)];
+
+        rt.block_on(async {
+            // 1. Two transient errors followed by a matching LSN recover on attempt 3.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            verify_pg_slot_lsn_with_retry("slot_a", "0/16B6C50", &short_delays, || {
+                let c = c.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        Err(sqlx::Error::PoolTimedOut)
+                    } else {
+                        Ok(Some("0/16B6C50".to_string()))
+                    }
+                }
+            })
+            .await
+            .expect("transient errors within 3 attempts must recover");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            // 2. Three consecutive transient errors fail after 3 attempts.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let err = verify_pg_slot_lsn_with_retry("slot_a", "0/16B6C50", &short_delays, || {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(sqlx::Error::PoolTimedOut)
+                }
+            })
+            .await
+            .expect_err("persistent transient errors must fail after 3 attempts");
+            assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            // 3. Clean Ok(None) (slot missing) fails immediately with zero retries.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let err = verify_pg_slot_lsn_with_retry("slot_a", "0/16B6C50", &short_delays, || {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                }
+            })
+            .await
+            .expect_err("missing slot must fail immediately");
+            assert!(
+                matches!(err, Error::Transfer(ref m) if m.contains("missing or confirmed_flush_lsn changed")),
+                "got {err:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 4. Clean Ok(Some(newer_lsn)) fails immediately with zero retries.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let err = verify_pg_slot_lsn_with_retry("slot_a", "0/16B6C50", &short_delays, || {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some("0/16B6D00".to_string()))
+                }
+            })
+            .await
+            .expect_err("LSN mismatch must fail immediately");
+            assert!(
+                matches!(err, Error::Transfer(ref m) if m.contains("confirmed_flush_lsn changed")),
+                "got {err:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 5. Process exit with exhausted budget returns immediately without querying.
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                Instant::now() - crate::shutdown::PROCESS_EXIT_BUDGET - Duration::from_secs(1),
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let err = verify_pg_slot_lsn_with_retry("slot_a", "0/16B6C50", &short_delays, || {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some("0/16B6C50".to_string()))
+                }
+            })
+            .await
+            .expect_err("exhausted process exit budget must cancel verification");
+            assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
     }
 }

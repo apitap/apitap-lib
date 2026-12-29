@@ -375,7 +375,7 @@ pub(crate) async fn verify_reread_stable(
 
 /// Return the first error across `results`, ALWAYS preferring `Error::Fenced`
 /// over any earlier normal error so a concurrent failure never shadows fencing.
-pub(crate) fn first_error_prefer_fenced(results: Vec<Result<()>>) -> Option<Error> {
+pub(crate) fn first_error_prefer_fenced<T>(results: Vec<Result<T>>) -> Option<Error> {
     let mut first_other: Option<Error> = None;
     for r in results {
         if let Err(e) = r {

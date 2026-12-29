@@ -3733,22 +3733,37 @@ async fn commit_epoch_fence_once(
     }
 }
 
+/// Return `Some(snap_id)` ONLY if `meta` contains one of our attempted fence
+/// snapshots in `tried` AND that committed snapshot itself has
+/// `parent_snapshot_id().is_none()`. If an old writer committed data before
+/// a 409 retry of our fence landed, our fence snapshot sits on top of that
+/// data (`parent_snapshot_id().is_some()`), so this returns `None` and the
+/// `flipped` guard will refuse to overwrite committed rows.
+fn zero_parent_fence_snapshot_id(meta: &TableMetadata, tried: &[i64]) -> Option<i64> {
+    tried.iter().rev().copied().find_map(|id| {
+        meta.snapshot_by_id(id)
+            .filter(|s| s.parent_snapshot_id().is_none())
+            .map(|_| id)
+    })
+}
+
 /// Atomically fence an already-loaded table with `lease` using the single-`meta`
-/// check/commit invariant. Returns the resulting [`LoadedTable`] so callers can
-/// inspect watermarks and properties from that exact metadata.
-async fn fence_table_epoch_loaded(
+/// check/commit invariant. Returns the resulting [`LoadedTable`] and, if a fence
+/// snapshot we committed itself had no parent snapshot, its snapshot id.
+async fn fence_table_epoch_loaded_with_id(
     conn: &IcebergConn,
     table: &str,
     mut loaded: LoadedTable,
     lease: &crate::ice_marker::EpochLease,
-) -> Result<LoadedTable> {
+) -> Result<(LoadedTable, Option<i64>)> {
     let mut tried: Vec<i64> = Vec::new();
     for attempt in 0..3u32 {
         crate::ice_marker::check_epoch_props(loaded.metadata.properties(), lease)?;
         if crate::ice_marker::parse_table_epoch_strict(loaded.metadata.properties())?
             .is_some_and(|c| c.matches(lease))
         {
-            return Ok(loaded);
+            let zp = zero_parent_fence_snapshot_id(&loaded.metadata, &tried);
+            return Ok((loaded, zp));
         }
         let (s3, location, key_prefix, _) = storage_for(conn, &loaded.metadata, &loaded.vended)?;
         let (res, snap_id, list_key) = commit_epoch_fence_once(
@@ -3765,15 +3780,17 @@ async fn fence_table_epoch_loaded(
         tried.push(snap_id);
         match res {
             CommitTryMeta::Done(Some(new_meta)) => {
+                let zp = zero_parent_fence_snapshot_id(&new_meta, &tried);
                 loaded.metadata = new_meta;
-                return Ok(loaded);
+                return Ok((loaded, zp));
             }
             CommitTryMeta::Done(None) => {
                 let fresh = conn.load_table(table).await?.ok_or_else(|| {
                     Error::Transfer(format!("iceberg: table '{table}' vanished after epoch fence"))
                 })?;
                 crate::ice_marker::check_epoch_props(fresh.metadata.properties(), lease)?;
-                return Ok(fresh);
+                let zp = zero_parent_fence_snapshot_id(&fresh.metadata, &tried);
+                return Ok((fresh, zp));
             }
             CommitTryMeta::Conflict => {
                 if let Some(k) = &list_key {
@@ -3786,7 +3803,8 @@ async fn fence_table_epoch_loaded(
                 })?;
                 crate::ice_marker::check_epoch_props(loaded.metadata.properties(), lease)?;
                 if tried.iter().any(|id| snapshot_landed(&loaded.metadata, *id)) {
-                    return Ok(loaded);
+                    let zp = zero_parent_fence_snapshot_id(&loaded.metadata, &tried);
+                    return Ok((loaded, zp));
                 }
             }
             CommitTryMeta::Unknown(e) => {
@@ -3800,7 +3818,8 @@ async fn fence_table_epoch_loaded(
                     || crate::ice_marker::parse_table_epoch_strict(fresh.metadata.properties())?
                         .is_some_and(|c| c.matches(lease))
                 {
-                    return Ok(fresh);
+                    let zp = zero_parent_fence_snapshot_id(&fresh.metadata, &tried);
+                    return Ok((fresh, zp));
                 }
                 if attempt == 2 {
                     return Err(e);
@@ -3813,6 +3832,20 @@ async fn fence_table_epoch_loaded(
     Err(Error::Transfer(format!(
         "iceberg: epoch fence on '{table}' conflicted 3 times — re-run"
     )))
+}
+
+/// Atomically fence an already-loaded table with `lease` using the single-`meta`
+/// check/commit invariant. Returns the resulting [`LoadedTable`] so callers can
+/// inspect watermarks and properties from that exact metadata.
+async fn fence_table_epoch_loaded(
+    conn: &IcebergConn,
+    table: &str,
+    loaded: LoadedTable,
+    lease: &crate::ice_marker::EpochLease,
+) -> Result<LoadedTable> {
+    Ok(fence_table_epoch_loaded_with_id(conn, table, loaded, lease)
+        .await?
+        .0)
 }
 
 pub(crate) async fn fence_table_epoch(
@@ -4495,6 +4528,13 @@ async fn inspect_group_run_markers_with(
                 .properties()
                 .keys()
                 .any(|k| k.starts_with("apitap.watermark."));
+            let has_open_bootstrap_pending = loaded
+                .metadata
+                .properties()
+                .iter()
+                .any(|(k, v)| {
+                    k.starts_with("apitap.bootstrap-pending.") && !is_bootstrap_pending_closed(v)
+                });
             let (guard, _) = build_ice_guard_for_loaded(
                 conn,
                 &bare,
@@ -4543,11 +4583,13 @@ async fn inspect_group_run_markers_with(
                 match crate::ice_marker::parse_run_marker_bytes(&bytes) {
                     crate::ice_marker::ParsedRunMarker::V2(m) if m.is_auto_recoverable() => {
                         // Fast-path stale completed-bootstrap marker cleanup:
-                        // requires watermark present, !marker.takeover, and exact
-                        // (epoch, holder) == table.apitap.epoch; re-reads before
-                        // delete and performs zero fence commits.
+                        // requires watermark present, NO open
+                        // apitap.bootstrap-pending.*, !marker.takeover, and
+                        // exact (epoch, holder) == table.apitap.epoch; re-reads
+                        // before delete and performs zero fence commits.
                         if allow_completed_bootstrap_fast_cleanup
                             && has_watermark
+                            && !has_open_bootstrap_pending
                             && !m.takeover
                             && table_lease
                                 .as_ref()
@@ -5671,8 +5713,7 @@ impl crate::sink::Sink for IcebergSink {
                                 0
                             };
                             self.set_epoch_lease_with_marker_epoch(lease.clone(), marker_epoch);
-                            let had_zero_snaps = cur_loaded.metadata.current_snapshot_id().is_none();
-                            cur_loaded = match fence_table_epoch_loaded(
+                            cur_loaded = match fence_table_epoch_loaded_with_id(
                                 &self.conn,
                                 &self.table,
                                 cur_loaded,
@@ -5680,9 +5721,9 @@ impl crate::sink::Sink for IcebergSink {
                             )
                             .await
                             {
-                                Ok(f) => {
-                                    if had_zero_snaps {
-                                        self.fenced_snapshot_id = f.metadata.current_snapshot_id();
+                                Ok((f, zero_parent_fence_id)) => {
+                                    if let Some(id) = zero_parent_fence_id {
+                                        self.fenced_snapshot_id = Some(id);
                                     }
                                     f
                                 }
@@ -5719,7 +5760,7 @@ impl crate::sink::Sink for IcebergSink {
                         )?
                         .is_some_and(|c| c.matches(&lease));
                         if !already_ours {
-                            cur_loaded = match fence_table_epoch_loaded(
+                            cur_loaded = match fence_table_epoch_loaded_with_id(
                                 &self.conn,
                                 &self.table,
                                 cur_loaded,
@@ -5727,7 +5768,12 @@ impl crate::sink::Sink for IcebergSink {
                             )
                             .await
                             {
-                                Ok(f) => f,
+                                Ok((f, zero_parent_fence_id)) => {
+                                    if let Some(id) = zero_parent_fence_id {
+                                        self.fenced_snapshot_id = Some(id);
+                                    }
+                                    f
+                                }
                                 Err(e) => {
                                     if matches!(&e, Error::Fenced(_)) {
                                         self.fence_signal.trip(e.to_string());
@@ -5791,8 +5837,7 @@ impl crate::sink::Sink for IcebergSink {
                                     return Err(e);
                                 }
                                 Some(_) | None => {
-                                    let had_zero_snaps = m.metadata.current_snapshot_id().is_none();
-                                    match fence_table_epoch_loaded(
+                                    match fence_table_epoch_loaded_with_id(
                                         &self.conn,
                                         &self.table,
                                         m,
@@ -5800,11 +5845,10 @@ impl crate::sink::Sink for IcebergSink {
                                     )
                                     .await
                                     {
-                                        Ok(f) => {
+                                        Ok((f, zero_parent_fence_id)) => {
                                             self.marker_takeover = true;
-                                            if had_zero_snaps {
-                                                self.fenced_snapshot_id =
-                                                    f.metadata.current_snapshot_id();
+                                            if let Some(id) = zero_parent_fence_id {
+                                                self.fenced_snapshot_id = Some(id);
                                             }
                                             fenced_here = true;
                                             f
@@ -6451,7 +6495,10 @@ impl IcebergSink {
         // Every attempt's snapshot id: a late-landing 504 from an earlier
         // attempt must be visible to every later reload, or the next attempt
         // commits the same content twice (review P0-5c).
-        let mut tried: Vec<i64> = self.fenced_snapshot_id.into_iter().collect();
+        // Do NOT seed `tried` with `self.fenced_snapshot_id`, or `Unknown` /
+        // `Conflict` checks would mistake the 0-file fence snapshot for a
+        // landed data commit and return `Done` with zero data written.
+        let mut tried: Vec<i64> = Vec::new();
         // Once ANY attempt answers Unknown, a later plain failure still
         // leaves an earlier attempt able to land late — every later error
         // stays Unknown so the sweep never touches its files (round-2 §1.2).
@@ -6503,7 +6550,9 @@ impl IcebergSink {
             // drop the peer's rows from the live table after it reported
             // success (MASTER review M-34). Refuse instead.
             let flipped = crate::naming::flipped_bootstrap(self.run.kind(), mode);
-            if flipped && parent.is_some_and(|p| !tried.contains(&p)) {
+            if flipped
+                && parent.is_some_and(|p| !tried.contains(&p) && self.fenced_snapshot_id != Some(p))
+            {
                 return Err(Error::InvalidInput(format!(
                     "another run published {} while this first run was loading it — \
                      the table now has data and this run would have overwritten it. \
@@ -13564,6 +13613,10 @@ mod tests {
     enum MockConflictKind {
         AdvanceEpoch(String),
         AdvanceMainSnapshot { new_snap_id: i64 },
+        InjectSnapshot(serde_json::Value),
+        PlainConflict409,
+        Timeout504,
+        Timeout504Landed,
     }
 
     struct Commit2Mock {
@@ -13905,27 +13958,77 @@ mod tests {
                                 }
                                 let injected = ch.kind.lock().unwrap().take();
                                 if let Some(kind) = injected {
-                                    let mut map = tbls.lock().unwrap();
-                                    if let Some(s) = map.get_mut(tname) {
-                                        match kind {
-                                            MockConflictKind::AdvanceEpoch(val) => {
+                                    match kind {
+                                        MockConflictKind::Timeout504 => {
+                                            cif.fetch_sub(1, Ordering::SeqCst);
+                                            write_http_resp(
+                                                &mut sock,
+                                                "504 Gateway Timeout",
+                                                &[("Content-Type", "application/json")],
+                                                b"{\"error\":{\"code\":504,\"message\":\"gateway timeout\"}}",
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        MockConflictKind::Timeout504Landed => {
+                                            {
+                                                let mut map = tbls.lock().unwrap();
+                                                let s = map.entry(tname.to_string()).or_default();
+                                                apply_mock_commit(s, &req.body);
+                                            }
+                                            cif.fetch_sub(1, Ordering::SeqCst);
+                                            write_http_resp(
+                                                &mut sock,
+                                                "504 Gateway Timeout",
+                                                &[("Content-Type", "application/json")],
+                                                b"{\"error\":{\"code\":504,\"message\":\"gateway timeout\"}}",
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        MockConflictKind::PlainConflict409 => {
+                                            cc.fetch_add(1, Ordering::SeqCst);
+                                            cif.fetch_sub(1, Ordering::SeqCst);
+                                            write_http_resp(
+                                                &mut sock,
+                                                "409 Conflict",
+                                                &[("Content-Type", "application/json")],
+                                                b"{\"error\":{\"code\":409,\"message\":\"conflict\"}}",
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        MockConflictKind::AdvanceEpoch(val) => {
+                                            let mut map = tbls.lock().unwrap();
+                                            if let Some(s) = map.get_mut(tname) {
                                                 s.2.insert(
                                                     crate::ice_marker::EPOCH_PROP_KEY.into(),
                                                     val,
                                                 );
                                             }
-                                            MockConflictKind::AdvanceMainSnapshot {
-                                                new_snap_id,
-                                            } => {
+                                            drop(map);
+                                        }
+                                        MockConflictKind::AdvanceMainSnapshot { new_snap_id } => {
+                                            let mut map = tbls.lock().unwrap();
+                                            if let Some(s) = map.get_mut(tname) {
                                                 let mut snap = s.0.last().cloned().unwrap();
                                                 snap["snapshot-id"] =
                                                     serde_json::json!(new_snap_id);
                                                 s.0.push(snap);
                                                 s.1 = Some(new_snap_id);
                                             }
+                                            drop(map);
+                                        }
+                                        MockConflictKind::InjectSnapshot(snap) => {
+                                            let new_id = snap["snapshot-id"].as_i64().unwrap();
+                                            let mut map = tbls.lock().unwrap();
+                                            if let Some(s) = map.get_mut(tname) {
+                                                s.0.push(snap);
+                                                s.1 = Some(new_id);
+                                            }
+                                            drop(map);
                                         }
                                     }
-                                    drop(map);
                                     cc.fetch_add(1, Ordering::SeqCst);
                                     cif.fetch_sub(1, Ordering::SeqCst);
                                     write_http_resp(
@@ -15713,5 +15816,237 @@ mod tests {
             assert!(matches!(err, Error::Locked(_)), "got {err:?}");
             assert!(mock.s3_objs.lock().unwrap().contains_key(&k));
         }
+
+        // Case C: open apitap.bootstrap-pending.* blocks fast-path cleanup in standalone prepare(),
+        // even when watermark exists, takeover=false, and (epoch, holder) matches table.apitap.epoch.
+        for mode in [Mode::Replace, Mode::Append] {
+            let tbl = if mode == Mode::Replace {
+                "t_open_bp_rep"
+            } else {
+                "t_open_bp_app"
+            };
+            let k = mk_key(tbl, "live-boot");
+            mock.tables.lock().unwrap().insert(
+                tbl.into(),
+                (
+                    Vec::new(),
+                    None,
+                    HashMap::from([
+                        (EPOCH_PROP_KEY.into(), "2:boot-h".into()),
+                        (wm_prop_for("s1"), "100".into()),
+                        (cur_prop_for("s1"), CDC_CURSOR.into()),
+                        (
+                            bootstrap_pending_prop_for("s1"),
+                            r#"{"group_sig":"g1","lsn":100}"#.into(),
+                        ),
+                    ]),
+                ),
+            );
+            mock.s3_objs.lock().unwrap().insert(
+                k.clone(),
+                RunMarkerV2::new("boot-h", 2, 1, OBJECT_STORE_RENEW_SECS)
+                    .unwrap()
+                    .to_json_bytes(),
+            );
+            let run_x = crate::naming::RunId::mint_bulk(
+                if mode == Mode::Replace {
+                    crate::naming::BulkKind::Swap
+                } else {
+                    crate::naming::BulkKind::Incremental
+                },
+                "caller-src",
+            );
+            let mut sink_x = IcebergSink::bind(conn.clone(), tbl, shape, &run_x).unwrap();
+            let err = sink_x
+                .prepare(&plan, &lane, false, mode)
+                .await
+                .err()
+                .expect("open bootstrap-pending must block fast-path cleanup");
+            assert!(matches!(err, Error::Locked(_)), "got {err:?}");
+            assert!(mock.s3_objs.lock().unwrap().contains_key(&k));
+        }
+
+        // Closed tombstone allows fast-path cleanup cleanly.
+        let k_closed = mk_key("t_closed_bp", "boot-done-bp");
+        mock.tables.lock().unwrap().insert(
+            "t_closed_bp".into(),
+            (
+                Vec::new(),
+                None,
+                HashMap::from([
+                    (EPOCH_PROP_KEY.into(), "2:boot-h".into()),
+                    (wm_prop_for("s1"), "100".into()),
+                    (cur_prop_for("s1"), CDC_CURSOR.into()),
+                    (
+                        bootstrap_pending_prop_for("s1"),
+                        BOOTSTRAP_PENDING_CLOSED.into(),
+                    ),
+                ]),
+            ),
+        );
+        mock.s3_objs.lock().unwrap().insert(
+            k_closed.clone(),
+            RunMarkerV2::new("boot-h", 2, 1, OBJECT_STORE_RENEW_SECS)
+                .unwrap()
+                .to_json_bytes(),
+        );
+        let run_cl = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "compact-cl");
+        let mut sink_cl = IcebergSink::bind(conn, "t_closed_bp", shape, &run_cl).unwrap();
+        sink_cl
+            .prepare(&plan, &lane, false, Mode::Replace)
+            .await
+            .unwrap();
+        assert!(!mock.s3_objs.lock().unwrap().contains_key(&k_closed));
+        sink_cl.release().await;
+    }
+
+    #[tokio::test]
+    async fn fenced_zero_snapshot_table_504_and_409_retry_commits_actual_data() {
+        use crate::ice_marker::{EpochLease, EPOCH_PROP_KEY};
+        use crate::sink::{Loader, Sink};
+
+        let mock = spawn_commit2_mock("my-bkt").await;
+        let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let (plan, lane) = simple_ice_plan_and_lane();
+
+        for (tbl, kind, expected_posts) in [
+            ("t_504_landed", MockConflictKind::Timeout504Landed, 2usize),
+            ("t_504", MockConflictKind::Timeout504, 3usize),
+            ("t_409", MockConflictKind::PlainConflict409, 3usize),
+        ] {
+            *mock.create_409_props.lock().unwrap() =
+                Some(HashMap::from([(EPOCH_PROP_KEY.into(), "1:old".into())]));
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+            let mut sink = IcebergSink::bind(conn.clone(), tbl, shape, &run).unwrap();
+            sink.set_epoch_lease(EpochLease::new(2, "winner").unwrap());
+            sink.prepare(&plan, &lane, false, Mode::Replace)
+                .await
+                .unwrap();
+            let fence_snap_id = sink
+                .fenced_snapshot_id
+                .expect("0-snapshot table fence must record fenced_snapshot_id");
+
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
+
+            *mock.conflict_hook.kind.lock().unwrap() = Some(kind);
+            sink.finalize(1, Mode::Replace)
+                .await
+                .expect("504/409 handling must settle with actual data committed once");
+
+            let tbls = mock.tables.lock().unwrap();
+            let st = &tbls[tbl];
+            assert_eq!(
+                st.0.len(),
+                2,
+                "{tbl}: must have 0-file fence snapshot + real data snapshot"
+            );
+            let cur_snap_id = st.1.expect("current snapshot must exist");
+            assert_ne!(
+                cur_snap_id, fence_snap_id,
+                "{tbl}: must not report Done on the 0-file fence snapshot"
+            );
+            assert_eq!(
+                st.0.last().unwrap()["summary"]["added-records"],
+                "1",
+                "{tbl}: real data snapshot must carry added-records=1"
+            );
+            drop(tbls);
+            let post_count = mock
+                .commit_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t == tbl)
+                .count();
+            assert_eq!(
+                post_count, expected_posts,
+                "{tbl}: unexpected catalog POST count"
+            );
+            sink.release().await;
+        }
+
+        // Case (d): 409 during fence because an old writer landed data first.
+        // The retried fence snapshot sits on top of snapshot 7777
+        // (`parent_snapshot_id == Some(7777)`), so `fenced_snapshot_id` MUST
+        // stay `None` and the flipped bootstrap guard must refuse to overwrite.
+        let ml_buf = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut lw = ManifestListWriter::v2(
+                Box::new(SharedWrite(ml_buf.clone())),
+                7777,
+                None,
+                1,
+            );
+            lw.close().await.unwrap();
+        }
+        let old_ml_bytes = std::mem::take(&mut *ml_buf.lock().unwrap());
+        mock.s3_objs.lock().unwrap().insert(
+            "my-bkt/wh/t_fence_race/metadata/snap-7777-old.avro".into(),
+            old_ml_bytes,
+        );
+        let old_snap = Snapshot::builder()
+            .with_manifest_list("s3://my-bkt/wh/t_fence_race/metadata/snap-7777-old.avro".into())
+            .with_snapshot_id(7777)
+            .with_sequence_number(1)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::from([("added-records".into(), "42".into())]),
+            })
+            .with_schema_id(0)
+            .with_timestamp_ms(1_700_000_000_000)
+            .build();
+        let old_snap_json =
+            serde_json::to_value(&TableUpdate::AddSnapshot { snapshot: old_snap }).unwrap()
+                ["snapshot"]
+                .clone();
+        *mock.create_409_props.lock().unwrap() =
+            Some(HashMap::from([(EPOCH_PROP_KEY.into(), "1:old".into())]));
+        *mock.conflict_hook.kind.lock().unwrap() =
+            Some(MockConflictKind::InjectSnapshot(old_snap_json));
+        let run_race =
+            crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
+        let mut sink_race = IcebergSink::bind(conn.clone(), "t_fence_race", shape, &run_race)
+            .unwrap();
+        sink_race.set_epoch_lease(EpochLease::new(2, "winner").unwrap());
+        sink_race
+            .prepare(&plan, &lane, false, Mode::Replace)
+            .await
+            .unwrap();
+        assert_eq!(
+            sink_race.fenced_snapshot_id, None,
+            "fence retried on top of existing snapshot must not set fenced_snapshot_id"
+        );
+        {
+            let tbls = mock.tables.lock().unwrap();
+            let st = &tbls["t_fence_race"];
+            assert_eq!(st.0.len(), 2, "must have old data snap 7777 + fence snap");
+            assert_eq!(
+                st.0.last().unwrap()["parent-snapshot-id"],
+                serde_json::json!(7777),
+                "retried fence snapshot must point at old data snapshot 7777"
+            );
+        }
+        let mut loader_race = sink_race.loader().await.unwrap();
+        loader_race
+            .send(pgcopy_int_text_rows(&[(1, "overwrite")]))
+            .await
+            .unwrap();
+        assert_eq!(loader_race.finish().await.unwrap(), 1);
+        let race_err = sink_race
+            .finalize(1, Mode::Replace)
+            .await
+            .expect_err("flipped bootstrap must refuse to overwrite snapshot 7777");
+        assert!(
+            matches!(race_err, Error::InvalidInput(ref m) if m.contains("another run published")),
+            "expected flipped bootstrap InvalidInput, got {race_err:?}"
+        );
+        sink_race.release().await;
     }
 }
