@@ -1859,8 +1859,8 @@ mod tests {
     fn b315_mysql_binlog_timestamp_strips_utc_offset_by_type_only() {
         use crate::plan::ColumnPlan;
         use crate::wire::mybinlog::{
-            parse_rows, ColDef, TableMap, TableSchema, MT_DATETIME2, MT_LONGLONG, MT_TIMESTAMP2,
-            MT_VARCHAR,
+            parse_rows, ColCharset, ColDef, TableMap, TableSchema, MT_DATETIME2, MT_LONGLONG,
+            MT_TIMESTAMP2, MT_VARCHAR,
         };
         use crate::wire::pgoutput::Cell;
         use bytes::Bytes;
@@ -1894,6 +1894,7 @@ mod tests {
             key: vec![true, true, false, false, false],
             unsigned: vec![false; 5],
             labels: vec![None; 5],
+            charsets: vec![ColCharset::RawBytes; 5],
             cols: vec![
                 mk_col("id", "bigint"),
                 mk_col("ts", "timestamp"),
@@ -1930,6 +1931,8 @@ mod tests {
             db: "app".into(),
             table: "events".into(),
             col_names: None,
+            col_collations: None,
+            resolved_col_names: Vec::new(),
             cols: vec![
                 ColDef {
                     kind: MT_LONGLONG,
@@ -1938,6 +1941,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_TIMESTAMP2,
@@ -1946,6 +1950,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_TIMESTAMP2,
@@ -1954,6 +1959,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_VARCHAR,
@@ -1962,6 +1968,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_VARCHAR,
@@ -1970,6 +1977,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
             ],
         };

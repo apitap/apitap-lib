@@ -2019,10 +2019,12 @@ async fn run_group_mysql(
             );
             let results: Vec<Result<()>> =
                 futures::stream::iter(ctxs.iter().zip(bootstrap_cols).zip(&out))
-                    .map(|((c, bcols), (rows, _))| {
+                    .map(|((c, (bcols, bcharsets)), (rows, _))| {
                         let extra = mysnap_mark.clone();
-                        let col_state_json =
-                            mysource::MyColState::from_cols(&bcols, false, false).to_json();
+                        let col_state_json = mysource::MyColState::from_cols_and_charsets(
+                            &bcols, &bcharsets, false, false,
+                        )
+                        .to_json();
                         let cols_mark = Watermark::SetText {
                             table: c.dest_table.clone(),
                             source_id: mysource::mysql_cols_source_id(&c.source_id),
@@ -2083,11 +2085,13 @@ async fn run_group_mysql(
                 return Err(e);
             }
         } else {
-            for ((c, bcols), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
+            for ((c, (bcols, bcharsets)), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
                 let extra = mysnap_mark.clone();
-                let col_state_json =
-                    mysource::MyColState::from_cols(&bcols, false, false).to_json();
+                let col_state_json = mysource::MyColState::from_cols_and_charsets(
+                    &bcols, &bcharsets, false, false,
+                )
+                .to_json();
                 let cols_mark = Watermark::SetText {
                     table: c.dest_table.clone(),
                     source_id: mysource::mysql_cols_source_id(&c.source_id),

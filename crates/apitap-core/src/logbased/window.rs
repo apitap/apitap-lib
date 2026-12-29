@@ -584,6 +584,7 @@ mod tests {
             key: vec![true, false, false, false],
             unsigned: vec![false; 4],
             labels: vec![None; 4],
+            charsets: vec![crate::wire::mybinlog::ColCharset::RawBytes; 4],
             cols: Vec::new(),
         };
         let keys = vec!["k2".to_string(), "id".to_string()];

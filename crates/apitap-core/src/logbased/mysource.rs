@@ -536,23 +536,19 @@ pub(crate) async fn fetch_schema(
     if rows.is_empty() {
         return Err(dropped_mid_backlog(db, table));
     }
-    // A string column in a non-UTF-8 charset ships its bytes RAW in the
-    // binlog, while the bootstrap reads the same column through a utf8mb4
-    // connection (decoded) — the destination would hold a mix of encodings
-    // with no error (system review 2026-10-07, R2). Refuse and name the
-    // columns; the fix is a source-side conversion.
-    let bad_charset = non_utf8_string_columns(
+    // Tier 1 charsets (`utf8`, `utf8mb3`, `utf8mb4`, `ascii`, `latin1`) are
+    // decoded strictly in `wire/mybinlog_charset.rs`. Any other charset on a
+    // string/enum/set column is refused loudly naming both column and charset.
+    let bad_charset = unsupported_charset_columns(
         rows.iter()
             .map(|r| (r.0.as_str(), r.3.as_str(), r.4.as_deref())),
     );
     if !bad_charset.is_empty() {
         return Err(Error::InvalidInput(format!(
-            "log_based: {db}.{table} has string column(s) in a non-UTF-8 charset: {}. \
-             The binlog carries their bytes in the column's own charset while a bootstrap \
-             reads them decoded through the utf8mb4 connection, so the destination would \
-             mix encodings with no error. Convert them at the source \
-             (ALTER TABLE … MODIFY <col> … CHARACTER SET utf8mb4), expose the column \
-             through a view that casts it, or use mode='replace'/'append' for this table.",
+            "log_based: {db}.{table} has string column(s) in an unsupported charset: {}. \
+             Supported charsets for MySQL CDC are utf8, utf8mb3, utf8mb4, ascii, and latin1. \
+             Convert the column(s) at the source (ALTER TABLE … MODIFY <col> … CHARACTER SET utf8mb4), \
+             expose them through a view that casts them, or use mode='replace'/'append' for this table.",
             bad_charset
                 .iter()
                 .map(|(n, cs)| format!("{n} ({cs})"))
@@ -587,6 +583,10 @@ pub(crate) async fn fetch_schema(
         // threw the labels away, which is why a CDC update wrote "3" where the
         // bulk load had written 'shipped'.
         labels: rows.iter().map(|r| enum_set_labels(&r.2)).collect(),
+        charsets: rows
+            .iter()
+            .map(|r| catalog_col_charset(&r.3, r.4.as_deref()))
+            .collect(),
         cols: rows
             .iter()
             .map(|r| crate::plan::ColumnPlan {
@@ -712,6 +712,23 @@ pub(crate) struct MyColState {
     /// adding a PII rule for `new_name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed: Option<(String, String)>,
+    /// Compact per-column charset signature (`-`/`u`/`a`/`l` for `<= 64` cols,
+    /// or `"h:<16 hex>"` SHA-256 prefix for wider tables) so servers that omit
+    /// `TABLE_MAP` TLV 2/3 (MySQL 5.7, MariaDB) fail closed when a column's
+    /// charset changes mid-stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cs: Option<String>,
+}
+
+fn encode_charsets_sig(charsets: &[bl::ColCharset]) -> String {
+    use sha2::Digest as _;
+    let raw: String = charsets.iter().map(|c| c.code()).collect();
+    if raw.len() <= 64 {
+        raw
+    } else {
+        let digest = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+        format!("h:{}", &digest[..16])
+    }
 }
 
 impl MyColState {
@@ -725,6 +742,26 @@ impl MyColState {
         refused: bool,
         force_digest: bool,
     ) -> Self {
+        Self::from_cols_full(cols, None, ddl_pending, refused, force_digest)
+    }
+
+    pub(crate) fn from_cols_and_charsets(
+        cols: &[String],
+        charsets: &[bl::ColCharset],
+        ddl_pending: bool,
+        refused: bool,
+    ) -> Self {
+        let cs = (!charsets.is_empty()).then(|| encode_charsets_sig(charsets));
+        Self::from_cols_full(cols, cs, ddl_pending, refused, false)
+    }
+
+    fn from_cols_full(
+        cols: &[String],
+        cs: Option<String>,
+        ddl_pending: bool,
+        refused: bool,
+        force_digest: bool,
+    ) -> Self {
         if cols.is_empty() {
             return Self {
                 cols: Vec::new(),
@@ -733,6 +770,7 @@ impl MyColState {
                 ddl_pending,
                 refused,
                 renamed: None,
+                cs,
             };
         }
         if !force_digest {
@@ -743,6 +781,7 @@ impl MyColState {
                 ddl_pending,
                 refused,
                 renamed: None,
+                cs: cs.clone(),
             };
             if inline.to_json().chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT {
                 return inline;
@@ -755,7 +794,47 @@ impl MyColState {
             ddl_pending,
             refused,
             renamed: None,
+            cs,
         }
+    }
+
+    pub(crate) fn with_charsets(&self, charsets: &[bl::ColCharset]) -> Self {
+        if charsets.is_empty() {
+            return self.clone();
+        }
+        let cs = Some(encode_charsets_sig(charsets));
+        let mut out = if !self.cols.is_empty() {
+            Self::from_cols_full(&self.cols, cs, self.ddl_pending, self.refused, false)
+        } else {
+            let mut c = self.clone();
+            c.cs = cs;
+            c
+        };
+        out.renamed = self.renamed.clone();
+        out
+    }
+
+    pub(crate) fn with_cs_sig(&self, cs: Option<String>) -> Self {
+        let mut out = if !self.cols.is_empty() {
+            Self::from_cols_full(&self.cols, cs, self.ddl_pending, self.refused, false)
+        } else {
+            let mut c = self.clone();
+            c.cs = cs;
+            c
+        };
+        out.renamed = self.renamed.clone();
+        out
+    }
+
+    pub(crate) fn charsets_compatible_prefix(&self, live_charsets: &[bl::ColCharset]) -> bool {
+        let Some(ref saved) = self.cs else {
+            return true;
+        };
+        let n = self.col_count();
+        if n == 0 || live_charsets.len() < n {
+            return false;
+        }
+        encode_charsets_sig(&live_charsets[..n]) == *saved
     }
 
     pub(crate) fn refused_only() -> Self {
@@ -766,12 +845,19 @@ impl MyColState {
             ddl_pending: false,
             refused: true,
             renamed: None,
+            cs: None,
         }
     }
 
     pub(crate) fn with_ddl_pending(&self, ddl_pending: bool) -> Self {
         let mut out = if !self.cols.is_empty() {
-            Self::from_cols(&self.cols, ddl_pending, self.refused)
+            Self::from_cols_full(
+                &self.cols,
+                self.cs.clone(),
+                ddl_pending,
+                self.refused,
+                false,
+            )
         } else {
             Self {
                 cols: Vec::new(),
@@ -780,6 +866,7 @@ impl MyColState {
                 ddl_pending,
                 refused: self.refused,
                 renamed: None,
+                cs: self.cs.clone(),
             }
         };
         out.renamed = self.renamed.clone();
@@ -792,7 +879,7 @@ impl MyColState {
 
     pub(crate) fn with_refused_rename(&self, renamed: Option<(String, String)>) -> Self {
         let mut out = if !self.cols.is_empty() {
-            Self::from_cols(&self.cols, self.ddl_pending, true)
+            Self::from_cols_full(&self.cols, self.cs.clone(), self.ddl_pending, true, false)
         } else {
             Self {
                 cols: Vec::new(),
@@ -801,6 +888,7 @@ impl MyColState {
                 ddl_pending: self.ddl_pending,
                 refused: true,
                 renamed: None,
+                cs: self.cs.clone(),
             }
         };
         out.renamed = renamed.or_else(|| self.renamed.clone());
@@ -817,6 +905,15 @@ impl MyColState {
         if let Some(ref h) = self.h {
             if h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err("invalid mysql-cols sha256 digest".into());
+            }
+        }
+        if let Some(ref cs) = self.cs {
+            let valid_hash = cs.strip_prefix("h:").is_some_and(|h| {
+                h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            let valid_inline = !cs.is_empty() && cs.chars().all(|c| matches!(c, '-' | 'u' | 'a' | 'l'));
+            if !valid_hash && !valid_inline {
+                return Err("invalid mysql-cols charset signature".into());
             }
         }
         if self.n == Some(0) {
@@ -1617,6 +1714,14 @@ pub(crate) struct MySession {
     /// (with optional `(old_col, new_col)` when refused due to a column rename)
     /// so the caller can persist `"refused": true` without advancing watermarks.
     pub refused_tables: Option<Arc<std::sync::Mutex<Vec<(String, Option<(String, String)>)>>>>,
+    /// Cached `information_schema.collations` (`ID -> CHARACTER_SET_NAME`) loaded
+    /// lazily once per session if a `TABLE_MAP` TLV 2/3 carries a collation ID
+    /// outside the static Tier 1 lookup table.
+    pub collation_cache: Option<HashMap<u32, String>>,
+    /// Tracked tables that have seen an `ALTER TABLE` modifying/converting
+    /// column charset(s) in this stream; cleared when a subsequent `TABLE_MAP`
+    /// supplies TLV 2/3, or refused loudly if the server omits TLV 2/3.
+    pub charset_ddl_seen: std::collections::HashSet<String>,
 }
 
 impl MySession {
@@ -2270,6 +2375,16 @@ pub(crate) async fn drain_binlog(
                                 c.binary = reordered.binaries.get(i).copied().unwrap_or(false);
                                 c.labels = reordered.labels.get(i).cloned().flatten();
                             }
+                            stamp_table_map_charsets(
+                                sess,
+                                pool,
+                                &q,
+                                &mut map,
+                                &reordered.names,
+                                &reordered.charsets,
+                                changelog,
+                            )
+                            .await?;
                             if needs_named {
                                 force_named_decode = true;
                             }
@@ -2392,6 +2507,16 @@ pub(crate) async fn drain_binlog(
                                 c.binary = sc.binaries.get(i).copied().unwrap_or(false);
                                 c.labels = sc.labels.get(i).cloned().flatten();
                             }
+                            stamp_table_map_charsets(
+                                sess,
+                                pool,
+                                &q,
+                                &mut map,
+                                &sc.names,
+                                &sc.charsets,
+                                changelog,
+                            )
+                            .await?;
                             if map.cols.len() < sc.names.len() {
                                 // Pre-ALTER ADD COLUMN events in the backlog: prefix 0..map.cols.len()
                                 // matched our tracked column order and every catalog type above.
@@ -3060,6 +3185,9 @@ pub(crate) async fn drain_binlog(
                                             sess.col_proofs.remove(&q);
                                             sess.ddl_seen_in_stream.insert(q.clone());
                                             window_ddl_passed.insert(q.clone());
+                                            if ops.iter().any(|op| op.changes_charset()) {
+                                                sess.charset_ddl_seen.insert(q.clone());
+                                            }
                                             let all_pos_preserving = ops.iter().all(|op| {
                                                 matches!(
                                                     op,
@@ -3430,26 +3558,51 @@ pub(crate) async fn drain_binlog(
             }
         }
         let prev = sess.col_states.get(&q);
-        let sc_names = sess.st.schemas.get(&q).map(|s| s.names.as_slice());
+        let sc_ref = sess.st.schemas.get(&q);
+        let sc_names = sc_ref.map(|s| s.names.as_slice());
         let dcols = sess.dest_user_cols.get(&q).map(Vec::as_slice);
         let applied_ncols = window_last_applied_ncols.get(&q).copied();
+        let can_stamp_live_cs =
+            !sess.charset_ddl_seen.contains(&q) && (reached_stop || ddl_passed);
+        let attach_cs = |st: MyColState| -> Option<MyColState> {
+            let n = st.col_count();
+            let with_cs = if can_stamp_live_cs
+                && n > 0
+                && sc_ref.is_some_and(|s| s.charsets.len() >= n)
+            {
+                st.with_charsets(&sc_ref.unwrap().charsets[..n])
+            } else if prev.is_some_and(|p| p.col_count() == n && p.cs.is_some()) {
+                st.with_cs_sig(prev.and_then(|p| p.cs.clone()))
+            } else {
+                st
+            };
+            (prev != Some(&with_cs)).then_some(with_cs)
+        };
         let next_opt = if prev.is_some_and(|st| st.refused) {
             None
         } else if reached_stop && proof_cols.is_some() {
             let proved = proof_cols.unwrap();
             sess.live_cols
                 .insert(q.clone(), LiveColState::Exact(proved.to_vec()));
-            let next = MyColState::from_cols(proved, false, false);
-            (prev != Some(&next)).then_some(next)
+            attach_cs(MyColState::from_cols(proved, false, false))
         } else if let Some(LiveColState::Exact(live)) = sess.live_cols.get(&q) {
             if ddl_passed || applied_ncols.is_some() {
-                let next = MyColState::from_cols(live, false, false);
-                (prev != Some(&next)).then_some(next)
+                attach_cs(MyColState::from_cols(live, false, false))
+            } else if can_stamp_live_cs
+                && prev.is_some_and(|p| {
+                    p.cs.is_none()
+                        && p.col_count() > 0
+                        && sc_ref.is_some_and(|s| s.charsets.len() >= p.col_count())
+                })
+            {
+                let p = prev.unwrap();
+                let with_cs = p.with_charsets(&sc_ref.unwrap().charsets[..p.col_count()]);
+                (prev != Some(&with_cs)).then_some(with_cs)
             } else {
                 None
             }
         } else {
-            next_mysql_col_state(
+            match next_mysql_col_state(
                 prev,
                 proof_cols,
                 sc_names,
@@ -3458,7 +3611,22 @@ pub(crate) async fn drain_binlog(
                 ddl_passed,
                 ddl_ever,
                 reached_stop,
-            )
+            ) {
+                Some(next) => attach_cs(next),
+                None if can_stamp_live_cs
+                    && prev.is_some_and(|p| {
+                        !p.refused
+                            && p.cs.is_none()
+                            && p.col_count() > 0
+                            && sc_ref.is_some_and(|s| s.charsets.len() >= p.col_count())
+                    }) =>
+                {
+                    let p = prev.unwrap();
+                    let with_cs = p.with_charsets(&sc_ref.unwrap().charsets[..p.col_count()]);
+                    (prev != Some(&with_cs)).then_some(with_cs)
+                }
+                None => None,
+            }
         };
         if let Some(next) = next_opt {
             let json = next.to_json();
@@ -4022,18 +4190,161 @@ fn cells_bytes(row: &Tuple) -> usize {
     row.frame.len() + row.meta_bytes()
 }
 
-/// Charsets whose bytes are UTF-8 (or a strict subset), so a binlog string can
-/// be stored as text as-is. `utf8` is utf8mb3's alias.
-fn charset_is_utf8_compatible(cs: &str) -> bool {
-    matches!(
-        cs.to_ascii_lowercase().as_str(),
-        "utf8" | "utf8mb3" | "utf8mb4" | "ascii"
-    )
+/// Resolve a `TABLE_MAP` TLV 2/3 collation ID via the static Tier 1 table,
+/// falling back once per session to `information_schema.collations`. Rejects
+/// unsupported charsets naming both the column name and the charset name.
+async fn resolve_collation_charset(
+    sess: &mut MySession,
+    pool: &MySqlPool,
+    q: &str,
+    col_name: &str,
+    coll_id: u32,
+) -> Result<bl::ColCharset> {
+    if let Some(cs) = bl::collation_id_to_charset(coll_id) {
+        return Ok(cs);
+    }
+    if sess.collation_cache.is_none() {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT CAST(ID AS SIGNED), CAST(CHARACTER_SET_NAME AS CHAR) \
+             FROM information_schema.collations",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| Error::Transfer(format!("fetch information_schema.collations: {e}")))?;
+        let mut cache = HashMap::with_capacity(rows.len());
+        for (id, cs_name) in rows {
+            if let Ok(uid) = u32::try_from(id) {
+                cache.insert(uid, cs_name);
+            }
+        }
+        sess.collation_cache = Some(cache);
+    }
+    let Some(cs_name) = sess.collation_cache.as_ref().and_then(|c| c.get(&coll_id)) else {
+        return Err(Error::InvalidInput(format!(
+            "log_based: {q} column '{col_name}' uses unrecognized collation id {coll_id} \
+             in binlog TABLE_MAP optional metadata."
+        )));
+    };
+    bl::charset_from_name(cs_name).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "log_based: {q} column '{col_name}' uses unsupported charset '{cs_name}' \
+             (collation id {coll_id}) in binlog TABLE_MAP. Supported charsets for MySQL \
+             CDC are utf8, utf8mb3, utf8mb4, ascii, and latin1."
+        ))
+    })
 }
 
-/// String-typed columns whose charset is not UTF-8-compatible, in catalog
-/// order: `(name, charset)`. Input rows are `(name, data_type, charset)`.
-fn non_utf8_string_columns<'a>(
+/// Fail-closed check for servers that omit `TABLE_MAP` TLV 2/3 charset
+/// metadata (MySQL 5.7, MariaDB 10.x) when a charset change occurred mid-stream.
+fn check_non_tlv_charset_guard(
+    q: &str,
+    charset_ddl_seen: bool,
+    stored: Option<&MyColState>,
+    schema_charsets: &[bl::ColCharset],
+    changelog: bool,
+) -> std::result::Result<(), String> {
+    let recovery = mysql_recovery_text(changelog);
+    if charset_ddl_seen {
+        return Err(format!(
+            "log_based: {q} altered column charset(s) in the binlog, but this server \
+             omits TABLE_MAP charset metadata (TLV 2/3), so decoding pre- and post-ALTER \
+             rows safely is not possible without risking silent mojibake. {recovery}"
+        ));
+    }
+    if let Some(st) = stored {
+        if !st.charsets_compatible_prefix(schema_charsets) {
+            return Err(format!(
+                "log_based: {q} column charset(s) changed in the source catalog compared \
+                 to persisted state, and this server omits TABLE_MAP charset metadata \
+                 (TLV 2/3) — refusing to avoid silent mojibake. {recovery}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Stamp resolved column names and per-column `ColCharset` onto a `TableMap`.
+///
+/// On MySQL 8.0+ (TLV 2/3 present), per-event collation IDs override catalog
+/// charsets and clear `sess.charset_ddl_seen` so online `ALTER TABLE ...
+/// CHARACTER SET` transitions seamlessly mid-stream. When TLV 2/3 is absent
+/// (MySQL 5.7 / MariaDB), any detected charset change fails closed.
+async fn stamp_table_map_charsets(
+    sess: &mut MySession,
+    pool: &MySqlPool,
+    q: &str,
+    map: &mut bl::TableMap,
+    schema_names: &[String],
+    schema_charsets: &[bl::ColCharset],
+    changelog: bool,
+) -> Result<()> {
+    map.resolved_col_names = schema_names[..map.cols.len().min(schema_names.len())].to_vec();
+    if let Some(colls) = map.col_collations.clone() {
+        sess.charset_ddl_seen.remove(q);
+        for (i, c) in map.cols.iter_mut().enumerate() {
+            c.charset = if let Some(cid) = colls.get(i).copied().flatten() {
+                let col_name = schema_names.get(i).map(String::as_str).unwrap_or("?");
+                resolve_collation_charset(sess, pool, q, col_name, cid).await?
+            } else {
+                schema_charsets
+                    .get(i)
+                    .copied()
+                    .unwrap_or(bl::ColCharset::RawBytes)
+            };
+        }
+        return Ok(());
+    }
+    if let Err(msg) = check_non_tlv_charset_guard(
+        q,
+        sess.charset_ddl_seen.contains(q),
+        sess.col_states.get(q),
+        schema_charsets,
+        changelog,
+    ) {
+        sess.note_refused(q);
+        return Err(Error::InvalidInput(msg));
+    }
+    for (i, c) in map.cols.iter_mut().enumerate() {
+        c.charset = schema_charsets
+            .get(i)
+            .copied()
+            .unwrap_or(bl::ColCharset::RawBytes);
+    }
+    Ok(())
+}
+
+/// Tier 1 charsets supported by MySQL CDC (`utf8`, `utf8mb3`, `utf8mb4`,
+/// `ascii`, `latin1`).
+fn charset_is_supported(cs: &str) -> bool {
+    bl::charset_from_name(cs).is_some()
+}
+
+/// Map a catalog `(DATA_TYPE, CHARACTER_SET_NAME)` pair to its binlog
+/// `ColCharset`. Only `CHAR`/`VARCHAR`/`*TEXT` carry character bytes in binlog
+/// row cells; `*BLOB`, `BINARY`, `VARBINARY`, `BIT`, `GEOMETRY`, `JSON`,
+/// numeric, temporal, and `ENUM`/`SET` (index/bitmask into UTF-8 catalog
+/// labels) remain `RawBytes`.
+fn catalog_col_charset(data_type: &str, charset: Option<&str>) -> bl::ColCharset {
+    const TEXT_TYPES: &[&str] = &[
+        "char",
+        "varchar",
+        "tinytext",
+        "text",
+        "mediumtext",
+        "longtext",
+    ];
+    if TEXT_TYPES.iter().any(|t| data_type.eq_ignore_ascii_case(t)) {
+        charset
+            .and_then(bl::charset_from_name)
+            .unwrap_or(bl::ColCharset::RawBytes)
+    } else {
+        bl::ColCharset::RawBytes
+    }
+}
+
+/// String/ENUM/SET columns whose charset is outside Tier 1, in catalog order:
+/// `(name, charset)`. Input rows are `(name, data_type, charset)`.
+fn unsupported_charset_columns<'a>(
     rows: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)>,
 ) -> Vec<(String, String)> {
     const STRING_TYPES: &[&str] = &[
@@ -4048,7 +4359,7 @@ fn non_utf8_string_columns<'a>(
     ];
     rows.filter(|(_, dt, cs)| {
         STRING_TYPES.iter().any(|t| dt.eq_ignore_ascii_case(t))
-            && cs.is_some_and(|c| !charset_is_utf8_compatible(c))
+            && cs.is_some_and(|c| !charset_is_supported(c))
     })
     .map(|(n, _, cs)| (n.to_string(), cs.unwrap_or_default().to_string()))
     .collect()
@@ -4609,19 +4920,24 @@ fn is_ddl(sql: &str) -> bool {
 
 #[cfg(test)]
 mod charset_tests {
-    use super::{charset_is_utf8_compatible, non_utf8_string_columns};
+    use super::{
+        bl, catalog_col_charset, charset_is_supported, check_non_tlv_charset_guard,
+        unsupported_charset_columns, MyColState, MYSQL_COLS_JSON_INLINE_LIMIT,
+    };
 
-    /// A string column in a non-UTF-8 charset ships raw bytes in the binlog
-    /// while the bootstrap decodes it through a utf8mb4 connection; the CDC
-    /// precheck must refuse it and name it (system review 2026-10-07, R2).
+    /// Tier 1 charsets (`utf8`, `utf8mb3`, `utf8mb4`, `ascii`, `latin1`) pass
+    /// the CDC precheck; all others are refused naming both column and charset.
     #[test]
-    fn only_utf8_compatible_charsets_pass_the_cdc_precheck() {
-        assert!(charset_is_utf8_compatible("utf8mb4"));
-        assert!(charset_is_utf8_compatible("UTF8"));
-        assert!(charset_is_utf8_compatible("utf8mb3"));
-        assert!(charset_is_utf8_compatible("ascii"));
-        assert!(!charset_is_utf8_compatible("latin1"));
-        assert!(!charset_is_utf8_compatible("ucs2"));
+    fn only_tier1_charsets_pass_the_cdc_precheck() {
+        assert!(charset_is_supported("utf8mb4"));
+        assert!(charset_is_supported("UTF8"));
+        assert!(charset_is_supported("utf8mb3"));
+        assert!(charset_is_supported("ascii"));
+        assert!(charset_is_supported("latin1"));
+        assert!(charset_is_supported("LATIN1"));
+        for bad_cs in ["gbk", "sjis", "big5", "latin2", "cp1251", "utf16", "ucs2", "gb18030"] {
+            assert!(!charset_is_supported(bad_cs), "{bad_cs}");
+        }
 
         let rows = [
             ("a", "varchar", Some("latin1")),
@@ -4630,15 +4946,107 @@ mod charset_tests {
             ("d", "enum", Some("latin1")),
             ("e", "varchar", None), // no charset reported: not a string column
             ("f", "varchar", Some("ascii")),
+            ("g", "varchar", Some("gbk")),
+            ("h", "text", Some("cp1251")),
+            ("i", "enum", Some("latin2")),
+            ("j", "set", Some("ucs2")),
         ];
-        let bad = non_utf8_string_columns(rows.into_iter());
+        let bad = unsupported_charset_columns(rows.into_iter());
         assert_eq!(
             bad,
             vec![
-                ("a".to_string(), "latin1".to_string()),
-                ("d".to_string(), "latin1".to_string())
+                ("g".to_string(), "gbk".to_string()),
+                ("h".to_string(), "cp1251".to_string()),
+                ("i".to_string(), "latin2".to_string()),
+                ("j".to_string(), "ucs2".to_string()),
             ]
         );
+
+        // `catalog_col_charset` keeps binary, ENUM/SET, JSON, numeric, temporal raw.
+        assert_eq!(catalog_col_charset("varchar", Some("latin1")), bl::ColCharset::Latin1);
+        assert_eq!(catalog_col_charset("char", Some("latin1")), bl::ColCharset::Latin1);
+        assert_eq!(catalog_col_charset("tinytext", Some("latin1")), bl::ColCharset::Latin1);
+        assert_eq!(catalog_col_charset("text", Some("ascii")), bl::ColCharset::Ascii);
+        assert_eq!(catalog_col_charset("mediumtext", Some("utf8mb4")), bl::ColCharset::Utf8);
+        assert_eq!(catalog_col_charset("longtext", Some("utf8mb3")), bl::ColCharset::Utf8);
+        for raw_dt in [
+            "tinyblob",
+            "blob",
+            "mediumblob",
+            "longblob",
+            "binary",
+            "varbinary",
+            "bit",
+            "geometry",
+            "enum",
+            "set",
+            "json",
+            "int",
+        ] {
+            assert_eq!(
+                catalog_col_charset(raw_dt, Some("latin1")),
+                bl::ColCharset::RawBytes,
+                "{raw_dt}"
+            );
+        }
+    }
+
+    #[test]
+    fn my_col_state_charset_signature_and_non_tlv_fail_closed_guard() {
+        let cols: Vec<String> = ["id", "name", "note"].iter().map(|s| s.to_string()).collect();
+        let cs_lat = [
+            bl::ColCharset::RawBytes,
+            bl::ColCharset::Latin1,
+            bl::ColCharset::Utf8,
+        ];
+        let st = MyColState::from_cols_and_charsets(&cols, &cs_lat, false, false);
+        assert_eq!(st.cs.as_deref(), Some("-lu"));
+        let json = st.to_json();
+        assert!(json.chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT, "{json}");
+        let parsed = MyColState::parse_json(&json).expect("valid cs state");
+        assert_eq!(parsed, st);
+
+        // ADD COLUMN preserves prefix compatibility; mid-stream charset change fails closed.
+        let cs_added = [
+            bl::ColCharset::RawBytes,
+            bl::ColCharset::Latin1,
+            bl::ColCharset::Utf8,
+            bl::ColCharset::Latin1,
+        ];
+        assert!(parsed.charsets_compatible_prefix(&cs_added));
+        let cs_altered = [
+            bl::ColCharset::RawBytes,
+            bl::ColCharset::Utf8,
+            bl::ColCharset::Utf8,
+        ];
+        assert!(!parsed.charsets_compatible_prefix(&cs_altered));
+        assert!(check_non_tlv_charset_guard("app.t", false, Some(&parsed), &cs_lat, false).is_ok());
+        assert!(check_non_tlv_charset_guard("app.t", false, Some(&parsed), &cs_altered, false).is_err());
+        assert!(check_non_tlv_charset_guard("app.t", true, Some(&parsed), &cs_lat, false).is_err());
+
+        // Legacy state without `cs` stays compatible until upgraded.
+        let legacy = MyColState::from_cols(&cols, false, false);
+        assert!(legacy.charsets_compatible_prefix(&cs_altered));
+
+        // Wide table (> 64 cols) uses `"h:<16 hex>"` and stays within 255 chars.
+        let wide_cols: Vec<String> = (0..70).map(|i| format!("c{i}")).collect();
+        let mut wide_cs = vec![bl::ColCharset::Utf8; 70];
+        wide_cs[12] = bl::ColCharset::Latin1;
+        let wst = MyColState::from_cols_and_charsets(&wide_cols, &wide_cs, false, false);
+        assert!(wst.cs.as_deref().is_some_and(|s| s.starts_with("h:") && s.len() == 18));
+        let wjson = wst.to_json();
+        assert!(wjson.chars().count() <= MYSQL_COLS_JSON_INLINE_LIMIT, "{wjson}");
+        let wparsed = MyColState::parse_json(&wjson).expect("valid wide cs state");
+        let mut wide_cs_add = wide_cs.clone();
+        wide_cs_add.push(bl::ColCharset::Latin1);
+        assert!(wparsed.charsets_compatible_prefix(&wide_cs_add));
+        let mut wide_cs_chg = wide_cs;
+        wide_cs_chg[12] = bl::ColCharset::Utf8;
+        assert!(!wparsed.charsets_compatible_prefix(&wide_cs_chg));
+
+        // Invalid `cs` values are rejected by parse_json/validate.
+        assert!(MyColState::parse_json(r#"{"cols":["id"],"ddl_pending":false,"refused":false,"cs":"xyz"}"#).is_err());
+        assert!(MyColState::parse_json(r#"{"cols":["id"],"ddl_pending":false,"refused":false,"cs":"h:short"}"#).is_err());
     }
 }
 
@@ -5129,6 +5537,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: bl::ColCharset::RawBytes,
         }];
         let plan = Arc::new(bl::BinlogRawPlan::new(&cols, &[0]).expect("plan"));
         let pk_mask = Arc::new(vec![true]);
@@ -5176,6 +5585,7 @@ mod tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: bl::ColCharset::RawBytes,
             },
             bl::ColDef {
                 kind: 8, // MT_LONGLONG
@@ -5184,6 +5594,7 @@ mod tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: bl::ColCharset::RawBytes,
             },
         ];
         let plan = Arc::new(bl::BinlogRawPlan::new(&cols, &[0]).expect("plan"));
@@ -5197,6 +5608,8 @@ mod tests {
                 table: "tc_y".to_string(),
                 cols,
                 col_names: None,
+                col_collations: None,
+                resolved_col_names: Vec::new(),
             },
         );
         let slot_names: Vec<Arc<str>> = vec![Arc::from("bench.tc_y")];
@@ -9847,6 +10260,7 @@ mod tests {
             name: "EMAIL".into(),
             pos: None,
             if_exists: false,
+            charset_change: false,
         }];
         assert_eq!(
             collect_mysql_renamed_pairs(&mod_upper, Some(&prior), None, true),
@@ -9859,6 +10273,7 @@ mod tests {
             name: "email".into(),
             pos: None,
             if_exists: false,
+            charset_change: false,
         }];
         assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), None, true).is_empty());
         assert!(collect_mysql_renamed_pairs(&mod_same, Some(&prior), None, false).is_empty());
@@ -9868,6 +10283,7 @@ mod tests {
             name: "GHOST".into(),
             pos: None,
             if_exists: true,
+            charset_change: false,
         }];
         assert!(collect_mysql_renamed_pairs(&mod_absent, Some(&prior), None, true).is_empty());
 
@@ -9884,6 +10300,7 @@ mod tests {
             new_name: "EMAIL".into(),
             pos: None,
             if_exists: false,
+            charset_change: false,
         }];
         assert!(
             collect_mysql_renamed_pairs(&chg_same_upper, None, Some(&dest_both), true).is_empty(),
@@ -9894,6 +10311,7 @@ mod tests {
             name: "Email".into(),
             pos: None,
             if_exists: false,
+            charset_change: false,
         }];
         assert_eq!(
             collect_mysql_renamed_pairs(&mod_mixed, None, Some(&dest_both), true),
@@ -9925,6 +10343,7 @@ mod tests {
             new_name: "b".into(),
             pos: None,
             if_exists: true,
+            charset_change: false,
         }];
         assert!(collect_mysql_renamed_pairs(&chg_if_exists, Some(&prior), None, true).is_empty());
         assert_eq!(
@@ -10789,6 +11208,395 @@ mod tests {
             .execute(&pool)
             .await;
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{ts_tbl}`"))
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live MySQL 8.0/8.4 or MariaDB (TEST_MY_DSN)"]
+    async fn real_mysql_latin1_256_byte_oracle_and_alter_charset() {
+        let my_dsn = std::env::var("TEST_MY_DSN").expect("TEST_MY_DSN required");
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        let my_db: String = sqlx::query_scalar("SELECT DATABASE()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let ver: String = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let is_mariadb = ver.to_ascii_lowercase().contains("mariadb");
+        let major: u32 = ver
+            .split('.')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let has_tlv_charset = !is_mariadb && major >= 8;
+
+        let tag = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                % 100_000
+        );
+        let tbl = format!("latin1_oracle_{tag}");
+        let bad_tbl = format!("latin2_bad_{tag}");
+        let q = format!("{my_db}.{tbl}");
+        let wire_url = crate::dialect::mysql::secure_url(&my_dsn);
+        let global_checksum: String =
+            sqlx::query_scalar("SELECT CAST(@@global.binlog_checksum AS CHAR)")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let no_checksum = global_checksum.eq_ignore_ascii_case("NONE");
+
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{bad_tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Unsupported charset (`latin2`) must be rejected naming both column and charset.
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{bad_tbl}` (id INT PRIMARY KEY, bad_col VARCHAR(16) CHARACTER SET latin2)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let bad_err = fetch_schema(&pool, &my_db, &bad_tbl)
+            .await
+            .expect_err("fetch_schema must reject latin2")
+            .to_string();
+        assert!(
+            bad_err.contains("bad_col") && bad_err.contains("latin2"),
+            "unexpected unsupported-charset error: {bad_err}"
+        );
+
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{tbl}` (\
+                id VARCHAR(16) CHARACTER SET latin1 NOT NULL PRIMARY KEY, \
+                c CHAR(16) CHARACTER SET latin1, \
+                v VARCHAR(64) CHARACTER SET latin1, \
+                t TEXT CHARACTER SET latin1, \
+                b BLOB, \
+                vb VARBINARY(32), \
+                e ENUM('café', '€uro', 'Ÿ', 'plain') CHARACTER SET latin1, \
+                s SET('é', '€', 'plain') CHARACTER SET latin1\
+            )"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (start_file, start_pos) = master_position(&pool).await.unwrap();
+
+        // All 256 latin1 bytes (0x00..=0xFF) split across 16 rows of 16 bytes each.
+        for row_idx in 0u8..16 {
+            let mut hex_buf = String::with_capacity(32);
+            for off in 0u8..16 {
+                let byte = row_idx * 16 + off;
+                hex_buf.push_str(&format!("{byte:02X}"));
+            }
+            sqlx::query(&format!(
+                "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES (\
+                    'r{row_idx:02x}', UNHEX('{hex_buf}'), UNHEX('{hex_buf}'), \
+                    UNHEX('{hex_buf}'), UNHEX('{hex_buf}'), UNHEX('{hex_buf}'), \
+                    'plain', 'plain')"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Explicit cp1252 + 5 C1 controls + latin1 PK/ENUM/SET + raw BLOB/VARBINARY bytes.
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES \
+             (UNHEX('636166E9'), 'cafe', UNHEX('80818D8F909D9FE9'), UNHEX('80818D8F909D9FE9'), \
+              UNHEX('8081FF00'), UNHEX('8081FF00'), 'café', 'é,€')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES \
+             (UNHEX('8075726F'), 'euro', UNHEX('809F'), UNHEX('E9FF'), \
+              UNHEX('DEADBEEF'), UNHEX('8D8F909D'), '€uro', '€')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES \
+             (UNHEX('818D8F'), 'k1', 'before_rekey', 'before', UNHEX('01'), UNHEX('02'), 'Ÿ', 'é')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "UPDATE `{my_db}`.`{tbl}` SET v = 'after_upd' WHERE id = UNHEX('636166E9')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "UPDATE `{my_db}`.`{tbl}` SET id = UNHEX('909D9F'), v = 'after_rekey' WHERE id = UNHEX('818D8F')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES \
+             ('del_me', 'x', 'x', 'x', UNHEX('AA'), UNHEX('BB'), 'plain', 'plain')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "DELETE FROM `{my_db}`.`{tbl}` WHERE id = 'del_me'"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        type OracleRow = (
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+        );
+        let select_all = |p: &sqlx::MySqlPool, db: &str, t: &str| {
+            let sql = format!(
+                "SELECT id, c, v, t, b, vb, e, s FROM `{db}`.`{t}` ORDER BY id"
+            );
+            let pool = p.clone();
+            async move {
+                sqlx::query_as::<_, OracleRow>(&sql)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut expected = select_all(&pool, &my_db, &tbl).await;
+        // Sort both sides in raw UTF-8 byte order (MySQL `ORDER BY id` uses
+        // `latin1_swedish_ci`, which differs from UTF-8 byte ordering).
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let (end_file, end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(start_file, end_file, "binlog rotated mid-latin1-oracle");
+        let mut w = MyWire::connect(&wire_url).await.unwrap();
+        w.binlog_dump(920_101, &start_file, start_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess = MySession {
+            no_checksum,
+            file: start_file.clone(),
+            tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        let out = drain_binlog(
+            &mut w,
+            &pool,
+            &mut sess,
+            pack_pos(&start_file, start_pos),
+            pack_pos(&end_file, end_pos),
+            30,
+            16 << 20,
+            false,
+            None,
+        )
+        .await
+        .expect("drain latin1 256-byte oracle");
+        let cell_opt = |row: &crate::wire::pgoutput::Tuple, i: usize| -> Option<Vec<u8>> {
+            match row.view(i) {
+                crate::wire::pgoutput::Cellv::Null => None,
+                crate::wire::pgoutput::Cellv::Text(b) => Some(b.to_vec()),
+                other => panic!("unexpected cell[{i}]: {other:?}"),
+            }
+        };
+        let mut got: Vec<OracleRow> = match out.bodies {
+            crate::logbased::window::Bodies::Replica(m) => {
+                let tw = m.get(&q).expect("latin1 table window present");
+                assert!(
+                    tw.body().deletes.is_empty(),
+                    "insert+delete of del_me inside one window collapses away"
+                );
+                tw.body()
+                    .upserts
+                    .iter()
+                    .map(|row| {
+                        assert!(
+                            row.binlog_raw().is_none(),
+                            "latin1 table must never use BinlogRaw pass-through"
+                        );
+                        (
+                            cell_opt(row, 0).expect("PK non-null"),
+                            cell_opt(row, 1),
+                            cell_opt(row, 2),
+                            cell_opt(row, 3),
+                            cell_opt(row, 4),
+                            cell_opt(row, 5),
+                            cell_opt(row, 6),
+                            cell_opt(row, 7),
+                        )
+                    })
+                    .collect()
+            }
+            _ => panic!("expected replica bodies"),
+        };
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got, expected,
+            "decoded latin1 binlog rows (256 bytes + PK + ENUM/SET + BLOB) must match SELECT byte-for-byte"
+        );
+
+        // Online ALTER TABLE changing column `v` from latin1 to utf8mb4 mid-stream.
+        let (alt_file, alt_pos) = master_position(&pool).await.unwrap();
+        let pre_alt_schema = fetch_schema(&pool, &my_db, &tbl).await.unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES \
+             ('pre_alt', 'p', UNHEX('8081E9'), 'pre', UNHEX('01'), UNHEX('02'), 'plain', 'plain')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{tbl}` MODIFY v VARCHAR(64) CHARACTER SET utf8mb4"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, c, v, t, b, vb, e, s) VALUES \
+             ('post_alt', 'q', '🎉日本語', 'post', UNHEX('03'), UNHEX('04'), 'plain', 'plain')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (alt_end_file, alt_end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(alt_file, alt_end_file, "binlog rotated mid-latin1-ALTER");
+
+        let mut w2 = MyWire::connect(&wire_url).await.unwrap();
+        w2.binlog_dump(920_102, &alt_file, alt_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess2 = MySession {
+            no_checksum,
+            file: alt_file.clone(),
+            tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        sess2.col_states.insert(
+            q.clone(),
+            MyColState::from_cols_and_charsets(
+                &pre_alt_schema.names,
+                &pre_alt_schema.charsets,
+                false,
+                false,
+            ),
+        );
+        sess2.live_cols.insert(
+            q.clone(),
+            LiveColState::Exact(pre_alt_schema.names.clone()),
+        );
+        let alt_stop = pack_pos(&alt_end_file, alt_end_pos);
+        let mut alt_cur = pack_pos(&alt_file, alt_pos);
+        if has_tlv_charset {
+            let mut got_alt: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>> =
+                std::collections::HashMap::new();
+            for _ in 0..5 {
+                if alt_cur >= alt_stop {
+                    break;
+                }
+                let out2 = drain_binlog(
+                    &mut w2,
+                    &pool,
+                    &mut sess2,
+                    alt_cur,
+                    alt_stop,
+                    15,
+                    16 << 20,
+                    false,
+                    None,
+                )
+                .await
+                .expect("MySQL 8.0+ TLV 2/3 must decode pre- and post-ALTER charsets seamlessly");
+                alt_cur = out2.id.end();
+                if let crate::logbased::window::Bodies::Replica(m) = out2.bodies {
+                    if let Some(tw2) = m.get(&q) {
+                        for row in &tw2.body().upserts {
+                            if let Some(pk) = cell_opt(row, 0) {
+                                got_alt.insert(pk, cell_opt(row, 2));
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                got_alt.get(&b"pre_alt"[..]).and_then(|o| o.as_deref()),
+                Some("€\u{0081}é".as_bytes())
+            );
+            assert_eq!(
+                got_alt.get(&b"post_alt"[..]).and_then(|o| o.as_deref()),
+                Some("🎉日本語".as_bytes())
+            );
+        } else {
+            let mut failed_closed = false;
+            for _ in 0..5 {
+                if alt_cur >= alt_stop {
+                    break;
+                }
+                match drain_binlog(
+                    &mut w2,
+                    &pool,
+                    &mut sess2,
+                    alt_cur,
+                    alt_stop,
+                    15,
+                    16 << 20,
+                    false,
+                    None,
+                )
+                .await
+                {
+                    Ok(out2) => {
+                        alt_cur = out2.id.end();
+                    }
+                    Err(Error::InvalidInput(msg)) => {
+                        assert!(
+                            msg.contains("charset") && msg.contains("TLV 2/3"),
+                            "unexpected non-TLV charset refusal: {msg}"
+                        );
+                        failed_closed = true;
+                        break;
+                    }
+                    Err(other) => panic!("expected InvalidInput fail-closed, got {other:?}"),
+                }
+            }
+            assert!(
+                failed_closed,
+                "server without TLV 2/3 ({ver}) must fail closed on mid-stream charset ALTER"
+            );
+        }
+
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tbl}`"))
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{bad_tbl}`"))
             .execute(&pool)
             .await;
     }

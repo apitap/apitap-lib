@@ -2956,6 +2956,9 @@ pub(crate) fn compile_binlog_rb_ops(
     }
     let mut ops = Vec::with_capacity(plan.cols.len());
     for (i, (c, &(ty, nullable))) in plan.cols.iter().zip(types.iter()).enumerate() {
+        if c.charset.needs_binlog_decode() {
+            return None;
+        }
         let op = match c.kind {
             bl::MT_TINY => match (c.unsigned, ty) {
                 (false, TextRb::I8) | (true, TextRb::U8) => BinlogRbOp::CopyFixed(1),
@@ -7179,6 +7182,7 @@ mod chunk_by_bytes_tests {
             unsigned,
             binary: false,
             labels: None,
+            charset: bl::ColCharset::RawBytes,
         };
         let cols = vec![
             col(bl::MT_LONGLONG, 0, false),   // 0: id (i64)
@@ -7390,6 +7394,7 @@ mod chunk_by_bytes_tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: bl::ColCharset::RawBytes,
             },
             bl::ColDef {
                 kind: bl::MT_JSON,
@@ -7398,6 +7403,7 @@ mod chunk_by_bytes_tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: bl::ColCharset::RawBytes,
             },
         ];
         assert!(
@@ -7424,5 +7430,56 @@ mod chunk_by_bytes_tests {
             compile_binlog_rb_ops(&manual_plan, &trt).is_none(),
             "compile_binlog_rb_ops must return None for MT_JSON"
         );
+    }
+
+    #[test]
+    fn compile_binlog_rb_ops_and_raw_plan_refuse_latin1_and_ascii() {
+        use super::{compile_binlog_rb_ops, TextRb};
+        use crate::wire::mybinlog as bl;
+
+        for cs in [bl::ColCharset::Latin1, bl::ColCharset::Ascii] {
+            let cols = vec![
+                bl::ColDef {
+                    kind: bl::MT_LONGLONG,
+                    meta: 0,
+                    nullable: false,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: bl::ColCharset::RawBytes,
+                },
+                bl::ColDef {
+                    kind: bl::MT_VARCHAR,
+                    meta: 100,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: cs,
+                },
+            ];
+            assert!(
+                bl::BinlogRawPlan::new(&cols, &[0]).is_none(),
+                "BinlogRawPlan::new must refuse {cs:?} so raw bytes never bypass transcoding"
+            );
+
+            let manual_plan = bl::BinlogRawPlan {
+                cols,
+                skips: vec![bl::ColSkip::Fixed(8), bl::ColSkip::Var1],
+                steps_before_pk: vec![],
+                steps_after_pk: vec![bl::ColSkip::Var1],
+                fixed_before_pk: Some(0),
+                fixed_after_pk: None,
+                pk_col: 0,
+                pk_kind: bl::PkIntKind::I64,
+                nullbm_len: 1,
+                tail_null_mask: 0x03,
+            };
+            let trt = [(TextRb::I64, false), (TextRb::String, true)];
+            assert!(
+                compile_binlog_rb_ops(&manual_plan, &trt).is_none(),
+                "compile_binlog_rb_ops must return None for {cs:?}"
+            );
+        }
     }
 }

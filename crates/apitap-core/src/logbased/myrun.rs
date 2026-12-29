@@ -301,23 +301,31 @@ pub(crate) async fn bootstrap<F, Fut>(
     ctxs: &[MyCtx],
     opts: &TransferOptions,
     mut full_load: F,
-) -> Result<(u64, Vec<Vec<String>>, Vec<(u64, usize)>)>
+) -> Result<(
+    u64,
+    Vec<(Vec<String>, Vec<crate::wire::mybinlog::ColCharset>)>,
+    Vec<(u64, usize)>,
+)>
 where
     F: FnMut(String, TransferOptions) -> Fut,
     Fut: std::future::Future<Output = Result<(u64, usize)>>,
 {
     mysource::precheck(pool).await?;
-    // Capture each member's ordered source column list BEFORE and AFTER
-    // reading the binlog position (up to 3 attempts) so the persisted column
-    // list is guaranteed to match the stored bootstrap watermark.
-    let mut stable: Option<(u64, Vec<Vec<String>>)> = None;
+    // Capture each member's ordered source column list and charset signature
+    // BEFORE and AFTER reading the binlog position (up to 3 attempts) so the
+    // persisted state is guaranteed to match the stored bootstrap watermark.
+    let mut stable: Option<(
+        u64,
+        Vec<(Vec<String>, Vec<crate::wire::mybinlog::ColCharset>)>,
+    )> = None;
     for _ in 0..3 {
         let mut before_cols = Vec::with_capacity(ctxs.len());
         for c in ctxs {
             let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
                 Error::Transfer(format!("log_based: invalid qualified table '{}'", c.qualified))
             })?;
-            before_cols.push(fetch_schema(pool, db, bare).await?.names);
+            let sc = fetch_schema(pool, db, bare).await?;
+            before_cols.push((sc.names, sc.charsets));
         }
         // BEFORE the load — see the module docs on why overlap beats a gap.
         let (file, pos) = master_position(pool).await?;
@@ -326,7 +334,8 @@ where
             let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
                 Error::Transfer(format!("log_based: invalid qualified table '{}'", c.qualified))
             })?;
-            after_cols.push(fetch_schema(pool, db, bare).await?.names);
+            let sc = fetch_schema(pool, db, bare).await?;
+            after_cols.push((sc.names, sc.charsets));
         }
         if before_cols == after_cols {
             stable = Some((pack_pos(&file, pos), before_cols));
@@ -451,7 +460,7 @@ pub(crate) async fn drain_windows(
             for c in ctxs {
                 let prev = col_states.get(&c.qualified);
                 let dcols = dest_user_cols.get(&c.qualified).map(Vec::as_slice);
-                if let Some(next) = mysource::next_mysql_col_state(
+                let next_opt = mysource::next_mysql_col_state(
                     prev,
                     Some(&c.schema.names),
                     Some(&c.schema.names),
@@ -460,7 +469,29 @@ pub(crate) async fn drain_windows(
                     false,
                     false,
                     true,
-                ) {
+                );
+                let upgraded = match (next_opt, prev) {
+                    (Some(next), _) => {
+                        let n = next.col_count();
+                        if n > 0 && c.schema.charsets.len() >= n {
+                            let with_cs = next.with_charsets(&c.schema.charsets[..n]);
+                            (prev != Some(&with_cs)).then_some(with_cs)
+                        } else {
+                            (prev != Some(&next)).then_some(next)
+                        }
+                    }
+                    (None, Some(p)) if !p.refused && p.cs.is_none() => {
+                        let n = p.col_count();
+                        if n > 0 && c.schema.charsets.len() >= n {
+                            let with_cs = p.with_charsets(&c.schema.charsets[..n]);
+                            (p != &with_cs).then_some(with_cs)
+                        } else {
+                            None
+                        }
+                    }
+                    (None, _) => None,
+                };
+                if let Some(next) = upgraded {
                     final_col_updates.insert(c.qualified.clone(), next.to_json());
                 }
             }

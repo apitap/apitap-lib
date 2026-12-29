@@ -74,18 +74,58 @@ pub(crate) enum ColOp {
         name: String,
         pos: Option<ColPos>,
         if_exists: bool,
+        charset_change: bool,
     },
     Change {
         old_name: String,
         new_name: String,
         pos: Option<ColPos>,
         if_exists: bool,
+        charset_change: bool,
     },
     Rename {
         old_name: String,
         new_name: String,
         if_exists: bool,
     },
+}
+
+impl ColOp {
+    pub(crate) fn changes_charset(&self) -> bool {
+        match self {
+            ColOp::Modify { charset_change, .. } | ColOp::Change { charset_change, .. } => {
+                *charset_change
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Returns `true` when a column definition slice (`MODIFY`/`CHANGE` tail)
+/// contains a top-level character-set or collation clause before `FIRST`/`AFTER`
+/// (ignoring literals/enums such as `ENUM('CHARSET')` or `COMMENT 'COLLATE'`).
+fn def_has_charset_clause(def: &[Tok]) -> bool {
+    let Ok(top) = top_level_indices(def) else {
+        return false;
+    };
+    for &idx in &top {
+        let t = &def[idx];
+        if t.is_kw("first") || t.is_kw("after") {
+            break;
+        }
+        if (t.is_kw("character") && def.get(idx + 1).is_some_and(|n| n.is_kw("set")))
+            || t.is_kw("charset")
+            || t.is_kw("collate")
+            || t.is_kw("ascii")
+            || t.is_kw("unicode")
+            || t.is_kw("national")
+            || t.is_kw("nchar")
+            || t.is_kw("nvarchar")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parsed effect of an `ALTER TABLE` statement on a table's column layout.
@@ -821,10 +861,12 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
             return Err("expected column name after MODIFY".into());
         };
         let pos = parse_col_def_position(&rest[1..])?;
+        let charset_change = def_has_charset_clause(&rest[1..]);
         return Ok(vec![ColOp::Modify {
             name: name.to_string(),
             pos,
             if_exists,
+            charset_change,
         }]);
     }
 
@@ -842,11 +884,13 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
             return Err("expected new column name after CHANGE".into());
         };
         let pos = parse_col_def_position(&rest[2..])?;
+        let charset_change = def_has_charset_clause(&rest[2..]);
         return Ok(vec![ColOp::Change {
             old_name: old_name.to_string(),
             new_name: new_name.to_string(),
             pos,
             if_exists,
+            charset_change,
         }]);
     }
 
@@ -925,8 +969,7 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
         return Ok(Vec::new());
     }
     if first.is_kw("convert") && spec.get(1).is_some_and(|t| t.is_kw("to")) {
-        validate_non_col_clause(spec)?;
-        return Ok(Vec::new());
+        return Err("CONVERT TO CHARACTER SET alters existing column charsets".into());
     }
     if first.is_kw("order") && spec.get(1).is_some_and(|t| t.is_kw("by")) {
         validate_non_col_clause(spec)?;
@@ -1090,6 +1133,7 @@ pub(crate) fn apply_col_ops(
                 name,
                 pos,
                 if_exists,
+                charset_change: _,
             } => {
                 let Some(idx) = find_ci(cols, name) else {
                     if *if_exists {
@@ -1124,6 +1168,7 @@ pub(crate) fn apply_col_ops(
                 new_name,
                 pos,
                 if_exists,
+                charset_change: _,
             } => {
                 let Some(idx) = find_ci(cols, old_name) else {
                     if *if_exists {
@@ -1448,5 +1493,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replayed, vec!["j2", "id", "a", "j1", "b", "j3"]);
+    }
+
+    #[test]
+    fn detects_charset_changes_on_modify_change_and_convert_to() {
+        for sql in [
+            "ALTER TABLE t MODIFY c VARCHAR(50) CHARACTER SET utf8mb4",
+            "ALTER TABLE t MODIFY COLUMN c TEXT CHARSET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+            "ALTER TABLE t MODIFY c VARCHAR(20) COLLATE utf8mb4_bin",
+            "ALTER TABLE t MODIFY c VARCHAR(20) ASCII",
+            "ALTER TABLE t MODIFY c VARCHAR(20) UNICODE",
+            "ALTER TABLE t CHANGE c c2 VARCHAR(50) CHARACTER SET utf8mb4",
+        ] {
+            match parse_mysql_alter_table(sql, "app") {
+                AlterParseResult::Parsed {
+                    actions: AlterActions::ColumnOps(ops),
+                    ..
+                } => {
+                    assert_eq!(ops.len(), 1, "{sql}");
+                    assert!(ops[0].changes_charset(), "expected charset_change for `{sql}`");
+                }
+                other => panic!("unexpected parse result for `{sql}`: {other:?}"),
+            }
+        }
+
+        // CONVERT TO CHARACTER SET alters all existing column charsets -> fail closed.
+        assert!(matches!(
+            parse_mysql_alter_table("ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4", "app"),
+            AlterParseResult::Parsed {
+                actions: AlterActions::Uncertain(_),
+                ..
+            }
+        ));
+
+        // Non-charset MODIFY/CHANGE and keyword literals inside ENUM/COMMENT/AFTER stay false.
+        for sql in [
+            "ALTER TABLE t MODIFY c VARCHAR(100) NOT NULL COMMENT 'CHARACTER SET utf8mb4'",
+            "ALTER TABLE t MODIFY e ENUM('CHARSET', 'COLLATE', 'ASCII')",
+            "ALTER TABLE t MODIFY c VARCHAR(50) AFTER charset",
+            "ALTER TABLE t CHANGE c c2 VARCHAR(50) COMMENT 'ASCII'",
+        ] {
+            match parse_mysql_alter_table(sql, "app") {
+                AlterParseResult::Parsed {
+                    actions: AlterActions::ColumnOps(ops),
+                    ..
+                } => {
+                    assert_eq!(ops.len(), 1, "{sql}");
+                    assert!(
+                        !ops[0].changes_charset(),
+                        "unexpected charset_change=true for `{sql}`"
+                    );
+                }
+                other => panic!("unexpected parse result for `{sql}`: {other:?}"),
+            }
+        }
+
+        // Table default charset option (existing columns untouched) stays a no-op.
+        assert_eq!(
+            parse_mysql_alter_table("ALTER TABLE t DEFAULT CHARACTER SET=utf8mb4", "app"),
+            AlterParseResult::Parsed {
+                target: "app.t".into(),
+                actions: AlterActions::NoColumnChange,
+            }
+        );
     }
 }

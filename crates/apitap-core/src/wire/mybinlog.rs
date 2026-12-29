@@ -16,6 +16,9 @@
 //! stripping 4 bytes uniformly when checksums are on is correct.
 
 use crate::error::{Error, Result};
+pub(crate) use crate::wire::mybinlog_charset::{
+    charset_from_name, collation_id_to_charset, ColCharset,
+};
 use crate::wire::pgoutput::{CellR, OldImage, PgoMessage, Relation, RelationCol, Tuple};
 use std::collections::HashMap;
 
@@ -151,6 +154,10 @@ pub(crate) struct ColDef {
     /// written "shipped" — the same column holding two different values
     /// depending on which path last touched it, with no error anywhere.
     pub labels: Option<std::sync::Arc<Vec<String>>>,
+    /// Resolved binlog text charset (`RawBytes` for binary/non-text columns,
+    /// `ENUM`/`SET`, `JSON`, numeric, temporal; `Utf8`/`Ascii`/`Latin1` for
+    /// `CHAR`/`VARCHAR`/`*TEXT`).
+    pub charset: ColCharset,
 }
 
 /// A live TABLE_MAP entry: what the numeric table id currently means.
@@ -164,6 +171,15 @@ pub(crate) struct TableMap {
     /// `COLUMN_NAME` (`0x04`) when the MySQL source runs with
     /// `binlog_row_metadata=FULL`; `None` under the default `MINIMAL`.
     pub col_names: Option<Vec<String>>,
+    /// Per-column collation IDs parsed from `TABLE_MAP` optional metadata TLV
+    /// `DEFAULT_CHARSET` (`0x02`) or `COLUMN_CHARSET` (`0x03`) on MySQL 8.0+.
+    /// `None` when omitted (MySQL 5.7 / MariaDB, or no character columns).
+    /// Entries for non-TLV-charset columns (`INT`, `ENUM`, `SET`, `JSON`,
+    /// `GEOMETRY`, `BIT`, temporal) are `None`.
+    pub col_collations: Option<Vec<Option<u32>>>,
+    /// Resolved column names (from TLV 4 or catalog) attached for contextual
+    /// error messages on invalid `ascii`/`utf8` binlog bytes.
+    pub resolved_col_names: Vec<String>,
 }
 
 /// Schema facts the binlog itself does not carry under
@@ -188,6 +204,9 @@ pub(crate) struct TableSchema {
     /// every other type. The binlog sends an index or a bitmask, so these are
     /// the only way to write the value the bulk load would have written.
     pub labels: Vec<Option<std::sync::Arc<Vec<String>>>>,
+    /// Binlog text-column charset per column (`RawBytes` for binary, numeric,
+    /// temporal, `JSON`, and `ENUM`/`SET`).
+    pub charsets: Vec<ColCharset>,
     /// Full column metadata from `information_schema.columns` so snapshot
     /// catch-up paths avoid a duplicate catalog round-trip.
     pub cols: Vec<crate::plan::ColumnPlan>,
@@ -205,6 +224,7 @@ impl TableSchema {
             key: self.key[..n.min(self.key.len())].to_vec(),
             unsigned: self.unsigned[..n.min(self.unsigned.len())].to_vec(),
             labels: self.labels[..n.min(self.labels.len())].to_vec(),
+            charsets: self.charsets[..n.min(self.charsets.len())].to_vec(),
             cols: self.cols[..n.min(self.cols.len())].to_vec(),
         }
     }
@@ -263,6 +283,11 @@ impl TableSchema {
                 idxs.iter().map(|&i| self.labels[i].clone()).collect()
             } else {
                 vec![None; idxs.len()]
+            },
+            charsets: if pick(self.charsets.len()) {
+                idxs.iter().map(|&i| self.charsets[i]).collect()
+            } else {
+                vec![ColCharset::RawBytes; idxs.len()]
             },
             cols: if pick(self.cols.len()) {
                 idxs.iter().map(|&i| self.cols[i].clone()).collect()
@@ -357,41 +382,134 @@ impl<'a> R<'a> {
     }
 }
 
-/// MySQL `Table_map_event::Optional_metadata_fields::COLUMN_NAME` TLV code
-/// written when `binlog_row_metadata=FULL`.
+/// MySQL `Table_map_event::Optional_metadata_fields` TLV codes (WL#4618).
+const OPT_META_DEFAULT_CHARSET: u8 = 2;
+const OPT_META_COLUMN_CHARSET: u8 = 3;
 const OPT_META_COLUMN_NAME: u8 = 4;
 
-/// Best-effort parse of `TABLE_MAP` optional metadata TLVs to extract
-/// `COLUMN_NAME` (`0x04`) when `binlog_row_metadata=FULL` is enabled on MySQL.
-/// Returns `None` if absent (default `MINIMAL`) or malformed.
-fn parse_table_map_col_names(tail: &[u8], ncols: usize) -> Option<Vec<String>> {
-    if tail.is_empty() || ncols == 0 {
-        return None;
+/// Columns that occupy a slot in `TABLE_MAP` optional metadata TLV `2`
+/// (`DEFAULT_CHARSET`) or TLV `3` (`COLUMN_CHARSET`): `CHAR`/`BINARY`,
+/// `VARCHAR`/`VARBINARY`, and `*TEXT`/`*BLOB` (binary columns carry collation
+/// `63`). `ENUM`/`SET`, `JSON`, `GEOMETRY`, `BIT`, numeric, and temporal
+/// columns are excluded.
+pub(crate) fn is_tlv_charset_col(c: &ColDef) -> bool {
+    match c.kind {
+        MT_VARCHAR | MT_VAR_STRING | MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB => true,
+        MT_STRING => !matches!(event_real_type(c), MT_ENUM | MT_SET),
+        _ => false,
     }
+}
+
+/// Parse `TABLE_MAP` optional metadata TLVs for `DEFAULT_CHARSET` (`0x02`),
+/// `COLUMN_CHARSET` (`0x03`), and `COLUMN_NAME` (`0x04`).
+///
+/// Malformed `DEFAULT_CHARSET` / `COLUMN_CHARSET` payloads return `Err` so a
+/// charset change is never silently misaligned; unrecognized TLVs and
+/// `COLUMN_NAME` stay best-effort.
+fn parse_table_map_opt_meta(
+    tail: &[u8],
+    cols: &[ColDef],
+) -> Result<(Option<Vec<String>>, Option<Vec<Option<u32>>>)> {
+    if tail.is_empty() || cols.is_empty() {
+        return Ok((None, None));
+    }
+    let ncols = cols.len();
+    let mut col_names: Option<Vec<String>> = None;
+    let mut col_collations: Option<Vec<Option<u32>>> = None;
     let mut r = R::new(tail);
     while r.left() > 0 {
-        let ftype = r.u8().ok()?;
-        let flen = usize::try_from(r.lenenc().ok()?).ok()?;
-        let val = r.take(flen).ok()?;
-        if ftype == OPT_META_COLUMN_NAME {
-            let mut vr = R::new(val);
-            let mut names = Vec::with_capacity(ncols);
-            while vr.left() > 0 {
-                let slen = usize::try_from(vr.lenenc().ok()?).ok()?;
-                let sbytes = vr.take(slen).ok()?;
-                let s = std::str::from_utf8(sbytes).ok()?;
-                if s.is_empty() {
-                    return None;
+        let Ok(ftype) = r.u8() else { break };
+        let Ok(flen_u64) = r.lenenc() else { break };
+        let Ok(flen) = usize::try_from(flen_u64) else {
+            break;
+        };
+        let Ok(val) = r.take(flen) else { break };
+        match ftype {
+            OPT_META_DEFAULT_CHARSET => {
+                let char_cols: Vec<usize> = cols
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| is_tlv_charset_col(c).then_some(i))
+                    .collect();
+                let mut vr = R::new(val);
+                let default_coll = u32::try_from(vr.lenenc()?)
+                    .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET collation overflows u32"))?;
+                let mut per_col = vec![None; ncols];
+                for &col_idx in &char_cols {
+                    per_col[col_idx] = Some(default_coll);
                 }
-                names.push(s.to_string());
+                while vr.left() > 0 {
+                    let char_ord = usize::try_from(vr.lenenc()?)
+                        .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET index overflows usize"))?;
+                    let coll = u32::try_from(vr.lenenc()?)
+                        .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET collation overflows u32"))?;
+                    let &col_idx = char_cols.get(char_ord).ok_or_else(|| {
+                        bad(&format!(
+                            "TABLE_MAP DEFAULT_CHARSET column index {char_ord} out of range (have {} char cols)",
+                            char_cols.len()
+                        ))
+                    })?;
+                    per_col[col_idx] = Some(coll);
+                }
+                col_collations = Some(per_col);
             }
-            if names.len() == ncols && vr.left() == 0 {
-                return Some(names);
+            OPT_META_COLUMN_CHARSET => {
+                let char_cols: Vec<usize> = cols
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| is_tlv_charset_col(c).then_some(i))
+                    .collect();
+                let mut vr = R::new(val);
+                let mut per_col = vec![None; ncols];
+                for &col_idx in &char_cols {
+                    let coll = u32::try_from(vr.lenenc()?)
+                        .map_err(|_| bad("TABLE_MAP COLUMN_CHARSET collation overflows u32"))?;
+                    per_col[col_idx] = Some(coll);
+                }
+                if vr.left() != 0 {
+                    return Err(bad(&format!(
+                        "TABLE_MAP COLUMN_CHARSET has {} trailing byte(s) after {} char cols",
+                        vr.left(),
+                        char_cols.len()
+                    )));
+                }
+                col_collations = Some(per_col);
             }
-            return None;
+            OPT_META_COLUMN_NAME => {
+                let mut vr = R::new(val);
+                let mut names = Vec::with_capacity(ncols);
+                let mut ok = true;
+                while vr.left() > 0 {
+                    let Ok(slen_u64) = vr.lenenc() else {
+                        ok = false;
+                        break;
+                    };
+                    let Ok(slen) = usize::try_from(slen_u64) else {
+                        ok = false;
+                        break;
+                    };
+                    let Ok(sbytes) = vr.take(slen) else {
+                        ok = false;
+                        break;
+                    };
+                    let Ok(s) = std::str::from_utf8(sbytes) else {
+                        ok = false;
+                        break;
+                    };
+                    if s.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                    names.push(s.to_string());
+                }
+                if ok && names.len() == ncols && vr.left() == 0 {
+                    col_names = Some(names);
+                }
+            }
+            _ => {}
         }
     }
-    None
+    Ok((col_names, col_collations))
 }
 
 /// TABLE_MAP(19): table id, db, table, column types + per-type metadata,
@@ -450,6 +568,7 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         });
     }
     // Null bitmap (LSB-first, one bit per column).
@@ -458,13 +577,15 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
     for (i, c) in cols.iter_mut().enumerate() {
         c.nullable = bm[i / 8] & (1 << (i % 8)) != 0;
     }
-    let col_names = parse_table_map_col_names(&body[r.p..], ncols);
+    let (col_names, col_collations) = parse_table_map_opt_meta(&body[r.p..], &cols)?;
     Ok(TableMap {
         table_id,
         db,
         table,
         cols,
         col_names,
+        col_collations,
+        resolved_col_names: Vec::new(),
     })
 }
 
@@ -539,6 +660,7 @@ pub(crate) fn event_real_type(c: &ColDef) -> u8 {
 fn read_row_into(
     r: &mut R<'_>,
     cols: &[ColDef],
+    col_names: &[String],
     present: &[u8],
     n_present: usize,
     ncols: usize,
@@ -562,7 +684,7 @@ fn read_row_into(
             cell_slab.push(CellR::UnchangedToast);
         } else {
             let start = arena.len() as u32;
-            decode_cell_into(r, c, arena)?;
+            decode_cell_into(r, c, col_names.get(i).map(String::as_str), arena)?;
             cell_slab.push(CellR::Text(start, arena.len() as u32 - start));
         }
         k += 1;
@@ -710,6 +832,11 @@ impl BinlogRawPlan {
         };
         let mut skips = Vec::with_capacity(cols.len());
         for c in cols {
+            // Non-UTF-8 transcoding / strict ASCII columns must go through
+            // `decode_cell_into` so ClickHouse never receives raw untranscoded bytes.
+            if c.charset.needs_binlog_decode() {
+                return None;
+            }
             let sk = match c.kind {
                 MT_TINY | MT_YEAR => ColSkip::Fixed(1),
                 MT_SHORT => ColSkip::Fixed(2),
@@ -876,6 +1003,7 @@ impl BinlogRawPlan {
         read_row_into(
             &mut r,
             &self.cols,
+            &[],
             &all_present,
             ncols,
             ncols,
@@ -1660,13 +1788,25 @@ fn skip_cell(r: &mut R<'_>, c: &ColDef) -> Result<()> {
 #[cfg(test)]
 fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    decode_cell_into(r, c, &mut out)?;
+    decode_cell_into(r, c, None, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+fn decode_cell_named(r: &mut R<'_>, c: &ColDef, col_name: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_cell_into(r, c, Some(col_name), &mut out)?;
     Ok(out)
 }
 
 /// Decode one non-NULL packed binlog value straight into `out` (zero temporary
 /// heap allocation).
-fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> {
+fn decode_cell_into(
+    r: &mut R<'_>,
+    c: &ColDef,
+    col_name: Option<&str>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     match c.kind {
         MT_TINY => {
             let v = r.u8()?;
@@ -1868,7 +2008,8 @@ fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> 
             } else {
                 r.u16le()? as usize
             };
-            out.extend_from_slice(r.take(n)?);
+            let slice = r.take(n)?;
+            crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, col_name, out)?;
         }
         MT_BIT => {
             let leftover = (c.meta >> 8) as usize;
@@ -1900,9 +2041,15 @@ fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> 
                         r.u16le()? as usize
                     };
                     let slice = r.take(n)?;
-                    out.extend_from_slice(slice);
-                    if c.binary && slice.len() < len as usize {
-                        out.resize(out.len() + (len as usize - slice.len()), 0);
+                    if c.binary {
+                        out.extend_from_slice(slice);
+                        if slice.len() < len as usize {
+                            out.resize(out.len() + (len as usize - slice.len()), 0);
+                        }
+                    } else {
+                        crate::wire::mybinlog_charset::decode_text_into(
+                            slice, c.charset, col_name, out,
+                        )?;
                     }
                 }
             }
@@ -1923,7 +2070,22 @@ fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> 
             }
             render_set_into(&c.labels, v, out)?;
         }
-        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY => {
+        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB => {
+            let n = match c.meta {
+                1 => r.u8()? as usize,
+                2 => r.u16le()? as usize,
+                3 => {
+                    let b = r.take(3)?;
+                    u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+                }
+                _ => r.u32le()? as usize,
+            };
+            let slice = r.take(n)?;
+            // `*BLOB` carries `ColCharset::RawBytes` (untouched bytes); `*TEXT`
+            // carries its text charset (`Utf8`, `Ascii`, or `Latin1`).
+            crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, col_name, out)?;
+        }
+        MT_GEOMETRY => {
             let n = match c.meta {
                 1 => r.u8()? as usize,
                 2 => r.u16le()? as usize,
@@ -2384,6 +2546,7 @@ pub(crate) fn parse_rows_filtered(
                 let t = read_row_into(
                     &mut r,
                     &map.cols,
+                    &map.resolved_col_names,
                     present1,
                     n_present1,
                     ncols,
@@ -2397,6 +2560,7 @@ pub(crate) fn parse_rows_filtered(
                 let t = read_row_into(
                     &mut r,
                     &map.cols,
+                    &map.resolved_col_names,
                     present1,
                     n_present1,
                     ncols,
@@ -2410,6 +2574,7 @@ pub(crate) fn parse_rows_filtered(
                 let before_img = read_row_into(
                     &mut r,
                     &map.cols,
+                    &map.resolved_col_names,
                     present1,
                     n_present1,
                     ncols,
@@ -2420,6 +2585,7 @@ pub(crate) fn parse_rows_filtered(
                 let after = read_row_into(
                     &mut r,
                     &map.cols,
+                    &map.resolved_col_names,
                     present2,
                     n_present2,
                     ncols,
@@ -2693,6 +2859,7 @@ mod tests {
             unsigned: false,
             binary: true,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&b);
         let v = decode_cell(&mut r, &bin).unwrap();
@@ -2712,6 +2879,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&[0u8; 8]);
         let e = decode_cell(&mut r, &legacy).unwrap_err().to_string();
@@ -2800,6 +2968,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&[0x05]);
         assert_eq!(decode_cell(&mut r, &bit).unwrap(), vec![0x05]);
@@ -2812,6 +2981,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&[0x0A, 0xAA, 0x7F]);
         assert_eq!(decode_cell(&mut r, &wide).unwrap(), vec![0x0A, 0xAA]);
@@ -2825,6 +2995,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let packed: u32 = 0x80_0000 - (1 << 12);
         let b = [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8];
@@ -2956,6 +3127,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&enc);
         assert_eq!(decode_cell(&mut r, &c).unwrap(), b"1234.5678");
@@ -2989,6 +3161,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&enc);
         assert_eq!(
@@ -3007,6 +3180,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&enc);
         let got = String::from_utf8(decode_cell(&mut r, &c).unwrap()).unwrap();
@@ -3021,6 +3195,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let v: u32 = (2026 << 9) | (8 << 5) | 5;
         let enc = v.to_le_bytes();
@@ -3039,6 +3214,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 vec![0xFF],
                 "-1",
@@ -3051,6 +3227,7 @@ mod tests {
                     unsigned: true,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 vec![0xFF],
                 "255",
@@ -3063,6 +3240,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 vec![0xFF, 0xFF, 0xFF],
                 "-1",
@@ -3075,6 +3253,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 (-42i32).to_le_bytes().to_vec(),
                 "-42",
@@ -3087,6 +3266,7 @@ mod tests {
                     unsigned: true,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 u64::MAX.to_le_bytes().to_vec(),
                 "18446744073709551615",
@@ -3099,6 +3279,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 vec![126],
                 "2026",
@@ -3121,6 +3302,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut enc = vec![2u8];
         enc.extend_from_slice(b"hi");
@@ -3134,6 +3316,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut enc = 260u16.to_le_bytes().to_vec();
         enc.extend_from_slice(&[b'x'; 260]);
@@ -3158,6 +3341,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_VARCHAR,
@@ -3166,9 +3350,12 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
             ],
             col_names: None,
+            col_collations: None,
+            resolved_col_names: Vec::new(),
         };
         let head = |b: &mut Vec<u8>| {
             b.extend_from_slice(&[0x2a, 0, 0, 0, 0, 0]); // table id
@@ -3257,6 +3444,8 @@ mod tests {
             db: "bench".into(),
             table: "t".into(),
             col_names: None,
+            col_collations: None,
+            resolved_col_names: Vec::new(),
             cols: vec![
                 ColDef {
                     kind: MT_LONG,
@@ -3265,6 +3454,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_VARCHAR,
@@ -3273,6 +3463,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
                 ColDef {
                     kind: MT_LONG,
@@ -3281,6 +3472,7 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 },
             ],
         };
@@ -3338,8 +3530,11 @@ mod tests {
                     unsigned: false,
                     binary: false,
                     labels: None,
+                    charset: ColCharset::RawBytes,
                 }],
                 col_names: None,
+                col_collations: None,
+                resolved_col_names: Vec::new(),
             },
         );
         st.schemas.insert(
@@ -3351,6 +3546,7 @@ mod tests {
                 key: vec![true],
                 unsigned: vec![false],
                 labels: vec![None],
+                charsets: vec![ColCharset::RawBytes],
                 cols: Vec::new(),
             },
         );
@@ -3408,6 +3604,7 @@ mod tests {
             unsigned,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let cols = vec![
             col(MT_LONGLONG, 0, false), // 0: pk (8B)
@@ -3560,12 +3757,17 @@ mod tests {
             key: vec![true, false, false],
             unsigned: vec![true, false, false],
             labels: vec![None, None, None],
+            charsets: vec![ColCharset::RawBytes, ColCharset::RawBytes, ColCharset::Latin1],
             cols: Vec::new(),
         };
         let reordered = sc.reorder_by_names(tm.col_names.as_ref().unwrap()).unwrap();
         assert_eq!(reordered.names, vec!["id", "a", "b"]);
         assert_eq!(reordered.binaries, vec![false, false, true]);
         assert_eq!(reordered.unsigned, vec![true, false, false]);
+        assert_eq!(
+            reordered.charsets,
+            vec![ColCharset::RawBytes, ColCharset::Latin1, ColCharset::RawBytes]
+        );
 
         let missing = sc.reorder_by_names(&["id".into(), "gone".into(), "b".into()]);
         assert_eq!(missing.unwrap_err(), "gone");
@@ -3581,6 +3783,7 @@ mod tests {
                 binary: false,
                 unsigned: true,
                 labels: None,
+                charset: ColCharset::RawBytes,
             },
             ColDef {
                 kind: MT_VARCHAR,
@@ -3589,6 +3792,7 @@ mod tests {
                 binary: false,
                 unsigned: false,
                 labels: None,
+                charset: ColCharset::RawBytes,
             },
         ];
         let map = TableMap {
@@ -3597,6 +3801,8 @@ mod tests {
             table: "u64_t".into(),
             cols: cols.clone(),
             col_names: None,
+            col_collations: None,
+            resolved_col_names: Vec::new(),
         };
         let plan = BinlogRawPlan::new(&cols, &[0]).expect("u64 single PK builds U64Checked plan");
         let pack_row = |id: u64, val: &str| -> Vec<u8> {
@@ -3712,6 +3918,7 @@ mod tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: ColCharset::RawBytes,
             },
             ColDef {
                 kind: MT_JSON,
@@ -3720,6 +3927,7 @@ mod tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: ColCharset::RawBytes,
             },
         ];
         assert!(BinlogRawPlan::new(&cols, &[0]).is_none());
@@ -3735,6 +3943,7 @@ mod tests {
             unsigned: false,
             binary: false,
             labels: None,
+            charset: ColCharset::RawBytes,
         };
         let mut r = R::new(&[2, 0, 0, 0, 0x04, 0x01]);
         assert_eq!(decode_cell(&mut r, &col4).unwrap(), b"true");
@@ -3772,5 +3981,288 @@ mod tests {
         let msg = unhandled(39).to_string();
         assert!(msg.contains("partial JSON"), "got: {msg}");
         assert!(msg.contains("binlog_row_value_options"), "got: {msg}");
+    }
+
+    fn push_lenenc_test(out: &mut Vec<u8>, v: u64) {
+        if v < 0xFB {
+            out.push(v as u8);
+        } else if v <= 0xFFFF {
+            out.push(0xFC);
+            out.extend_from_slice(&(v as u16).to_le_bytes());
+        } else {
+            out.push(0xFD);
+            let b = (v as u32).to_le_bytes();
+            out.extend_from_slice(&b[..3]);
+        }
+    }
+
+    fn build_mixed_charset_table_map(tlv: &[u8]) -> Vec<u8> {
+        // Columns (10 total):
+        //   0: INT            (skip)
+        //   1: CHAR(4)        (char_ord 0)
+        //   2: VARCHAR(10)    (char_ord 1)
+        //   3: BINARY(4)      (char_ord 2)
+        //   4: VARBINARY(10)  (char_ord 3)
+        //   5: BLOB           (char_ord 4)
+        //   6: TEXT           (char_ord 5)
+        //   7: ENUM           (skip — folded MT_STRING real=MT_ENUM)
+        //   8: SET            (skip — folded MT_STRING real=MT_SET)
+        //   9: JSON           (skip)
+        let mut b = Vec::new();
+        b.extend_from_slice(&[55, 0, 0, 0, 0, 0]); // table_id
+        b.extend_from_slice(&[0, 0]); // flags
+        b.push(3);
+        b.extend_from_slice(b"app");
+        b.push(0);
+        b.push(5);
+        b.extend_from_slice(b"mixed");
+        b.push(0);
+        b.push(10); // ncols
+        b.extend_from_slice(&[
+            MT_LONG, MT_STRING, MT_VARCHAR, MT_STRING, MT_VAR_STRING, MT_BLOB, MT_BLOB, MT_STRING,
+            MT_STRING, MT_JSON,
+        ]);
+        let mut meta = Vec::new();
+        // col 1 CHAR(4): (MT_STRING, 4)
+        meta.extend_from_slice(&[MT_STRING, 4]);
+        // col 2 VARCHAR(10)
+        meta.extend_from_slice(&10u16.to_le_bytes());
+        // col 3 BINARY(4): (MT_STRING, 4)
+        meta.extend_from_slice(&[MT_STRING, 4]);
+        // col 4 VARBINARY(10)
+        meta.extend_from_slice(&10u16.to_le_bytes());
+        // col 5 BLOB (packlen 2)
+        meta.push(2);
+        // col 6 TEXT (packlen 2)
+        meta.push(2);
+        // col 7 ENUM (1-byte)
+        meta.extend_from_slice(&[MT_ENUM, 1]);
+        // col 8 SET (1-byte)
+        meta.extend_from_slice(&[MT_SET, 1]);
+        // col 9 JSON (packlen 4)
+        meta.push(4);
+        b.push(meta.len() as u8);
+        b.extend_from_slice(&meta);
+        // null bitmap for 10 cols (2 bytes)
+        b.extend_from_slice(&[0xFF, 0x03]);
+        b.extend_from_slice(tlv);
+        b
+    }
+
+    #[test]
+    fn parse_table_map_tlv2_and_tlv3_mixed_table_and_errors() {
+        // TLV 2 (DEFAULT_CHARSET): default = latin1 (8), overrides:
+        //   char_ord 2 (BINARY) = 63, char_ord 3 (VARBINARY) = 63,
+        //   char_ord 4 (BLOB) = 63, char_ord 5 (TEXT) = utf8mb4 (255).
+        let mut v2 = Vec::new();
+        push_lenenc_test(&mut v2, 8);
+        for (ord, coll) in [(2, 63), (3, 63), (4, 63), (5, 255)] {
+            push_lenenc_test(&mut v2, ord);
+            push_lenenc_test(&mut v2, coll);
+        }
+        let mut tlv2 = vec![OPT_META_DEFAULT_CHARSET];
+        push_lenenc_test(&mut tlv2, v2.len() as u64);
+        tlv2.extend_from_slice(&v2);
+        let tm2 = parse_table_map(&build_mixed_charset_table_map(&tlv2)).unwrap();
+        assert_eq!(
+            tm2.col_collations,
+            Some(vec![
+                None,
+                Some(8),
+                Some(8),
+                Some(63),
+                Some(63),
+                Some(63),
+                Some(255),
+                None,
+                None,
+                None,
+            ])
+        );
+
+        // TLV 3 (COLUMN_CHARSET): all 6 charset slots explicitly listed (simulating
+        // mid-stream ALTER TABLE shifting CHAR/VARCHAR from latin1 (8) to utf8mb4 (255)).
+        let mut v3 = Vec::new();
+        for coll in [255u64, 255, 63, 63, 63, 8] {
+            push_lenenc_test(&mut v3, coll);
+        }
+        let mut tlv3 = vec![OPT_META_COLUMN_CHARSET];
+        push_lenenc_test(&mut tlv3, v3.len() as u64);
+        tlv3.extend_from_slice(&v3);
+        let tm3 = parse_table_map(&build_mixed_charset_table_map(&tlv3)).unwrap();
+        assert_eq!(
+            tm3.col_collations,
+            Some(vec![
+                None,
+                Some(255),
+                Some(255),
+                Some(63),
+                Some(63),
+                Some(63),
+                Some(8),
+                None,
+                None,
+                None,
+            ])
+        );
+
+        // Malformed TLV 2: char_ord 6 out of range (only 6 char cols: 0..=5).
+        let mut bad_v2 = Vec::new();
+        push_lenenc_test(&mut bad_v2, 8);
+        push_lenenc_test(&mut bad_v2, 6);
+        push_lenenc_test(&mut bad_v2, 255);
+        let mut bad_tlv2 = vec![OPT_META_DEFAULT_CHARSET];
+        push_lenenc_test(&mut bad_tlv2, bad_v2.len() as u64);
+        bad_tlv2.extend_from_slice(&bad_v2);
+        assert!(parse_table_map(&build_mixed_charset_table_map(&bad_tlv2)).is_err());
+
+        // Malformed TLV 3: trailing 7th collation ID.
+        let mut bad_v3 = v3.clone();
+        push_lenenc_test(&mut bad_v3, 8);
+        let mut bad_tlv3 = vec![OPT_META_COLUMN_CHARSET];
+        push_lenenc_test(&mut bad_tlv3, bad_v3.len() as u64);
+        bad_tlv3.extend_from_slice(&bad_v3);
+        assert!(parse_table_map(&build_mixed_charset_table_map(&bad_tlv3)).is_err());
+    }
+
+    #[test]
+    fn blob_vs_text_latin1_pk_enum_set_and_raw_plan_charset_rules() {
+        // MT_BLOB disambiguation: BLOB untouched, TEXT transcoded latin1 -> UTF-8.
+        let blob_col = ColDef {
+            kind: MT_BLOB,
+            meta: 2,
+            nullable: true,
+            unsigned: false,
+            binary: false,
+            labels: None,
+            charset: ColCharset::RawBytes,
+        };
+        let text_col = ColDef {
+            charset: ColCharset::Latin1,
+            ..blob_col.clone()
+        };
+        let mut r = R::new(&[3, 0, 0x80, 0xFF, 0xE9]);
+        assert_eq!(decode_cell(&mut r, &blob_col).unwrap(), vec![0x80, 0xFF, 0xE9]);
+        let mut r = R::new(&[3, 0, 0x80, 0x81, 0xE9]);
+        assert_eq!(
+            decode_cell(&mut r, &text_col).unwrap(),
+            "€\u{0081}é".as_bytes()
+        );
+
+        // latin1 PK UPDATE_ROWS + DELETE_ROWS decode both before/after images to canonical UTF-8,
+        // and latin1 ENUM/SET decode via UTF-8 catalog labels without byte transcoding.
+        let enum_labels = std::sync::Arc::new(vec!["café".to_string(), "€uro".to_string()]);
+        let set_labels = std::sync::Arc::new(vec!["é".to_string(), "€".to_string()]);
+        let cols = vec![
+            ColDef {
+                kind: MT_VARCHAR,
+                meta: 32,
+                nullable: false,
+                unsigned: false,
+                binary: false,
+                labels: None,
+                charset: ColCharset::Latin1,
+            },
+            ColDef {
+                kind: MT_STRING,
+                meta: ((MT_ENUM as u16) << 8) | 1,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: Some(enum_labels),
+                charset: ColCharset::RawBytes,
+            },
+            ColDef {
+                kind: MT_STRING,
+                meta: ((MT_SET as u16) << 8) | 1,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: Some(set_labels),
+                charset: ColCharset::RawBytes,
+            },
+        ];
+        let map = TableMap {
+            table_id: 11,
+            db: "app".into(),
+            table: "lat".into(),
+            cols: cols.clone(),
+            col_names: None,
+            col_collations: None,
+            resolved_col_names: vec!["pk".into(), "e".into(), "s".into()],
+        };
+        let mut upd = Vec::new();
+        upd.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0, 2, 0]);
+        upd.push(3);
+        upd.push(0x07);
+        upd.push(0x07);
+        // before: pk="café" (0xE9), e=1 ("café"), s=0b11 ("é,€")
+        upd.push(0x00);
+        upd.extend_from_slice(&[4, b'c', b'a', b'f', 0xE9, 1, 0x03]);
+        // after: pk="€uro" (0x80), e=2 ("€uro"), s=0b10 ("€")
+        upd.push(0x00);
+        upd.extend_from_slice(&[4, 0x80, b'u', b'r', b'o', 2, 0x02]);
+        let ev = parse_rows(&upd, EV_UPDATE_ROWS, &map).unwrap();
+        let before = ev.rows[0].0.as_ref().unwrap();
+        let after = ev.rows[0].1.as_ref().unwrap();
+        assert_eq!(before.view(0), Cellv::Text("café".as_bytes()));
+        assert_eq!(before.view(1), Cellv::Text("café".as_bytes()));
+        assert_eq!(before.view(2), Cellv::Text("é,€".as_bytes()));
+        assert_eq!(after.view(0), Cellv::Text("€uro".as_bytes()));
+        assert_eq!(after.view(1), Cellv::Text("€uro".as_bytes()));
+        assert_eq!(after.view(2), Cellv::Text("€".as_bytes()));
+
+        let mut del = Vec::new();
+        del.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0, 2, 0]);
+        del.push(3);
+        del.push(0x07);
+        del.push(0x00);
+        del.extend_from_slice(&[4, 0x80, b'u', b'r', b'o', 2, 0x02]);
+        let dev = parse_rows(&del, EV_DELETE_ROWS, &map).unwrap();
+        assert_eq!(
+            dev.rows[0].0.as_ref().unwrap().view(0),
+            Cellv::Text("€uro".as_bytes())
+        );
+
+        // ascii and utf8 validation errors name the column from resolved_col_names
+        let ascii_col = ColDef {
+            kind: MT_VARCHAR,
+            meta: 32,
+            nullable: false,
+            unsigned: false,
+            binary: false,
+            labels: None,
+            charset: ColCharset::Ascii,
+        };
+        let mut r = R::new(&[2, b'a', 0x80]);
+        let err = decode_cell_named(&mut r, &ascii_col, "ascii_col")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ascii_col") && err.contains("ascii"), "{err}");
+
+        let utf8_col = ColDef {
+            charset: ColCharset::Utf8,
+            ..ascii_col.clone()
+        };
+        let mut r = R::new(&[2, 0xFF, 0xFE]);
+        let err = decode_cell_named(&mut r, &utf8_col, "utf8_col")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("utf8_col"), "{err}");
+
+        // BinlogRawPlan::new rejects Latin1 and Ascii, allows Utf8 and RawBytes.
+        let pk_col = ColDef {
+            kind: MT_LONG,
+            meta: 0,
+            nullable: false,
+            unsigned: false,
+            binary: false,
+            labels: None,
+            charset: ColCharset::RawBytes,
+        };
+        assert!(BinlogRawPlan::new(&[pk_col.clone(), text_col], &[0]).is_none());
+        assert!(BinlogRawPlan::new(&[pk_col.clone(), ascii_col], &[0]).is_none());
+        assert!(BinlogRawPlan::new(&[pk_col.clone(), utf8_col], &[0]).is_some());
+        assert!(BinlogRawPlan::new(&[pk_col, blob_col], &[0]).is_some());
     }
 }

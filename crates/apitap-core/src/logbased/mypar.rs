@@ -338,6 +338,20 @@ fn validate_and_plan_table_map(
         c.unsigned = schema.unsigned.get(i).copied().unwrap_or(false);
         c.binary = schema.binaries.get(i).copied().unwrap_or(false);
         c.labels = schema.labels.get(i).cloned().flatten();
+        c.charset = match map
+            .col_collations
+            .as_ref()
+            .and_then(|v| v.get(i).copied().flatten())
+        {
+            // Unknown collation IDs fall back to sequential `drain_windows`
+            // where `information_schema.collations` is queried.
+            Some(cid) => bl::collation_id_to_charset(cid)?,
+            None => schema
+                .charsets
+                .get(i)
+                .copied()
+                .unwrap_or(bl::ColCharset::RawBytes),
+        };
     }
     let plan = bl::BinlogRawPlan::new(&map.cols, layout.key_idx())?;
     Some(Some(Arc::new(plan)))
@@ -1161,6 +1175,7 @@ mod tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: bl::ColCharset::RawBytes,
             },
             bl::ColDef {
                 kind: bl::MT_VARCHAR,
@@ -1169,6 +1184,7 @@ mod tests {
                 unsigned: false,
                 binary: false,
                 labels: None,
+                charset: bl::ColCharset::RawBytes,
             },
         ];
         Arc::new(bl::BinlogRawPlan::new(&cols, &[0]).expect("plan"))
@@ -1454,12 +1470,68 @@ mod tests {
             key: vec![true, false],
             unsigned: vec![false, false],
             labels: vec![None, None],
+            charsets: vec![bl::ColCharset::RawBytes, bl::ColCharset::RawBytes],
             cols: vec![],
         };
         let layout = Layout::for_test(&["id", "doc"], &[], &["id"]);
         assert!(
             validate_and_plan_table_map(&body, "app.docs", &schema, &layout).is_none(),
             "parallel binlog catch-up must refuse tables containing MT_JSON"
+        );
+    }
+
+    #[test]
+    fn validate_and_plan_table_map_refuses_latin1_and_ascii() {
+        // Table: app.notes (id INT, note VARCHAR(32))
+        let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            5, b'n', b'o', b't', b'e', b's', 0,
+            2,
+            bl::MT_LONG, bl::MT_VARCHAR,
+            2, 32, 0,
+            0x02,
+        ]);
+        let layout = Layout::for_test(&["id", "note"], &[], &["id"]);
+
+        // 1. Rejected via catalog `schema.charsets` (no TLV 2/3).
+        let latin1_schema = bl::TableSchema {
+            names: vec!["id".into(), "note".into()],
+            kinds: vec![Some((bl::MT_LONG, None)), Some((bl::MT_VARCHAR, None))],
+            binaries: vec![false, false],
+            key: vec![true, false],
+            unsigned: vec![false, false],
+            labels: vec![None, None],
+            charsets: vec![bl::ColCharset::RawBytes, bl::ColCharset::Latin1],
+            cols: vec![],
+        };
+        assert!(
+            validate_and_plan_table_map(&body, "app.notes", &latin1_schema, &layout).is_none(),
+            "parallel binlog catch-up must refuse latin1 tables from catalog schema"
+        );
+
+        // 2. Rejected via TABLE_MAP TLV 2 (DEFAULT_CHARSET = 8, latin1_swedish_ci)
+        //    even if catalog schema says Utf8.
+        let mut body_tlv2 = body.clone();
+        body_tlv2.extend_from_slice(&[2, 1, 8]); // ftype=2, flen=1, default_coll=8
+        let utf8_schema = bl::TableSchema {
+            charsets: vec![bl::ColCharset::RawBytes, bl::ColCharset::Utf8],
+            ..latin1_schema.clone()
+        };
+        assert!(
+            validate_and_plan_table_map(&body_tlv2, "app.notes", &utf8_schema, &layout).is_none(),
+            "parallel binlog catch-up must refuse latin1 tables announced by TLV 2"
+        );
+
+        // 3. UTF-8 table stays on the parallel fast path (lenenc 255 = 0xFC 0xFF 0x00).
+        let mut body_utf8 = body;
+        body_utf8.extend_from_slice(&[2, 3, 0xFC, 255, 0]);
+        assert!(
+            matches!(
+                validate_and_plan_table_map(&body_utf8, "app.notes", &utf8_schema, &layout),
+                Some(Some(_))
+            ),
+            "utf8mb4 tables must remain eligible for parallel binlog catch-up"
         );
     }
 
