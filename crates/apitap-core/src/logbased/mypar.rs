@@ -770,6 +770,19 @@ async fn run_binlog_worker(
     })
 }
 
+/// Convert the optional MariaDB collation-cache probe into `Ok(Some(cache))`
+/// on success or `Ok(None)` on any error, so [`try_parallel_mysql_catchup`]
+/// falls back cleanly to sequential `drain_windows` instead of failing the
+/// cycle (matching every other probe in `try_parallel_mysql_catchup`).
+fn collation_cache_or_fallback(
+    probe: Result<HashMap<u32, String>>,
+) -> Result<Option<Arc<HashMap<u32, String>>>> {
+    match probe {
+        Ok(cache) => Ok(Some(Arc::new(cache))),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Attempt parallel `M = 4` staggered MySQL `COM_BINLOG_DUMP` catch-up into
 /// ClickHouse `ReplacingMergeTree(_apitap_ver, _apitap_deleted)`. Returns
 /// `Ok(None)` cleanly before touching ClickHouse if ineligible or if any worker
@@ -915,11 +928,17 @@ pub(crate) async fn try_parallel_mysql_catchup(
         return Ok(None);
     };
     let is_mariadb = crate::logbased::mysource::is_mariadb_version(&server_version);
-    let collation_cache = Arc::new(if is_mariadb {
-        crate::logbased::mysource::load_collation_cache(pool).await?
+    let collation_cache = if is_mariadb {
+        let Some(cache) = collation_cache_or_fallback(
+            crate::logbased::mysource::load_collation_cache(pool).await,
+        )?
+        else {
+            return Ok(None);
+        };
+        cache
     } else {
-        HashMap::new()
-    });
+        Arc::new(HashMap::new())
+    };
     let wire_side = w0.query_text(WHO).await?.unwrap_or_default();
     if wire_side != pool_side {
         // Let sequential drain_windows raise the exact VIP mismatch error.
@@ -1804,5 +1823,27 @@ mod tests {
     fn partial_update_rows_event_39_is_not_skippable_in_mypar() {
         assert!(!bl::skippable(39));
         assert!(!bl::is_rows(39));
+    }
+
+    #[test]
+    fn collation_cache_failure_falls_back_to_ok_none() {
+        let err_transfer = collation_cache_or_fallback(Err(
+            crate::error::Error::Transfer("collation probe failed".into()),
+        ));
+        assert!(
+            matches!(err_transfer, Ok(None)),
+            "collation cache query failure in mypar must return Ok(None) fallback, not Err"
+        );
+        let err_input = collation_cache_or_fallback(Err(
+            crate::error::Error::InvalidInput("access denied".into()),
+        ));
+        assert!(matches!(err_input, Ok(None)));
+
+        let mut ok_map = HashMap::new();
+        ok_map.insert(2304u32, "utf8mb4".to_string());
+        let ok_res = collation_cache_or_fallback(Ok(ok_map))
+            .unwrap()
+            .expect("Ok probe must yield Some(cache)");
+        assert_eq!(ok_res.get(&2304).map(String::as_str), Some("utf8mb4"));
     }
 }
