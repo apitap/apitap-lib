@@ -5962,7 +5962,7 @@ mod tests {
             match outcome {
                 BoundedOutcome::Failed(idx, e) => {
                     assert_eq!(idx, 0);
-                    assert_eq!(e.to_string(), "table 0 real failure");
+                    assert_eq!(e.to_string(), "transfer: table 0 real failure");
                 }
                 _ => panic!("expected Failed(0, real failure)"),
             }

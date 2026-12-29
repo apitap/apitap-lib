@@ -1929,7 +1929,10 @@ fn production() { tokio::spawn(async {}); }
                 .run(spans, |i| ExitTriggerBody { trigger: i == 0 })
                 .await
                 .expect_err("process exit must abort CDC bootstrap pipes");
-            assert_eq!(err.to_string(), crate::pipeline::BOOTSTRAP_EXIT_ERR);
+            assert_eq!(
+                err.to_string(),
+                format!("transfer: {}", crate::pipeline::BOOTSTRAP_EXIT_ERR)
+            );
             let aborts = abort_events(&log);
             assert_eq!(aborts.len(), 2, "every loader must abort: {:?}", drain(&log));
             assert_eq!(finish_count(&log), 0, "no loader may finish on exit");

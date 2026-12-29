@@ -1413,6 +1413,13 @@ impl ScriptErr {
         }
     }
 
+    fn failed(e: Error) -> Self {
+        match e {
+            Error::Transfer(m) => ScriptErr::Failed(m),
+            other => ScriptErr::Failed(other.to_string()),
+        }
+    }
+
     fn message(&self) -> &str {
         match self {
             ScriptErr::Transport(m) | ScriptErr::Failed(m) | ScriptErr::Final(m) => m,
@@ -4029,7 +4036,7 @@ impl BqSink {
                 // staging tables cleanly.
                 self.copy_in_flight
                     .store(false, std::sync::atomic::Ordering::Release);
-                return Err(ScriptErr::Failed(e.to_string()));
+                return Err(ScriptErr::failed(e));
             }
             Err(e) => return Err(ScriptErr::transport(e)),
         }
@@ -6623,7 +6630,12 @@ mod location_tests {
                         .finalize(10, Mode::Replace)
                         .await
                         .expect_err("definite 4xx copy must return Err");
-                    assert!(!err.to_string().is_empty());
+                    let err_str = err.to_string();
+                    assert!(!err_str.is_empty());
+                    assert!(
+                        !err_str.contains("transfer: transfer:"),
+                        "definite 4xx must not double-wrap transfer prefix: {err_str}"
+                    );
                     assert!(
                         !sink.copy_in_flight.load(Ordering::Acquire),
                         "definite {status} (exiting={exiting}) must clear copy_in_flight"
@@ -6834,7 +6846,10 @@ mod location_tests {
                 .finalize(10, Mode::Replace)
                 .await
                 .expect_err("shutdown grace expiry during running copy must return Err");
-            assert_eq!(err.to_string(), crate::pipeline::BOOTSTRAP_EXIT_ERR);
+            assert_eq!(
+                err.to_string(),
+                format!("transfer: {}", crate::pipeline::BOOTSTRAP_EXIT_ERR)
+            );
             assert!(saw_copy.load(Ordering::SeqCst));
             assert!(sink.publish_uncertain.load(Ordering::Acquire));
             sink.discard()
