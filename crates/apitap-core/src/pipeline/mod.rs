@@ -668,7 +668,11 @@ fn format_negotiation_error(
     ))
 }
 
-fn negotiation_error<S: Source, K: Sink>(src: &S, sink: &K, plan: &TablePlan) -> Error {
+fn negotiation_error<S: Source, K: Sink>(
+    src: &S,
+    sink: &K,
+    plan: &crate::plan::TablePlan,
+) -> Error {
     let mut offered = Vec::new();
     let mut rejected: Vec<crate::plan::RejectedCol> = Vec::new();
     for &f in sink.accepts() {

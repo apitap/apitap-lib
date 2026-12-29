@@ -121,11 +121,11 @@ pub(crate) fn classify_ice_startup(
         return IceStartupPlan::NormalBootstrap;
     }
 
-    let active_pending = |m: &IceMemberState| {
+    fn active_pending(m: &IceMemberState) -> Option<&str> {
         m.raw_pending
             .as_deref()
             .filter(|v| !crate::sink::iceberg::is_bootstrap_pending_closed(v))
-    };
+    }
     let mut proven: Vec<(&IceMemberState, BootstrapPendingMarker)> = Vec::with_capacity(have.len());
     let mut all_proven = true;
     for &m in &have {
@@ -1742,13 +1742,13 @@ mod tests {
         }
 
         // 4. Multi-table MySQL -> Iceberg (1 GET per table, matching 3a2f860).
-        let my_props = |t: &str| {
+        let my_props = |t: &str| -> Vec<(&'static str, String)> {
             vec![
-                (Box::leak(format!("apitap.watermark.mysql:db.{t}").into_boxed_str()), "400".into()),
-                (Box::leak(format!("apitap.watermark-cursor.mysql:db.{t}").into_boxed_str()), "_lsn".into()),
-                (Box::leak(format!("apitap.watermark.server-identity:mysql:db.{t}").into_boxed_str()), "777".into()),
+                (&*Box::leak(format!("apitap.watermark.mysql:db.{t}").into_boxed_str()), "400".into()),
+                (&*Box::leak(format!("apitap.watermark-cursor.mysql:db.{t}").into_boxed_str()), "_lsn".into()),
+                (&*Box::leak(format!("apitap.watermark.server-identity:mysql:db.{t}").into_boxed_str()), "777".into()),
                 (
-                    Box::leak(format!("apitap.watermark.server-identity:mysql-cols:mysql:db.{t}").into_boxed_str()),
+                    &*Box::leak(format!("apitap.watermark.server-identity:mysql-cols:mysql:db.{t}").into_boxed_str()),
                     r#"{"cols":["id"]}"#.into(),
                 ),
             ]
