@@ -873,6 +873,43 @@ impl BootstrapCtrl {
     }
 }
 
+/// Await `fut` normally while the process is alive. If process exit was
+/// already requested or fires while `fut` is in flight, bound the remaining
+/// wait to `min(grace, exit_remaining(PROCESS_EXIT_BUDGET) - reserve)`
+/// evaluated when shutdown triggers.
+///
+/// Uses `biased;` checking `wait_process_exit()` first so when process exit
+/// is already active and the post-reserve budget is zero, `fut` is never
+/// polled (avoiding starting new network I/O with zero time left).
+pub(crate) async fn await_with_shutdown_grace_reserved<F, T>(
+    fut: F,
+    grace: std::time::Duration,
+    reserve: std::time::Duration,
+) -> std::result::Result<T, ()>
+where
+    F: Future<Output = T>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        _ = crate::shutdown::wait_process_exit() => {
+            let rem = crate::shutdown::exit_remaining(
+                crate::shutdown::PROCESS_EXIT_BUDGET,
+            )
+            .saturating_sub(reserve)
+            .min(grace);
+            if rem.is_zero() {
+                return Err(());
+            }
+            match tokio::time::timeout(rem, &mut fut).await {
+                Ok(res) => Ok(res),
+                Err(_) => Err(()),
+            }
+        }
+        res = &mut fut => Ok(res),
+    }
+}
+
 /// Await an already-started publish/commit future without cancelling it
 /// unless process exit has been requested AND `grace` elapses while still
 /// in flight. Returns `Ok(val)` if the future settled, or `Err(())` if
@@ -884,20 +921,7 @@ pub(crate) async fn await_with_shutdown_grace<F, T>(
 where
     F: Future<Output = T>,
 {
-    tokio::pin!(fut);
-    tokio::select! {
-        res = &mut fut => Ok(res),
-        _ = crate::shutdown::wait_process_exit() => {
-            let rem = crate::shutdown::exit_remaining(grace);
-            if rem.is_zero() {
-                return Err(());
-            }
-            match tokio::time::timeout(rem, &mut fut).await {
-                Ok(res) => Ok(res),
-                Err(_) => Err(()),
-            }
-        }
-    }
+    await_with_shutdown_grace_reserved(fut, grace, std::time::Duration::ZERO).await
 }
 
 /// The whole transfer, once: probe → negotiate → stage → fan out → count → swap.
