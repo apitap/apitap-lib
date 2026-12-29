@@ -7433,11 +7433,73 @@ mod chunk_by_bytes_tests {
     }
 
     #[test]
-    fn compile_binlog_rb_ops_and_raw_plan_refuse_latin1_and_ascii() {
+    fn compile_binlog_rb_ops_and_raw_plan_refuse_latin1_only_and_keep_ascii_fast() {
         use super::{compile_binlog_rb_ops, TextRb};
         use crate::wire::mybinlog as bl;
 
-        for cs in [bl::ColCharset::Latin1, bl::ColCharset::Ascii] {
+        let latin1_cols = vec![
+            bl::ColDef {
+                kind: bl::MT_LONGLONG,
+                meta: 0,
+                nullable: false,
+                unsigned: false,
+                binary: false,
+                labels: None,
+                charset: bl::ColCharset::RawBytes,
+            },
+            bl::ColDef {
+                kind: bl::MT_VARCHAR,
+                meta: 100,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: None,
+                charset: bl::ColCharset::Latin1,
+            },
+        ];
+        assert!(
+            bl::BinlogRawPlan::new(&latin1_cols, &[0]).is_none(),
+            "BinlogRawPlan::new must refuse Latin1 so raw bytes never bypass transcoding"
+        );
+        let manual_latin1 = bl::BinlogRawPlan {
+            cols: latin1_cols,
+            skips: vec![bl::ColSkip::Fixed(8), bl::ColSkip::Var1],
+            steps_before_pk: vec![],
+            steps_after_pk: vec![bl::ColSkip::Var1],
+            fixed_before_pk: Some(0),
+            fixed_after_pk: None,
+            pk_col: 0,
+            pk_kind: bl::PkIntKind::I64,
+            nullbm_len: 1,
+            tail_null_mask: 0x03,
+        };
+        let trt = [(TextRb::I64, false), (TextRb::String, true)];
+        assert!(
+            compile_binlog_rb_ops(&manual_latin1, &trt).is_none(),
+            "compile_binlog_rb_ops must return None for Latin1"
+        );
+
+        // `CHAR(36) CHARACTER SET ascii` and `VARCHAR ... ascii` stay on the fast path.
+        for ascii_col in [
+            bl::ColDef {
+                kind: bl::MT_STRING,
+                meta: ((bl::MT_STRING as u16) << 8) | 36,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: None,
+                charset: bl::ColCharset::Ascii,
+            },
+            bl::ColDef {
+                kind: bl::MT_VARCHAR,
+                meta: 100,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: None,
+                charset: bl::ColCharset::Ascii,
+            },
+        ] {
             let cols = vec![
                 bl::ColDef {
                     kind: bl::MT_LONGLONG,
@@ -7448,37 +7510,13 @@ mod chunk_by_bytes_tests {
                     labels: None,
                     charset: bl::ColCharset::RawBytes,
                 },
-                bl::ColDef {
-                    kind: bl::MT_VARCHAR,
-                    meta: 100,
-                    nullable: true,
-                    unsigned: false,
-                    binary: false,
-                    labels: None,
-                    charset: cs,
-                },
+                ascii_col,
             ];
+            let plan = bl::BinlogRawPlan::new(&cols, &[0])
+                .expect("BinlogRawPlan::new must keep Ascii on the fast path");
             assert!(
-                bl::BinlogRawPlan::new(&cols, &[0]).is_none(),
-                "BinlogRawPlan::new must refuse {cs:?} so raw bytes never bypass transcoding"
-            );
-
-            let manual_plan = bl::BinlogRawPlan {
-                cols,
-                skips: vec![bl::ColSkip::Fixed(8), bl::ColSkip::Var1],
-                steps_before_pk: vec![],
-                steps_after_pk: vec![bl::ColSkip::Var1],
-                fixed_before_pk: Some(0),
-                fixed_after_pk: None,
-                pk_col: 0,
-                pk_kind: bl::PkIntKind::I64,
-                nullbm_len: 1,
-                tail_null_mask: 0x03,
-            };
-            let trt = [(TextRb::I64, false), (TextRb::String, true)];
-            assert!(
-                compile_binlog_rb_ops(&manual_plan, &trt).is_none(),
-                "compile_binlog_rb_ops must return None for {cs:?}"
+                compile_binlog_rb_ops(&plan, &trt).is_some(),
+                "compile_binlog_rb_ops must keep Ascii on the fast path"
             );
         }
     }

@@ -5,8 +5,10 @@
 //! ISO-8859-1, and preserves the 5 undefined cp1252 bytes (`0x81`, `0x8D`,
 //! `0x8F`, `0x90`, `0x9D`) as C1 control codepoints `U+0081`, `U+008D`,
 //! `U+008F`, `U+0090`, `U+009D` rather than `U+FFFD`.
-
-use crate::error::{Error, Result};
+//!
+//! `utf8`, `utf8mb3`, `utf8mb4`, and `ascii` pass bytes straight through
+//! unchanged, matching `0.75.21` behavior and keeping the ClickHouse raw path
+//! and parallel catch-up fast path intact. Only `latin1` transcodes bytes.
 
 /// Binlog text-column charset class carried on `ColDef` and `TableSchema`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -16,30 +18,32 @@ pub(crate) enum ColCharset {
     /// numeric, or temporal column — bytes are never transcoded here.
     #[default]
     RawBytes,
-    /// `utf8` / `utf8mb3` / `utf8mb4` — validated as strict UTF-8.
+    /// `utf8` / `utf8mb3` / `utf8mb4` — passed straight through as in `0.75.21`.
     Utf8,
-    /// `ascii` — validated as strict 7-bit ASCII (`<= 0x7F`).
+    /// `ascii` — passed straight through as in `0.75.21`.
     Ascii,
     /// MySQL `latin1` (cp1252 + 5 C1 controls) — transcoded to UTF-8.
     Latin1,
 }
 
 impl ColCharset {
-    /// Returns `true` when raw binlog bytes cannot be passed straight through
-    /// as UTF-8 (`BinlogRawPlan` and `mypar` fast paths must be disabled).
+    /// Returns `true` only when raw binlog bytes require transcoding to UTF-8
+    /// (`Latin1`), disabling `BinlogRawPlan` and `mypar` fast paths so
+    /// ClickHouse never receives untranscoded `latin1` bytes. `Utf8`, `Ascii`,
+    /// and `RawBytes` stay on the fast path identically to `0.75.21`.
     #[inline]
     pub(crate) const fn needs_binlog_decode(self) -> bool {
-        matches!(self, Self::Latin1 | Self::Ascii)
+        matches!(self, Self::Latin1)
     }
 
-    /// Compact single-character signature code persisted in `MyColState.cs`.
+    /// Compact single-character transcoding-class signature persisted in
+    /// `MyColState.cs`: `'l'` for `Latin1`, `'-'` for all non-transcoding
+    /// classes (`RawBytes`, `Utf8`, `Ascii`).
     #[inline]
-    pub(crate) const fn code(self) -> char {
+    pub(crate) const fn sig_code(self) -> char {
         match self {
-            Self::RawBytes => '-',
-            Self::Utf8 => 'u',
-            Self::Ascii => 'a',
             Self::Latin1 => 'l',
+            Self::RawBytes | Self::Utf8 | Self::Ascii => '-',
         }
     }
 }
@@ -112,42 +116,18 @@ pub(crate) fn collation_id_to_charset(id: u32) -> Option<ColCharset> {
     }
 }
 
-/// Validate or transcode one raw binlog string cell into UTF-8 bytes in `out`.
-pub(crate) fn decode_text_into(
-    raw: &[u8],
-    charset: ColCharset,
-    col_name: Option<&str>,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+/// Append one raw binlog string cell into `out`, transcoding MySQL `latin1`
+/// (cp1252 + 5 C1 controls) to UTF-8 and passing `RawBytes`, `Utf8`, and
+/// `Ascii` straight through verbatim (matching `0.75.21`).
+pub(crate) fn decode_text_into(raw: &[u8], charset: ColCharset, out: &mut Vec<u8>) {
     match charset {
-        ColCharset::RawBytes => {
+        ColCharset::RawBytes | ColCharset::Utf8 | ColCharset::Ascii => {
             out.extend_from_slice(raw);
-            Ok(())
-        }
-        ColCharset::Ascii => {
-            if let Some(&b) = raw.iter().find(|&&b| b >= 0x80) {
-                return Err(Error::Transfer(format!(
-                    "mysql binlog: column '{}' (charset ascii) contains non-ASCII byte {b:#04x}",
-                    col_name.unwrap_or("?")
-                )));
-            }
-            out.extend_from_slice(raw);
-            Ok(())
-        }
-        ColCharset::Utf8 => {
-            if std::str::from_utf8(raw).is_err() {
-                return Err(Error::Transfer(format!(
-                    "mysql binlog: column '{}' (charset utf8/utf8mb4) contains invalid UTF-8 bytes",
-                    col_name.unwrap_or("?")
-                )));
-            }
-            out.extend_from_slice(raw);
-            Ok(())
         }
         ColCharset::Latin1 => {
             if raw.is_ascii() {
                 out.extend_from_slice(raw);
-                return Ok(());
+                return;
             }
             out.reserve(raw.len());
             let mut buf = [0u8; 4];
@@ -161,7 +141,6 @@ pub(crate) fn decode_text_into(
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
             }
-            Ok(())
         }
     }
 }
@@ -177,7 +156,7 @@ mod tests {
             raw.push(b);
         }
         let mut out = Vec::new();
-        decode_text_into(&raw, ColCharset::Latin1, Some("note"), &mut out).unwrap();
+        decode_text_into(&raw, ColCharset::Latin1, &mut out);
         let decoded = std::str::from_utf8(&out).expect("must emit valid UTF-8");
         let chars: Vec<char> = decoded.chars().collect();
         assert_eq!(chars.len(), 256);
@@ -235,36 +214,32 @@ mod tests {
     }
 
     #[test]
-    fn ascii_utf8_and_raw_bytes_validation() {
+    fn ascii_utf8_and_raw_bytes_pass_through_unchanged() {
         let ascii_all: Vec<u8> = (0u8..=0x7F).collect();
         let mut out = Vec::new();
-        decode_text_into(&ascii_all, ColCharset::Ascii, Some("code"), &mut out).unwrap();
+        decode_text_into(&ascii_all, ColCharset::Ascii, &mut out);
         assert_eq!(out, ascii_all);
 
-        for bad_b in [0x80u8, 0xFFu8] {
-            let mut out = Vec::new();
-            let err = decode_text_into(&[b'a', bad_b], ColCharset::Ascii, Some("code_col"), &mut out)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("code_col"), "{err}");
-            assert!(err.contains("ascii"), "{err}");
-        }
-
+        // Preserve 0.75.21 passthrough for high bytes in Ascii columns.
+        let ascii_high = [b'a', 0x80u8, 0xFFu8];
         let mut out = Vec::new();
-        decode_text_into("café🎉".as_bytes(), ColCharset::Utf8, Some("name"), &mut out).unwrap();
+        decode_text_into(&ascii_high, ColCharset::Ascii, &mut out);
+        assert_eq!(out, ascii_high);
+
+        // Preserve 0.75.21 passthrough for valid and invalid UTF-8 bytes.
+        let mut out = Vec::new();
+        decode_text_into("café🎉".as_bytes(), ColCharset::Utf8, &mut out);
         assert_eq!(out, "café🎉".as_bytes());
 
         for bad in [&[0xFF, 0xFE][..], &[0x80][..], &[0xC3][..]] {
             let mut out = Vec::new();
-            let err = decode_text_into(bad, ColCharset::Utf8, Some("utf_col"), &mut out)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("utf_col"), "{err}");
+            decode_text_into(bad, ColCharset::Utf8, &mut out);
+            assert_eq!(out.as_slice(), bad);
         }
 
         let mut out = Vec::new();
         let raw = [0x80u8, 0x81, 0xFF, 0x00, 0xC3];
-        decode_text_into(&raw, ColCharset::RawBytes, Some("blob_col"), &mut out).unwrap();
+        decode_text_into(&raw, ColCharset::RawBytes, &mut out);
         assert_eq!(out, raw);
     }
 
@@ -296,8 +271,12 @@ mod tests {
         }
 
         assert!(ColCharset::Latin1.needs_binlog_decode());
-        assert!(ColCharset::Ascii.needs_binlog_decode());
+        assert!(!ColCharset::Ascii.needs_binlog_decode());
         assert!(!ColCharset::Utf8.needs_binlog_decode());
         assert!(!ColCharset::RawBytes.needs_binlog_decode());
+        assert_eq!(ColCharset::Latin1.sig_code(), 'l');
+        assert_eq!(ColCharset::Ascii.sig_code(), '-');
+        assert_eq!(ColCharset::Utf8.sig_code(), '-');
+        assert_eq!(ColCharset::RawBytes.sig_code(), '-');
     }
 }

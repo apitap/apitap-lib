@@ -177,9 +177,6 @@ pub(crate) struct TableMap {
     /// Entries for non-TLV-charset columns (`INT`, `ENUM`, `SET`, `JSON`,
     /// `GEOMETRY`, `BIT`, temporal) are `None`.
     pub col_collations: Option<Vec<Option<u32>>>,
-    /// Resolved column names (from TLV 4 or catalog) attached for contextual
-    /// error messages on invalid `ascii`/`utf8` binlog bytes.
-    pub resolved_col_names: Vec<String>,
 }
 
 /// Schema facts the binlog itself does not carry under
@@ -585,7 +582,6 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
         cols,
         col_names,
         col_collations,
-        resolved_col_names: Vec::new(),
     })
 }
 
@@ -660,7 +656,6 @@ pub(crate) fn event_real_type(c: &ColDef) -> u8 {
 fn read_row_into(
     r: &mut R<'_>,
     cols: &[ColDef],
-    col_names: &[String],
     present: &[u8],
     n_present: usize,
     ncols: usize,
@@ -684,7 +679,7 @@ fn read_row_into(
             cell_slab.push(CellR::UnchangedToast);
         } else {
             let start = arena.len() as u32;
-            decode_cell_into(r, c, col_names.get(i).map(String::as_str), arena)?;
+            decode_cell_into(r, c, arena)?;
             cell_slab.push(CellR::Text(start, arena.len() as u32 - start));
         }
         k += 1;
@@ -832,8 +827,9 @@ impl BinlogRawPlan {
         };
         let mut skips = Vec::with_capacity(cols.len());
         for c in cols {
-            // Non-UTF-8 transcoding / strict ASCII columns must go through
-            // `decode_cell_into` so ClickHouse never receives raw untranscoded bytes.
+            // `Latin1` columns must go through `decode_cell_into` so
+            // ClickHouse never receives untranscoded bytes. `Utf8`, `Ascii`,
+            // and `RawBytes` stay on the fast path identically to `0.75.21`.
             if c.charset.needs_binlog_decode() {
                 return None;
             }
@@ -1003,7 +999,6 @@ impl BinlogRawPlan {
         read_row_into(
             &mut r,
             &self.cols,
-            &[],
             &all_present,
             ncols,
             ncols,
@@ -1788,25 +1783,13 @@ fn skip_cell(r: &mut R<'_>, c: &ColDef) -> Result<()> {
 #[cfg(test)]
 fn decode_cell(r: &mut R<'_>, c: &ColDef) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    decode_cell_into(r, c, None, &mut out)?;
-    Ok(out)
-}
-
-#[cfg(test)]
-fn decode_cell_named(r: &mut R<'_>, c: &ColDef, col_name: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    decode_cell_into(r, c, Some(col_name), &mut out)?;
+    decode_cell_into(r, c, &mut out)?;
     Ok(out)
 }
 
 /// Decode one non-NULL packed binlog value straight into `out` (zero temporary
 /// heap allocation).
-fn decode_cell_into(
-    r: &mut R<'_>,
-    c: &ColDef,
-    col_name: Option<&str>,
-    out: &mut Vec<u8>,
-) -> Result<()> {
+fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> {
     match c.kind {
         MT_TINY => {
             let v = r.u8()?;
@@ -2009,7 +1992,7 @@ fn decode_cell_into(
                 r.u16le()? as usize
             };
             let slice = r.take(n)?;
-            crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, col_name, out)?;
+            crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, out);
         }
         MT_BIT => {
             let leftover = (c.meta >> 8) as usize;
@@ -2047,9 +2030,7 @@ fn decode_cell_into(
                             out.resize(out.len() + (len as usize - slice.len()), 0);
                         }
                     } else {
-                        crate::wire::mybinlog_charset::decode_text_into(
-                            slice, c.charset, col_name, out,
-                        )?;
+                        crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, out);
                     }
                 }
             }
@@ -2082,8 +2063,8 @@ fn decode_cell_into(
             };
             let slice = r.take(n)?;
             // `*BLOB` carries `ColCharset::RawBytes` (untouched bytes); `*TEXT`
-            // carries its text charset (`Utf8`, `Ascii`, or `Latin1`).
-            crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, col_name, out)?;
+            // carries its text charset (`Latin1` transcodes, others pass through).
+            crate::wire::mybinlog_charset::decode_text_into(slice, c.charset, out);
         }
         MT_GEOMETRY => {
             let n = match c.meta {
@@ -2546,7 +2527,6 @@ pub(crate) fn parse_rows_filtered(
                 let t = read_row_into(
                     &mut r,
                     &map.cols,
-                    &map.resolved_col_names,
                     present1,
                     n_present1,
                     ncols,
@@ -2560,7 +2540,6 @@ pub(crate) fn parse_rows_filtered(
                 let t = read_row_into(
                     &mut r,
                     &map.cols,
-                    &map.resolved_col_names,
                     present1,
                     n_present1,
                     ncols,
@@ -2574,7 +2553,6 @@ pub(crate) fn parse_rows_filtered(
                 let before_img = read_row_into(
                     &mut r,
                     &map.cols,
-                    &map.resolved_col_names,
                     present1,
                     n_present1,
                     ncols,
@@ -2585,7 +2563,6 @@ pub(crate) fn parse_rows_filtered(
                 let after = read_row_into(
                     &mut r,
                     &map.cols,
-                    &map.resolved_col_names,
                     present2,
                     n_present2,
                     ncols,
@@ -3355,7 +3332,6 @@ mod tests {
             ],
             col_names: None,
             col_collations: None,
-            resolved_col_names: Vec::new(),
         };
         let head = |b: &mut Vec<u8>| {
             b.extend_from_slice(&[0x2a, 0, 0, 0, 0, 0]); // table id
@@ -3445,7 +3421,6 @@ mod tests {
             table: "t".into(),
             col_names: None,
             col_collations: None,
-            resolved_col_names: Vec::new(),
             cols: vec![
                 ColDef {
                     kind: MT_LONG,
@@ -3534,7 +3509,6 @@ mod tests {
                 }],
                 col_names: None,
                 col_collations: None,
-                resolved_col_names: Vec::new(),
             },
         );
         st.schemas.insert(
@@ -3802,7 +3776,6 @@ mod tests {
             cols: cols.clone(),
             col_names: None,
             col_collations: None,
-            resolved_col_names: Vec::new(),
         };
         let plan = BinlogRawPlan::new(&cols, &[0]).expect("u64 single PK builds U64Checked plan");
         let pack_row = |id: u64, val: &str| -> Vec<u8> {
@@ -4189,7 +4162,6 @@ mod tests {
             cols: cols.clone(),
             col_names: None,
             col_collations: None,
-            resolved_col_names: vec!["pk".into(), "e".into(), "s".into()],
         };
         let mut upd = Vec::new();
         upd.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0, 2, 0]);
@@ -4224,7 +4196,7 @@ mod tests {
             Cellv::Text("€uro".as_bytes())
         );
 
-        // ascii and utf8 validation errors name the column from resolved_col_names
+        // Ascii and Utf8 preserve 0.75.21 raw byte passthrough (never halt the stream).
         let ascii_col = ColDef {
             kind: MT_VARCHAR,
             meta: 32,
@@ -4235,22 +4207,17 @@ mod tests {
             charset: ColCharset::Ascii,
         };
         let mut r = R::new(&[2, b'a', 0x80]);
-        let err = decode_cell_named(&mut r, &ascii_col, "ascii_col")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("ascii_col") && err.contains("ascii"), "{err}");
+        assert_eq!(decode_cell(&mut r, &ascii_col).unwrap(), vec![b'a', 0x80]);
 
         let utf8_col = ColDef {
             charset: ColCharset::Utf8,
             ..ascii_col.clone()
         };
         let mut r = R::new(&[2, 0xFF, 0xFE]);
-        let err = decode_cell_named(&mut r, &utf8_col, "utf8_col")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("utf8_col"), "{err}");
+        assert_eq!(decode_cell(&mut r, &utf8_col).unwrap(), vec![0xFF, 0xFE]);
 
-        // BinlogRawPlan::new rejects Latin1 and Ascii, allows Utf8 and RawBytes.
+        // BinlogRawPlan::new rejects ONLY Latin1; Ascii (including CHAR(36) UUID),
+        // Utf8, and RawBytes stay on the fast path.
         let pk_col = ColDef {
             kind: MT_LONG,
             meta: 0,
@@ -4260,8 +4227,18 @@ mod tests {
             labels: None,
             charset: ColCharset::RawBytes,
         };
+        let char36_ascii = ColDef {
+            kind: MT_STRING,
+            meta: ((MT_STRING as u16) << 8) | 36,
+            nullable: false,
+            unsigned: false,
+            binary: false,
+            labels: None,
+            charset: ColCharset::Ascii,
+        };
         assert!(BinlogRawPlan::new(&[pk_col.clone(), text_col], &[0]).is_none());
-        assert!(BinlogRawPlan::new(&[pk_col.clone(), ascii_col], &[0]).is_none());
+        assert!(BinlogRawPlan::new(&[pk_col.clone(), ascii_col], &[0]).is_some());
+        assert!(BinlogRawPlan::new(&[pk_col.clone(), char36_ascii], &[0]).is_some());
         assert!(BinlogRawPlan::new(&[pk_col.clone(), utf8_col], &[0]).is_some());
         assert!(BinlogRawPlan::new(&[pk_col, blob_col], &[0]).is_some());
     }

@@ -1481,7 +1481,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_and_plan_table_map_refuses_latin1_and_ascii() {
+    fn validate_and_plan_table_map_refuses_latin1_and_keeps_ascii_fast_path() {
         // Table: app.notes (id INT, note VARCHAR(32))
         let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0];
         body.extend_from_slice(&[
@@ -1533,6 +1533,52 @@ mod tests {
             ),
             "utf8mb4 tables must remain eligible for parallel binlog catch-up"
         );
+
+        // 4. `CHAR(36) CHARACTER SET ascii` stays on the parallel fast path
+        //    (no TLV, and TLV 2 collation IDs 11 and 65).
+        let mut ascii_body = vec![2, 0, 0, 0, 0, 0, 0, 0];
+        ascii_body.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            5, b'u', b'u', b'i', b'd', b's', 0,
+            2,
+            bl::MT_LONG, bl::MT_STRING,
+            2, bl::MT_STRING, 36,
+            0x00,
+        ]);
+        let ascii_schema = bl::TableSchema {
+            names: vec!["id".into(), "uid".into()],
+            kinds: vec![Some((bl::MT_LONG, None)), Some((bl::MT_STRING, None))],
+            binaries: vec![false, false],
+            key: vec![true, false],
+            unsigned: vec![false, false],
+            labels: vec![None, None],
+            charsets: vec![bl::ColCharset::RawBytes, bl::ColCharset::Ascii],
+            cols: vec![],
+        };
+        let ascii_layout = Layout::for_test(&["id", "uid"], &[], &["id"]);
+        assert!(
+            matches!(
+                validate_and_plan_table_map(&ascii_body, "app.uuids", &ascii_schema, &ascii_layout),
+                Some(Some(_))
+            ),
+            "CHAR(36) ascii must remain eligible for parallel binlog catch-up"
+        );
+        for coll in [11u8, 65u8] {
+            let mut body_ascii_tlv = ascii_body.clone();
+            body_ascii_tlv.extend_from_slice(&[2, 1, coll]);
+            assert!(
+                matches!(
+                    validate_and_plan_table_map(
+                        &body_ascii_tlv,
+                        "app.uuids",
+                        &ascii_schema,
+                        &ascii_layout
+                    ),
+                    Some(Some(_))
+                ),
+                "CHAR(36) ascii (collation {coll}) must remain eligible for mypar"
+            );
+        }
     }
 
     #[test]

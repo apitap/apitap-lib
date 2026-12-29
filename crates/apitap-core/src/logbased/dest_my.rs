@@ -1932,7 +1932,6 @@ mod tests {
             table: "events".into(),
             col_names: None,
             col_collations: None,
-            resolved_col_names: Vec::new(),
             cols: vec![
                 ColDef {
                     kind: MT_LONGLONG,

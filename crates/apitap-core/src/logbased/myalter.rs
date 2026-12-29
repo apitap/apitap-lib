@@ -88,11 +88,15 @@ pub(crate) enum ColOp {
         new_name: String,
         if_exists: bool,
     },
+    /// Table-wide `CONVERT TO CHARACTER SET ...`: preserves column names and
+    /// positions while changing existing column charsets.
+    ConvertCharset,
 }
 
 impl ColOp {
     pub(crate) fn changes_charset(&self) -> bool {
         match self {
+            ColOp::ConvertCharset => true,
             ColOp::Modify { charset_change, .. } | ColOp::Change { charset_change, .. } => {
                 *charset_change
             }
@@ -969,7 +973,8 @@ fn parse_alter_spec(spec: &[Tok]) -> std::result::Result<Vec<ColOp>, String> {
         return Ok(Vec::new());
     }
     if first.is_kw("convert") && spec.get(1).is_some_and(|t| t.is_kw("to")) {
-        return Err("CONVERT TO CHARACTER SET alters existing column charsets".into());
+        validate_non_col_clause(spec)?;
+        return Ok(vec![ColOp::ConvertCharset]);
     }
     if first.is_kw("order") && spec.get(1).is_some_and(|t| t.is_kw("by")) {
         validate_non_col_clause(spec)?;
@@ -1215,6 +1220,7 @@ pub(crate) fn apply_col_ops(
                 }
                 cols[idx] = new_name.clone();
             }
+            ColOp::ConvertCharset => {}
         }
     }
     Ok(())
@@ -1517,14 +1523,31 @@ mod tests {
             }
         }
 
-        // CONVERT TO CHARACTER SET alters all existing column charsets -> fail closed.
-        assert!(matches!(
-            parse_mysql_alter_table("ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4", "app"),
-            AlterParseResult::Parsed {
-                actions: AlterActions::Uncertain(_),
-                ..
-            }
-        ));
+        // CONVERT TO CHARACTER SET preserves column names/positions (not Uncertain)
+        // and sets `changes_charset() == true`.
+        for sql in [
+            "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4",
+            "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        ] {
+            assert_eq!(
+                parse_mysql_alter_table(sql, "app"),
+                AlterParseResult::Parsed {
+                    target: "app.t".into(),
+                    actions: AlterActions::ColumnOps(vec![ColOp::ConvertCharset]),
+                },
+                "unexpected parse result for `{sql}`"
+            );
+            assert!(ColOp::ConvertCharset.changes_charset());
+            assert_eq!(replay(&["id", "c"], &[sql]).unwrap(), vec!["id", "c"]);
+        }
+        assert_eq!(
+            replay(
+                &["id", "c"],
+                &["ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4, ADD COLUMN x INT"],
+            )
+            .unwrap(),
+            vec!["id", "c", "x"]
+        );
 
         // Non-charset MODIFY/CHANGE and keyword literals inside ENUM/COMMENT/AFTER stay false.
         for sql in [
