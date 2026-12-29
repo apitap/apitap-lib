@@ -191,8 +191,15 @@ pub(crate) fn compute_next_epoch(
 /// Structured `v:2` marker payload written to `metadata/apitap-runs/<marker>`
 /// (ObjectStore) or `apitap.run.<marker>` (CatalogProperties).
 ///
-/// Field declaration order matches the canonical wire shape:
-/// `{"v":2,"holder":"<my_holder>","epoch":<my_epoch>,"seq":<u64>,"renew_secs":<u64>}`.
+/// Canonical wire shape:
+/// `{"v":2,"holder":"<my_holder>","epoch":<my_epoch>,"seq":<u64>,"renew_secs":<u64>,"takeover":<bool>}`.
+///
+/// Missing `"takeover"` in older `v:2` JSON deserializes as `true` so ambiguous
+/// markers are never deleted by the fast-path stale-marker cleanup.
+fn default_takeover_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunMarkerV2 {
@@ -201,6 +208,8 @@ pub(crate) struct RunMarkerV2 {
     pub(crate) epoch: u64,
     pub(crate) seq: u64,
     pub(crate) renew_secs: u64,
+    #[serde(default = "default_takeover_true")]
+    pub(crate) takeover: bool,
 }
 
 impl RunMarkerV2 {
@@ -228,7 +237,13 @@ impl RunMarkerV2 {
             epoch,
             seq,
             renew_secs,
+            takeover: false,
         })
+    }
+
+    pub(crate) fn with_takeover(mut self, takeover: bool) -> Self {
+        self.takeover = takeover;
+        self
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -249,6 +264,7 @@ impl RunMarkerV2 {
             epoch: self.epoch,
             seq,
             renew_secs: self.renew_secs,
+            takeover: self.takeover,
         }
     }
 
@@ -825,11 +841,32 @@ mod tests {
         let json0 = m0.to_json();
         assert_eq!(
             json0,
-            r#"{"v":2,"holder":"holder-a","epoch":0,"seq":0,"renew_secs":30}"#
+            r#"{"v":2,"holder":"holder-a","epoch":0,"seq":0,"renew_secs":30,"takeover":false}"#
         );
+        assert!(!m0.with_seq(5).takeover);
         assert_eq!(parse_run_marker(&json0), ParsedRunMarker::V2(m0.clone()));
         assert!(!parse_run_marker(&json0).is_manual_only());
         assert_eq!(parse_run_marker(&json0).as_v2(), Some(&m0));
+
+        let mt = m0.clone().with_takeover(true);
+        assert!(mt.to_json().contains(r#""takeover":true"#));
+        assert!(mt.with_seq(9).takeover);
+        assert_eq!(
+            parse_run_marker(&mt.to_json()),
+            ParsedRunMarker::V2(mt.clone())
+        );
+
+        // Older v:2 JSON missing "takeover" defaults to takeover == true so
+        // fast-path stale-marker cleanup never removes an ambiguous marker.
+        let missing_takeover =
+            r#"{"v":2,"holder":"holder-a","epoch":1,"seq":0,"renew_secs":30}"#;
+        match parse_run_marker(missing_takeover) {
+            ParsedRunMarker::V2(m) => assert!(
+                m.takeover,
+                "missing takeover field must deserialize as true"
+            ),
+            other => panic!("expected V2 for missing takeover, got {other:?}"),
+        }
 
         let m7 = RunMarkerV2::new("holder-b", 7, 42, CATALOG_PROPS_RENEW_SECS).unwrap();
         assert_eq!(

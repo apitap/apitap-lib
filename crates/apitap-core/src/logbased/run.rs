@@ -1666,6 +1666,10 @@ async fn run_group(
                     return Err(ice_recovery::mysql_different_server_err(&qualified));
                 }
                 ice_recovery::IceStartupPlan::ResumeAfterPendingBootstrap { .. } => {
+                    let dest_tables: Vec<&str> =
+                        ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+                    ice.cleanup_stale_markers_on_resume_pending(&dest_tables, tenure.run())
+                        .await;
                     let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
                     ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
                         .await?;
@@ -2940,6 +2944,10 @@ async fn run_group_mysql(
                         return Err(recreated(&qualified, &dest_table, was, now));
                     }
                     ice_recovery::IceStartupPlan::ResumeAfterPendingBootstrap { .. } => {
+                        let dest_tables: Vec<&str> =
+                            ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+                        ice.cleanup_stale_markers_on_resume_pending(&dest_tables, tenure.run())
+                            .await;
                         stamp(&tenure, &adopt, server, None, None).await?;
                         ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs)
                             .await?;
@@ -4071,6 +4079,39 @@ fn pick_bootstrap_finish_error(
     None
 }
 
+const VERIFY_SLOT_LSN_SQL: &str = "\
+    SELECT confirmed_flush_lsn::text \
+    FROM pg_replication_slots \
+    WHERE slot_name = $1 \
+      AND confirmed_flush_lsn = $2::pg_lsn";
+
+fn verify_pg_slot_lsn_matches(
+    slot: &str,
+    expected_lsn: &str,
+    observed_lsn: Option<&str>,
+) -> Result<()> {
+    let expected = lsn_from_string(expected_lsn)?;
+    match observed_lsn {
+        Some(obs) => {
+            let got = lsn_from_string(obs)?;
+            if got == expected {
+                Ok(())
+            } else {
+                Err(Error::Transfer(format!(
+                    "log_based: slot {slot} confirmed_flush_lsn changed before first watermark write \
+                     (expected {expected_lsn}, observed {obs}) — aborting without writing watermarks \
+                     so the next run re-copies cleanly"
+                )))
+            }
+        }
+        None => Err(Error::Transfer(format!(
+            "log_based: slot {slot} missing or confirmed_flush_lsn changed from {expected_lsn} \
+             before first watermark write — aborting without writing watermarks so the next run \
+             re-copies cleanly"
+        ))),
+    }
+}
+
 /// Read-only `confirmed_flush_lsn` lookup before Step 2 fencing so Step 6 can
 /// conditionally drop ONLY that exact old Postgres slot. Never inspects
 /// `active` or `active_pid` for liveness decisions.
@@ -4509,6 +4550,22 @@ async fn bootstrap_group(
                 return Err(e);
             }
         }
+    }
+
+    if matches!(dest, Dest::Ice(_)) {
+        if ctrl.is_fenced() {
+            return Err(Error::Fenced(
+                ctrl.fenced_reason()
+                    .unwrap_or_else(|| "table lease superseded".into()),
+            ));
+        }
+        let observed_lsn: Option<String> = sqlx::query_scalar(VERIFY_SLOT_LSN_SQL)
+            .bind(slot)
+            .bind(&consistent_point)
+            .fetch_optional(src)
+            .await
+            .map_err(db_err)?;
+        verify_pg_slot_lsn_matches(slot, &consistent_point, observed_lsn.as_deref())?;
     }
 
     // Each finish is a unit of its own: its DDL and its watermark, fenced, and
@@ -7331,5 +7388,26 @@ mod tests {
             assert_eq!(res, Ok(()));
             assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
         });
+    }
+
+    #[test]
+    fn verify_pg_slot_lsn_sql_and_replacement_detection() {
+        assert!(VERIFY_SLOT_LSN_SQL.contains("slot_name = $1"));
+        assert!(VERIFY_SLOT_LSN_SQL.contains("confirmed_flush_lsn = $2::pg_lsn"));
+        assert!(verify_pg_slot_lsn_matches("slot_a", "0/16B6C50", Some("0/16B6C50")).is_ok());
+
+        let replaced = verify_pg_slot_lsn_matches("slot_a", "0/16B6C50", Some("0/16B6D00"))
+            .expect_err("replaced slot with newer LSN must abort without writing watermarks");
+        assert!(
+            matches!(replaced, Error::Transfer(ref m) if m.contains("confirmed_flush_lsn changed")),
+            "expected non-Fenced Error::Transfer, got {replaced:?}"
+        );
+
+        let missing = verify_pg_slot_lsn_matches("slot_a", "0/16B6C50", None)
+            .expect_err("missing slot must abort without writing watermarks");
+        assert!(
+            matches!(missing, Error::Transfer(ref m) if m.contains("missing or confirmed_flush_lsn changed")),
+            "expected non-Fenced Error::Transfer, got {missing:?}"
+        );
     }
 }

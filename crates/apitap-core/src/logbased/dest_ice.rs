@@ -339,6 +339,16 @@ impl IceDest {
             .await
     }
 
+    pub(crate) async fn cleanup_stale_markers_on_resume_pending(
+        &self,
+        dest_tables: &[&str],
+        run: &crate::naming::RunId,
+    ) {
+        self.store
+            .cleanup_stale_markers_on_resume_pending(dest_tables, run)
+            .await;
+    }
+
     pub(crate) fn seed_meta_cache(
         &self,
         tables: std::collections::HashMap<String, crate::sink::iceberg::LoadedTable>,
@@ -1785,19 +1795,33 @@ mod store {
             fence_signal: crate::ice_marker::FenceSignal,
             existing_tables: &[(String, LoadedTable)],
         ) -> Result<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>> {
-            let gm = crate::sink::iceberg::GroupMarkerHandle::new(
+            crate::sink::iceberg::GroupMarkerHandle::start_and_verify(
                 self.conn.clone(),
                 run.clone(),
                 lease,
                 fence_signal,
-            );
-            for (t, loaded) in existing_tables {
-                if let Err(e) = gm.mark_table_loaded(t, loaded).await {
-                    gm.release_all(false).await;
-                    return Err(e);
-                }
+                existing_tables,
+                None,
+            )
+            .await
+        }
+
+        pub(crate) async fn cleanup_stale_markers_on_resume_pending(
+            &self,
+            dest_tables: &[&str],
+            run: &crate::naming::RunId,
+        ) {
+            let bare_tables: Vec<&str> = dest_tables.iter().map(|t| bare(t)).collect();
+            let modified = crate::sink::iceberg::cleanup_stale_markers_on_resume_pending(
+                &self.conn,
+                &bare_tables,
+                run,
+                crate::ice_marker::global_proof_of_death(),
+            )
+            .await;
+            for t in modified {
+                self.invalidate_table(&t);
             }
-            Ok(gm)
         }
 
         pub(crate) fn seed_meta_cache(&self, tables: HashMap<String, LoadedTable>) {
