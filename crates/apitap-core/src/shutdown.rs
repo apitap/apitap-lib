@@ -83,6 +83,15 @@ static REQUESTED: AtomicBool = AtomicBool::new(false);
 /// bootstrap)? Unlike [`REQUESTED`], this flag is monotonic and is NEVER
 /// cleared in production (neither by [`clear`] nor by [`Guard::install`]).
 static PROCESS_EXIT: AtomicBool = AtomicBool::new(false);
+/// Shared engine shutdown cleanup budget from the moment
+/// [`request_process_exit`] fires (leaving >= 2s inside a 10s container stop
+/// grace period for the host/agent closing heartbeat).
+pub(crate) const PROCESS_EXIT_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(7500);
+/// Wall-clock instant when [`request_process_exit`] first fired. Stored under
+/// a `Mutex` (resettable in `#[cfg(test)]`) and populated strictly BEFORE
+/// `PROCESS_EXIT.store(true, Release)`.
+static PROCESS_EXIT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Wakes callers parked in [`wait_process_exit`] when [`request_process_exit`]
 /// flips [`PROCESS_EXIT`].
 static PROCESS_EXIT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -161,6 +170,10 @@ pub fn clear() {
 /// (`OnceLock` / `Notify` are not async-signal-safe); call it from host/agent
 /// shutdown code.
 pub fn request_process_exit() {
+    {
+        let mut at = PROCESS_EXIT_AT.lock().unwrap_or_else(|e| e.into_inner());
+        at.get_or_insert_with(std::time::Instant::now);
+    }
     PROCESS_EXIT.store(true, Ordering::Release);
     request();
     process_exit_notify().notify_waiters();
@@ -171,9 +184,29 @@ pub fn process_exit_requested() -> bool {
     PROCESS_EXIT.load(Ordering::Acquire)
 }
 
+/// Remaining time within [`PROCESS_EXIT_BUDGET`] since
+/// [`request_process_exit`] fired, capped at `cap`. Returns `cap` if process
+/// exit has not been requested yet, and `Duration::ZERO` once the shared 7.5s
+/// budget has elapsed.
+pub(crate) fn exit_remaining(cap: std::time::Duration) -> std::time::Duration {
+    let at = *PROCESS_EXIT_AT.lock().unwrap_or_else(|e| e.into_inner());
+    match at {
+        Some(start) => PROCESS_EXIT_BUDGET
+            .saturating_sub(start.elapsed())
+            .min(cap),
+        None => cap,
+    }
+}
+
 #[cfg(test)]
 pub fn reset_process_exit_for_test() {
     PROCESS_EXIT.store(false, Ordering::Release);
+    *PROCESS_EXIT_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(test)]
+pub(crate) fn set_process_exit_at_for_test(t: std::time::Instant) {
+    *PROCESS_EXIT_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
 }
 
 /// Wait until [`request_process_exit`] is called. Returns immediately if it
@@ -705,5 +738,29 @@ pub(crate) mod tests {
                 .await
                 .expect("already-set wait_process_exit must return immediately");
         });
+    }
+
+    #[test]
+    fn exit_remaining_shrinks_against_shared_deadline() {
+        let _guard = ProcessExitTestGuard::acquire();
+        assert_eq!(
+            exit_remaining(std::time::Duration::from_secs(4)),
+            std::time::Duration::from_secs(4)
+        );
+        request_process_exit();
+        assert!(exit_remaining(std::time::Duration::from_secs(10)) <= PROCESS_EXIT_BUDGET);
+
+        set_process_exit_at_for_test(std::time::Instant::now() - std::time::Duration::from_secs(6));
+        let rem = exit_remaining(std::time::Duration::from_secs(4));
+        assert!(
+            rem > std::time::Duration::ZERO && rem <= std::time::Duration::from_millis(1600),
+            "expected ~1.5s remaining, got {rem:?}"
+        );
+
+        set_process_exit_at_for_test(std::time::Instant::now() - std::time::Duration::from_secs(8));
+        assert_eq!(
+            exit_remaining(std::time::Duration::from_secs(4)),
+            std::time::Duration::ZERO
+        );
     }
 }

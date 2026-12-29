@@ -2119,12 +2119,16 @@ async fn run_group_mysql(
                     .collect()
                     .await;
             if let Some(e) = results.into_iter().find_map(Result::err) {
-                clear_group(
-                    tenure,
-                    ctxs.iter()
-                        .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
-                )
-                .await;
+                if !crate::shutdown::process_exit_requested() {
+                    // Preserve written watermarks on Iceberg during process
+                    // exit so 0.75.21 B316 recovery resumes without re-copying.
+                    clear_group(
+                        tenure,
+                        ctxs.iter()
+                            .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+                    )
+                    .await;
+                }
                 return Err(e);
             }
         } else {
@@ -2165,12 +2169,24 @@ async fn run_group_mysql(
                 }
                 .await;
                 if let Err(e) = finished {
-                    clear_group(
+                    // Non-Iceberg destinations have no B316 recovery, so always
+                    // roll back partial state (bounded by the shared exit
+                    // budget during shutdown) to prevent a torn group.
+                    let clear_fut = clear_group(
                         tenure,
                         ctxs.iter()
                             .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
-                    )
-                    .await;
+                    );
+                    if crate::shutdown::process_exit_requested() {
+                        let rem = crate::shutdown::exit_remaining(
+                            std::time::Duration::from_millis(2500),
+                        );
+                        if !rem.is_zero() {
+                            let _ = tokio::time::timeout(rem, clear_fut).await;
+                        }
+                    } else {
+                        clear_fut.await;
+                    }
                     return Err(e);
                 }
             }
@@ -3058,8 +3074,13 @@ async fn drop_slot_conditional_once(
     Ok(!rows.is_empty())
 }
 
-async fn drop_slot_conditional(src: &PgPool, slot: &str, consistent_point: &str) {
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(2500), async {
+async fn drop_slot_conditional(
+    src: &PgPool,
+    slot: &str,
+    consistent_point: &str,
+    budget: std::time::Duration,
+) {
+    let _ = tokio::time::timeout(budget, async {
         for attempt in 0..3 {
             match drop_slot_conditional_once(src, slot, consistent_point).await {
                 Ok(true) => break,
@@ -3094,14 +3115,24 @@ async fn close_ws_and_drop_slot_conditional(
     consistent_point: String,
 ) {
     if let Some(mut w) = ws_slot.lock().await.take() {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            w.stop_replication(),
-        )
-        .await;
+        let ws_budget = if crate::shutdown::process_exit_requested() {
+            crate::shutdown::exit_remaining(std::time::Duration::from_millis(500))
+        } else {
+            std::time::Duration::from_millis(500)
+        };
+        if !ws_budget.is_zero() {
+            let _ = tokio::time::timeout(ws_budget, w.stop_replication()).await;
+        }
         drop(w);
     }
-    drop_slot_conditional(&src, &slot, &consistent_point).await;
+    let drop_budget = if crate::shutdown::process_exit_requested() {
+        crate::shutdown::exit_remaining(std::time::Duration::from_millis(2500))
+    } else {
+        std::time::Duration::from_millis(2500)
+    };
+    if !drop_budget.is_zero() {
+        drop_slot_conditional(&src, &slot, &consistent_point, drop_budget).await;
+    }
 }
 
 /// Groups of THIS process currently on the drain side. A slots=N retry
@@ -3380,6 +3411,7 @@ async fn bootstrap_group(
             let pinned_url = pinned_url.clone();
             let dst_url = dst_url.to_string();
             let table_arg = c.table_arg.clone();
+            let qualified = c.qualified.clone();
             let ctrl_c = ctrl.clone();
             async move {
                 let _turn = bootstrap_turn_cdc(dest, &ctrl_c).await?;
@@ -3387,16 +3419,23 @@ async fn bootstrap_group(
                 // Divide the container budget by BOTH concurrent bootstrap lanes
                 // (e.g. BigQuery's 2-table overlap) AND any sibling draining groups.
                 let denom = bootstrap_budget_denom(concurrency, draining_groups());
-                let r = Box::pin(crate::transfer_within(
+                let r = match Box::pin(crate::transfer_within(
                     run,
                     &pinned_url,
                     &dst_url,
                     &table_arg,
                     &o2,
                     denom,
-                    Some(ctrl_c),
+                    Some(ctrl_c.clone()),
                 ))
-                .await?;
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        ctrl_c.record_first_err(&qualified, &e.to_string());
+                        return Err(e);
+                    }
+                };
                 // Iceberg, ClickHouse, and BigQuery count rows live in flight during
                 // transfer_within; Postgres raw COPY passthrough and MySQL TSV relay do not.
                 if matches!(dest, Dest::Pg(_) | Dest::My(_)) && r.rows > 0 {
@@ -3418,6 +3457,17 @@ async fn bootstrap_group(
             // conditionally drop our slot (idempotent if a sibling's cleanup
             // already ran it before releasing its destination marker).
             ctrl.run_before_release().await;
+            if let Some((first_tbl, first_msg)) = ctrl.first_err() {
+                let qualified = ctxs
+                    .iter()
+                    .find(|c| c.table_arg == first_tbl || c.qualified == first_tbl)
+                    .map(|c| c.qualified.as_str())
+                    .unwrap_or(first_tbl.as_str());
+                return Err(Error::Transfer(format_pg_bootstrap_error(
+                    qualified,
+                    &first_msg,
+                )));
+            }
             let msg = e.to_string();
             return Err(Error::Transfer(format_pg_bootstrap_error(
                 &ctxs[idx].qualified,
@@ -3513,14 +3563,29 @@ async fn bootstrap_group(
         .collect()
         .await;
     if let Some(e) = fins.into_iter().find_map(Result::err) {
-        // Make the rollback the message promises real.
-        clear_group(
+        if matches!(dest, Dest::Ice(_)) && crate::shutdown::process_exit_requested() {
+            // Iceberg has 0.75.21 B316 bootstrap-pending recovery: preserve
+            // written watermarks and slot on process exit so the next run
+            // resumes without re-copying.
+            return Err(e);
+        }
+        // PG/MySQL/CH/BQ (and non-shutdown Iceberg errors) must roll back
+        // partial state so the group never wedges with "the group has state
+        // for N of M tables".
+        let clear_fut = clear_group(
             tenure,
             ctxs.iter()
                 .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
-        )
-        .await;
-        drop_slot().await;
+        );
+        if crate::shutdown::process_exit_requested() {
+            let rem = crate::shutdown::exit_remaining(std::time::Duration::from_millis(2500));
+            if !rem.is_zero() {
+                let _ = tokio::time::timeout(rem, clear_fut).await;
+            }
+        } else {
+            clear_fut.await;
+        }
+        ctrl.run_before_release().await;
         return Err(e);
     }
     Ok(out)
@@ -6005,5 +6070,37 @@ mod tests {
         assert!(CONDITIONAL_DROP_SLOT_SQL.contains("slot_name = $1"));
         assert!(CONDITIONAL_DROP_SLOT_SQL.contains("confirmed_flush_lsn = $2::pg_lsn"));
         assert!(CONDITIONAL_DROP_SLOT_SQL.contains("AND NOT active"));
+    }
+
+    #[test]
+    fn bootstrap_ctrl_preserves_first_root_cause_over_secondary_snapshot_error() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let ctrl = crate::pipeline::BootstrapCtrl::new();
+        ctrl.record_first_err("public.a", "real copy error");
+        ctrl.cancel();
+        // Sibling table fails later with a secondary snapshot-closed error
+        // (or sibling-cancel error) and must NOT overwrite table A's root cause.
+        ctrl.record_first_err("public.b", "invalid snapshot identifier");
+        ctrl.record_first_err(
+            "public.c",
+            "cancelled: a sibling table bootstrap failed first — its error is the one reported",
+        );
+        assert_eq!(
+            ctrl.first_err(),
+            Some(("public.a".to_string(), "real copy error".to_string()))
+        );
+
+        // A sibling-cancel error recorded first must also be ignored.
+        let ctrl2 = crate::pipeline::BootstrapCtrl::new();
+        ctrl2.record_first_err(
+            "public.b",
+            "cancelled: a sibling worker failed first — its error is the one reported",
+        );
+        assert_eq!(ctrl2.first_err(), None);
+        ctrl2.record_first_err("public.a", "bigquery quota exceeded");
+        assert_eq!(
+            ctrl2.first_err(),
+            Some(("public.a".to_string(), "bigquery quota exceeded".to_string()))
+        );
     }
 }

@@ -704,13 +704,13 @@ pub(crate) fn bootstrap_exit_error() -> Error {
 
 /// True for a secondary cancellation error emitted by a sibling table/worker
 /// after another table in the same bootstrap group already failed.
+pub(crate) fn is_bootstrap_sibling_cancel_msg(m: &str) -> bool {
+    m.contains("a sibling worker failed first")
+        || m.contains("a sibling table bootstrap failed first")
+}
+
 pub(crate) fn is_bootstrap_sibling_cancel(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Transfer(m)
-            if m.contains("a sibling worker failed first")
-                || m.contains("a sibling table bootstrap failed first")
-    )
+    matches!(e, Error::Transfer(m) if is_bootstrap_sibling_cancel_msg(m))
 }
 
 type BeforeReleaseHook = Box<
@@ -726,6 +726,7 @@ type BeforeReleaseHook = Box<
 /// (c) release destination marker -> (d) best-effort run-id file cleanup.
 pub(crate) struct BootstrapCtrl {
     cancelled: std::sync::atomic::AtomicBool,
+    first_err: std::sync::Mutex<Option<(String, String)>>,
     before_release_done: tokio::sync::OnceCell<()>,
     before_release: tokio::sync::Mutex<Option<BeforeReleaseHook>>,
 }
@@ -734,6 +735,7 @@ impl BootstrapCtrl {
     pub(crate) fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
             before_release: tokio::sync::Mutex::new(None),
         })
@@ -746,9 +748,30 @@ impl BootstrapCtrl {
     {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
             before_release: tokio::sync::Mutex::new(Some(Box::new(move || Box::pin(hook())))),
         })
+    }
+
+    /// Record the first real table failure BEFORE cancelling siblings or
+    /// closing the walsender, so a sibling that later fails with a secondary
+    /// cancellation or snapshot-closed error cannot mask the root cause.
+    pub(crate) fn record_first_err(&self, table: &str, msg: &str) {
+        if crate::shutdown::process_exit_requested() {
+            return;
+        }
+        if is_bootstrap_sibling_cancel_msg(msg) {
+            return;
+        }
+        let mut slot = self.first_err.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some((table.to_string(), msg.to_string()));
+        }
+    }
+
+    pub(crate) fn first_err(&self) -> Option<(String, String)> {
+        self.first_err.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub(crate) fn cancel(&self) {
@@ -803,7 +826,11 @@ where
     tokio::select! {
         res = &mut fut => Ok(res),
         _ = crate::shutdown::wait_process_exit() => {
-            match tokio::time::timeout(grace, &mut fut).await {
+            let rem = crate::shutdown::exit_remaining(grace);
+            if rem.is_zero() {
+                return Err(());
+            }
+            match tokio::time::timeout(rem, &mut fut).await {
                 Ok(res) => Ok(res),
                 Err(_) => Err(()),
             }
@@ -938,6 +965,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         // announcement back, or the next run of this table refuses over a run
         // that never started — see `Sink::release_lock`.
         if let Some(ctrl) = &bootstrap {
+            ctrl.record_first_err(table, &e.to_string());
             ctrl.cancel();
             ctrl.run_before_release().await;
         }
@@ -961,6 +989,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             Ok(st) => st,
             Err(e) => {
                 if let Some(ctrl) = &bootstrap {
+                    ctrl.record_first_err(table, &e.to_string());
                     ctrl.cancel();
                     ctrl.run_before_release().await;
                 }
@@ -969,12 +998,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             }
         };
         if watermark_moved(wm_read, &st2.watermark) {
-            if let Some(ctrl) = &bootstrap {
-                ctrl.cancel();
-                ctrl.run_before_release().await;
-            }
-            abandon_staging(&sink, table).await;
-            return Err(Error::InvalidInput(
+            let err = Error::InvalidInput(
                 "another run committed this destination between this load's \
                  watermark read and its announcement — loading now would repeat \
                  the changes it already landed (duplicate rows on a keyless \
@@ -982,7 +1006,14 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
                  run; apitap refuses here. Re-run: the watermark this run would \
                  have read is the one the peer wrote."
                     .into(),
-            ));
+            );
+            if let Some(ctrl) = &bootstrap {
+                ctrl.record_first_err(table, &err.to_string());
+                ctrl.cancel();
+                ctrl.run_before_release().await;
+            }
+            abandon_staging(&sink, table).await;
+            return Err(err);
         }
     }
 
@@ -1044,6 +1075,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             // The cleanup failing is still worth a line, because it is the
             // difference between "re-run" and "drop this object first".
             if let Some(ctrl) = &bootstrap {
+                ctrl.record_first_err(table, &e.to_string());
                 ctrl.cancel();
                 ctrl.run_before_release().await;
             }

@@ -397,7 +397,20 @@ where
     .await
     {
         crate::logbased::run::BoundedOutcome::Done(out) => Ok((mark, bootstrap_cols, out)),
-        crate::logbased::run::BoundedOutcome::Failed(_, e) => Err(e),
+        crate::logbased::run::BoundedOutcome::Failed(_, e) => {
+            if let Some((first_tbl, first_msg)) = ctrl.first_err() {
+                let qualified = ctxs
+                    .iter()
+                    .find(|c| c.table_arg == first_tbl || c.qualified == first_tbl)
+                    .map(|c| c.qualified.as_str())
+                    .unwrap_or(first_tbl.as_str());
+                return Err(Error::Transfer(format!(
+                    "log_based: bootstrap of {qualified} failed (no state written; re-run \
+                     re-bootstraps the group): {first_msg}"
+                )));
+            }
+            Err(e)
+        }
         crate::logbased::run::BoundedOutcome::Stopped => Err(ctrl.cancel_error()),
     }
 }

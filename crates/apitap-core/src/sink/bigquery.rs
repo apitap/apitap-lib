@@ -1201,6 +1201,25 @@ fn is_conflict(m: &str) -> bool {
     is_status(m, 409)
 }
 
+fn bq_error_status(m: &str) -> Option<u16> {
+    let rest = m.strip_prefix("bigquery ")?;
+    let code_str = rest.split_whitespace().next()?;
+    code_str.parse::<u16>().ok()
+}
+
+/// True for a `POST /projects/{}/jobs` 4xx rejection where BigQuery never
+/// created a job (all 4xx EXCEPT 408 Request Timeout, 409 Conflict, and
+/// 429 Too Many Requests).
+fn is_definite_post_client_error(e: &Error) -> bool {
+    let Error::Transfer(m) = e else {
+        return false;
+    };
+    matches!(
+        bq_error_status(m),
+        Some(code) if (400..500).contains(&code) && !matches!(code, 408 | 409 | 429)
+    )
+}
+
 /// A string's body for a single-quoted BigQuery literal. Backslash and quote
 /// were escaped, control characters were not: a raw newline is "Unclosed
 /// string literal", so a text key holding one made the readback / MERGE
@@ -3900,7 +3919,9 @@ impl BqSink {
             .collect();
         let loc = self.conn.job_location().await?;
         let id = std::sync::Mutex::new(fresh_job_id());
-        let (id, loc, source_tables) = (&id, &loc, &source_tables);
+        let prior_uncertain = std::sync::atomic::AtomicBool::new(false);
+        let (id, loc, source_tables, prior_uncertain) =
+            (&id, &loc, &source_tables, &prior_uncertain);
         match job_with_retry(
             400,
             || true,
@@ -3910,13 +3931,22 @@ impl BqSink {
                         let mut g = id.lock().expect("job id");
                         if how == Retry::NewId {
                             *g = fresh_job_id();
+                            prior_uncertain.store(false, std::sync::atomic::Ordering::Release);
                         }
                         g.clone()
                     };
                     if let Some(e) = injected(BulkJob::Copy, &job_id) {
                         return Err(e);
                     }
-                    self.copy_once(source_tables, disposition, &job_id, loc).await
+                    let first_attempt_for_id =
+                        !prior_uncertain.load(std::sync::atomic::Ordering::Acquire);
+                    let res = self
+                        .copy_once(source_tables, disposition, &job_id, loc, first_attempt_for_id)
+                        .await;
+                    if matches!(res, Err(ScriptErr::Transport(_) | ScriptErr::Final(_))) {
+                        prior_uncertain.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    res
                 })
             },
         )
@@ -3933,9 +3963,14 @@ impl BqSink {
                 Err(e.into_error())
             }
             Err(e @ (ScriptErr::Transport(_) | ScriptErr::Final(_))) => {
-                if self.is_cdc_bootstrap {
+                if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
                     self.publish_uncertain
                         .store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    // Live process keeps exact 0.75.21 behavior: release lock
+                    // and staging tables instead of wedging permanently.
+                    self.copy_in_flight
+                        .store(false, std::sync::atomic::Ordering::Release);
                 }
                 Err(e.into_error())
             }
@@ -3948,6 +3983,7 @@ impl BqSink {
         disposition: &str,
         job_id: &str,
         loc: &str,
+        first_attempt_for_id: bool,
     ) -> std::result::Result<Value, ScriptErr> {
         let body = json!({
             "jobReference": {"projectId": self.conn.project, "jobId": job_id, "location": loc},
@@ -3985,6 +4021,15 @@ impl BqSink {
                 if !adopt_existing_copy(&job, &body) {
                     return Err(ScriptErr::Failed(format!("bigquery job id {job_id} belongs to another job")));
                 }
+            }
+            Err(e) if first_attempt_for_id && is_definite_post_client_error(&e) => {
+                // Definite 4xx (except 408/409/429) on the first POST for this
+                // job id means BigQuery never created a copy job; clear
+                // `copy_in_flight` so even during shutdown we drop lock +
+                // staging tables cleanly.
+                self.copy_in_flight
+                    .store(false, std::sync::atomic::Ordering::Release);
+                return Err(ScriptErr::Failed(e.to_string()));
             }
             Err(e) => return Err(ScriptErr::transport(e)),
         }
@@ -4798,8 +4843,10 @@ impl crate::sink::Sink for BqSink {
     /// this run actually created. Every one of them carries this run's token.
     async fn release_lock(&self) {
         if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
-            self.release_bounded(std::time::Duration::from_millis(2500))
-                .await;
+            self.release_bounded(crate::shutdown::exit_remaining(
+                crate::shutdown::PROCESS_EXIT_BUDGET,
+            ))
+            .await;
         } else {
             self.release().await;
         }
@@ -4817,13 +4864,26 @@ impl crate::sink::Sink for BqSink {
         }
         let stagings: Vec<String> = self.staging_registry.lock().expect("registry lock").clone();
         if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
-            self.release_bounded(std::time::Duration::from_millis(2500))
-                .await;
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(2500),
-                self.delete_stagings(&stagings),
-            )
-            .await;
+            // BigQuery GUARDED includes both the lock table and staging tables,
+            // so drop them concurrently using the full remaining shared budget.
+            let budget = crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET);
+            let a = self.announced.lock().expect("announcement").take();
+            tokio::join!(
+                async {
+                    if let Some(a) = a {
+                        if let Err(a) =
+                            crate::guard::release_with_timeout(&self.guard(), a, budget).await
+                        {
+                            a.abandon();
+                        }
+                    }
+                },
+                async {
+                    if !budget.is_zero() && !stagings.is_empty() {
+                        let _ = tokio::time::timeout(budget, self.delete_stagings(&stagings)).await;
+                    }
+                },
+            );
             return Ok(());
         }
         let res = self.delete_stagings(&stagings).await;
@@ -4846,36 +4906,45 @@ impl crate::sink::Sink for BqSink {
         {
             Ok(Ok(())) => {
                 if crate::shutdown::process_exit_requested() {
-                    self.release_bounded(std::time::Duration::from_millis(2500))
-                        .await;
+                    self.release_bounded(crate::shutdown::exit_remaining(
+                        crate::shutdown::PROCESS_EXIT_BUDGET,
+                    ))
+                    .await;
                 } else {
                     self.release().await;
                 }
                 Ok(())
             }
             Ok(Err(e)) => {
+                if crate::shutdown::process_exit_requested()
+                    && (self
+                        .publish_uncertain
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || self
+                            .copy_in_flight
+                            .load(std::sync::atomic::Ordering::Acquire))
+                {
+                    self.publish_uncertain
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.keep_announcement_for_uncertain_publish();
+                } else {
+                    self.copy_in_flight
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                Err(e)
+            }
+            Err(()) => {
+                // Shutdown grace expired while publish/copy was still running:
+                // keep marker and stagings ONLY if a copy job may genuinely
+                // still be in flight.
                 if self
                     .copy_in_flight
                     .load(std::sync::atomic::Ordering::Acquire)
                 {
                     self.publish_uncertain
                         .store(true, std::sync::atomic::Ordering::Release);
-                }
-                if self
-                    .publish_uncertain
-                    .load(std::sync::atomic::Ordering::Acquire)
-                {
                     self.keep_announcement_for_uncertain_publish();
                 }
-                Err(e)
-            }
-            Err(()) => {
-                // Shutdown grace expired while publish/copy was still running:
-                // keep marker and stagings so a running WRITE_TRUNCATE cannot
-                // race a new agent.
-                self.publish_uncertain
-                    .store(true, std::sync::atomic::Ordering::Release);
-                self.keep_announcement_for_uncertain_publish();
                 Err(crate::pipeline::bootstrap_exit_error())
             }
         }
@@ -6470,92 +6539,319 @@ mod location_tests {
         assert!(err.contains("Error: 3848323"), "{err}");
     }
 
-    #[tokio::test]
-    async fn cdc_bootstrap_bq_uncertain_copy_keeps_marker_and_stagings() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let base = format!("http://127.0.0.1:{port}");
-        let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
-        let saw_copy = Arc::new(AtomicBool::new(false));
-        let deletes_srv = deletes.clone();
-        let copy_srv = saw_copy.clone();
-        let srv = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let deletes_srv = deletes_srv.clone();
-                let copy_srv = copy_srv.clone();
-                tokio::spawn(async move {
-                    let Some((req_line, _body)) = read_http_request(&mut sock).await else {
-                        return;
-                    };
-                    if req_line.starts_with("DELETE ") {
-                        deletes_srv.lock().unwrap().push(req_line);
-                        write_http_response(&mut sock, "204 No Content", "", "").await;
-                    } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
-                        write_http_response(&mut sock, "200 OK", "", "{}").await;
-                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ") {
-                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
-                    } else if req_line.starts_with("POST /projects/proj/jobs ") {
-                        copy_srv.store(true, Ordering::SeqCst);
-                        write_http_response(
-                            &mut sock,
-                            "501 Not Implemented",
-                            "",
-                            r#"{"error":{"message":"not implemented"}}"#,
-                        )
-                        .await;
-                    } else {
-                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+    #[test]
+    fn cdc_bootstrap_bq_definite_4xx_clears_in_flight_and_drops_lock_and_stagings() {
+        for status in ["403 Forbidden", "400 Bad Request", "404 Not Found"] {
+            for exiting in [false, true] {
+                let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let base = format!("http://127.0.0.1:{port}");
+                    let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+                    let deletes_srv = deletes.clone();
+                    let status_s = status.to_string();
+                    let srv = tokio::spawn(async move {
+                        loop {
+                            let Ok((mut sock, _)) = listener.accept().await else {
+                                break;
+                            };
+                            let deletes_srv = deletes_srv.clone();
+                            let status_s = status_s.clone();
+                            tokio::spawn(async move {
+                                let Some((req_line, _body)) = read_http_request(&mut sock).await
+                                else {
+                                    return;
+                                };
+                                if req_line.starts_with("DELETE ") {
+                                    deletes_srv.lock().unwrap().push(req_line);
+                                    write_http_response(&mut sock, "204 No Content", "", "").await;
+                                } else if req_line
+                                    .starts_with("POST /projects/proj/datasets/ds/tables ")
+                                {
+                                    write_http_response(&mut sock, "200 OK", "", "{}").await;
+                                } else if req_line.starts_with(
+                                    "GET /projects/proj/datasets/ds/tables/_apitap_state ",
+                                ) {
+                                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                                } else if req_line.starts_with("POST /projects/proj/jobs ") {
+                                    write_http_response(
+                                        &mut sock,
+                                        &status_s,
+                                        "",
+                                        r#"{"error":{"message":"rejected"}}"#,
+                                    )
+                                    .await;
+                                } else {
+                                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                                }
+                            });
+                        }
+                    });
+
+                    let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+                    let run = RunId::mint_bulk(BulkKind::Swap, "mysql://h/db::orders");
+                    let mut sink = BqSink::bind(
+                        conn,
+                        "orders",
+                        PipeShape {
+                            chunk: 4 << 20,
+                            row_group: RowGroup::Mib8,
+                            pipes: 2,
+                        },
+                        &run,
+                    )
+                    .unwrap();
+                    sink.is_cdc_bootstrap = true;
+                    let a = crate::guard::announce(&sink.guard(), &sink.final_table, &sink.run)
+                        .await
+                        .unwrap();
+                    *sink.announced.lock().unwrap() = Some(a);
+                    sink.staging_registry
+                        .lock()
+                        .unwrap()
+                        .push("orders_tok__apitap_staging_0".into());
+
+                    if exiting {
+                        crate::shutdown::request_process_exit();
                     }
+                    let err = sink
+                        .finalize(10, Mode::Replace)
+                        .await
+                        .expect_err("definite 4xx copy must return Err");
+                    assert!(!err.to_string().is_empty());
+                    assert!(
+                        !sink.copy_in_flight.load(Ordering::Acquire),
+                        "definite {status} (exiting={exiting}) must clear copy_in_flight"
+                    );
+                    assert!(
+                        !sink.publish_uncertain.load(Ordering::Acquire),
+                        "definite {status} (exiting={exiting}) must not set publish_uncertain"
+                    );
+                    sink.discard().await.unwrap();
+                    srv.abort();
+
+                    let dels = deletes.lock().unwrap().clone();
+                    assert!(
+                        dels.iter().any(|l| l.contains("__apitap_lock")),
+                        "definite {status} (exiting={exiting}) must drop lock: {dels:?}"
+                    );
+                    assert!(
+                        dels.iter()
+                            .any(|l| l.contains("orders_tok__apitap_staging_0")),
+                        "definite {status} (exiting={exiting}) must drop staging: {dels:?}"
+                    );
                 });
             }
-        });
-
-        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
-        let run = RunId::mint_bulk(BulkKind::Swap, "mysql://h/db::orders");
-        let mut sink = BqSink::bind(
-            conn,
-            "orders",
-            PipeShape {
-                chunk: 4 << 20,
-                row_group: RowGroup::Mib8,
-                pipes: 2,
-            },
-            &run,
-        )
-        .unwrap();
-        sink.is_cdc_bootstrap = true;
-        let a = crate::guard::announce(&sink.guard(), &sink.final_table, &sink.run)
-            .await
-            .unwrap();
-        *sink.announced.lock().unwrap() = Some(a);
-        sink.staging_registry
-            .lock()
-            .unwrap()
-            .push("orders_tok__apitap_staging_0".into());
-
-        let err = sink
-            .finalize(10, Mode::Replace)
-            .await
-            .expect_err("501 copy failure must return Err");
-        assert!(!err.to_string().is_empty());
-        assert!(saw_copy.load(Ordering::SeqCst));
-        sink.discard()
-            .await
-            .expect("uncertain publish discard must be a no-op");
-        srv.abort();
-
-        assert!(
-            deletes.lock().unwrap().is_empty(),
-            "uncertain BigQuery copy must keep marker and stagings: {:?}",
-            *deletes.lock().unwrap()
-        );
+        }
     }
 
     #[test]
-    fn cdc_bootstrap_bq_shutdown_discard_releases_marker_before_stagings() {
+    fn cdc_bootstrap_bq_live_uncertain_copy_behaves_like_07521_and_releases_lock_and_stagings() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+            let saw_copy = Arc::new(AtomicBool::new(false));
+            let deletes_srv = deletes.clone();
+            let copy_srv = saw_copy.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let deletes_srv = deletes_srv.clone();
+                    let copy_srv = copy_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, _body)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("DELETE ") {
+                            deletes_srv.lock().unwrap().push(req_line);
+                            write_http_response(&mut sock, "204 No Content", "", "").await;
+                        } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
+                            write_http_response(&mut sock, "200 OK", "", "{}").await;
+                        } else if req_line
+                            .starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ")
+                        {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        } else if req_line.starts_with("POST /projects/proj/jobs ") {
+                            copy_srv.store(true, Ordering::SeqCst);
+                            write_http_response(
+                                &mut sock,
+                                "501 Not Implemented",
+                                "",
+                                r#"{"error":{"message":"not implemented"}}"#,
+                            )
+                            .await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let run = RunId::mint_bulk(BulkKind::Swap, "mysql://h/db::orders");
+            let mut sink = BqSink::bind(
+                conn,
+                "orders",
+                PipeShape {
+                    chunk: 4 << 20,
+                    row_group: RowGroup::Mib8,
+                    pipes: 2,
+                },
+                &run,
+            )
+            .unwrap();
+            sink.is_cdc_bootstrap = true;
+            let a = crate::guard::announce(&sink.guard(), &sink.final_table, &sink.run)
+                .await
+                .unwrap();
+            *sink.announced.lock().unwrap() = Some(a);
+            sink.staging_registry
+                .lock()
+                .unwrap()
+                .push("orders_tok__apitap_staging_0".into());
+
+            let err = sink
+                .finalize(10, Mode::Replace)
+                .await
+                .expect_err("501 copy failure must return Err");
+            assert!(!err.to_string().is_empty());
+            assert!(saw_copy.load(Ordering::SeqCst));
+            assert!(!sink.publish_uncertain.load(Ordering::Acquire));
+            sink.discard().await.unwrap();
+            srv.abort();
+
+            let dels = deletes.lock().unwrap().clone();
+            assert!(dels.iter().any(|l| l.contains("__apitap_lock")), "{dels:?}");
+            assert!(
+                dels.iter()
+                    .any(|l| l.contains("orders_tok__apitap_staging_0")),
+                "{dels:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn cdc_bootstrap_bq_shutdown_with_inflight_copy_keeps_marker_and_stagings() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+            let saw_copy = Arc::new(AtomicBool::new(false));
+            let deletes_srv = deletes.clone();
+            let copy_srv = saw_copy.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let deletes_srv = deletes_srv.clone();
+                    let copy_srv = copy_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, _body)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("DELETE ") {
+                            deletes_srv.lock().unwrap().push(req_line);
+                            write_http_response(&mut sock, "204 No Content", "", "").await;
+                        } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
+                            write_http_response(&mut sock, "200 OK", "", "{}").await;
+                        } else if req_line
+                            .starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ")
+                        {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        } else if req_line.starts_with("POST /projects/proj/jobs ") {
+                            copy_srv.store(true, Ordering::SeqCst);
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "",
+                                r#"{"jobReference":{"jobId":"j_copy"}}"#,
+                            )
+                            .await;
+                        } else if req_line.starts_with("GET /projects/proj/jobs/") {
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "",
+                                r#"{"status":{"state":"RUNNING"}}"#,
+                            )
+                            .await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let run = RunId::mint_bulk(BulkKind::Swap, "mysql://h/db::orders");
+            let mut sink = BqSink::bind(
+                conn,
+                "orders",
+                PipeShape {
+                    chunk: 4 << 20,
+                    row_group: RowGroup::Mib8,
+                    pipes: 2,
+                },
+                &run,
+            )
+            .unwrap();
+            sink.is_cdc_bootstrap = true;
+            let a = crate::guard::announce(&sink.guard(), &sink.final_table, &sink.run)
+                .await
+                .unwrap();
+            *sink.announced.lock().unwrap() = Some(a);
+            sink.staging_registry
+                .lock()
+                .unwrap()
+                .push("orders_tok__apitap_staging_0".into());
+
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                std::time::Instant::now() - std::time::Duration::from_millis(7300),
+            );
+            let err = sink
+                .finalize(10, Mode::Replace)
+                .await
+                .expect_err("shutdown grace expiry during running copy must return Err");
+            assert_eq!(err.to_string(), crate::pipeline::BOOTSTRAP_EXIT_ERR);
+            assert!(saw_copy.load(Ordering::SeqCst));
+            assert!(sink.publish_uncertain.load(Ordering::Acquire));
+            sink.discard()
+                .await
+                .expect("uncertain shutdown discard must be a no-op");
+            srv.abort();
+
+            assert!(
+                deletes.lock().unwrap().is_empty(),
+                "shutdown with in-flight BigQuery copy must keep marker and stagings: {:?}",
+                *deletes.lock().unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn cdc_bootstrap_bq_shutdown_discard_drops_lock_and_stagings_concurrently() {
         let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -6607,27 +6903,30 @@ mod location_tests {
                 .await
                 .unwrap();
             *sink.announced.lock().unwrap() = Some(a);
-            sink.staging_registry
-                .lock()
-                .unwrap()
-                .push("orders_tok__apitap_staging_0".into());
+            {
+                let mut reg = sink.staging_registry.lock().unwrap();
+                reg.push("orders_tok__apitap_staging_0".into());
+                reg.push("orders_tok__apitap_staging_1".into());
+            }
 
             crate::shutdown::request_process_exit();
             sink.discard().await.unwrap();
             srv.abort();
 
             let dels = deletes.lock().unwrap().clone();
-            let marker_pos = dels
-                .iter()
-                .position(|l| l.contains("__apitap_lock"))
-                .expect("marker delete must run");
-            let staging_pos = dels
-                .iter()
-                .position(|l| l.contains("orders_tok__apitap_staging_0"))
-                .expect("staging delete must run");
             assert!(
-                marker_pos < staging_pos,
-                "marker release must precede staging delete: {dels:?}"
+                dels.iter().any(|l| l.contains("__apitap_lock")),
+                "shutdown discard must drop lock marker: {dels:?}"
+            );
+            assert!(
+                dels.iter()
+                    .any(|l| l.contains("orders_tok__apitap_staging_0")),
+                "shutdown discard must drop staging 0: {dels:?}"
+            );
+            assert!(
+                dels.iter()
+                    .any(|l| l.contains("orders_tok__apitap_staging_1")),
+                "shutdown discard must drop staging 1: {dels:?}"
             );
         });
     }
