@@ -1099,20 +1099,20 @@ mod store {
             self.ensure_state_table(&mut conn).await?;
             // The bulk loader writes into a staging table it created itself,
             // so it can afford a relaxed session. This one writes into the
-            // USER's table: `sql_mode=''` would TRUNCATE an over-long value
+            // USER's table (and `_ap_up`, created via `LIKE {ft}` which copies
+            // `AUTO_INCREMENT`): `sql_mode=''` would TRUNCATE an over-long value
             // with a warning nobody reads, and `unique_checks=0` would let a
             // duplicate land on a table with unique keys. STRICT alone does
             // not add NO_ZERO_DATE, so a MySQL source's '0000-00-00' still
-            // applies. `foreign_key_checks=0` stays: a window applies each
-            // table independently, and enforcing FKs would refuse an order
-            // that is valid once the whole window has landed. The lock wait is
-            // stated, not inherited: the lease calls on this pool set it to 1.
-            conn.query_drop(
-                "SET time_zone='+00:00', foreign_key_checks=0, sql_mode='STRICT_ALL_TABLES', \
-                 innodb_lock_wait_timeout = 50",
-            )
-            .await
-            .map_err(my_err("session"))?;
+            // applies. NO_AUTO_VALUE_ON_ZERO preserves explicit 0 values on
+            // AUTO_INCREMENT columns instead of generating new IDs.
+            // `foreign_key_checks=0` stays: a window applies each table
+            // independently, and enforcing FKs would refuse an order that is
+            // valid once the whole window has landed. The lock wait is stated,
+            // not inherited: the lease calls on this pool set it to 1.
+            conn.query_drop(super::CDC_APPLY_SESSION_SQL)
+                .await
+                .map_err(my_err("session"))?;
             Ok(MyTx {
                 conn: Some(conn),
                 shared: self.shared.clone(),
@@ -1209,6 +1209,15 @@ mod store {
         }
     }
 }
+
+/// Session settings for every CDC apply unit (`LOAD DATA` into `_ap_up`
+/// created via `LIKE {ft}`, `INSERT INTO {ft} SELECT ... FROM _ap_up`, and
+/// residue `INSERT`/`UPDATE`). `STRICT_ALL_TABLES` prevents silent truncation
+/// or charset coercion without adding `NO_ZERO_DATE`; `NO_AUTO_VALUE_ON_ZERO`
+/// preserves explicit `0` values on destination `AUTO_INCREMENT` columns
+/// instead of rewriting them to generated IDs.
+const CDC_APPLY_SESSION_SQL: &str = "SET time_zone='+00:00', foreign_key_checks=0, \
+     sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO', innodb_lock_wait_timeout = 50";
 
 /// The LOAD DATA statement for one staging twin: binary (bytea) columns ride
 /// as hex through a synthetic positional user var and UNHEX back (same move
@@ -2058,6 +2067,22 @@ mod tests {
         assert_eq!(
             pred_mixed,
             "`id` = '1' AND `ts6` = '2026-12-28 12:30:45.123456' AND `note` = 'tag+00'"
+        );
+    }
+
+    #[test]
+    fn cdc_apply_session_enables_strict_and_no_auto_value_on_zero() {
+        assert!(
+            CDC_APPLY_SESSION_SQL.contains("sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'")
+        );
+        assert!(CDC_APPLY_SESSION_SQL.contains("NO_AUTO_VALUE_ON_ZERO"));
+        assert!(CDC_APPLY_SESSION_SQL.contains("time_zone='+00:00'"));
+        assert!(CDC_APPLY_SESSION_SQL.contains("foreign_key_checks=0"));
+        assert!(CDC_APPLY_SESSION_SQL.contains("innodb_lock_wait_timeout = 50"));
+        assert!(
+            !CDC_APPLY_SESSION_SQL.contains("NO_ZERO_DATE")
+                && !CDC_APPLY_SESSION_SQL.contains("NO_ZERO_IN_DATE"),
+            "STRICT_ALL_TABLES must not add NO_ZERO_DATE so 0000-00-00 still applies"
         );
     }
 }
