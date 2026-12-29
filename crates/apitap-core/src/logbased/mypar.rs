@@ -316,11 +316,16 @@ fn validate_and_plan_table_map(
     tracked_qname: &str,
     schema: &bl::TableSchema,
     layout: &Layout,
+    is_mariadb: bool,
+    collation_cache: &HashMap<u32, String>,
 ) -> Option<Option<Arc<bl::BinlogRawPlan>>> {
     let mut map = bl::parse_table_map(body).ok()?;
     let q = format!("{}.{}", map.db, map.table);
     if q != tracked_qname {
         return Some(None);
+    }
+    if schema.charsets.iter().any(|&c| c == bl::ColCharset::Latin1) {
+        return None;
     }
     if schema.names.len() != map.cols.len() {
         return None;
@@ -334,18 +339,36 @@ fn validate_and_plan_table_map(
             }
         }
     }
+    // Decode deferred TLV 2/3 only for this tracked non-latin1 table.
+    // On TLV count mismatch, fall back to catalog charsets (safe because
+    // catalog & persisted state are non-latin1 and any DDL aborts mypar).
+    let decoded_colls = map
+        .raw_charset_tlv
+        .as_ref()
+        .and_then(|tlv| bl::decode_table_map_charsets(&map.cols, tlv, is_mariadb).ok());
     for (i, c) in map.cols.iter_mut().enumerate() {
         c.unsigned = schema.unsigned.get(i).copied().unwrap_or(false);
         c.binary = schema.binaries.get(i).copied().unwrap_or(false);
         c.labels = schema.labels.get(i).cloned().flatten();
-        c.charset = match map
-            .col_collations
+        if c.kind == bl::MT_GEOMETRY {
+            c.charset = bl::ColCharset::RawBytes;
+            continue;
+        }
+        c.charset = match decoded_colls
             .as_ref()
             .and_then(|v| v.get(i).copied().flatten())
         {
-            // Unknown collation IDs fall back to sequential `drain_windows`
-            // where `information_schema.collations` is queried.
-            Some(cid) => bl::collation_id_to_charset(cid)?,
+            Some(cid) => {
+                if let Some(cs) = bl::collation_id_to_charset(cid) {
+                    cs
+                } else if let Some(cs_name) = collation_cache.get(&cid) {
+                    bl::charset_from_name(cs_name)?
+                } else {
+                    // Unknown collation IDs fall back to sequential `drain_windows`
+                    // where `information_schema.collations` is queried.
+                    return None;
+                }
+            }
             None => schema
                 .charsets
                 .get(i)
@@ -386,6 +409,8 @@ async fn run_binlog_worker(
     my_cut_tx: Option<watch::Sender<Option<u64>>>,
     mut next_cut_rx: Option<watch::Receiver<Option<u64>>>,
     preconnected: Option<MyWire>,
+    is_mariadb: bool,
+    collation_cache: Arc<HashMap<u32, String>>,
 ) -> Option<WorkerOut> {
     const WHO: &str = "SELECT CONCAT(@@hostname, ':', @@port, ':', @@server_id)";
     let mut w = match preconnected {
@@ -660,9 +685,14 @@ async fn run_binlog_worker(
                 {
                     continue;
                 }
-                let Some(plan_opt) =
-                    validate_and_plan_table_map(body, &tracked_qname, &schema, &layout)
-                else {
+                let Some(plan_opt) = validate_and_plan_table_map(
+                    body,
+                    &tracked_qname,
+                    &schema,
+                    &layout,
+                    is_mariadb,
+                    &collation_cache,
+                ) else {
                     coll.set_abort();
                     return None;
                 };
@@ -750,6 +780,7 @@ pub(crate) async fn try_parallel_mysql_catchup(
     pool: &MySqlPool,
     tenure: &Arc<Tenure<Dest>>,
     ctxs: &[MyCtx],
+    col_states: &HashMap<String, crate::logbased::mysource::MyColState>,
     wm: u64,
     cap: Option<u64>,
     group_seed: &str,
@@ -770,6 +801,13 @@ pub(crate) async fn try_parallel_mysql_catchup(
         return Ok(None);
     };
     let ctx = &ctxs[0];
+    if ctx.schema.charsets.iter().any(|&c| c == bl::ColCharset::Latin1)
+        || col_states
+            .get(&ctx.qualified)
+            .is_some_and(crate::logbased::mysource::MyColState::has_latin1)
+    {
+        return Ok(None);
+    }
     if ctx.pk_cols.len() != 1 {
         return Ok(None);
     }
@@ -863,18 +901,25 @@ pub(crate) async fn try_parallel_mysql_catchup(
     let wire_url = crate::dialect::mysql::secure_url(src_url);
     let (w0_res, pool_probe) = tokio::join!(
         MyWire::connect(&wire_url),
-        sqlx::query_as::<_, (String, String)>(
+        sqlx::query_as::<_, (String, String, String)>(
             "SELECT CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR), \
-                    CAST(@@global.binlog_checksum AS CHAR)",
+                    CAST(@@global.binlog_checksum AS CHAR), \
+                    CAST(VERSION() AS CHAR)",
         )
         .fetch_one(pool),
     );
     let Ok(mut w0) = w0_res else {
         return Ok(None);
     };
-    let Ok((pool_side, global_checksum)) = pool_probe else {
+    let Ok((pool_side, global_checksum, server_version)) = pool_probe else {
         return Ok(None);
     };
+    let is_mariadb = crate::logbased::mysource::is_mariadb_version(&server_version);
+    let collation_cache = Arc::new(if is_mariadb {
+        crate::logbased::mysource::load_collation_cache(pool).await?
+    } else {
+        HashMap::new()
+    });
     let wire_side = w0.query_text(WHO).await?.unwrap_or_default();
     if wire_side != pool_side {
         // Let sequential drain_windows raise the exact VIP mismatch error.
@@ -924,6 +969,8 @@ pub(crate) async fn try_parallel_mysql_catchup(
             cut_txs[idx].take(),
             next_rxs[idx].take(),
             w0_opt.take(),
+            is_mariadb,
+            collation_cache.clone(),
         ));
         handles.push(h);
     }
@@ -1474,14 +1521,17 @@ mod tests {
             cols: vec![],
         };
         let layout = Layout::for_test(&["id", "doc"], &[], &["id"]);
+        let empty_cache = HashMap::new();
         assert!(
-            validate_and_plan_table_map(&body, "app.docs", &schema, &layout).is_none(),
+            validate_and_plan_table_map(&body, "app.docs", &schema, &layout, false, &empty_cache)
+                .is_none(),
             "parallel binlog catch-up must refuse tables containing MT_JSON"
         );
     }
 
     #[test]
     fn validate_and_plan_table_map_refuses_latin1_and_keeps_ascii_fast_path() {
+        let empty_cache = HashMap::new();
         // Table: app.notes (id INT, note VARCHAR(32))
         let mut body = vec![1, 0, 0, 0, 0, 0, 0, 0];
         body.extend_from_slice(&[
@@ -1506,7 +1556,15 @@ mod tests {
             cols: vec![],
         };
         assert!(
-            validate_and_plan_table_map(&body, "app.notes", &latin1_schema, &layout).is_none(),
+            validate_and_plan_table_map(
+                &body,
+                "app.notes",
+                &latin1_schema,
+                &layout,
+                false,
+                &empty_cache
+            )
+            .is_none(),
             "parallel binlog catch-up must refuse latin1 tables from catalog schema"
         );
 
@@ -1519,7 +1577,15 @@ mod tests {
             ..latin1_schema.clone()
         };
         assert!(
-            validate_and_plan_table_map(&body_tlv2, "app.notes", &utf8_schema, &layout).is_none(),
+            validate_and_plan_table_map(
+                &body_tlv2,
+                "app.notes",
+                &utf8_schema,
+                &layout,
+                false,
+                &empty_cache
+            )
+            .is_none(),
             "parallel binlog catch-up must refuse latin1 tables announced by TLV 2"
         );
 
@@ -1528,7 +1594,14 @@ mod tests {
         body_utf8.extend_from_slice(&[2, 3, 0xFC, 255, 0]);
         assert!(
             matches!(
-                validate_and_plan_table_map(&body_utf8, "app.notes", &utf8_schema, &layout),
+                validate_and_plan_table_map(
+                    &body_utf8,
+                    "app.notes",
+                    &utf8_schema,
+                    &layout,
+                    false,
+                    &empty_cache
+                ),
                 Some(Some(_))
             ),
             "utf8mb4 tables must remain eligible for parallel binlog catch-up"
@@ -1558,7 +1631,14 @@ mod tests {
         let ascii_layout = Layout::for_test(&["id", "uid"], &[], &["id"]);
         assert!(
             matches!(
-                validate_and_plan_table_map(&ascii_body, "app.uuids", &ascii_schema, &ascii_layout),
+                validate_and_plan_table_map(
+                    &ascii_body,
+                    "app.uuids",
+                    &ascii_schema,
+                    &ascii_layout,
+                    false,
+                    &empty_cache
+                ),
                 Some(Some(_))
             ),
             "CHAR(36) ascii must remain eligible for parallel binlog catch-up"
@@ -1572,13 +1652,152 @@ mod tests {
                         &body_ascii_tlv,
                         "app.uuids",
                         &ascii_schema,
-                        &ascii_layout
+                        &ascii_layout,
+                        false,
+                        &empty_cache
                     ),
                     Some(Some(_))
                 ),
                 "CHAR(36) ascii (collation {coll}) must remain eligible for mypar"
             );
         }
+    }
+
+    #[test]
+    fn validate_and_plan_table_map_mariadb_cache_and_untracked_geometry() {
+        let mut cache = HashMap::new();
+        cache.insert(2304u32, "utf8mb4".to_string());
+        cache.insert(248u32, "gb18030".to_string());
+
+        let layout = Layout::for_test(&["id", "note"], &[], &["id"]);
+        let utf8_schema = bl::TableSchema {
+            names: vec!["id".into(), "note".into()],
+            kinds: vec![Some((bl::MT_LONG, None)), Some((bl::MT_VARCHAR, None))],
+            binaries: vec![false, false],
+            key: vec![true, false],
+            unsigned: vec![false, false],
+            labels: vec![None, None],
+            charsets: vec![bl::ColCharset::RawBytes, bl::ColCharset::Utf8],
+            cols: vec![],
+        };
+
+        // Untracked MariaDB GEOMETRY table with malformed TLV 2/3 returns Some(None),
+        // never aborting `mypar`.
+        for tlv in [&[2u8, 3, 8, 99, 63][..], &[3u8, 4, 63, 8, 8, 8][..]] {
+            let mut untracked = vec![9, 0, 0, 0, 0, 0, 0, 0];
+            untracked.extend_from_slice(&[
+                5, b'o', b't', b'h', b'e', b'r', 0,
+                4, b'g', b'e', b'o', b'm', 0,
+                2,
+                bl::MT_GEOMETRY, bl::MT_BLOB,
+                2, 4, 2,
+                0x03,
+            ]);
+            untracked.extend_from_slice(tlv);
+            assert!(
+                matches!(
+                    validate_and_plan_table_map(
+                        &untracked,
+                        "app.notes",
+                        &utf8_schema,
+                        &layout,
+                        true,
+                        &cache
+                    ),
+                    Some(None)
+                ),
+                "untracked MariaDB GEOMETRY table must not abort mypar"
+            );
+        }
+
+        // Tracked non-latin1 MariaDB 11.4 table with uca1400 collation ID 2304
+        // (lenenc 0xFC 0x00 0x09) stays on `mypar` when cached as utf8mb4.
+        let mut body_2304 = vec![10, 0, 0, 0, 0, 0, 0, 0];
+        body_2304.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            5, b'n', b'o', b't', b'e', b's', 0,
+            2,
+            bl::MT_LONG, bl::MT_VARCHAR,
+            2, 32, 0,
+            0x02,
+            2, 3, 0xFC, 0x00, 0x09,
+        ]);
+        assert!(matches!(
+            validate_and_plan_table_map(
+                &body_2304,
+                "app.notes",
+                &utf8_schema,
+                &layout,
+                true,
+                &cache
+            ),
+            Some(Some(_))
+        ));
+        // Empty cache or unsupported cached charset (gb18030 = 248) falls back cleanly.
+        assert!(validate_and_plan_table_map(
+            &body_2304,
+            "app.notes",
+            &utf8_schema,
+            &layout,
+            true,
+            &HashMap::new()
+        )
+        .is_none());
+        let mut body_248 = body_2304.clone();
+        body_248.truncate(body_248.len() - 5);
+        body_248.extend_from_slice(&[2, 3, 0xFC, 248, 0]);
+        assert!(validate_and_plan_table_map(
+            &body_248,
+            "app.notes",
+            &utf8_schema,
+            &layout,
+            true,
+            &cache
+        )
+        .is_none());
+
+        // Tracked MariaDB table (id INT, g GEOMETRY, note VARCHAR(32)) with
+        // MINIMAL TLV 2 (default=2304, slot 0 (GEOMETRY)=63) stays aligned on mypar.
+        let mut geom_body = vec![11, 0, 0, 0, 0, 0, 0, 0];
+        geom_body.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            5, b'g', b'n', b'o', b't', b'e', 0,
+            3,
+            bl::MT_LONG, bl::MT_GEOMETRY, bl::MT_VARCHAR,
+            3, 4, 32, 0,
+            0x06,
+            2, 5, 0xFC, 0x00, 0x09, 0, 63,
+        ]);
+        let geom_schema = bl::TableSchema {
+            names: vec!["id".into(), "g".into(), "note".into()],
+            kinds: vec![
+                Some((bl::MT_LONG, None)),
+                Some((bl::MT_GEOMETRY, None)),
+                Some((bl::MT_VARCHAR, None)),
+            ],
+            binaries: vec![false, false, false],
+            key: vec![true, false, false],
+            unsigned: vec![false, false, false],
+            labels: vec![None, None, None],
+            charsets: vec![
+                bl::ColCharset::RawBytes,
+                bl::ColCharset::RawBytes,
+                bl::ColCharset::Utf8,
+            ],
+            cols: vec![],
+        };
+        let geom_layout = Layout::for_test(&["id", "g", "note"], &[], &["id"]);
+        assert!(matches!(
+            validate_and_plan_table_map(
+                &geom_body,
+                "app.gnote",
+                &geom_schema,
+                &geom_layout,
+                true,
+                &cache
+            ),
+            Some(Some(_))
+        ));
     }
 
     #[test]

@@ -1931,7 +1931,7 @@ mod tests {
             db: "app".into(),
             table: "events".into(),
             col_names: None,
-            col_collations: None,
+            raw_charset_tlv: None,
             cols: vec![
                 ColDef {
                     kind: MT_LONGLONG,

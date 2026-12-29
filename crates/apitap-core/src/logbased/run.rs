@@ -2480,6 +2480,7 @@ async fn run_group_mysql(
                     &pool,
                     &tenure,
                     &pass_ctxs,
+                    &col_states,
                     wm,
                     cap,
                     &seed,

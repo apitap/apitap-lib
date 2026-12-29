@@ -92,6 +92,10 @@ pub(crate) const MT_BLOB: u8 = 0xfc;
 pub(crate) const MT_VAR_STRING: u8 = 0xfd;
 pub(crate) const MT_STRING: u8 = 0xfe;
 pub(crate) const MT_GEOMETRY: u8 = 0xff;
+/// MariaDB 10.3+ storage-engine-independent column compression (`COMPRESSED`
+/// attribute) RBR internal binlog types (`include/mysql_com.h`).
+pub(crate) const MT_BLOB_COMPRESSED: u8 = 140;
+pub(crate) const MT_VARCHAR_COMPRESSED: u8 = 141;
 
 fn bad(what: &str) -> Error {
     Error::Transfer(format!("mysql binlog: {what}"))
@@ -160,6 +164,15 @@ pub(crate) struct ColDef {
     pub charset: ColCharset,
 }
 
+/// Raw `TABLE_MAP` optional metadata TLV `DEFAULT_CHARSET` (`0x02`) or
+/// `COLUMN_CHARSET` (`0x03`) payload bytes, deferred until the table is known
+/// to be tracked so untracked tables never abort `parse_table_map`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RawCharsetTlv {
+    DefaultCharset(Vec<u8>),
+    ColumnCharset(Vec<u8>),
+}
+
 /// A live TABLE_MAP entry: what the numeric table id currently means.
 #[derive(Debug, Clone)]
 pub(crate) struct TableMap {
@@ -171,12 +184,10 @@ pub(crate) struct TableMap {
     /// `COLUMN_NAME` (`0x04`) when the MySQL source runs with
     /// `binlog_row_metadata=FULL`; `None` under the default `MINIMAL`.
     pub col_names: Option<Vec<String>>,
-    /// Per-column collation IDs parsed from `TABLE_MAP` optional metadata TLV
-    /// `DEFAULT_CHARSET` (`0x02`) or `COLUMN_CHARSET` (`0x03`) on MySQL 8.0+.
-    /// `None` when omitted (MySQL 5.7 / MariaDB, or no character columns).
-    /// Entries for non-TLV-charset columns (`INT`, `ENUM`, `SET`, `JSON`,
-    /// `GEOMETRY`, `BIT`, temporal) are `None`.
-    pub col_collations: Option<Vec<Option<u32>>>,
+    /// Deferred raw `DEFAULT_CHARSET` (`0x02`) or `COLUMN_CHARSET` (`0x03`)
+    /// TLV payload bytes, decoded via [`decode_table_map_charsets`] only for
+    /// tracked tables. `None` when omitted (MySQL 5.7 / older MariaDB).
+    pub raw_charset_tlv: Option<RawCharsetTlv>,
 }
 
 /// Schema facts the binlog itself does not carry under
@@ -387,32 +398,40 @@ const OPT_META_COLUMN_NAME: u8 = 4;
 /// Columns that occupy a slot in `TABLE_MAP` optional metadata TLV `2`
 /// (`DEFAULT_CHARSET`) or TLV `3` (`COLUMN_CHARSET`): `CHAR`/`BINARY`,
 /// `VARCHAR`/`VARBINARY`, and `*TEXT`/`*BLOB` (binary columns carry collation
-/// `63`). `ENUM`/`SET`, `JSON`, `GEOMETRY`, `BIT`, numeric, and temporal
-/// columns are excluded.
-pub(crate) fn is_tlv_charset_col(c: &ColDef) -> bool {
+/// `63`). On MariaDB (`sql/log_event_server.cc`), `GEOMETRY` and compressed
+/// `VARCHAR`/`BLOB` columns also occupy a charset slot while `ENUM`/`SET`,
+/// `JSON`, `BIT`, numeric, and temporal columns are excluded.
+pub(crate) fn is_tlv_charset_col(c: &ColDef, is_mariadb: bool) -> bool {
     match c.kind {
-        MT_VARCHAR | MT_VAR_STRING | MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB => true,
+        MT_VARCHAR
+        | MT_VAR_STRING
+        | MT_BLOB
+        | MT_TINY_BLOB
+        | MT_MEDIUM_BLOB
+        | MT_LONG_BLOB => true,
+        MT_GEOMETRY | MT_BLOB_COMPRESSED | MT_VARCHAR_COMPRESSED => is_mariadb,
         MT_STRING => !matches!(event_real_type(c), MT_ENUM | MT_SET),
         _ => false,
     }
 }
 
-/// Parse `TABLE_MAP` optional metadata TLVs for `DEFAULT_CHARSET` (`0x02`),
-/// `COLUMN_CHARSET` (`0x03`), and `COLUMN_NAME` (`0x04`).
+/// Extract optional metadata TLVs from `TABLE_MAP`: best-effort `COLUMN_NAME`
+/// (`0x04`) and raw `DEFAULT_CHARSET` (`0x02`) / `COLUMN_CHARSET` (`0x03`)
+/// payload bytes.
 ///
-/// Malformed `DEFAULT_CHARSET` / `COLUMN_CHARSET` payloads return `Err` so a
-/// charset change is never silently misaligned; unrecognized TLVs and
-/// `COLUMN_NAME` stay best-effort.
+/// Infallible by design: decoding/validating charset TLVs is deferred to
+/// [`decode_table_map_charsets`] so untracked tables (for example a MariaDB
+/// table with `GEOMETRY` or `COMPRESSED` columns in another database) never
+/// fail `parse_table_map`.
 fn parse_table_map_opt_meta(
     tail: &[u8],
-    cols: &[ColDef],
-) -> Result<(Option<Vec<String>>, Option<Vec<Option<u32>>>)> {
-    if tail.is_empty() || cols.is_empty() {
-        return Ok((None, None));
+    ncols: usize,
+) -> (Option<Vec<String>>, Option<RawCharsetTlv>) {
+    if tail.is_empty() || ncols == 0 {
+        return (None, None);
     }
-    let ncols = cols.len();
     let mut col_names: Option<Vec<String>> = None;
-    let mut col_collations: Option<Vec<Option<u32>>> = None;
+    let mut raw_charset_tlv: Option<RawCharsetTlv> = None;
     let mut r = R::new(tail);
     while r.left() > 0 {
         let Ok(ftype) = r.u8() else { break };
@@ -423,54 +442,10 @@ fn parse_table_map_opt_meta(
         let Ok(val) = r.take(flen) else { break };
         match ftype {
             OPT_META_DEFAULT_CHARSET => {
-                let char_cols: Vec<usize> = cols
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| is_tlv_charset_col(c).then_some(i))
-                    .collect();
-                let mut vr = R::new(val);
-                let default_coll = u32::try_from(vr.lenenc()?)
-                    .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET collation overflows u32"))?;
-                let mut per_col = vec![None; ncols];
-                for &col_idx in &char_cols {
-                    per_col[col_idx] = Some(default_coll);
-                }
-                while vr.left() > 0 {
-                    let char_ord = usize::try_from(vr.lenenc()?)
-                        .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET index overflows usize"))?;
-                    let coll = u32::try_from(vr.lenenc()?)
-                        .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET collation overflows u32"))?;
-                    let &col_idx = char_cols.get(char_ord).ok_or_else(|| {
-                        bad(&format!(
-                            "TABLE_MAP DEFAULT_CHARSET column index {char_ord} out of range (have {} char cols)",
-                            char_cols.len()
-                        ))
-                    })?;
-                    per_col[col_idx] = Some(coll);
-                }
-                col_collations = Some(per_col);
+                raw_charset_tlv = Some(RawCharsetTlv::DefaultCharset(val.to_vec()));
             }
             OPT_META_COLUMN_CHARSET => {
-                let char_cols: Vec<usize> = cols
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| is_tlv_charset_col(c).then_some(i))
-                    .collect();
-                let mut vr = R::new(val);
-                let mut per_col = vec![None; ncols];
-                for &col_idx in &char_cols {
-                    let coll = u32::try_from(vr.lenenc()?)
-                        .map_err(|_| bad("TABLE_MAP COLUMN_CHARSET collation overflows u32"))?;
-                    per_col[col_idx] = Some(coll);
-                }
-                if vr.left() != 0 {
-                    return Err(bad(&format!(
-                        "TABLE_MAP COLUMN_CHARSET has {} trailing byte(s) after {} char cols",
-                        vr.left(),
-                        char_cols.len()
-                    )));
-                }
-                col_collations = Some(per_col);
+                raw_charset_tlv = Some(RawCharsetTlv::ColumnCharset(val.to_vec()));
             }
             OPT_META_COLUMN_NAME => {
                 let mut vr = R::new(val);
@@ -506,7 +481,64 @@ fn parse_table_map_opt_meta(
             _ => {}
         }
     }
-    Ok((col_names, col_collations))
+    (col_names, raw_charset_tlv)
+}
+
+/// Decode a tracked table's deferred `DEFAULT_CHARSET` (`0x02`) or
+/// `COLUMN_CHARSET` (`0x03`) TLV payload into per-column collation IDs.
+pub(crate) fn decode_table_map_charsets(
+    cols: &[ColDef],
+    tlv: &RawCharsetTlv,
+    is_mariadb: bool,
+) -> Result<Vec<Option<u32>>> {
+    let ncols = cols.len();
+    let char_cols: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| is_tlv_charset_col(c, is_mariadb).then_some(i))
+        .collect();
+    match tlv {
+        RawCharsetTlv::DefaultCharset(val) => {
+            let mut vr = R::new(val);
+            let default_coll = u32::try_from(vr.lenenc()?)
+                .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET collation overflows u32"))?;
+            let mut per_col = vec![None; ncols];
+            for &col_idx in &char_cols {
+                per_col[col_idx] = Some(default_coll);
+            }
+            while vr.left() > 0 {
+                let char_ord = usize::try_from(vr.lenenc()?)
+                    .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET index overflows usize"))?;
+                let coll = u32::try_from(vr.lenenc()?)
+                    .map_err(|_| bad("TABLE_MAP DEFAULT_CHARSET collation overflows u32"))?;
+                let &col_idx = char_cols.get(char_ord).ok_or_else(|| {
+                    bad(&format!(
+                        "TABLE_MAP DEFAULT_CHARSET column index {char_ord} out of range (have {} char cols)",
+                        char_cols.len()
+                    ))
+                })?;
+                per_col[col_idx] = Some(coll);
+            }
+            Ok(per_col)
+        }
+        RawCharsetTlv::ColumnCharset(val) => {
+            let mut vr = R::new(val);
+            let mut per_col = vec![None; ncols];
+            for &col_idx in &char_cols {
+                let coll = u32::try_from(vr.lenenc()?)
+                    .map_err(|_| bad("TABLE_MAP COLUMN_CHARSET collation overflows u32"))?;
+                per_col[col_idx] = Some(coll);
+            }
+            if vr.left() != 0 {
+                return Err(bad(&format!(
+                    "TABLE_MAP COLUMN_CHARSET has {} trailing byte(s) after {} char cols",
+                    vr.left(),
+                    char_cols.len()
+                )));
+            }
+            Ok(per_col)
+        }
+    }
 }
 
 /// TABLE_MAP(19): table id, db, table, column types + per-type metadata,
@@ -533,12 +565,13 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
     for &kind in &kinds {
         let meta = match kind {
             MT_FLOAT | MT_DOUBLE | MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB
-            | MT_GEOMETRY | MT_JSON | MT_TIME2 | MT_DATETIME2 | MT_TIMESTAMP2 => {
+            | MT_GEOMETRY | MT_JSON | MT_TIME2 | MT_DATETIME2 | MT_TIMESTAMP2
+            | MT_BLOB_COMPRESSED => {
                 let v = *metablob.get(mp).ok_or_else(|| bad("meta underflow"))? as u16;
                 mp += 1;
                 v
             }
-            MT_VARCHAR | MT_VAR_STRING => {
+            MT_VARCHAR | MT_VAR_STRING | MT_VARCHAR_COMPRESSED => {
                 let s = metablob
                     .get(mp..mp + 2)
                     .ok_or_else(|| bad("meta underflow"))?;
@@ -574,14 +607,14 @@ pub(crate) fn parse_table_map(body: &[u8]) -> Result<TableMap> {
     for (i, c) in cols.iter_mut().enumerate() {
         c.nullable = bm[i / 8] & (1 << (i % 8)) != 0;
     }
-    let (col_names, col_collations) = parse_table_map_opt_meta(&body[r.p..], &cols)?;
+    let (col_names, raw_charset_tlv) = parse_table_map_opt_meta(&body[r.p..], ncols);
     Ok(TableMap {
         table_id,
         db,
         table,
         cols,
         col_names,
-        col_collations,
+        raw_charset_tlv,
     })
 }
 
@@ -3331,7 +3364,7 @@ mod tests {
                 },
             ],
             col_names: None,
-            col_collations: None,
+            raw_charset_tlv: None,
         };
         let head = |b: &mut Vec<u8>| {
             b.extend_from_slice(&[0x2a, 0, 0, 0, 0, 0]); // table id
@@ -3420,7 +3453,7 @@ mod tests {
             db: "bench".into(),
             table: "t".into(),
             col_names: None,
-            col_collations: None,
+            raw_charset_tlv: None,
             cols: vec![
                 ColDef {
                     kind: MT_LONG,
@@ -3508,7 +3541,7 @@ mod tests {
                     charset: ColCharset::RawBytes,
                 }],
                 col_names: None,
-                col_collations: None,
+                raw_charset_tlv: None,
             },
         );
         st.schemas.insert(
@@ -3775,7 +3808,7 @@ mod tests {
             table: "u64_t".into(),
             cols: cols.clone(),
             col_names: None,
-            col_collations: None,
+            raw_charset_tlv: None,
         };
         let plan = BinlogRawPlan::new(&cols, &[0]).expect("u64 single PK builds U64Checked plan");
         let pack_row = |id: u64, val: &str| -> Vec<u8> {
@@ -4038,8 +4071,9 @@ mod tests {
         tlv2.extend_from_slice(&v2);
         let tm2 = parse_table_map(&build_mixed_charset_table_map(&tlv2)).unwrap();
         assert_eq!(
-            tm2.col_collations,
-            Some(vec![
+            decode_table_map_charsets(&tm2.cols, tm2.raw_charset_tlv.as_ref().unwrap(), false)
+                .unwrap(),
+            vec![
                 None,
                 Some(8),
                 Some(8),
@@ -4050,7 +4084,7 @@ mod tests {
                 None,
                 None,
                 None,
-            ])
+            ]
         );
 
         // TLV 3 (COLUMN_CHARSET): all 6 charset slots explicitly listed (simulating
@@ -4064,8 +4098,9 @@ mod tests {
         tlv3.extend_from_slice(&v3);
         let tm3 = parse_table_map(&build_mixed_charset_table_map(&tlv3)).unwrap();
         assert_eq!(
-            tm3.col_collations,
-            Some(vec![
+            decode_table_map_charsets(&tm3.cols, tm3.raw_charset_tlv.as_ref().unwrap(), false)
+                .unwrap(),
+            vec![
                 None,
                 Some(255),
                 Some(255),
@@ -4076,10 +4111,12 @@ mod tests {
                 None,
                 None,
                 None,
-            ])
+            ]
         );
 
         // Malformed TLV 2: char_ord 6 out of range (only 6 char cols: 0..=5).
+        // `parse_table_map` itself stays infallible so untracked tables never abort;
+        // `decode_table_map_charsets` rejects the malformed payload for tracked tables.
         let mut bad_v2 = Vec::new();
         push_lenenc_test(&mut bad_v2, 8);
         push_lenenc_test(&mut bad_v2, 6);
@@ -4087,7 +4124,13 @@ mod tests {
         let mut bad_tlv2 = vec![OPT_META_DEFAULT_CHARSET];
         push_lenenc_test(&mut bad_tlv2, bad_v2.len() as u64);
         bad_tlv2.extend_from_slice(&bad_v2);
-        assert!(parse_table_map(&build_mixed_charset_table_map(&bad_tlv2)).is_err());
+        let bad_tm2 = parse_table_map(&build_mixed_charset_table_map(&bad_tlv2)).unwrap();
+        assert!(decode_table_map_charsets(
+            &bad_tm2.cols,
+            bad_tm2.raw_charset_tlv.as_ref().unwrap(),
+            false
+        )
+        .is_err());
 
         // Malformed TLV 3: trailing 7th collation ID.
         let mut bad_v3 = v3.clone();
@@ -4095,7 +4138,117 @@ mod tests {
         let mut bad_tlv3 = vec![OPT_META_COLUMN_CHARSET];
         push_lenenc_test(&mut bad_tlv3, bad_v3.len() as u64);
         bad_tlv3.extend_from_slice(&bad_v3);
-        assert!(parse_table_map(&build_mixed_charset_table_map(&bad_tlv3)).is_err());
+        let bad_tm3 = parse_table_map(&build_mixed_charset_table_map(&bad_tlv3)).unwrap();
+        assert!(decode_table_map_charsets(
+            &bad_tm3.cols,
+            bad_tm3.raw_charset_tlv.as_ref().unwrap(),
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_table_map_mariadb_geometry_and_compressed_tlv() {
+        // MariaDB table: (g GEOMETRY, a TEXT, b TEXT, c TEXT)
+        let build_geom_tm = |tlv: &[u8]| -> Vec<u8> {
+            let mut b = vec![77, 0, 0, 0, 0, 0, 0, 0];
+            b.extend_from_slice(&[
+                3, b'a', b'p', b'p', 0,
+                4, b'g', b'e', b'o', b'm', 0,
+                4,
+                MT_GEOMETRY, MT_BLOB, MT_BLOB, MT_BLOB,
+                4, 4, 2, 2, 2,
+                0x0F,
+            ]);
+            b.extend_from_slice(tlv);
+            b
+        };
+        // MINIMAL TLV 2: default=latin1 (8), char_ord 0 (GEOMETRY)=binary (63).
+        let mut v2 = Vec::new();
+        for n in [8u64, 0, 63] {
+            push_lenenc_test(&mut v2, n);
+        }
+        let mut tlv2 = vec![OPT_META_DEFAULT_CHARSET];
+        push_lenenc_test(&mut tlv2, v2.len() as u64);
+        tlv2.extend_from_slice(&v2);
+        let tm2 = parse_table_map(&build_geom_tm(&tlv2)).unwrap();
+        assert_eq!(
+            decode_table_map_charsets(&tm2.cols, tm2.raw_charset_tlv.as_ref().unwrap(), true)
+                .unwrap(),
+            vec![Some(63), Some(8), Some(8), Some(8)]
+        );
+        // Without is_mariadb=true, slot 0 would shift onto `a` (wrong!).
+        assert_eq!(
+            decode_table_map_charsets(&tm2.cols, tm2.raw_charset_tlv.as_ref().unwrap(), false)
+                .unwrap(),
+            vec![None, Some(63), Some(8), Some(8)]
+        );
+
+        // FULL TLV 3: [63, 8, 8, 8].
+        let mut v3 = Vec::new();
+        for coll in [63u64, 8, 8, 8] {
+            push_lenenc_test(&mut v3, coll);
+        }
+        let mut tlv3 = vec![OPT_META_COLUMN_CHARSET];
+        push_lenenc_test(&mut tlv3, v3.len() as u64);
+        tlv3.extend_from_slice(&v3);
+        let tm3 = parse_table_map(&build_geom_tm(&tlv3)).unwrap();
+        assert_eq!(
+            decode_table_map_charsets(&tm3.cols, tm3.raw_charset_tlv.as_ref().unwrap(), true)
+                .unwrap(),
+            vec![Some(63), Some(8), Some(8), Some(8)]
+        );
+        assert!(decode_table_map_charsets(
+            &tm3.cols,
+            tm3.raw_charset_tlv.as_ref().unwrap(),
+            false
+        )
+        .is_err());
+
+        // MariaDB table: (id INT, cb BLOB COMPRESSED, cv VARCHAR(40) COMPRESSED, t TEXT)
+        let build_comp_tm = |tlv: &[u8]| -> Vec<u8> {
+            let mut b = vec![78, 0, 0, 0, 0, 0, 0, 0];
+            b.extend_from_slice(&[
+                3, b'a', b'p', b'p', 0,
+                4, b'c', b'o', b'm', b'p', 0,
+                4,
+                MT_LONG, MT_BLOB_COMPRESSED, MT_VARCHAR_COMPRESSED, MT_BLOB,
+                4, 2, 40, 0, 2,
+                0x0E,
+            ]);
+            b.extend_from_slice(tlv);
+            b
+        };
+        let mut cv2 = Vec::new();
+        for n in [8u64, 0, 63, 1, 255] {
+            push_lenenc_test(&mut cv2, n);
+        }
+        let mut ctlv2 = vec![OPT_META_DEFAULT_CHARSET];
+        push_lenenc_test(&mut ctlv2, cv2.len() as u64);
+        ctlv2.extend_from_slice(&cv2);
+        let ctm2 = parse_table_map(&build_comp_tm(&ctlv2)).unwrap();
+        assert_eq!(ctm2.cols[1].meta, 2);
+        assert_eq!(ctm2.cols[2].meta, 40);
+        assert_eq!(ctm2.cols[3].meta, 2);
+        assert_eq!(
+            decode_table_map_charsets(&ctm2.cols, ctm2.raw_charset_tlv.as_ref().unwrap(), true)
+                .unwrap(),
+            vec![None, Some(63), Some(255), Some(8)]
+        );
+
+        let mut cv3 = Vec::new();
+        for coll in [63u64, 255, 8] {
+            push_lenenc_test(&mut cv3, coll);
+        }
+        let mut ctlv3 = vec![OPT_META_COLUMN_CHARSET];
+        push_lenenc_test(&mut ctlv3, cv3.len() as u64);
+        ctlv3.extend_from_slice(&cv3);
+        let ctm3 = parse_table_map(&build_comp_tm(&ctlv3)).unwrap();
+        assert_eq!(
+            decode_table_map_charsets(&ctm3.cols, ctm3.raw_charset_tlv.as_ref().unwrap(), true)
+                .unwrap(),
+            vec![None, Some(63), Some(255), Some(8)]
+        );
     }
 
     #[test]
@@ -4161,7 +4314,7 @@ mod tests {
             table: "lat".into(),
             cols: cols.clone(),
             col_names: None,
-            col_collations: None,
+            raw_charset_tlv: None,
         };
         let mut upd = Vec::new();
         upd.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0, 2, 0]);

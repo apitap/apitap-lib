@@ -1753,6 +1753,13 @@ pub(crate) struct MySession {
     /// column charset(s) in this stream; cleared when a subsequent `TABLE_MAP`
     /// supplies TLV 2/3, or refused loudly if the server omits TLV 2/3.
     pub charset_ddl_seen: std::collections::HashSet<String>,
+    /// Server reported MariaDB in `VERSION()` — controls MariaDB-specific
+    /// `TABLE_MAP` TLV 2/3 field counting (`GEOMETRY`, `COMPRESSED`).
+    pub is_mariadb: bool,
+    /// Tracked tables whose observed charset-changing `ALTER TABLE` SQL in this
+    /// stream explicitly mentioned `latin1` / `latin1_*` (catches
+    /// `utf8 -> latin1 -> utf8` within a single binlog window on non-TLV servers).
+    pub charset_ddl_latin1_seen: std::collections::HashSet<String>,
 }
 
 impl MySession {
@@ -3218,6 +3225,11 @@ pub(crate) async fn drain_binlog(
                                             window_ddl_passed.insert(q.clone());
                                             if ops.iter().any(|op| op.changes_charset()) {
                                                 sess.charset_ddl_seen.insert(q.clone());
+                                                if crate::logbased::myalter::alter_mentions_latin1(
+                                                    head,
+                                                ) {
+                                                    sess.charset_ddl_latin1_seen.insert(q.clone());
+                                                }
                                             }
                                             let all_pos_preserving = ops.iter().all(|op| {
                                                 matches!(
@@ -4284,59 +4296,83 @@ fn resolve_collation_from_cache(
     })
 }
 
-/// Resolve a `TABLE_MAP` TLV 2/3 collation ID via the static Tier 1 table,
-/// falling back once per session to `information_schema.collations` (and
-/// `information_schema.COLLATION_CHARACTER_SET_APPLICABILITY` on MariaDB 11.4+
-/// where `uca1400` mappings live with `ID`). Rejects unsupported charsets
-/// naming both the column name and the charset name.
-async fn resolve_collation_charset(
-    sess: &mut MySession,
-    pool: &MySqlPool,
-    q: &str,
-    col_name: &str,
-    coll_id: u32,
-    catalog_fallback: bl::ColCharset,
-    table_has_latin1: bool,
-) -> Result<bl::ColCharset> {
-    if let Some(cs) = bl::collation_id_to_charset(coll_id) {
-        return Ok(cs);
+/// Returns `true` when `VERSION()` identifies a MariaDB server.
+pub(crate) fn is_mariadb_version(version: &str) -> bool {
+    version.to_ascii_lowercase().contains("mariadb")
+}
+
+fn mysql_error_number(err: &sqlx::Error) -> Option<u16> {
+    match err {
+        sqlx::Error::Database(db_err) => db_err
+            .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+            .map(sqlx::mysql::MySqlDatabaseError::number),
+        _ => None,
     }
-    if sess.collation_cache.is_none() {
-        let rows: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
-            "SELECT CAST(ID AS SIGNED), CAST(CHARACTER_SET_NAME AS CHAR) \
-             FROM information_schema.collations \
-             WHERE ID IS NOT NULL AND CHARACTER_SET_NAME IS NOT NULL",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|e| Error::Transfer(format!("fetch information_schema.collations: {e}")))?;
-        // MariaDB 11.4+ publishes `uca1400` collation IDs here while leaving
-        // `ID`/`CHARACTER_SET_NAME` NULL in `information_schema.collations`.
-        // MySQL 8.0/8.4 lacks an `ID` column on this view, so ignore errors.
-        let extra: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
+}
+
+/// Filter the result of querying `ID` on
+/// `information_schema.COLLATION_CHARACTER_SET_APPLICABILITY`: ignore ONLY
+/// MySQL/MariaDB error `1054` (`ER_BAD_FIELD_ERROR`, unknown column on
+/// MySQL 8.0/8.4 and older MariaDB); propagate all other DB/auth/network errors.
+fn filter_applicability_rows(
+    res: std::result::Result<Vec<(Option<i64>, Option<String>)>, sqlx::Error>,
+) -> Result<Vec<(Option<i64>, Option<String>)>> {
+    filter_applicability_result(res, mysql_error_number)
+}
+
+fn filter_applicability_result<E: std::fmt::Display>(
+    res: std::result::Result<Vec<(Option<i64>, Option<String>)>, E>,
+    errno_of: impl FnOnce(&E) -> Option<u16>,
+) -> Result<Vec<(Option<i64>, Option<String>)>> {
+    match res {
+        Ok(rows) => Ok(rows),
+        Err(e) if errno_of(&e) == Some(1054) => Ok(Vec::new()),
+        Err(e) => Err(Error::Transfer(format!(
+            "fetch information_schema.COLLATION_CHARACTER_SET_APPLICABILITY: {e}"
+        ))),
+    }
+}
+
+/// Load `ID -> CHARACTER_SET_NAME` from `information_schema.collations` (and
+/// `information_schema.COLLATION_CHARACTER_SET_APPLICABILITY` on MariaDB 11.4+
+/// where `uca1400` mappings carry `ID`).
+pub(crate) async fn load_collation_cache(pool: &MySqlPool) -> Result<HashMap<u32, String>> {
+    let rows: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT CAST(ID AS SIGNED), CAST(CHARACTER_SET_NAME AS CHAR) \
+         FROM information_schema.collations \
+         WHERE ID IS NOT NULL AND CHARACTER_SET_NAME IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Error::Transfer(format!("fetch information_schema.collations: {e}")))?;
+    // MariaDB 11.4+ publishes `uca1400` collation IDs here while leaving
+    // `ID`/`CHARACTER_SET_NAME` NULL in `information_schema.collations`.
+    // MySQL 8.0/8.4 and older MariaDB lack an `ID` column on this view (error 1054).
+    let extra_res: std::result::Result<Vec<(Option<i64>, Option<String>)>, sqlx::Error> =
+        sqlx::query_as(
             "SELECT CAST(ID AS SIGNED), CAST(CHARACTER_SET_NAME AS CHAR) \
              FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY \
              WHERE ID IS NOT NULL AND CHARACTER_SET_NAME IS NOT NULL",
         )
         .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        sess.collation_cache = Some(build_collation_cache(rows.into_iter().chain(extra)));
-    }
-    let cache = sess.collation_cache.as_ref().expect("cache just initialized");
-    resolve_collation_from_cache(cache, q, col_name, coll_id, catalog_fallback, table_has_latin1)
+        .await;
+    let extra = filter_applicability_rows(extra_res)?;
+    Ok(build_collation_cache(rows.into_iter().chain(extra)))
 }
 
 /// Fail-closed check for servers that omit `TABLE_MAP` TLV 2/3 charset
 /// metadata (MySQL 5.7, MariaDB 10.x) when a charset change occurred mid-stream.
 ///
 /// Only refuses when any column's charset class is `Latin1` before OR after
-/// the change; transitions among `utf8`/`utf8mb3`/`utf8mb4`/`ascii`/`RawBytes`
-/// proceed identically to `0.75.21`. Absent `stored.cs` (`None`, upgraded from
-/// `<= 0.75.21`, which refused `latin1`) is treated as non-`Latin1`.
+/// the change (or an observed ALTER in this window targeted `latin1`, catching
+/// `utf8 -> latin1 -> utf8` inside one window); transitions among
+/// `utf8`/`utf8mb3`/`utf8mb4`/`ascii`/`RawBytes` proceed identically to
+/// `0.75.21`. Absent `stored.cs` (`None`, upgraded from `<= 0.75.21`, which
+/// refused `latin1`) is treated as non-`Latin1`.
 fn check_non_tlv_charset_guard(
     q: &str,
     charset_ddl_seen: bool,
+    charset_ddl_latin1_seen: bool,
     stored: Option<&MyColState>,
     schema_charsets: &[bl::ColCharset],
     changelog: bool,
@@ -4344,7 +4380,7 @@ fn check_non_tlv_charset_guard(
     let recovery = mysql_recovery_text(changelog);
     let old_has_latin1 = stored.is_some_and(MyColState::has_latin1);
     let new_has_latin1 = schema_charsets.iter().any(|&c| c == bl::ColCharset::Latin1);
-    if charset_ddl_seen && (old_has_latin1 || new_has_latin1) {
+    if charset_ddl_seen && (old_has_latin1 || new_has_latin1 || charset_ddl_latin1_seen) {
         return Err(format!(
             "log_based: {q} altered column charset(s) involving latin1 in the binlog, \
              but this server omits TABLE_MAP charset metadata (TLV 2/3), so decoding \
@@ -4364,13 +4400,107 @@ fn check_non_tlv_charset_guard(
     Ok(())
 }
 
-/// Stamp per-column `ColCharset` onto a `TableMap`.
+/// Apply catalog fallback charsets to `cols`, always keeping `MT_GEOMETRY` as
+/// `RawBytes` regardless of dialect.
+fn apply_catalog_charsets(cols: &mut [bl::ColDef], schema_charsets: &[bl::ColCharset]) {
+    for (i, c) in cols.iter_mut().enumerate() {
+        c.charset = if c.kind == bl::MT_GEOMETRY {
+            bl::ColCharset::RawBytes
+        } else {
+            schema_charsets
+                .get(i)
+                .copied()
+                .unwrap_or(bl::ColCharset::RawBytes)
+        };
+    }
+}
+
+/// Apply already-decoded `TABLE_MAP` TLV 2/3 collation IDs using a loaded
+/// collation cache, keeping `MT_GEOMETRY` as `RawBytes` even on MariaDB where
+/// it occupies a TLV slot.
+fn apply_decoded_colls_with_cache(
+    cache: &HashMap<u32, String>,
+    q: &str,
+    cols: &mut [bl::ColDef],
+    colls: &[Option<u32>],
+    schema_names: &[String],
+    schema_charsets: &[bl::ColCharset],
+    table_has_latin1: bool,
+) -> Result<()> {
+    for (i, c) in cols.iter_mut().enumerate() {
+        if c.kind == bl::MT_GEOMETRY {
+            c.charset = bl::ColCharset::RawBytes;
+            continue;
+        }
+        let fallback = schema_charsets
+            .get(i)
+            .copied()
+            .unwrap_or(bl::ColCharset::RawBytes);
+        c.charset = if let Some(cid) = colls.get(i).copied().flatten() {
+            let col_name = schema_names.get(i).map(String::as_str).unwrap_or("?");
+            resolve_collation_from_cache(cache, q, col_name, cid, fallback, table_has_latin1)?
+        } else {
+            fallback
+        };
+    }
+    Ok(())
+}
+
+/// Decode and apply a tracked table's deferred `TABLE_MAP` charset TLV using
+/// an already-loaded collation cache. If TLV decoding fails, non-`latin1`
+/// tables fall back cleanly to `schema_charsets` while any table involving
+/// `latin1` (catalog, persisted state, or an ALTER seen in this window) fails
+/// closed.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn apply_raw_charset_tlv_with_cache(
+    cache: &HashMap<u32, String>,
+    q: &str,
+    cols: &mut [bl::ColDef],
+    raw_tlv: &bl::RawCharsetTlv,
+    is_mariadb: bool,
+    schema_names: &[String],
+    schema_charsets: &[bl::ColCharset],
+    table_has_latin1: bool,
+    changelog: bool,
+) -> Result<()> {
+    let colls = match bl::decode_table_map_charsets(cols, raw_tlv, is_mariadb) {
+        Ok(c) => c,
+        Err(why) => {
+            if table_has_latin1 {
+                return Err(Error::InvalidInput(format!(
+                    "log_based: {q} has unreadable or mismatched TABLE_MAP charset \
+                     metadata ({why}) on a table involving latin1 — refusing to avoid \
+                     silent mojibake. {}",
+                    mysql_recovery_text(changelog)
+                )));
+            }
+            apply_catalog_charsets(cols, schema_charsets);
+            return Ok(());
+        }
+    };
+    apply_decoded_colls_with_cache(
+        cache,
+        q,
+        cols,
+        &colls,
+        schema_names,
+        schema_charsets,
+        table_has_latin1,
+    )
+}
+
+/// Stamp per-column `ColCharset` onto a tracked table's `TableMap`.
 ///
-/// On MySQL 8.0+ (TLV 2/3 present), per-event collation IDs override catalog
-/// charsets and clear `sess.charset_ddl_seen` so online `ALTER TABLE ...
-/// CHARACTER SET` transitions seamlessly mid-stream. When TLV 2/3 is absent
-/// (MySQL 5.7 / MariaDB), any detected `latin1` charset change fails closed,
-/// while `utf8`/`ascii`/`raw` tables continue cleanly as in `0.75.21`.
+/// On MySQL 8.0+ / MariaDB with TLV 2/3 present, deferred raw TLV bytes are
+/// decoded using `sess.is_mariadb` so `GEOMETRY` and compressed columns align
+/// cleanly (while `MT_GEOMETRY` always stays `RawBytes`), clearing
+/// `sess.charset_ddl_seen` / `sess.charset_ddl_latin1_seen`. If TLV decoding
+/// fails on a tracked table, non-`latin1` tables fall back to catalog charsets
+/// while any table involving `latin1` (catalog, state, or window ALTER) fails
+/// closed. When TLV 2/3 is absent (MySQL 5.7 / older MariaDB), any detected
+/// `latin1` charset change fails closed, while `utf8`/`ascii`/`raw` tables
+/// continue cleanly as in `0.75.21`.
 async fn stamp_table_map_charsets(
     sess: &mut MySession,
     pool: &MySqlPool,
@@ -4381,35 +4511,57 @@ async fn stamp_table_map_charsets(
     changelog: bool,
 ) -> Result<()> {
     let table_has_latin1 = sess.col_states.get(q).is_some_and(MyColState::has_latin1)
-        || schema_charsets.iter().any(|&c| c == bl::ColCharset::Latin1);
-    if let Some(colls) = map.col_collations.clone() {
+        || schema_charsets.iter().any(|&c| c == bl::ColCharset::Latin1)
+        || sess.charset_ddl_latin1_seen.contains(q);
+    if let Some(raw_tlv) = map.raw_charset_tlv.clone() {
+        let colls = match bl::decode_table_map_charsets(&map.cols, &raw_tlv, sess.is_mariadb) {
+            Ok(c) => c,
+            Err(why) => {
+                if table_has_latin1 {
+                    sess.note_refused(q);
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: {q} has unreadable or mismatched TABLE_MAP charset \
+                         metadata ({why}) on a table involving latin1 — refusing to avoid \
+                         silent mojibake. {}",
+                        mysql_recovery_text(changelog)
+                    )));
+                }
+                sess.charset_ddl_seen.remove(q);
+                sess.charset_ddl_latin1_seen.remove(q);
+                apply_catalog_charsets(&mut map.cols, schema_charsets);
+                return Ok(());
+            }
+        };
         sess.charset_ddl_seen.remove(q);
-        for (i, c) in map.cols.iter_mut().enumerate() {
-            let fallback = schema_charsets
-                .get(i)
-                .copied()
-                .unwrap_or(bl::ColCharset::RawBytes);
-            c.charset = if let Some(cid) = colls.get(i).copied().flatten() {
-                let col_name = schema_names.get(i).map(String::as_str).unwrap_or("?");
-                resolve_collation_charset(
-                    sess,
-                    pool,
-                    q,
-                    col_name,
-                    cid,
-                    fallback,
-                    table_has_latin1,
-                )
-                .await?
-            } else {
-                fallback
-            };
+        sess.charset_ddl_latin1_seen.remove(q);
+        let need_cache = sess.collation_cache.is_none()
+            && map.cols.iter().enumerate().any(|(i, c)| {
+                c.kind != bl::MT_GEOMETRY
+                    && colls
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|cid| bl::collation_id_to_charset(cid).is_none())
+            });
+        if need_cache {
+            sess.collation_cache = Some(load_collation_cache(pool).await?);
         }
-        return Ok(());
+        let empty = HashMap::new();
+        let cache = sess.collation_cache.as_ref().unwrap_or(&empty);
+        return apply_decoded_colls_with_cache(
+            cache,
+            q,
+            &mut map.cols,
+            &colls,
+            schema_names,
+            schema_charsets,
+            table_has_latin1,
+        );
     }
     if let Err(msg) = check_non_tlv_charset_guard(
         q,
         sess.charset_ddl_seen.contains(q),
+        sess.charset_ddl_latin1_seen.contains(q),
         sess.col_states.get(q),
         schema_charsets,
         changelog,
@@ -4418,12 +4570,8 @@ async fn stamp_table_map_charsets(
         return Err(Error::InvalidInput(msg));
     }
     sess.charset_ddl_seen.remove(q);
-    for (i, c) in map.cols.iter_mut().enumerate() {
-        c.charset = schema_charsets
-            .get(i)
-            .copied()
-            .unwrap_or(bl::ColCharset::RawBytes);
-    }
+    sess.charset_ddl_latin1_seen.remove(q);
+    apply_catalog_charsets(&mut map.cols, schema_charsets);
     Ok(())
 }
 
@@ -5035,9 +5183,10 @@ fn is_ddl(sql: &str) -> bool {
 #[cfg(test)]
 mod charset_tests {
     use super::{
-        bl, build_collation_cache, catalog_col_charset, charset_is_supported,
-        check_mysql_table_map_cols, check_non_tlv_charset_guard, collect_mysql_renamed_pairs,
-        resolve_collation_from_cache, unsupported_charset_columns, MyColState,
+        apply_raw_charset_tlv_with_cache, bl, build_collation_cache, catalog_col_charset,
+        charset_is_supported, check_mysql_table_map_cols, check_non_tlv_charset_guard,
+        collect_mysql_renamed_pairs, filter_applicability_result, filter_applicability_rows,
+        is_mariadb_version, resolve_collation_from_cache, unsupported_charset_columns, MyColState,
         MYSQL_COLS_JSON_INLINE_LIMIT,
     };
 
@@ -5144,9 +5293,9 @@ mod charset_tests {
             bl::ColCharset::Utf8,
         ];
         assert!(!parsed.charsets_compatible_prefix(&cs_altered));
-        assert!(check_non_tlv_charset_guard("app.t", false, Some(&parsed), &cs_lat, false).is_ok());
-        assert!(check_non_tlv_charset_guard("app.t", false, Some(&parsed), &cs_altered, false).is_err());
-        assert!(check_non_tlv_charset_guard("app.t", true, Some(&parsed), &cs_lat, false).is_err());
+        assert!(check_non_tlv_charset_guard("app.t", false, false, Some(&parsed), &cs_lat, false).is_ok());
+        assert!(check_non_tlv_charset_guard("app.t", false, false, Some(&parsed), &cs_altered, false).is_err());
+        assert!(check_non_tlv_charset_guard("app.t", true, false, Some(&parsed), &cs_lat, false).is_err());
 
         // Non-latin1 tables (`utf8` <-> `ascii` <-> `RawBytes`) never fail without TLV.
         let cs_utf = [
@@ -5158,16 +5307,16 @@ mod charset_tests {
         assert_eq!(st_utf.cs.as_deref(), Some("---"));
         assert!(!st_utf.has_latin1());
         assert!(st_utf.charsets_compatible_prefix(&cs_altered));
-        assert!(check_non_tlv_charset_guard("app.t", true, Some(&st_utf), &cs_altered, false).is_ok());
-        assert!(check_non_tlv_charset_guard("app.t", true, Some(&st_utf), &cs_utf, false).is_ok());
+        assert!(check_non_tlv_charset_guard("app.t", true, false, Some(&st_utf), &cs_altered, false).is_ok());
+        assert!(check_non_tlv_charset_guard("app.t", true, false, Some(&st_utf), &cs_utf, false).is_ok());
 
         // Legacy 0.75.21 state (`cs == None`) is non-latin1: utf8/ascii OK, latin1 refused.
         let legacy = MyColState::from_cols(&cols, false, false);
         assert!(!legacy.has_latin1());
         assert!(legacy.charsets_compatible_prefix(&cs_altered));
-        assert!(check_non_tlv_charset_guard("app.t", true, Some(&legacy), &cs_altered, false).is_ok());
+        assert!(check_non_tlv_charset_guard("app.t", true, false, Some(&legacy), &cs_altered, false).is_ok());
         assert!(!legacy.charsets_compatible_prefix(&cs_lat));
-        assert!(check_non_tlv_charset_guard("app.t", true, Some(&legacy), &cs_lat, false).is_err());
+        assert!(check_non_tlv_charset_guard("app.t", true, false, Some(&legacy), &cs_lat, false).is_err());
 
         // Wide table (> 64 cols): `"hl:<16 hex>"` when latin1 present, `"h:<16 hex>"` otherwise.
         let wide_cols: Vec<String> = (0..70).map(|i| format!("c{i}")).collect();
@@ -5242,7 +5391,7 @@ mod charset_tests {
                 [bl::ColCharset::RawBytes, bl::ColCharset::Ascii],
             ] {
                 assert!(
-                    check_non_tlv_charset_guard("app.t", true, Some(&saved), &new_cs, false)
+                    check_non_tlv_charset_guard("app.t", true, false, Some(&saved), &new_cs, false)
                         .is_ok(),
                     "{sql} -> {new_cs:?}"
                 );
@@ -5250,7 +5399,7 @@ mod charset_tests {
             // Altering into latin1 without TLV still fails closed.
             let to_lat = [bl::ColCharset::RawBytes, bl::ColCharset::Latin1];
             assert!(
-                check_non_tlv_charset_guard("app.t", true, Some(&saved), &to_lat, false).is_err(),
+                check_non_tlv_charset_guard("app.t", true, false, Some(&saved), &to_lat, false).is_err(),
                 "{sql} -> latin1 must refuse without TLV"
             );
         }
@@ -5373,10 +5522,242 @@ mod charset_tests {
             assert_eq!(post_buf, "🎉日本語".as_bytes());
 
             // MariaDB / MySQL 5.7 (no TLV 2/3): fails closed clearly.
-            let err = check_non_tlv_charset_guard("app.t", true, Some(&stored), &post_cs, false)
+            let err = check_non_tlv_charset_guard("app.t", true, false, Some(&stored), &post_cs, false)
                 .unwrap_err();
             assert!(err.contains("latin1") && err.contains("TLV 2/3"), "{err}");
         }
+    }
+
+    #[test]
+    fn untracked_mariadb_geometry_table_map_never_fails() {
+        assert!(is_mariadb_version("11.4.2-MariaDB-ubu2404"));
+        assert!(!is_mariadb_version("8.4.3"));
+        // Untracked MariaDB table with GEOMETRY + TEXT under MINIMAL TLV 2,
+        // FULL TLV 3, and intentionally corrupt/out-of-range TLV payloads.
+        let build = |tlv: &[u8]| -> Vec<u8> {
+            let mut b = vec![90, 0, 0, 0, 0, 0, 0, 0];
+            b.extend_from_slice(&[
+                5, b'o', b't', b'h', b'e', b'r', 0,
+                4, b'g', b'e', b'o', b'm', 0,
+                2,
+                bl::MT_GEOMETRY, bl::MT_BLOB,
+                2, 4, 2,
+                0x03,
+            ]);
+            b.extend_from_slice(tlv);
+            b
+        };
+        assert!(bl::parse_table_map(&build(&[2, 3, 8, 0, 63])).is_ok());
+        assert!(bl::parse_table_map(&build(&[3, 2, 63, 8])).is_ok());
+        assert!(bl::parse_table_map(&build(&[2, 3, 8, 99, 63])).is_ok());
+        assert!(bl::parse_table_map(&build(&[3, 4, 63, 8, 8, 8])).is_ok());
+    }
+
+    #[test]
+    fn tracked_mariadb_geometry_plus_three_latin1_text_not_shifted() {
+        let mut b = vec![91, 0, 0, 0, 0, 0, 0, 0];
+        b.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            4, b'g', b'e', b'o', b'm', 0,
+            4,
+            bl::MT_GEOMETRY, bl::MT_BLOB, bl::MT_BLOB, bl::MT_BLOB,
+            4, 4, 2, 2, 2,
+            0x0F,
+            // MINIMAL TLV 2: default=latin1 (8), slot 0 (GEOMETRY)=binary (63).
+            2, 3, 8, 0, 63,
+        ]);
+        let mut map = bl::parse_table_map(&b).unwrap();
+        let names = vec!["g".into(), "a".into(), "b".into(), "c".into()];
+        let cat = vec![
+            bl::ColCharset::RawBytes,
+            bl::ColCharset::Latin1,
+            bl::ColCharset::Latin1,
+            bl::ColCharset::Latin1,
+        ];
+        let cache = std::collections::HashMap::new();
+        apply_raw_charset_tlv_with_cache(
+            &cache,
+            "app.geom",
+            &mut map.cols,
+            map.raw_charset_tlv.as_ref().unwrap(),
+            true,
+            &names,
+            &cat,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(map.cols[0].charset, bl::ColCharset::RawBytes);
+        assert_eq!(map.cols[1].charset, bl::ColCharset::Latin1);
+        assert_eq!(map.cols[2].charset, bl::ColCharset::Latin1);
+        assert_eq!(map.cols[3].charset, bl::ColCharset::Latin1);
+    }
+
+    #[test]
+    fn tracked_table_tlv_mismatch_non_latin1_fallback_vs_latin1_refusal() {
+        let mut b = vec![92, 0, 0, 0, 0, 0, 0, 0];
+        b.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            1, b't', 0,
+            2,
+            bl::MT_LONG, bl::MT_VARCHAR,
+            2, 32, 0,
+            0x02,
+            // Mismatched TLV 3: 3 entries for only 1 char column.
+            3, 3, 8, 8, 8,
+        ]);
+        let map = bl::parse_table_map(&b).unwrap();
+        let names = vec!["id".into(), "c".into()];
+        let cache = std::collections::HashMap::new();
+        let utf8_cat = [bl::ColCharset::RawBytes, bl::ColCharset::Utf8];
+        let lat_cat = [bl::ColCharset::RawBytes, bl::ColCharset::Latin1];
+        let lat_state = MyColState::from_cols_and_charsets(&names, &lat_cat, false, false);
+        let utf8_state = MyColState::from_cols_and_charsets(&names, &utf8_cat, false, false);
+
+        // Non-latin1 (catalog AND state): falls back cleanly to catalog charsets.
+        let mut cols_ok = map.cols.clone();
+        let has_lat_ok = utf8_state.has_latin1() || utf8_cat.contains(&bl::ColCharset::Latin1);
+        apply_raw_charset_tlv_with_cache(
+            &cache,
+            "app.t",
+            &mut cols_ok,
+            map.raw_charset_tlv.as_ref().unwrap(),
+            true,
+            &names,
+            &utf8_cat,
+            has_lat_ok,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cols_ok[1].charset, bl::ColCharset::Utf8);
+
+        // latin1 in catalog: fails closed.
+        let mut cols_lat = map.cols.clone();
+        let err = apply_raw_charset_tlv_with_cache(
+            &cache,
+            "app.t",
+            &mut cols_lat,
+            map.raw_charset_tlv.as_ref().unwrap(),
+            true,
+            &names,
+            &lat_cat,
+            true,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("latin1") && err.contains("TABLE_MAP"), "{err}");
+
+        // latin1 ONLY in persisted state (catalog says utf8): still fails closed!
+        let mut cols_state_lat = map.cols;
+        let has_lat_state = lat_state.has_latin1() || utf8_cat.contains(&bl::ColCharset::Latin1);
+        assert!(has_lat_state);
+        assert!(apply_raw_charset_tlv_with_cache(
+            &cache,
+            "app.t",
+            &mut cols_state_lat,
+            map.raw_charset_tlv.as_ref().unwrap(),
+            true,
+            &names,
+            &utf8_cat,
+            has_lat_state,
+            false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tracked_mariadb_compressed_column_tlv_alignment() {
+        let mut b = vec![93, 0, 0, 0, 0, 0, 0, 0];
+        b.extend_from_slice(&[
+            3, b'a', b'p', b'p', 0,
+            4, b'c', b'o', b'm', b'p', 0,
+            4,
+            bl::MT_LONG, bl::MT_BLOB_COMPRESSED, bl::MT_VARCHAR_COMPRESSED, bl::MT_BLOB,
+            4, 2, 40, 0, 2,
+            0x0E,
+            // TLV 2: default=latin1 (8), slot 0 (cb)=binary (63), slot 1 (cv)=utf8mb4 (255).
+            2, 5, 8, 0, 63, 1, 255,
+        ]);
+        let mut map = bl::parse_table_map(&b).unwrap();
+        let names = vec!["id".into(), "cb".into(), "cv".into(), "t".into()];
+        let cat = vec![
+            bl::ColCharset::RawBytes,
+            bl::ColCharset::RawBytes,
+            bl::ColCharset::Utf8,
+            bl::ColCharset::Latin1,
+        ];
+        let cache = std::collections::HashMap::new();
+        apply_raw_charset_tlv_with_cache(
+            &cache,
+            "app.comp",
+            &mut map.cols,
+            map.raw_charset_tlv.as_ref().unwrap(),
+            true,
+            &names,
+            &cat,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(map.cols[1].charset, bl::ColCharset::RawBytes);
+        assert_eq!(map.cols[2].charset, bl::ColCharset::Utf8);
+        assert_eq!(map.cols[3].charset, bl::ColCharset::Latin1);
+    }
+
+    #[test]
+    fn collation_applicability_error_handling_ignores_only_1054() {
+        let sample = vec![(Some(2304), Some("utf8mb4".to_string()))];
+        assert_eq!(
+            filter_applicability_result::<&str>(Ok(sample.clone()), |_| None).unwrap(),
+            sample
+        );
+        // Error 1054 (unknown column ID on MySQL 8.0/8.4 and older MariaDB) -> ignored.
+        assert!(filter_applicability_result(Err("unknown col"), |_| Some(1054))
+            .unwrap()
+            .is_empty());
+        // Error 1146, auth 1045, server gone 2006, and unknown error -> propagated.
+        for code in [Some(1146), Some(1045), Some(2006), None] {
+            assert!(
+                filter_applicability_result(Err("db error"), |_| code).is_err(),
+                "error code {code:?} must propagate"
+            );
+        }
+        // Real non-database sqlx errors must propagate through filter_applicability_rows.
+        assert!(filter_applicability_rows(Err(sqlx::Error::PoolTimedOut)).is_err());
+        assert!(filter_applicability_rows(Err(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset"
+        ))))
+        .is_err());
+    }
+
+    #[test]
+    fn non_tlv_utf8_to_latin1_to_utf8_in_one_window_fails_closed() {
+        let cols = vec!["id".to_string(), "c".to_string()];
+        let utf8_cat = [bl::ColCharset::RawBytes, bl::ColCharset::Utf8];
+        let utf8_state = MyColState::from_cols_and_charsets(&cols, &utf8_cat, false, false);
+        assert!(crate::logbased::myalter::alter_mentions_latin1(
+            "ALTER TABLE t MODIFY c VARCHAR(64) CHARACTER SET latin1"
+        ));
+        assert!(check_non_tlv_charset_guard(
+            "app.t",
+            true,
+            true,
+            Some(&utf8_state),
+            &utf8_cat,
+            false
+        )
+        .is_err());
+        assert!(check_non_tlv_charset_guard(
+            "app.t",
+            true,
+            false,
+            Some(&utf8_state),
+            &utf8_cat,
+            false
+        )
+        .is_ok());
     }
 }
 
@@ -5938,7 +6319,7 @@ mod tests {
                 table: "tc_y".to_string(),
                 cols,
                 col_names: None,
-                col_collations: None,
+                raw_charset_tlv: None,
             },
         );
         let slot_names: Vec<Arc<str>> = vec![Arc::from("bench.tc_y")];
@@ -11145,6 +11526,7 @@ mod tests {
             file: start_file.clone(),
             tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
             raw_binlog: true,
+            is_mariadb,
             ..Default::default()
         };
         let out = drain_binlog(&mut w, &pool, &mut sess, start_u, stop_u, 30, 16 << 20, false, None)
@@ -11220,6 +11602,7 @@ mod tests {
             file: alt_file.clone(),
             tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
             raw_binlog: true,
+            is_mariadb,
             ..Default::default()
         };
         sess2.live_cols.insert(
@@ -11734,6 +12117,7 @@ mod tests {
             file: start_file.clone(),
             tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
             raw_binlog: true,
+            is_mariadb,
             ..Default::default()
         };
         let out = drain_binlog(
@@ -11827,6 +12211,7 @@ mod tests {
             file: alt_file.clone(),
             tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
             raw_binlog: true,
+            is_mariadb,
             ..Default::default()
         };
         sess2.col_states.insert(

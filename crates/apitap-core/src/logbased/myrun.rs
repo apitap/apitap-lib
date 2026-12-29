@@ -526,14 +526,15 @@ pub(crate) async fn drain_windows(
     let wire_url = crate::dialect::mysql::secure_url(src_url);
     let (w_res, pool_probe) = tokio::join!(
         MyWire::connect(&wire_url),
-        sqlx::query_as::<_, (String, String)>(
+        sqlx::query_as::<_, (String, String, String)>(
             "SELECT CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR), \
-                    CAST(@@global.binlog_checksum AS CHAR)",
+                    CAST(@@global.binlog_checksum AS CHAR), \
+                    CAST(VERSION() AS CHAR)",
         )
         .fetch_one(pool),
     );
     let mut w = w_res.map_err(|e| with_tls_hint(e, src_url))?;
-    let (pool_side, global_checksum) =
+    let (pool_side, global_checksum, server_version) =
         pool_probe.map_err(|e| Error::Transfer(format!("probe server identity: {e}")))?;
     // The binlog connection must be on the server the pool read the schema,
     // the positions and the bootstrap from. Behind a load balancer or a
@@ -571,6 +572,7 @@ pub(crate) async fn drain_windows(
         dest_user_cols,
         member_floors,
         refused_tables,
+        is_mariadb: mysource::is_mariadb_version(&server_version),
         ..Default::default()
     };
     for c in ctxs {

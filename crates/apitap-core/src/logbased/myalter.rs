@@ -132,6 +132,49 @@ fn def_has_charset_clause(def: &[Tok]) -> bool {
     false
 }
 
+/// Returns `true` if `sql` contains a `CHARACTER SET`, `CHARSET`, or `COLLATE`
+/// clause targeting `latin1` or a `latin1_*` collation (ignoring comments,
+/// column identifiers, and unrelated string literals such as `COMMENT 'latin1'`).
+///
+/// Used on servers without `TABLE_MAP` charset TLV metadata (MySQL 5.7,
+/// older MariaDB) to catch `utf8 -> latin1 -> utf8` round-trips inside a
+/// single binlog window.
+pub(crate) fn alter_mentions_latin1(sql: &str) -> bool {
+    let Ok(toks) = lex_mysql_sql(sql) else {
+        return false;
+    };
+    let is_latin1_tok = |tok: &Tok| -> bool {
+        let s = match tok {
+            Tok::Word(s) | Tok::QuotedIdent(s) | Tok::DoubleQuoted(s) | Tok::StringLit(s) => {
+                s.as_str()
+            }
+            _ => return false,
+        };
+        s.eq_ignore_ascii_case("latin1")
+            || (s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"latin1_"))
+    };
+    for i in 0..toks.len() {
+        let val_idx = if toks[i].is_kw("character")
+            && toks.get(i + 1).is_some_and(|t| t.is_kw("set"))
+        {
+            i + 2
+        } else if toks[i].is_kw("charset") || toks[i].is_kw("collate") {
+            i + 1
+        } else {
+            continue;
+        };
+        let next_idx = if toks.get(val_idx).is_some_and(|t| t.is_punct('=')) {
+            val_idx + 1
+        } else {
+            val_idx
+        };
+        if toks.get(next_idx).is_some_and(is_latin1_tok) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parsed effect of an `ALTER TABLE` statement on a table's column layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AlterActions {
@@ -1579,5 +1622,29 @@ mod tests {
                 actions: AlterActions::NoColumnChange,
             }
         );
+    }
+
+    #[test]
+    fn alter_mentions_latin1_detects_charset_and_collation_clauses() {
+        for sql in [
+            "ALTER TABLE t MODIFY c VARCHAR(64) CHARACTER SET latin1",
+            "ALTER TABLE t MODIFY c VARCHAR(64) CHARSET=latin1",
+            "ALTER TABLE t CONVERT TO CHARACTER SET LATIN1",
+            "ALTER TABLE t MODIFY c VARCHAR(64) COLLATE latin1_swedish_ci",
+            "ALTER TABLE t CHANGE c c TEXT COLLATE 'latin1_bin'",
+            "ALTER TABLE t CONVERT TO CHARACTER SET 'latin1'",
+        ] {
+            assert!(alter_mentions_latin1(sql), "expected true for `{sql}`");
+        }
+        for sql in [
+            "ALTER TABLE t MODIFY c VARCHAR(64) CHARACTER SET utf8mb4",
+            "ALTER TABLE t MODIFY c VARCHAR(64) COLLATE utf8mb4_unicode_ci",
+            "ALTER TABLE t MODIFY latin1 VARCHAR(64) CHARACTER SET utf8mb4",
+            "ALTER TABLE t MODIFY c VARCHAR(64) COMMENT 'latin1' CHARACTER SET utf8mb4",
+            "ALTER TABLE t MODIFY c VARCHAR(64) -- CHARACTER SET latin1",
+            "ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4",
+        ] {
+            assert!(!alter_mentions_latin1(sql), "expected false for `{sql}`");
+        }
     }
 }
