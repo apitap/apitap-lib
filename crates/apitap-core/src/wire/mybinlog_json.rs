@@ -51,10 +51,17 @@ pub(crate) fn decode_json_into(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
 }
 
 fn decode_top(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    let (&type_byte, payload) = raw
-        .split_first()
-        .ok_or_else(|| bad("empty binary JSON payload"))?;
-    decode_value(type_byte, payload, true, 0, out)
+    if raw.is_empty() {
+        // MySQL `sql-common/json_binary.cc::parse_binary`: an empty 0-byte
+        // top-level binary JSON value represents JSON `null` (produced by
+        // `INSERT IGNORE` of NULL into `JSON NOT NULL`, non-strict mode
+        // omitting `JSON NOT NULL`, and `ALTER TABLE ADD COLUMN j JSON NOT NULL`
+        // on a non-empty table). Nested empty/truncated values go through
+        // `decode_value` directly and still return `Err`.
+        out.extend_from_slice(b"null");
+        return Ok(());
+    }
+    decode_value(raw[0], &raw[1..], true, 0, out)
 }
 
 fn decode_value(
@@ -421,20 +428,24 @@ fn write_json_string(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-/// Format an IEEE 754 `f64` closely matching MySQL's `my_gcvt(v,
-/// MY_GCVT_ARG_DOUBLE, MY_GCVT_MAX_FIELD_WIDTH /* 34 */)` with
-/// `MAX_DECPT_FOR_F_FORMAT = 15`.
+/// Format an IEEE 754 `f64` matching MySQL's `json_dom.cc::wrapper_to_string`
+/// (`J_DOUBLE`) and `my_gcvt(v, MY_GCVT_ARG_DOUBLE, MY_GCVT_MAX_FIELD_WIDTH)`
+/// (`strings/dtoa.cc`).
 ///
-/// Rejects `NaN` and `±Infinity`, normalizes `-0.0` to `"0"`, strips trailing
-/// `.0` on integer-valued doubles (e.g. `1.0` -> `"1"`), prints fixed decimal
-/// for `-14 <= decpt <= 15` (when it fits within 34 chars excluding sign), and
-/// uses scientific notation `d[.ddd]e[-]<exp>` (no `+` sign, no zero padding)
-/// outside that range.
+/// Rejects `NaN` and `±Infinity`, preserves the sign of `-0.0` (`"-0.0"`),
+/// appends `".0"` whenever `my_gcvt` output contains neither `.` nor `e`
+/// (e.g. `1.0` -> `"1.0"`, `0.0` -> `"0.0"`, `-42.0` -> `"-42.0"`), prints
+/// fixed decimal when `decpt > 0 && (decpt <= 15 || sig.len() > decpt)` (e.g.
+/// `1234567890123456.8` -> `"1234567890123456.8"`) or `-14 <= decpt <= 0`
+/// (within 34 chars excluding sign), and uses scientific notation
+/// `d[.ddd]e[-]<exp>` (no `+` sign, no zero padding) outside that range.
 ///
 /// Live MySQL 8.0/8.4 oracle QA (`real_mysql_json_binlog_matches_server_cast_char`)
-/// verifies integer-valued doubles (`0.0e0`, `-0.0e0`, `1.0e0`, `-42.0e0`) and
-/// scientific-notation thresholds (`1e-4`, `1e-5`, `1e-6`, `1e-15`, `1e-16`,
-/// `1e14`, `1e15`, `1e20`) byte-for-byte against `CAST(j AS CHAR)`.
+/// verifies integer-valued doubles (`0.0e0`, `-0.0e0`, `1.0e0`, `-42.0e0`,
+/// `CAST('1.0' AS JSON)`, `CAST('1e2' AS JSON)`), `dtoa.cc` `len > decpt`
+/// thresholds (`1234567890123456.8`, `-1234567890123456.8`,
+/// `123456789012345680.0`), and scientific-notation thresholds (`1e-4`..`1e20`)
+/// byte-for-byte against `CAST(j AS CHAR)`.
 fn format_mysql_double(v: f64, out: &mut Vec<u8>) -> Result<()> {
     const MAX_DECPT_FOR_F_FORMAT: i32 = 15;
     // DBL_DIG (15) + 4 + max(5, MAX_DECPT_FOR_F_FORMAT (15)) = 34
@@ -444,7 +455,11 @@ fn format_mysql_double(v: f64, out: &mut Vec<u8>) -> Result<()> {
         return Err(bad(&format!("non-finite double in JSON: {v}")));
     }
     if v == 0.0 {
-        out.push(b'0');
+        if v.is_sign_negative() {
+            out.extend_from_slice(b"-0.0");
+        } else {
+            out.extend_from_slice(b"0.0");
+        }
         return Ok(());
     }
     let mut buf = ryu::Buffer::new();
@@ -491,7 +506,11 @@ fn format_mysql_double(v: f64, out: &mut Vec<u8>) -> Result<()> {
         }
     }
     if dlen == 0 {
-        out.push(b'0');
+        if neg {
+            out.extend_from_slice(b"-0.0");
+        } else {
+            out.extend_from_slice(b"0.0");
+        }
         return Ok(());
     }
     let decpt = dlen as i32 - frac_digits + exp;
@@ -503,11 +522,19 @@ fn format_mysql_double(v: f64, out: &mut Vec<u8>) -> Result<()> {
         out.push(b'-');
     }
     let avail = MY_GCVT_MAX_FIELD_WIDTH - i32::from(neg);
-    if decpt > 0 && decpt <= MAX_DECPT_FOR_F_FORMAT && decpt <= avail {
+    // `strings/dtoa.cc:392-393`: stay in fixed decimal format when
+    // `decpt <= MAX_DECPT_FOR_F_FORMAT` OR `sig.len() > decpt`.
+    if decpt > 0
+        && (decpt <= MAX_DECPT_FOR_F_FORMAT || sig.len() as i32 > decpt)
+        && decpt <= avail
+    {
         let dp = decpt as usize;
         if sig.len() <= dp {
             out.extend_from_slice(sig);
             out.resize(out.len() + (dp - sig.len()), b'0');
+            // `sql-common/json_dom.cc::wrapper_to_string` (`J_DOUBLE`): append
+            // `.0` whenever `my_gcvt` output contains neither `.` nor `e`.
+            out.extend_from_slice(b".0");
         } else {
             out.extend_from_slice(&sig[..dp]);
             out.push(b'.');
@@ -573,7 +600,15 @@ fn decode_opaque(payload: &[u8], exact: bool, out: &mut Vec<u8>) -> Result<()> {
             out.extend_from_slice(itoa::Buffer::new().format(field_type).as_bytes());
             out.push(b':');
             let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-            out.extend_from_slice(b64.as_bytes());
+            // MySQL `mysys/base64.cc` (`include/base64.h`): `base64_encode`
+            // inserts `'\n'` every 76 base64 chars (between chunks only, never
+            // trailing), and JSON string quoting escapes `'\n'` as `\n`.
+            for (i, chunk) in b64.as_bytes().chunks(76).enumerate() {
+                if i > 0 {
+                    out.extend_from_slice(b"\\n");
+                }
+                out.extend_from_slice(chunk);
+            }
             out.push(b'"');
             Ok(())
         }
@@ -943,6 +978,8 @@ mod tests {
 
     #[test]
     fn decodes_scalars_literals_and_integer_extremes() {
+        // Empty 0-byte top-level binary JSON represents `null` (`json_binary.cc`).
+        assert_eq!(decode(&[]).unwrap(), "null");
         assert_eq!(decode(&[JSONB_TYPE_LITERAL, JSONB_NULL_LITERAL]).unwrap(), "null");
         assert_eq!(decode(&[JSONB_TYPE_LITERAL, JSONB_TRUE_LITERAL]).unwrap(), "true");
         assert_eq!(decode(&[JSONB_TYPE_LITERAL, JSONB_FALSE_LITERAL]).unwrap(), "false");
@@ -983,17 +1020,21 @@ mod tests {
     #[test]
     fn decodes_doubles_and_rejects_non_finite() {
         let cases = [
-            (0.0_f64, "0"),
-            (-0.0_f64, "0"),
-            (1.0, "1"),
-            (-42.0, "-42"),
+            (0.0_f64, "0.0"),
+            (-0.0_f64, "-0.0"),
+            (1.0, "1.0"),
+            (-42.0, "-42.0"),
+            (100.0, "100.0"),
             (1.5, "1.5"),
             (3.141592653589793, "3.141592653589793"),
             (0.0001, "0.0001"),
             (1e-5, "0.00001"),
             (1e-15, "0.000000000000001"),
             (1e-16, "1e-16"),
-            (1e14, "100000000000000"),
+            (1e14, "100000000000000.0"),
+            (1234567890123456.8, "1234567890123456.8"),
+            (-1234567890123456.8, "-1234567890123456.8"),
+            (123456789012345680.0, "1.2345678901234568e17"),
             (1e15, "1e15"),
             (1e20, "1e20"),
             (f64::MAX, "1.7976931348623157e308"),
@@ -1216,6 +1257,39 @@ mod tests {
             "\"base64:type255:AAA=\""
         );
 
+        // Base64 line wrapping every 76 base64 chars (no trailing `\n`).
+        let b57 = vec![0xABu8; 57];
+        let b57_raw = base64::engine::general_purpose::STANDARD.encode(&b57);
+        assert_eq!(b57_raw.len(), 76);
+        assert_eq!(
+            decode(&enc_opaque(bl::MT_BLOB, &b57)).unwrap(),
+            format!("\"base64:type252:{b57_raw}\"")
+        );
+
+        let b58 = vec![0xCDu8; 58];
+        let b58_raw = base64::engine::general_purpose::STANDARD.encode(&b58);
+        assert_eq!(b58_raw.len(), 80);
+        let b58_wrapped = format!("{}\\n{}", &b58_raw[..76], &b58_raw[76..]);
+        assert_eq!(
+            decode(&enc_opaque(bl::MT_BLOB, &b58)).unwrap(),
+            format!("\"base64:type252:{b58_wrapped}\"")
+        );
+
+        let b200 = vec![0xEFu8; 200];
+        let b200_raw = base64::engine::general_purpose::STANDARD.encode(&b200);
+        assert_eq!(b200_raw.len(), 268);
+        let b200_wrapped = format!(
+            "{}\\n{}\\n{}\\n{}",
+            &b200_raw[..76],
+            &b200_raw[76..152],
+            &b200_raw[152..228],
+            &b200_raw[228..]
+        );
+        assert_eq!(
+            decode(&enc_opaque(bl::MT_BLOB, &b200)).unwrap(),
+            format!("\"base64:type252:{b200_wrapped}\"")
+        );
+
         // Unknown opaque field types
         assert!(decode(&enc_opaque(0x20, &[1, 2])).is_err());
         assert!(decode(&enc_opaque(bl::MT_JSON, &[0x04, 0x00])).is_err());
@@ -1241,11 +1315,23 @@ mod tests {
 
     #[test]
     fn rejects_all_malformed_truncated_trailing_and_invalid_utf8_inputs() {
-        // Empty and unknown tags
-        assert!(decode(&[]).is_err());
+        // Unknown tags and non-empty truncated top-level values
         assert!(decode(&[0x0D]).is_err());
         assert!(decode(&[0x0E]).is_err());
         assert!(decode(&[0xFF]).is_err());
+        assert!(decode(&[JSONB_TYPE_LITERAL]).is_err());
+        assert!(decode(&[JSONB_TYPE_STRING]).is_err());
+        assert!(decode(&[JSONB_TYPE_OPAQUE]).is_err());
+        // Truncated nested value inside an array must still fail (only top-level
+        // 0-byte document maps to `null`).
+        let mut trunc_nested_arr = vec![JSONB_TYPE_SMALL_ARRAY, 1, 0, 7, 0, JSONB_TYPE_STRING, 7, 0];
+        assert!(decode(&trunc_nested_arr).is_err());
+        trunc_nested_arr[5] = JSONB_TYPE_OPAQUE;
+        assert!(decode(&trunc_nested_arr).is_err());
+        // Truncated nested container inside an object (byte_size points past end)
+        let mut trunc_nested_obj = enc_object(&[("a", EncVal::RawContainer(JSONB_TYPE_SMALL_ARRAY, vec![0, 0, 4, 0]))], false);
+        trunc_nested_obj.pop();
+        assert!(decode(&trunc_nested_obj).is_err());
 
         // Trailing byte on every top-level type
         let mut with_trail = vec![

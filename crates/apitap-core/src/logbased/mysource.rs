@@ -10300,10 +10300,17 @@ mod tests {
             format!(
                 "INSERT INTO `{my_db}`.`{tbl}` VALUES (6, JSON_OBJECT(\
                     'd0', 0.0e0, 'dn0', -0.0e0, 'd1', 1.0e0, 'dm42', -42.0e0, \
+                    'c1', CAST('1.0' AS JSON), 'ce2', CAST('1e2' AS JSON), \
+                    'cn0', CAST('-0.0' AS JSON), \
                     'd15', 1.5e0, 'pi', 3.141592653589793e0, \
                     'e_m4', 1e-4, 'e_m5', 1e-5, 'e_m6', 1e-6, \
                     'e_m15', 1e-15, 'e_m16', 1e-16, \
-                    'e_14', 1e14, 'e_15', 1e15, 'e_20', 1e20\
+                    'e_14', 1e14, 'e_15', 1e15, 'e_20', 1e20, \
+                    'd16', 1234567890123456.8e0, 'dn16', -1234567890123456.8e0, \
+                    'd17', 123456789012345680e0, \
+                    'c16', CAST('1234567890123456.8' AS JSON), \
+                    'cn16', CAST('-1234567890123456.8' AS JSON), \
+                    'c17', CAST('123456789012345680.0' AS JSON)\
                 ), 'doubles')"
             ),
             format!(
@@ -10337,7 +10344,10 @@ mod tests {
                 "INSERT INTO `{my_db}`.`{tbl}` VALUES (10, JSON_OBJECT(\
                     'bin6', CAST(UNHEX('DEADBEEF') AS BINARY(6)), \
                     'varbin', UNHEX('DEADBEEF'), \
-                    'bits', b'101101'\
+                    'bits', b'101101', \
+                    'b57', UNHEX(REPEAT('AB', 57)), \
+                    'b58', UNHEX(REPEAT('CD', 58)), \
+                    'b200', UNHEX(REPEAT('EF', 200))\
                 ), 'binary')"
             ),
             format!(
@@ -10503,6 +10513,214 @@ mod tests {
         }
         assert_eq!(found_j2.as_deref(), Some("{\"added\": 1}"));
 
+        // Empty 0-byte top-level JSON documents (`json_binary.cc::parse_binary`):
+        // verify all three real MySQL reproduction paths emit `"null"` matching
+        // `CAST(doc AS CHAR)`:
+        //   1. `INSERT IGNORE` of NULL into `JSON NOT NULL`
+        //   2. Non-strict mode omitting a `JSON NOT NULL` column
+        //   3. `ALTER TABLE ... ADD COLUMN j_nn JSON NOT NULL` on a non-empty table + UPDATE
+        let nn_tbl = format!("json_oracle_nn_{tag}");
+        let nn_q = format!("{my_db}.{nn_tbl}");
+        sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{nn_tbl}`"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE `{my_db}`.`{nn_tbl}` (id INT PRIMARY KEY, doc JSON NOT NULL, note VARCHAR(32))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (nn_file, nn_pos) = master_position(&pool).await.unwrap();
+        sqlx::query(&format!(
+            "INSERT IGNORE INTO `{my_db}`.`{nn_tbl}` (id, doc, note) VALUES (1, NULL, 'insert_ignore_null')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let nonstrict_pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .connect(&my_dsn)
+            .await
+            .unwrap();
+        sqlx::query("SET SESSION sql_mode = ''")
+            .execute(&nonstrict_pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{nn_tbl}` (id, note) VALUES (2, 'nonstrict_omit')"
+        ))
+        .execute(&nonstrict_pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{nn_tbl}` (id, doc, note) VALUES (3, JSON_OBJECT('ok', 1), 'normal')"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let nn_expected: Vec<(i32, Option<String>, Option<String>)> = sqlx::query_as(&format!(
+            "SELECT id, CAST(doc AS CHAR), note FROM `{my_db}`.`{nn_tbl}` ORDER BY id"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(nn_expected[0].1.as_deref(), Some("null"));
+        assert_eq!(nn_expected[1].1.as_deref(), Some("null"));
+        let (nn_end_file, nn_end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(nn_file, nn_end_file, "binlog rotated mid-JSON-NOT-NULL");
+        let mut w_nn = MyWire::connect(&wire_url).await.unwrap();
+        w_nn.binlog_dump(920_004, &nn_file, nn_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess_nn = MySession {
+            no_checksum,
+            file: nn_file.clone(),
+            tracked: [(nn_q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        let out_nn = drain_binlog(
+            &mut w_nn,
+            &pool,
+            &mut sess_nn,
+            pack_pos(&nn_file, nn_pos),
+            pack_pos(&nn_end_file, nn_end_pos),
+            15,
+            16 << 20,
+            false,
+            None,
+        )
+        .await
+        .expect("drain 0-byte JSON NOT NULL rows");
+        let mut nn_got: Vec<(i32, Option<String>, Option<String>)> = match out_nn.bodies {
+            crate::logbased::window::Bodies::Replica(m) => m
+                .get(&nn_q)
+                .expect("nn table window present")
+                .body()
+                .upserts
+                .iter()
+                .map(|row| {
+                    let id = match row.view(0) {
+                        crate::wire::pgoutput::Cellv::Text(b) => {
+                            std::str::from_utf8(b).unwrap().parse::<i32>().unwrap()
+                        }
+                        other => panic!("unexpected nn id cell: {other:?}"),
+                    };
+                    let doc = match row.view(1) {
+                        crate::wire::pgoutput::Cellv::Null => None,
+                        crate::wire::pgoutput::Cellv::Text(b) => {
+                            Some(std::str::from_utf8(b).unwrap().to_string())
+                        }
+                        other => panic!("unexpected nn doc cell: {other:?}"),
+                    };
+                    let note = match row.view(2) {
+                        crate::wire::pgoutput::Cellv::Null => None,
+                        crate::wire::pgoutput::Cellv::Text(b) => {
+                            Some(std::str::from_utf8(b).unwrap().to_string())
+                        }
+                        other => panic!("unexpected nn note cell: {other:?}"),
+                    };
+                    (id, doc, note)
+                })
+                .collect(),
+            _ => panic!("expected replica bodies"),
+        };
+        nn_got.sort_by_key(|r| r.0);
+        assert_eq!(nn_got, nn_expected, "0-byte JSON NOT NULL rows must decode as null");
+
+        let (alt2_file, alt2_pos) = master_position(&pool).await.unwrap();
+        let pre_alt2_schema = fetch_schema(&pool, &my_db, &tbl).await.unwrap();
+        sqlx::query(&format!(
+            "ALTER TABLE `{my_db}`.`{tbl}` ADD COLUMN j_nn JSON NOT NULL"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "UPDATE `{my_db}`.`{tbl}` SET note = 'touched_after_add_nn' WHERE id = 1"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO `{my_db}`.`{tbl}` (id, doc, note, j2, j_nn) VALUES \
+             (1000, JSON_OBJECT('k', 2), 'after_add_nn', JSON_OBJECT('a', 1), JSON_ARRAY(1, 2))"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (alt2_end_file, alt2_end_pos) = master_position(&pool).await.unwrap();
+        assert_eq!(alt2_file, alt2_end_file, "binlog rotated mid-ALTER-NOT-NULL");
+        let alt2_stop_u = pack_pos(&alt2_end_file, alt2_end_pos);
+        let mut alt2_cur = pack_pos(&alt2_file, alt2_pos);
+        let alt2_expected: Vec<(i32, Option<String>)> = sqlx::query_as(&format!(
+            "SELECT id, CAST(j_nn AS CHAR) FROM `{my_db}`.`{tbl}` WHERE id IN (1, 1000) ORDER BY id"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut w_alt2 = MyWire::connect(&wire_url).await.unwrap();
+        w_alt2
+            .binlog_dump(920_005, &alt2_file, alt2_pos, HEARTBEAT_SECS)
+            .await
+            .unwrap();
+        let mut sess_alt2 = MySession {
+            no_checksum,
+            file: alt2_file.clone(),
+            tracked: [(q.clone(), vec!["id".to_string()])].into_iter().collect(),
+            raw_binlog: true,
+            ..Default::default()
+        };
+        sess_alt2.live_cols.insert(
+            q.clone(),
+            LiveColState::Exact(pre_alt2_schema.names.clone()),
+        );
+        let mut alt2_got: Vec<(i32, Option<String>)> = Vec::new();
+        for _ in 0..5 {
+            if alt2_cur >= alt2_stop_u {
+                break;
+            }
+            let out_alt2 = drain_binlog(
+                &mut w_alt2,
+                &pool,
+                &mut sess_alt2,
+                alt2_cur,
+                alt2_stop_u,
+                15,
+                16 << 20,
+                false,
+                None,
+            )
+            .await
+            .expect("drain post-ALTER ADD COLUMN JSON NOT NULL rows");
+            alt2_cur = out_alt2.id.end();
+            if let crate::logbased::window::Bodies::Replica(m) = out_alt2.bodies {
+                if let Some(tw_alt2) = m.get(&q) {
+                    for row in &tw_alt2.body().upserts {
+                        if let crate::wire::pgoutput::Cellv::Text(b) = row.view(0) {
+                            let id = std::str::from_utf8(b).unwrap().parse::<i32>().unwrap();
+                            if id == 1 || id == 1000 {
+                                let j_nn = match row.view(4) {
+                                    crate::wire::pgoutput::Cellv::Null => None,
+                                    crate::wire::pgoutput::Cellv::Text(jb) => {
+                                        Some(std::str::from_utf8(jb).unwrap().to_string())
+                                    }
+                                    other => panic!("unexpected j_nn cell: {other:?}"),
+                                };
+                                alt2_got.push((id, j_nn));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        alt2_got.sort_by_key(|r| r.0);
+        assert_eq!(
+            alt2_got, alt2_expected,
+            "ADD COLUMN j_nn JSON NOT NULL on non-empty table must match CAST(j_nn AS CHAR)"
+        );
+
         // PARTIAL_JSON rejection without mutating global server state.
         let partial_pool = sqlx::mysql::MySqlPoolOptions::new()
             .max_connections(1)
@@ -10565,6 +10783,9 @@ mod tests {
         );
 
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{tbl}`"))
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{nn_tbl}`"))
             .execute(&pool)
             .await;
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{ts_tbl}`"))
