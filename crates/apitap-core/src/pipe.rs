@@ -1509,6 +1509,7 @@ mod tests {
             fn_names_in(src, "impl<L: Loader> Pipes<L> {"),
             [
                 "open",
+                "open_with_bootstrap",
                 "for_read",
                 "len",
                 "any_framed_capable",

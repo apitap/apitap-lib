@@ -1219,8 +1219,10 @@ mod tests {
         // Temporal errors
         assert!(decode(&enc_opaque(bl::MT_DATE, &[0u8; 7])).is_err());
         assert!(decode(&enc_opaque(bl::MT_DATETIME, &(-1i64).to_le_bytes())).is_err());
-        assert!(decode(&enc_opaque(bl::MT_DATE, &pack_datetime(2024, 13, 1, 0, 0, 0, 0))).is_err());
-        assert!(decode(&enc_opaque(bl::MT_DATETIME, &pack_datetime(2024, 1, 32, 0, 0, 0, 0))).is_err());
+        // `ym = y * 13 + mo` cannot encode month 13 and the 5-bit day field cannot encode day 32;
+        // test out-of-range year (`y > 9999`) and minute (`mi > 59`) instead.
+        assert!(decode(&enc_opaque(bl::MT_DATE, &pack_datetime(10_000, 1, 1, 0, 0, 0, 0))).is_err());
+        assert!(decode(&enc_opaque(bl::MT_DATETIME, &pack_datetime(2024, 1, 1, 0, 60, 0, 0))).is_err());
         assert!(decode(&enc_opaque(bl::MT_DATETIME, &pack_datetime(2024, 1, 1, 24, 0, 0, 0))).is_err());
         assert!(decode(&enc_opaque(bl::MT_DATETIME, &pack_datetime(2024, 1, 1, 0, 0, 0, 1_000_000))).is_err());
         assert!(decode(&enc_opaque(bl::MT_TIME, &i64::MIN.to_le_bytes())).is_err());
