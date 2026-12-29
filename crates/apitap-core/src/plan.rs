@@ -219,11 +219,11 @@ fn format_col_list_budgeted(entries: &[String], list_budget: usize) -> String {
 /// Deduplicates columns by name (counting each rejected column once while
 /// preserving every distinct limit), keeps each entry strictly `name (source_type)`,
 /// writes each shared destination limit once under `Limits:`, and guarantees
-/// ` — cast them` stays inside the first 600 chars even with a ~160-char outer
-/// prefix ("invalid input: " + CDC bootstrap prefix + optional
-/// "slot group n/m (...) failed: "). When every rejection is an
-/// existing-destination mismatch, suggests Resync / altering the destination
-/// column without mentioning "cast".
+/// ` — cast them` stays inside the first 600 chars even with a ~175-char outer
+/// prefix (optional "slot group n/m (...) failed: " + CDC bootstrap prefix +
+/// `Error::InvalidInput`'s 15-char `"invalid input: "` Display prefix). When
+/// every rejection is an existing-destination mismatch, suggests Resync /
+/// altering the destination column without mentioning "cast".
 pub(crate) fn format_wire_rejection(
     cols: &[RejectedCol],
     own_prefix_chars: usize,
@@ -254,7 +254,7 @@ pub(crate) fn format_wire_rejection(
         }
     }
 
-    const CDC_OUTER_RESERVE: usize = 160;
+    const CDC_OUTER_RESERVE: usize = 175;
     const CAP: usize = 595;
     if has_cast && !has_rename {
         const LEAD: &str = "Columns its wire format can't carry: ";

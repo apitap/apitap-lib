@@ -234,7 +234,11 @@ impl BqConn {
         location: Option<String>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
             gcp_auth: GcpAuth::for_test("test-token"),
             project: project.to_string(),
             dataset: dataset.to_string(),
@@ -5827,32 +5831,35 @@ mod location_tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let Some((req_line, body)) = read_http_request(&mut sock).await else {
-                    continue;
-                };
-                log_srv.lock().unwrap().push((req_line.clone(), body));
-                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
-                    let b = format!(r#"{{"location":"{dataset_location}"}}"#);
-                    write_http_response(&mut sock, "200 OK", "", &b).await;
-                } else if req_line.starts_with("POST /projects/proj/queries ") {
-                    let b = format!(
-                        r#"{{"jobComplete":true,"jobReference":{{"jobId":"j1","location":"{dataset_location}"}},"totalRows":"1","rows":[{{"f":[{{"v":"2026-12-29T00:00:00.123456Z"}}]}}]}}"#
-                    );
-                    write_http_response(&mut sock, "200 OK", "", &b).await;
-                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
-                    let b = format!(
-                        r#"{{"jobReference":{{"jobId":"j_load","location":"{dataset_location}"}}}}"#
-                    );
-                    write_http_response(&mut sock, "200 OK", "", &b).await;
-                } else if req_line.starts_with("GET /projects/proj/jobs/j_load?location=") {
-                    write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#)
-                        .await;
-                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
-                    let hdr = format!("Location: http://127.0.0.1:{port}/upload-session-1\r\n");
-                    write_http_response(&mut sock, "200 OK", &hdr, "").await;
-                } else {
-                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
-                }
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body));
+                    if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                        let b = format!(r#"{{"location":"{dataset_location}"}}"#);
+                        write_http_response(&mut sock, "200 OK", "", &b).await;
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        let b = format!(
+                            r#"{{"jobComplete":true,"jobReference":{{"jobId":"j1","location":"{dataset_location}"}},"totalRows":"1","rows":[{{"f":[{{"v":"2026-12-29T00:00:00.123456Z"}}]}}]}}"#
+                        );
+                        write_http_response(&mut sock, "200 OK", "", &b).await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                        let b = format!(
+                            r#"{{"jobReference":{{"jobId":"j_load","location":"{dataset_location}"}}}}"#
+                        );
+                        write_http_response(&mut sock, "200 OK", "", &b).await;
+                    } else if req_line.starts_with("GET /projects/proj/jobs/j_load?location=") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#)
+                            .await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
+                        let hdr = format!("Location: http://127.0.0.1:{port}/upload-session-1\r\n");
+                        write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
             }
         });
         (base, log, handle)
@@ -6022,32 +6029,36 @@ mod location_tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let Some((req_line, body)) = read_http_request(&mut sock).await else {
-                    continue;
-                };
-                log_srv.lock().unwrap().push((req_line.clone(), body));
-                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
-                    if exists_srv.load(Ordering::SeqCst) {
+                let exists_srv = exists_srv.clone();
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body));
+                    if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                        if exists_srv.load(Ordering::SeqCst) {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", r#"{"error":{"message":"Not found: Dataset proj:ds"}}"#).await;
+                        }
+                    } else if req_line.starts_with("POST /projects/proj/datasets ") {
+                        exists_srv.store(true, Ordering::SeqCst);
                         write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/") {
+                        write_http_response(&mut sock, "404 Not Found", "", r#"{"error":{"message":"Not found: Table"}}"#).await;
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobComplete":true,"jobReference":{"jobId":"j1","location":"asia-southeast2"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T00:00:00.123456Z"}]}]}"#,
+                        )
+                        .await;
                     } else {
-                        write_http_response(&mut sock, "404 Not Found", "", r#"{"error":{"message":"Not found: Dataset proj:ds"}}"#).await;
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
                     }
-                } else if req_line.starts_with("POST /projects/proj/datasets ") {
-                    exists_srv.store(true, Ordering::SeqCst);
-                    write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
-                } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/") {
-                    write_http_response(&mut sock, "404 Not Found", "", r#"{"error":{"message":"Not found: Table"}}"#).await;
-                } else if req_line.starts_with("POST /projects/proj/queries ") {
-                    write_http_response(
-                        &mut sock,
-                        "200 OK",
-                        "",
-                        r#"{"jobComplete":true,"jobReference":{"jobId":"j1","location":"asia-southeast2"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T00:00:00.123456Z"}]}]}"#,
-                    )
-                    .await;
-                } else {
-                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
-                }
+                });
             }
         });
 
@@ -6136,43 +6147,46 @@ mod location_tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let Some((req_line, body)) = read_http_request(&mut sock).await else {
-                    continue;
-                };
-                log_srv.lock().unwrap().push((req_line.clone(), body));
-                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
-                    write_http_response(
-                        &mut sock,
-                        "403 Forbidden",
-                        "",
-                        r#"{"error":{"message":"bigquery.datasets.get denied"}}"#,
-                    )
-                    .await;
-                } else if req_line.starts_with("POST /projects/proj/queries ") {
-                    write_http_response(
-                        &mut sock,
-                        "200 OK",
-                        "",
-                        r#"{"jobComplete":true,"jobReference":{"jobId":"j_403"},"totalRows":"1","rows":[{"f":[{"v":"1"}]}]}"#,
-                    )
-                    .await;
-                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
-                    write_http_response(
-                        &mut sock,
-                        "200 OK",
-                        "",
-                        r#"{"jobReference":{"jobId":"j_403_mp"}}"#,
-                    )
-                    .await;
-                } else if req_line.starts_with("GET /projects/proj/jobs/j_403_mp ") {
-                    write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#)
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body));
+                    if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                        write_http_response(
+                            &mut sock,
+                            "403 Forbidden",
+                            "",
+                            r#"{"error":{"message":"bigquery.datasets.get denied"}}"#,
+                        )
                         .await;
-                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
-                    let hdr = format!("Location: http://127.0.0.1:{port}/upload-403\r\n");
-                    write_http_response(&mut sock, "200 OK", &hdr, "").await;
-                } else {
-                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
-                }
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_403"},"totalRows":"1","rows":[{"f":[{"v":"1"}]}]}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobReference":{"jobId":"j_403_mp"}}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("GET /projects/proj/jobs/j_403_mp ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#)
+                            .await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
+                        let hdr = format!("Location: http://127.0.0.1:{port}/upload-403\r\n");
+                        write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
             }
         });
 
@@ -6235,44 +6249,49 @@ mod location_tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let Some((req_line, body)) = read_http_request(&mut sock).await else {
-                    continue;
-                };
-                log_srv.lock().unwrap().push((req_line.clone(), body));
-                if req_line.starts_with("GET /projects/proj/datasets/ds ") {
-                    write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
-                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
-                    if mp_srv.fetch_add(1, Ordering::SeqCst) == 0 {
-                        write_http_response(&mut sock, "503 Service Unavailable", "", "backendError").await;
-                    } else {
+                let mp_srv = mp_srv.clone();
+                let res_srv = res_srv.clone();
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body));
+                    if req_line.starts_with("GET /projects/proj/datasets/ds ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"location":"asia-southeast2"}"#).await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                        if mp_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                            write_http_response(&mut sock, "503 Service Unavailable", "", "backendError").await;
+                        } else {
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "",
+                                r#"{"jobReference":{"jobId":"j_mp_ok","location":"asia-southeast2"}}"#,
+                            )
+                            .await;
+                        }
+                    } else if req_line.starts_with("GET /projects/proj/jobs/j_mp_ok?location=asia-southeast2 ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
+                        if res_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                            write_http_response(&mut sock, "503 Service Unavailable", "", "backendError").await;
+                        } else {
+                            let hdr = format!("Location: http://127.0.0.1:{port}/upload-retry\r\n");
+                            write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                        }
+                    } else if req_line.starts_with("PUT /upload-retry ") {
                         write_http_response(
                             &mut sock,
                             "200 OK",
                             "",
-                            r#"{"jobReference":{"jobId":"j_mp_ok","location":"asia-southeast2"}}"#,
+                            r#"{"jobReference":{"jobId":"j_res_ok","location":"asia-southeast2"}}"#,
                         )
                         .await;
-                    }
-                } else if req_line.starts_with("GET /projects/proj/jobs/j_mp_ok?location=asia-southeast2 ") {
-                    write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
-                } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=resumable ") {
-                    if res_srv.fetch_add(1, Ordering::SeqCst) == 0 {
-                        write_http_response(&mut sock, "503 Service Unavailable", "", "backendError").await;
                     } else {
-                        let hdr = format!("Location: http://127.0.0.1:{port}/upload-retry\r\n");
-                        write_http_response(&mut sock, "200 OK", &hdr, "").await;
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
                     }
-                } else if req_line.starts_with("PUT /upload-retry ") {
-                    write_http_response(
-                        &mut sock,
-                        "200 OK",
-                        "",
-                        r#"{"jobReference":{"jobId":"j_res_ok","location":"asia-southeast2"}}"#,
-                    )
-                    .await;
-                } else {
-                    write_http_response(&mut sock, "404 Not Found", "", "{}").await;
-                }
+                });
             }
         });
 

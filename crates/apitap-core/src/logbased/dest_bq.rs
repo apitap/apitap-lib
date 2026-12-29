@@ -3733,15 +3733,17 @@ WHEN NOT MATCHED BY TARGET AND _apitap_s._apitap_op = 'U' THEN
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = [0u8; 2048];
-                let _ = sock.read(&mut buf).await;
-                let body = r#"{"error":{"message":"Not found: Dataset proj:missing_ds"}}"#;
-                let resp = format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.shutdown().await;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"error":{"message":"Not found: Dataset proj:missing_ds"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
             }
         });
         let conn = crate::sink::bigquery::BqConn::mock_for_test(

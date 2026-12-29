@@ -751,6 +751,7 @@ mod tests {
                         resp_body.len()
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
                 });
             }
         });
@@ -1694,9 +1695,14 @@ mod tests {
                 ("apitap.watermark.mysql:db.m1", "400".into()),
                 ("apitap.watermark-cursor.mysql:db.m1", "_lsn".into()),
                 ("apitap.watermark.server-identity:mysql:db.m1", "777".into()),
+                ("apitap.watermark-cursor.server-identity:mysql:db.m1", "_lsn".into()),
                 (
                     "apitap.watermark.server-identity:mysql-cols:mysql:db.m1",
                     r#"{"cols":["id"]}"#.into(),
+                ),
+                (
+                    "apitap.watermark-cursor.server-identity:mysql-cols:mysql:db.m1",
+                    "_lsn".into(),
                 ),
             ],
         )])
@@ -1747,9 +1753,14 @@ mod tests {
                 (&*Box::leak(format!("apitap.watermark.mysql:db.{t}").into_boxed_str()), "400".into()),
                 (&*Box::leak(format!("apitap.watermark-cursor.mysql:db.{t}").into_boxed_str()), "_lsn".into()),
                 (&*Box::leak(format!("apitap.watermark.server-identity:mysql:db.{t}").into_boxed_str()), "777".into()),
+                (&*Box::leak(format!("apitap.watermark-cursor.server-identity:mysql:db.{t}").into_boxed_str()), "_lsn".into()),
                 (
                     &*Box::leak(format!("apitap.watermark.server-identity:mysql-cols:mysql:db.{t}").into_boxed_str()),
                     r#"{"cols":["id"]}"#.into(),
+                ),
+                (
+                    &*Box::leak(format!("apitap.watermark-cursor.server-identity:mysql-cols:mysql:db.{t}").into_boxed_str()),
+                    "_lsn".into(),
                 ),
             ]
         };
@@ -2138,6 +2149,7 @@ mod tests {
         assert_eq!(wm.map(|w| w.get()), Some(900));
         assert_eq!(pending.as_deref(), Some(open_mk.as_str()));
         assert!(BootstrapPendingMarker::parse_pg(pending.as_deref().unwrap()).is_some());
+        tenure.release().await;
     }
 
     #[tokio::test]

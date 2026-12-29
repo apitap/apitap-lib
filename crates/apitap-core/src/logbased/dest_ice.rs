@@ -2492,8 +2492,9 @@ mod tests {
         .to_string();
         assert!(
             bad_cpk_err.contains("bad_cpk")
-                && bad_cpk_err.contains("primary key 'd'")
-                && bad_cpk_err.contains("iceberg equality deletes support"),
+                && bad_cpk_err.contains("d (date)")
+                && bad_cpk_err.contains("Iceberg equality deletes support")
+                && bad_cpk_err.contains("primary keys"),
             "unexpected bad composite PK error: {bad_cpk_err}"
         );
 

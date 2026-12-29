@@ -54,8 +54,11 @@ pub(crate) fn client() -> reqwest::Client {
     // AWS S3 Tables, ALB, API Gateway, and cloud load balancers close idle
     // keep-alive connections at 60 s; evicting idle pooled sockets at 25 s
     // prevents reusing a server-closed socket after >60 s of Parquet uploads.
-    // Share one warm TLS 1.3 connection pool across all tables/passes when
-    // timeout env overrides are unset (preserves env-override unit tests).
+    // Share one warm TLS 1.3 connection pool across all tables/passes in
+    // production when timeout env overrides are unset. Skip the process-global
+    // pool under `#[cfg(test)]` so each `#[tokio::test]` runtime owns its own
+    // hyper pool and cannot hang waiting on a pool tied to a dropped runtime.
+    #[cfg(not(test))]
     if std::env::var("APITAP_HTTP_CONNECT_TIMEOUT").is_err()
         && std::env::var("APITAP_HTTP_READ_TIMEOUT").is_err()
     {

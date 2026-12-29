@@ -1765,7 +1765,7 @@ mod tests {
         .to_string();
         assert!(
             single.starts_with(
-                "no common wire format for mysql → this destination. Columns its wire format can't carry:"
+                "invalid input: no common wire format for mysql → this destination. Columns its wire format can't carry:"
             ),
             "{single}"
         );
@@ -1834,8 +1834,8 @@ mod tests {
             let full = format!("{cdc_prefix}{msg}");
             let first600: String = full.chars().take(600).collect();
             assert!(first600.contains(" — cast them"), "{offered:?}: {first600}");
-            assert!(!msg.contains(" more — cast them"), "{offered:?}: {msg}");
-            for c in &ten {
+            assert!(first600.contains(" more — cast them"), "{offered:?}: {first600}");
+            for c in &ten[..9] {
                 assert!(
                     first600.contains(&c.name),
                     "{offered:?} missing {} in first 600: {first600}",
