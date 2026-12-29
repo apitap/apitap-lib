@@ -75,10 +75,21 @@
 //! call and not something a scheduler can do to you by surprise.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Has a stop been asked for — by a signal, or through [`request`]?
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Has process exit been requested (e.g. container/host SIGTERM during CDC
+/// bootstrap)? Unlike [`REQUESTED`], this flag is monotonic and is NEVER
+/// cleared in production (neither by [`clear`] nor by [`Guard::install`]).
+static PROCESS_EXIT: AtomicBool = AtomicBool::new(false);
+/// Wakes callers parked in [`wait_process_exit`] when [`request_process_exit`]
+/// flips [`PROCESS_EXIT`].
+static PROCESS_EXIT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn process_exit_notify() -> &'static tokio::sync::Notify {
+    PROCESS_EXIT_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
 /// How many SIGTERMs this armed period has taken.
 ///
 /// Deliberately NOT the same thing as `REQUESTED`. An earlier version decided
@@ -139,6 +150,51 @@ pub fn request() {
 /// thread that already took the signal.
 pub fn clear() {
     REQUESTED.store(false, Ordering::Relaxed);
+}
+
+/// Signal an irreversible process exit to abort in-flight CDC initial
+/// bootstrap work safely, and also call [`request`] so active drains stop at
+/// their next safe point.
+///
+/// Unlike [`request`], this flag is never cleared by [`clear`] or
+/// [`Guard::install`]. Not intended to be called from inside a signal handler
+/// (`OnceLock` / `Notify` are not async-signal-safe); call it from host/agent
+/// shutdown code.
+pub fn request_process_exit() {
+    PROCESS_EXIT.store(true, Ordering::Release);
+    request();
+    process_exit_notify().notify_waiters();
+}
+
+/// Has irreversible process exit been requested via [`request_process_exit`]?
+pub fn process_exit_requested() -> bool {
+    PROCESS_EXIT.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub fn reset_process_exit_for_test() {
+    PROCESS_EXIT.store(false, Ordering::Release);
+}
+
+/// Wait until [`request_process_exit`] is called. Returns immediately if it
+/// has already been called.
+pub(crate) async fn wait_process_exit() {
+    if process_exit_requested() {
+        return;
+    }
+    let notify = process_exit_notify();
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if process_exit_requested() {
+            return;
+        }
+        notified.await;
+        if process_exit_requested() {
+            return;
+        }
+    }
 }
 
 extern "C" fn on_sigterm(sig: libc::c_int) {
@@ -276,6 +332,26 @@ pub(crate) mod tests {
     /// an env var. Cargo runs tests on parallel threads, so without this they
     /// would read each other's handlers and pass or fail by timing.
     pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Serializes any test that sets `PROCESS_EXIT` or `REQUESTED` and resets
+    /// both flags on acquire and drop.
+    pub(crate) struct ProcessExitTestGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl ProcessExitTestGuard {
+        pub(crate) fn acquire() -> Self {
+            let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            reset_process_exit_for_test();
+            clear();
+            Self(g)
+        }
+    }
+
+    impl Drop for ProcessExitTestGuard {
+        fn drop(&mut self) {
+            reset_process_exit_for_test();
+            clear();
+        }
+    }
 
     fn disposition() -> usize {
         unsafe {
@@ -574,5 +650,60 @@ pub(crate) mod tests {
         drop(outer);
         std::env::remove_var("APITAP_GRACEFUL_STOP");
         clear();
+    }
+
+    #[test]
+    fn process_exit_is_isolated_from_drain_request_and_survives_guard_install() {
+        let _guard = ProcessExitTestGuard::acquire();
+        std::env::set_var("APITAP_GRACEFUL_STOP", "0");
+
+        request();
+        assert!(requested());
+        assert!(!process_exit_requested());
+        clear();
+        assert!(!requested());
+        assert!(!process_exit_requested());
+
+        request_process_exit();
+        assert!(process_exit_requested());
+        assert!(requested());
+
+        clear();
+        assert!(!requested());
+        assert!(process_exit_requested(), "clear() must never reset PROCESS_EXIT");
+
+        request();
+        {
+            let _g = Guard::install();
+            assert!(!requested(), "Guard::install() clears REQUESTED");
+            assert!(
+                process_exit_requested(),
+                "Guard::install() must never reset PROCESS_EXIT"
+            );
+        }
+
+        std::env::remove_var("APITAP_GRACEFUL_STOP");
+    }
+
+    #[test]
+    fn wait_process_exit_wakes_immediately_and_on_signal() {
+        let _guard = ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let task = tokio::spawn(wait_process_exit());
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished(), "wait_process_exit must park before exit");
+            request_process_exit();
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .expect("wait_process_exit timed out")
+                .expect("wait_process_exit panicked");
+            tokio::time::timeout(std::time::Duration::from_secs(2), wait_process_exit())
+                .await
+                .expect("already-set wait_process_exit must return immediately");
+        });
     }
 }

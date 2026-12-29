@@ -598,7 +598,7 @@ pub async fn transfer(
         progress::Unit::Rows,
         0,
         |r: &TransferReport| r.rows,
-        pipeline::dispatch::single(src_url, dst_url, table, opts, None, 1),
+        pipeline::dispatch::single(src_url, dst_url, table, opts, None, 1, None),
     )
     .await
 }
@@ -621,6 +621,7 @@ pub(crate) async fn transfer_within(
     table: &str,
     opts: &TransferOptions,
     mem_denom: usize,
+    bootstrap: Option<std::sync::Arc<pipeline::BootstrapCtrl>>,
 ) -> Result<TransferReport> {
     if opts.mode == Mode::LogBased {
         return Err(Error::InvalidInput("a nested run is never a drain".into()));
@@ -637,7 +638,7 @@ pub(crate) async fn transfer_within(
         progress::Unit::Rows,
         0,
         |r: &TransferReport| r.rows,
-        pipeline::dispatch::single(src_url, dst_url, table, opts, Some(parent), mem_denom),
+        pipeline::dispatch::single(src_url, dst_url, table, opts, Some(parent), mem_denom, bootstrap),
     )
     .await
 }

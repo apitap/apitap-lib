@@ -26,7 +26,7 @@ use crate::logbased::resolve::{resolve_window, Image, Source};
 use crate::logbased::rowtext::{decode_bytea, strip_utc_offset};
 use crate::logbased::window::TableWindow;
 use crate::plan::Delivered;
-use crate::sink::iceberg::{CdcWindow, DeleteCol};
+use crate::sink::iceberg::{cdc_check_run_markers, CdcWindow, DeleteCol};
 use crate::wire::bqparquet::{ParquetEncoder, RowGroup};
 use crate::wire::pgcopy as pgc;
 use crate::wire::pgoutput::{Cell, Cellv, Tuple};
@@ -190,6 +190,14 @@ impl IceDest {
 
     pub(crate) async fn preflight_bootstrap_location(&self, dest_tables: &[&str]) -> Result<()> {
         self.store.preflight_bootstrap_location(dest_tables).await
+    }
+
+    pub(crate) async fn precheck_bootstrap_locks(
+        &self,
+        dest_tables: &[&str],
+        run: &crate::naming::RunId,
+    ) -> Result<()> {
+        self.store.precheck_bootstrap_locks(dest_tables, run).await
     }
 
     /// The drain's watermark, through the one verdict both lanes share (the
@@ -1464,6 +1472,31 @@ mod store {
             };
             if let Some(missing_t) = first_missing {
                 self.conn.preflight_glue_location(&missing_t).await?;
+            }
+            Ok(())
+        }
+
+        pub(crate) async fn precheck_bootstrap_locks(
+            &self,
+            dest_tables: &[&str],
+            run: &crate::naming::RunId,
+        ) -> Result<()> {
+            use futures::stream::StreamExt as _;
+            let conc = crate::logbased::ice_recovery::ice_meta_concurrency(
+                dest_tables.iter().copied(),
+            );
+            let results: Vec<Result<()>> = futures::stream::iter(dest_tables.iter().copied())
+                .map(|t| {
+                    let conn = self.conn.clone();
+                    let bt = bare(t).to_string();
+                    let run = run.clone();
+                    async move { cdc_check_run_markers(&conn, &bt, &run).await }
+                })
+                .buffered(conc)
+                .collect()
+                .await;
+            for r in results {
+                r?;
             }
             Ok(())
         }

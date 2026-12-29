@@ -300,6 +300,7 @@ pub(crate) async fn bootstrap<F, Fut>(
     pool: &MySqlPool,
     ctxs: &[MyCtx],
     opts: &TransferOptions,
+    ctrl: &crate::pipeline::BootstrapCtrl,
     mut full_load: F,
 ) -> Result<(
     u64,
@@ -310,6 +311,9 @@ where
     F: FnMut(String, TransferOptions) -> Fut,
     Fut: std::future::Future<Output = Result<(u64, usize)>>,
 {
+    if ctrl.is_cancelled() {
+        return Err(ctrl.cancel_error());
+    }
     mysource::precheck(pool).await?;
     // Capture each member's ordered source column list and charset signature
     // BEFORE and AFTER reading the binlog position (up to 3 attempts) so the
@@ -319,6 +323,9 @@ where
         Vec<(Vec<String>, Vec<crate::wire::mybinlog::ColCharset>)>,
     )> = None;
     for _ in 0..3 {
+        if ctrl.is_cancelled() {
+            return Err(ctrl.cancel_error());
+        }
         let mut before_cols = Vec::with_capacity(ctxs.len());
         for c in ctxs {
             let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
@@ -350,35 +357,49 @@ where
         )
     })?;
 
-    let mut out = Vec::with_capacity(ctxs.len());
-    for c in ctxs {
-        let mut o2 = opts.clone();
-        o2.mode = Mode::Replace;
-        o2.dest_table = Some(c.dest_table.clone());
-        // `slots` belongs to the CDC group, never to the bulk full-load leg
-        // (which rejects it loudly if it leaks through).
-        o2.slots = None;
-        // The changelog's clauses belong to the rebuild, not to the bulk load's
-        // table, and the per-table dicts are resolved by the caller — see
-        // `run::strip_changelog_ddl`.
-        o2.order_by_per_table.clear();
-        o2.partition_by_per_table.clear();
-        if o2.changelog {
-            o2.order_by = None;
-            o2.partition_by = None;
-        }
-        crate::progress::set_label(&c.table_arg);
-        let r = full_load(c.table_arg.clone(), o2).await.map_err(|e| {
-            Error::Transfer(format!(
-                "log_based: bootstrap of {} failed (no state written; re-run \
-                 re-bootstraps the group): {e}",
-                c.qualified
-            ))
-        })?;
-        crate::progress::table_done();
-        out.push(r);
+    match crate::logbased::run::run_bounded_bootstrap(
+        ctxs,
+        1,
+        |_idx, c| {
+            let mut o2 = opts.clone();
+            o2.mode = Mode::Replace;
+            o2.dest_table = Some(c.dest_table.clone());
+            // `slots` belongs to the CDC group, never to the bulk full-load leg
+            // (which rejects it loudly if it leaks through).
+            o2.slots = None;
+            // The changelog's clauses belong to the rebuild, not to the bulk load's
+            // table, and the per-table dicts are resolved by the caller — see
+            // `run::strip_changelog_ddl`.
+            o2.order_by_per_table.clear();
+            o2.partition_by_per_table.clear();
+            if o2.changelog {
+                o2.order_by = None;
+                o2.partition_by = None;
+            }
+            crate::progress::set_label(&c.table_arg);
+            let qualified = c.qualified.clone();
+            let fut = full_load(c.table_arg.clone(), o2);
+            async move {
+                let r = fut.await.map_err(|e| {
+                    Error::Transfer(format!(
+                        "log_based: bootstrap of {qualified} failed (no state written; re-run \
+                         re-bootstraps the group): {e}"
+                    ))
+                })?;
+                crate::progress::table_done();
+                Ok(r)
+            }
+        },
+        || ctrl.is_cancelled(),
+        || ctrl.cancel(),
+        crate::pipeline::is_bootstrap_sibling_cancel,
+    )
+    .await
+    {
+        crate::logbased::run::BoundedOutcome::Done(out) => Ok((mark, bootstrap_cols, out)),
+        crate::logbased::run::BoundedOutcome::Failed(_, e) => Err(e),
+        crate::logbased::run::BoundedOutcome::Stopped => Err(ctrl.cancel_error()),
     }
-    Ok((mark, bootstrap_cols, out))
 }
 
 /// Later runs: drain windows from `start` to the live stop-line, handing

@@ -696,6 +696,121 @@ fn negotiation_error<S: Source, K: Sink>(
     format_negotiation_error(plan.engine, &offered, &rejected)
 }
 
+pub(crate) const BOOTSTRAP_EXIT_ERR: &str = "bootstrap cancelled: process exit requested";
+
+pub(crate) fn bootstrap_exit_error() -> Error {
+    Error::Transfer(BOOTSTRAP_EXIT_ERR.into())
+}
+
+/// True for a secondary cancellation error emitted by a sibling table/worker
+/// after another table in the same bootstrap group already failed.
+pub(crate) fn is_bootstrap_sibling_cancel(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Transfer(m)
+            if m.contains("a sibling worker failed first")
+                || m.contains("a sibling table bootstrap failed first")
+    )
+}
+
+type BeforeReleaseHook = Box<
+    dyn FnOnce() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send,
+>;
+
+/// Shared cancellation and pre-release coordination for ONE CDC initial
+/// bootstrap group. Never used by bulk full loads or Resync.
+///
+/// Guarantees strict cleanup ordering on both normal bootstrap errors and
+/// process-exit shutdown:
+/// (a) cancel copy & close walsender -> (b) conditional drop_slot ->
+/// (c) release destination marker -> (d) best-effort run-id file cleanup.
+pub(crate) struct BootstrapCtrl {
+    cancelled: std::sync::atomic::AtomicBool,
+    before_release_done: tokio::sync::OnceCell<()>,
+    before_release: tokio::sync::Mutex<Option<BeforeReleaseHook>>,
+}
+
+impl BootstrapCtrl {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            before_release_done: tokio::sync::OnceCell::new(),
+            before_release: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn with_before_release<F, Fut>(hook: F) -> std::sync::Arc<Self>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        std::sync::Arc::new(Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            before_release_done: tokio::sync::OnceCell::new(),
+            before_release: tokio::sync::Mutex::new(Some(Box::new(move || Box::pin(hook())))),
+        })
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || crate::shutdown::process_exit_requested()
+    }
+
+    pub(crate) fn cancel_error(&self) -> Error {
+        if crate::shutdown::process_exit_requested() {
+            bootstrap_exit_error()
+        } else {
+            Error::Transfer(
+                "cancelled: a sibling table bootstrap failed first — its error is the one reported"
+                    .into(),
+            )
+        }
+    }
+
+    /// Execute the pre-release hook at most once; concurrent callers await
+    /// the same `OnceCell` so no sibling releases its destination marker
+    /// before the hook (walsender close + conditional `drop_slot`) finishes.
+    pub(crate) async fn run_before_release(&self) {
+        let _ = self
+            .before_release_done
+            .get_or_init(|| async {
+                let hook = self.before_release.lock().await.take();
+                if let Some(h) = hook {
+                    h().await;
+                }
+            })
+            .await;
+    }
+}
+
+/// Await an already-started publish/commit future without cancelling it
+/// unless process exit has been requested AND `grace` elapses while still
+/// in flight. Returns `Ok(val)` if the future settled, or `Err(())` if
+/// process exit was requested and `grace` expired while still unsettled.
+pub(crate) async fn await_with_shutdown_grace<F, T>(
+    fut: F,
+    grace: std::time::Duration,
+) -> std::result::Result<T, ()>
+where
+    F: Future<Output = T>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        res = &mut fut => Ok(res),
+        _ = crate::shutdown::wait_process_exit() => {
+            match tokio::time::timeout(grace, &mut fut).await {
+                Ok(res) => Ok(res),
+                Err(_) => Err(()),
+            }
+        }
+    }
+}
+
 /// The whole transfer, once: probe → negotiate → stage → fan out → count → swap.
 /// `started` is taken by the caller BEFORE connecting, so `elapsed_ms` includes
 /// connection time (as the report always has). Borrows the source so a multi-table
@@ -717,7 +832,17 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     resolve: R,
     started: std::time::Instant,
     source_id: &str,
+    bootstrap: Option<std::sync::Arc<BootstrapCtrl>>,
 ) -> Result<TransferReport> {
+    let check_bootstrap_cancel = || -> Result<()> {
+        if let Some(ctrl) = &bootstrap {
+            if ctrl.is_cancelled() {
+                return Err(ctrl.cancel_error());
+            }
+        }
+        Ok(())
+    };
+    check_bootstrap_cancel()?;
     let mut plan = src.probe(table).await?;
     // An incremental run auto-picks only a single-column key (D6); a replace
     // still splits its read on any lone integer key column.
@@ -806,11 +931,16 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         }
     }
 
+    check_bootstrap_cancel()?;
     if let Err(e) = sink.prepare(&plan, &lane, opts.durable, mode).await {
         // `prepare` announced this run before it scanned, and it did not get to
         // the point where something else makes the run visible. Take the
         // announcement back, or the next run of this table refuses over a run
         // that never started — see `Sink::release_lock`.
+        if let Some(ctrl) = &bootstrap {
+            ctrl.cancel();
+            ctrl.run_before_release().await;
+        }
         sink.release_lock().await;
         return Err(e);
     }
@@ -830,11 +960,19 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         let st2 = match sink.dest_state(&mut plan, mode, cursor, source_id).await {
             Ok(st) => st,
             Err(e) => {
+                if let Some(ctrl) = &bootstrap {
+                    ctrl.cancel();
+                    ctrl.run_before_release().await;
+                }
                 abandon_staging(&sink, table).await;
                 return Err(e);
             }
         };
         if watermark_moved(wm_read, &st2.watermark) {
+            if let Some(ctrl) = &bootstrap {
+                ctrl.cancel();
+                ctrl.run_before_release().await;
+            }
             abandon_staging(&sink, table).await;
             return Err(Error::InvalidInput(
                 "another run committed this destination between this load's \
@@ -857,6 +995,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     // loading this table — it started 4s ago` about a run that had died. The
     // e2e rig hid it by dropping the destination between cases.
     let staged = async {
+        check_bootstrap_cancel()?;
         let want = if parallel > 1 {
             parallel * profile.span_mult
         } else {
@@ -865,16 +1004,21 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         let stmts = src
             .span_stmts(table, &plan, &lane, want, delta.as_ref())
             .await?;
+        check_bootstrap_cancel()?;
         let used = resolve(stmts.len()).min(stmts.len()).max(1);
         // One crew per set: `Pipes::open` aborts the already-open loaders if
         // the k-th fails, and `run_workers` cannot resolve while any worker
         // task exists — every loader is finished or aborted inside it. That
         // ordering is what makes `discard` below run after the last write.
-        let pipes = crate::pipe::Pipes::open(used, || sink.loader()).await?;
+        let pipes =
+            crate::pipe::Pipes::open_with_bootstrap(used, bootstrap.clone(), || sink.loader())
+                .await?;
         crate::progress::set_pipes(used);
 
+        check_bootstrap_cancel()?;
         let loaded = src.run_workers(&plan, &lane, stmts, pipes, chunk).await?;
         let rows = sink.rows_staged(loaded).await?;
+        check_bootstrap_cancel()?;
         sink.finalize(rows, mode).await?;
         Ok((rows, used))
     };
@@ -899,6 +1043,10 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             // the run failed is more useful at 3am than why the cleanup did.
             // The cleanup failing is still worth a line, because it is the
             // difference between "re-run" and "drop this object first".
+            if let Some(ctrl) = &bootstrap {
+                ctrl.cancel();
+                ctrl.run_before_release().await;
+            }
             if let Err(d) = sink.discard().await {
                 crate::progress::note(&format!(
                     "could not drop this run's staging after the error below ({d}); the next run of {table} will refuse until it is removed"
@@ -1104,6 +1252,7 @@ where
                     |spans| grant.resize(spans.min(budget.min(per_table_cap))),
                     started,
                     &source_id,
+                    None,
                 )
                 .await
             }))
@@ -1844,5 +1993,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn await_with_shutdown_grace_returns_settled_or_err_on_timeout() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ok = super::await_with_shutdown_grace(
+                async { 42usize },
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+            assert_eq!(ok, Ok(42));
+
+            let timed_out = super::await_with_shutdown_grace(
+                async {
+                    crate::shutdown::request_process_exit();
+                    std::future::pending::<()>().await;
+                },
+                std::time::Duration::from_millis(20),
+            )
+            .await;
+            assert_eq!(timed_out, Err(()));
+        });
     }
 }

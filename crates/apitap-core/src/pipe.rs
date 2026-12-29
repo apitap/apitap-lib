@@ -32,17 +32,32 @@ use crate::{
 /// One set's failure latch. `claim` is its ONLY writer.
 pub(crate) struct Latch {
     failed: AtomicBool,
+    bootstrap: Option<Arc<crate::pipeline::BootstrapCtrl>>,
 }
 
 impl Latch {
     fn new() -> Arc<Self> {
+        Self::with_bootstrap(None)
+    }
+
+    fn with_bootstrap(bootstrap: Option<Arc<crate::pipeline::BootstrapCtrl>>) -> Arc<Self> {
         Arc::new(Self {
             failed: AtomicBool::new(false),
+            bootstrap,
         })
     }
 
     fn is_set(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+            || self.bootstrap.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    fn cancel_error(&self) -> Error {
+        if self.bootstrap.is_some() && crate::shutdown::process_exit_requested() {
+            crate::pipeline::bootstrap_exit_error()
+        } else {
+            cancelled()
+        }
     }
 
     /// true for exactly ONE caller per set: the task whose error is THE error.
@@ -80,7 +95,7 @@ impl Spans {
     /// stops by construction: a latched set refuses the next statement.
     pub(crate) fn next(&self) -> Result<Option<String>> {
         if self.latch.is_set() {
-            return Err(cancelled());
+            return Err(self.latch.cancel_error());
         }
         Ok(self.q.lock().unwrap().pop_front())
     }
@@ -131,7 +146,7 @@ pub(crate) struct Pipe<L: Loader> {
 impl<L: Loader> Pipe<L> {
     pub(crate) async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
         if self.latch.is_set() {
-            return Err(cancelled());
+            return Err(self.latch.cancel_error());
         }
         if self.counted {
             crate::progress::add_bytes(buf.len() as u64);
@@ -145,7 +160,7 @@ impl<L: Loader> Pipe<L> {
 
     pub(crate) async fn send_slice(&mut self, buf: &[u8]) -> Result<()> {
         if self.latch.is_set() {
-            return Err(cancelled());
+            return Err(self.latch.cancel_error());
         }
         if self.counted {
             crate::progress::add_bytes(buf.len() as u64);
@@ -162,7 +177,7 @@ impl<L: Loader> Pipe<L> {
         win: &[u8],
     ) -> Result<(usize, crate::wire::arrowcol::FramedPush)> {
         if self.latch.is_set() {
-            return Err(cancelled());
+            return Err(self.latch.cancel_error());
         }
         let r = self
             .inner
@@ -193,7 +208,7 @@ impl<L: Loader> Pipe<L> {
         f: impl FnOnce(&mut crate::wire::bqparquet::ParquetEncoder) -> Result<(u64, R)>,
     ) -> Result<R> {
         if self.latch.is_set() {
-            return Err(cancelled());
+            return Err(self.latch.cancel_error());
         }
         self.inner
             .as_mut()
@@ -203,7 +218,7 @@ impl<L: Loader> Pipe<L> {
 
     pub(crate) async fn flush_parquet_parts(&mut self) -> Result<()> {
         if self.latch.is_set() {
-            return Err(cancelled());
+            return Err(self.latch.cancel_error());
         }
         self.inner
             .as_mut()
@@ -234,7 +249,7 @@ impl<L: Loader> Pipe<L> {
                 }
             },
             Ok(Ok(_)) => {
-                let _ = inner.abort(cancelled()).await;
+                let _ = inner.abort(self.latch.cancel_error()).await;
                 Outcome::Cancelled
             }
             Ok(Err(e)) => {
@@ -428,7 +443,7 @@ async fn join_all(mut set: tokio::task::JoinSet<Outcome>, latch: &Latch) -> Resu
     match (cause, lost, saw_cancel) {
         (Some(e), _, _) => Err(e),
         (None, Some(e), _) => Err(e),
-        (None, None, true) => Err(cancelled()),
+        (None, None, true) => Err(latch.cancel_error()),
         (None, None, false) => Ok(rows),
     }
 }
@@ -456,14 +471,37 @@ pub(crate) struct Pipes<L: Loader> {
 impl<L: Loader> Pipes<L> {
     /// Bulk lane: open `n` loaders, counted. If the k-th open fails, abort the
     /// k-1 already open (D4) — dropping them would detach what they started.
-    pub(crate) async fn open<F, Fut>(n: usize, mut open: F) -> Result<Self>
+    pub(crate) async fn open<F, Fut>(n: usize, open: F) -> Result<Self>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<L>>,
     {
-        let latch = Latch::new();
+        Self::open_with_bootstrap(n, None, open).await
+    }
+
+    /// Same as [`Self::open`], additionally wiring an optional CDC bootstrap
+    /// controller into the crew's [`Latch`] so process exit or a sibling-table
+    /// failure aborts every loader cleanly.
+    pub(crate) async fn open_with_bootstrap<F, Fut>(
+        n: usize,
+        bootstrap: Option<Arc<crate::pipeline::BootstrapCtrl>>,
+        mut open: F,
+    ) -> Result<Self>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<L>>,
+    {
+        let latch = Latch::with_bootstrap(bootstrap);
         let mut pipes = Vec::with_capacity(n);
         for _ in 0..n {
+            if latch.is_set() {
+                for mut p in pipes {
+                    if let Some(l) = p.inner.take() {
+                        let _ = l.abort(latch.cancel_error()).await;
+                    }
+                }
+                return Err(latch.cancel_error());
+            }
             match open().await {
                 Ok(l) => pipes.push(Pipe {
                     inner: Some(l),
@@ -541,7 +579,7 @@ impl<L: Loader> Pipes<L> {
         match pipes.into_iter().next().unwrap().drive(body, spans).await {
             Outcome::Done(n) => Ok(n),
             Outcome::Cause(e) => Err(e),
-            Outcome::Cancelled => Err(cancelled()),
+            Outcome::Cancelled => Err(latch.cancel_error()),
         }
     }
 }
@@ -1847,5 +1885,54 @@ fn production() { tokio::spawn(async {}); }
                  a `pipe::JoinOnce` instead."
             );
         }
+    }
+
+    struct ExitTriggerBody {
+        trigger: bool,
+    }
+
+    impl PipeBody<FakeLoader> for ExitTriggerBody {
+        async fn run(self, pipe: &mut Pipe<FakeLoader>, spans: Spans) -> Result<Rows> {
+            let mut rows = 0u64;
+            while let Some(_sql) = spans.next()? {
+                pipe.send(vec![1]).await?;
+                rows += 1;
+                if self.trigger && rows == 1 {
+                    crate::shutdown::request_process_exit();
+                }
+                tokio::task::yield_now().await;
+            }
+            Ok(Rows::Own(rows))
+        }
+    }
+
+    #[test]
+    fn bootstrap_process_exit_aborts_every_loader_cleanly() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let next_id = AtomicUsize::new(0);
+            let ctrl = crate::pipeline::BootstrapCtrl::new();
+            let pipes = Pipes::open_with_bootstrap(2, Some(ctrl), || {
+                let id = next_id.fetch_add(1, SeqCst);
+                let log = log.clone();
+                async move { Ok(FakeLoader::new(id, log).finish_rows(1)) }
+            })
+            .await
+            .unwrap();
+            let spans: Vec<String> = (0..10).map(|i| format!("span-{i}")).collect();
+            let err = pipes
+                .run(spans, |i| ExitTriggerBody { trigger: i == 0 })
+                .await
+                .expect_err("process exit must abort CDC bootstrap pipes");
+            assert_eq!(err.to_string(), crate::pipeline::BOOTSTRAP_EXIT_ERR);
+            let aborts = abort_events(&log);
+            assert_eq!(aborts.len(), 2, "every loader must abort: {:?}", drain(&log));
+            assert_eq!(finish_count(&log), 0, "no loader may finish on exit");
+        });
     }
 }

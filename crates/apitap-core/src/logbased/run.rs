@@ -296,6 +296,20 @@ impl Dest {
         }
     }
 
+    /// Pre-check destination run markers across all group members before any
+    /// slot drop, publication DDL, or recovery state clear. On PG/MySQL/CH/BQ
+    /// `Tenure::acquire` already checks locks across all members up front.
+    async fn precheck_bootstrap_locks(
+        &self,
+        dest_tables: &[&str],
+        run: &crate::naming::RunId,
+    ) -> Result<()> {
+        match self {
+            Dest::Ice(d) => d.precheck_bootstrap_locks(dest_tables, run).await,
+            Dest::Pg(_) | Dest::My(_) | Dest::Ch(_) | Dest::Bq(_) => Ok(()),
+        }
+    }
+
     /// A member's watermark. Every destination reads its state row whole and
     /// hands it to `naming::cdc_watermark`, so a row the cursor lane wrote is
     /// refused here, at admission, before anything moves — never read as "no
@@ -1343,6 +1357,10 @@ async fn run_group(
             let publication = format!("{slot_owned}_pub");
             match plan {
                 ice_recovery::IceStartupPlan::NormalBootstrap => {
+                    let dest_tables: Vec<&str> =
+                        ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+                    dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
+                        .await?;
                     preflight_pg_bootstrap(&src, &dest, &ctxs).await?;
                     ensure_publication(&src, &publication, &qualified_all, &[], gencols).await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
@@ -1463,6 +1481,10 @@ async fn run_group(
                     };
                 }
                 ice_recovery::IceStartupPlan::RecoverByRecopy { reason, old_slots } => {
+                    let dest_tables: Vec<&str> =
+                        ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+                    dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
+                        .await?;
                     let clear_items: Vec<(String, String, Vec<String>)> = ctxs
                         .iter()
                         .map(|c| (c.dest_table.clone(), c.source_id.clone(), Vec::new()))
@@ -1674,6 +1696,9 @@ async fn run_group(
         // sharing the source and the destination table name could force
         // production to re-bootstrap and lose the changelog across the gap.
         let slot_owned = if have.is_empty() {
+            let dest_tables: Vec<&str> = ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+            dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
+                .await?;
             preflight_pg_bootstrap(&src, &dest, &ctxs).await?;
             slot_new.clone()
         } else {
@@ -1968,29 +1993,47 @@ async fn run_group_mysql(
         ice_group_sig: &str,
         with_ice_pending: bool,
     ) -> Result<Vec<(u64, usize)>> {
+        let dest_tables: Vec<&str> = ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+        dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
+            .await?;
+        if crate::shutdown::process_exit_requested() {
+            return Err(crate::pipeline::bootstrap_exit_error());
+        }
         preflight_my_bootstrap(dest, ctxs).await?;
         let su = src_url.to_string();
         let du = dst_url.to_string();
         let run_c = tenure.run().clone();
-        let (mark, bootstrap_cols, out) = myrun::bootstrap(pool, ctxs, opts, |table_arg, mut o2| {
-            if let Some(c) = ctxs.iter().find(|c| c.table_arg == table_arg) {
-                if !opts.changelog {
-                    if let (_, Some(ob)) = ddl_for(opts, &c.table_arg, &c.qualified) {
-                        o2.order_by = Some(ob.to_string());
+        let ctrl = crate::pipeline::BootstrapCtrl::new();
+        let ctrl_ref = &ctrl;
+        let (mark, bootstrap_cols, out) =
+            myrun::bootstrap(pool, ctxs, opts, ctrl_ref, |table_arg, mut o2| {
+                if let Some(c) = ctxs.iter().find(|c| c.table_arg == table_arg) {
+                    if !opts.changelog {
+                        if let (_, Some(ob)) = ddl_for(opts, &c.table_arg, &c.qualified) {
+                            o2.order_by = Some(ob.to_string());
+                        }
                     }
+                    dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
                 }
-                dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
-            }
-            let (su, du, r) = (su.clone(), du.clone(), run_c.clone());
-            let dest = dest.clone();
-            async move {
-                let _turn = bootstrap_turn(&dest).await;
-                let rep =
-                    Box::pin(crate::transfer_within(&r, &su, &du, &table_arg, &o2, 1)).await?;
-                Ok((rep.rows, rep.parallel))
-            }
-        })
-        .await?;
+                let (su, du, r) = (su.clone(), du.clone(), run_c.clone());
+                let dest = dest.clone();
+                let ctrl_c = ctrl.clone();
+                async move {
+                    let _turn = bootstrap_turn_cdc(&dest, &ctrl_c).await?;
+                    let rep = Box::pin(crate::transfer_within(
+                        &r,
+                        &su,
+                        &du,
+                        &table_arg,
+                        &o2,
+                        1,
+                        Some(ctrl_c),
+                    ))
+                    .await?;
+                    Ok((rep.rows, rep.parallel))
+                }
+            })
+            .await?;
         if opts.changelog {
             for c in ctxs.iter() {
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
@@ -2237,6 +2280,10 @@ async fn run_group_mysql(
                     ice_recovery::close_bootstrap_pending_strict(ice, &ice_pending_pairs).await?;
                 }
                 ice_recovery::IceStartupPlan::RecoverByRecopy { reason, .. } => {
+                    let dest_tables: Vec<&str> =
+                        ctxs.iter().map(|c| c.dest_table.as_str()).collect();
+                    dest.precheck_bootstrap_locks(&dest_tables, tenure.run())
+                        .await?;
                     let pairs: Vec<(&str, &str)> = ctxs
                         .iter()
                         .map(|c| (c.dest_table.as_str(), c.source_id.as_str()))
@@ -2872,16 +2919,189 @@ async fn existing_slots(src: &PgPool, names: &[&str]) -> Result<Vec<ExistingSlot
 /// already loads its own tables one at a time; this extends that across
 /// groups. BigQuery's loads are I/O-bound jobs and keep their fan-out
 /// (`bootstrap_lanes`), so `None` for it.
-async fn bootstrap_turn(dest: &Dest) -> Option<tokio::sync::SemaphorePermit<'static>> {
+///
+/// Interruptible by process exit so sibling `slots=N` groups parked waiting on
+/// the turn wake immediately without starting any new load.
+async fn bootstrap_turn_cdc(
+    dest: &Dest,
+    ctrl: &crate::pipeline::BootstrapCtrl,
+) -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
     static TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    if matches!(dest, Dest::Bq(_)) {
-        return None;
+    if ctrl.is_cancelled() {
+        return Err(ctrl.cancel_error());
     }
-    Some(
-        TURN.acquire()
-            .await
-            .expect("the bootstrap turn is never closed"),
+    if matches!(dest, Dest::Bq(_)) {
+        return Ok(None);
+    }
+    let permit = tokio::select! {
+        biased;
+        _ = crate::shutdown::wait_process_exit() => return Err(crate::pipeline::bootstrap_exit_error()),
+        p = TURN.acquire() => p.expect("the bootstrap turn is never closed"),
+    };
+    if ctrl.is_cancelled() {
+        drop(permit);
+        return Err(ctrl.cancel_error());
+    }
+    Ok(Some(permit))
+}
+
+pub(crate) enum BoundedOutcome<T, E> {
+    Done(Vec<T>),
+    Failed(usize, E),
+    Stopped,
+}
+
+/// Drive up to `concurrency` bootstrap items concurrently without dropping
+/// already-started sibling futures on error or stop.
+///
+/// Once any item returns `Err` or `should_stop()` becomes true, no new items
+/// are spawned, `on_error()` is invoked so siblings cancel cooperatively, and
+/// every in-flight future is awaited to completion before returning.
+pub(crate) async fn run_bounded_bootstrap<I, T, E, F, Fut, Stop, OnErr, IsSec>(
+    items: &[I],
+    concurrency: usize,
+    mut make: F,
+    should_stop: Stop,
+    on_error: OnErr,
+    is_secondary: IsSec,
+) -> BoundedOutcome<T, E>
+where
+    F: FnMut(usize, &I) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+    Stop: Fn() -> bool,
+    OnErr: Fn(),
+    IsSec: Fn(&E) -> bool,
+{
+    use futures::stream::{FuturesUnordered, StreamExt as _};
+
+    let cap = concurrency.max(1);
+    let mut inflight = FuturesUnordered::new();
+    let mut next_idx = 0usize;
+    let mut results: Vec<Option<T>> = (0..items.len()).map(|_| None).collect();
+    let mut first_err: Option<(usize, E)> = None;
+    let mut stopped = false;
+
+    loop {
+        while inflight.len() < cap && next_idx < items.len() {
+            if first_err.is_some() || should_stop() {
+                if !stopped {
+                    stopped = true;
+                    on_error();
+                }
+                break;
+            }
+            let idx = next_idx;
+            next_idx += 1;
+            let fut = make(idx, &items[idx]);
+            inflight.push(async move { (idx, fut.await) });
+        }
+        let Some((idx, res)) = inflight.next().await else {
+            break;
+        };
+        match res {
+            Ok(v) => results[idx] = Some(v),
+            Err(e) => {
+                let replace = match &first_err {
+                    None => true,
+                    Some((_, prev)) => is_secondary(prev) && !is_secondary(&e),
+                };
+                if replace {
+                    first_err = Some((idx, e));
+                }
+                if !stopped {
+                    stopped = true;
+                    on_error();
+                }
+            }
+        }
+    }
+
+    if let Some((idx, e)) = first_err {
+        return BoundedOutcome::Failed(idx, e);
+    }
+    if stopped || next_idx < items.len() {
+        return BoundedOutcome::Stopped;
+    }
+    BoundedOutcome::Done(
+        results
+            .into_iter()
+            .map(|r| r.expect("all bounded bootstrap items completed"))
+            .collect(),
     )
+}
+
+const CONDITIONAL_DROP_SLOT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '2000ms'";
+// `pg_drop_replication_slot` returns SQL `void` (not `sqlx::Decode`), so execute
+// with `.fetch_all(&mut *tx)` and check `!rows.is_empty()`.
+const CONDITIONAL_DROP_SLOT_SQL: &str = "\
+    SELECT pg_drop_replication_slot(slot_name) \
+    FROM pg_replication_slots \
+    WHERE slot_name = $1 \
+      AND confirmed_flush_lsn = $2::pg_lsn \
+      AND NOT active";
+
+async fn drop_slot_conditional_once(
+    src: &PgPool,
+    slot: &str,
+    consistent_point: &str,
+) -> std::result::Result<bool, sqlx::Error> {
+    let mut tx = src.begin().await?;
+    sqlx::query(CONDITIONAL_DROP_SLOT_TIMEOUT_SQL)
+        .execute(&mut *tx)
+        .await?;
+    let rows = sqlx::query(CONDITIONAL_DROP_SLOT_SQL)
+        .bind(slot)
+        .bind(consistent_point)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(!rows.is_empty())
+}
+
+async fn drop_slot_conditional(src: &PgPool, slot: &str, consistent_point: &str) {
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(2500), async {
+        for attempt in 0..3 {
+            match drop_slot_conditional_once(src, slot, consistent_point).await {
+                Ok(true) => break,
+                Ok(false) if attempt < 2 => {
+                    let still_ours_active: Option<bool> = sqlx::query_scalar(
+                        "SELECT active FROM pg_replication_slots \
+                         WHERE slot_name = $1 AND confirmed_flush_lsn = $2::pg_lsn",
+                    )
+                    .bind(slot)
+                    .bind(consistent_point)
+                    .fetch_optional(src)
+                    .await
+                    .ok()
+                    .flatten();
+                    if still_ours_active == Some(true) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    break;
+                }
+                Ok(false) | Err(_) => break,
+            }
+        }
+    })
+    .await;
+}
+
+async fn close_ws_and_drop_slot_conditional(
+    ws_slot: Arc<tokio::sync::Mutex<Option<Walsender>>>,
+    src: PgPool,
+    slot: String,
+    consistent_point: String,
+) {
+    if let Some(mut w) = ws_slot.lock().await.take() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            w.stop_replication(),
+        )
+        .await;
+        drop(w);
+    }
+    drop_slot_conditional(&src, &slot, &consistent_point).await;
 }
 
 /// Groups of THIS process currently on the drain side. A slots=N retry
@@ -3033,6 +3253,9 @@ async fn bootstrap_group(
     ice_pending: Option<(&str, &str)>,
 ) -> Result<Vec<(u64, usize)>> {
     let (dest, run) = (tenure.dest(), tenure.run());
+    if crate::shutdown::process_exit_requested() {
+        return Err(crate::pipeline::bootstrap_exit_error());
+    }
     // A slot with no matching state is a leftover from an aborted bootstrap —
     // start fresh (refuse if something is actively draining it).
     //
@@ -3094,6 +3317,18 @@ async fn bootstrap_group(
         .and_then(|r| r.get(2).cloned().flatten())
         .ok_or_else(|| Error::Transfer("log_based: slot creation exported no snapshot".into()))?;
     let lsn = lsn_from_string(&consistent_point)?;
+    let ws_slot = Arc::new(tokio::sync::Mutex::new(Some(ws)));
+    let ws_for_hook = ws_slot.clone();
+    let src_for_hook = src.clone();
+    let slot_for_hook = slot.to_string();
+    let cp_for_hook = consistent_point.clone();
+    let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(move || {
+        close_ws_and_drop_slot_conditional(ws_for_hook, src_for_hook, slot_for_hook, cp_for_hook)
+    });
+    if crate::shutdown::process_exit_requested() {
+        ctrl.run_before_release().await;
+        return Err(crate::pipeline::bootstrap_exit_error());
+    }
 
     // Full loads pinned to the ONE exported snapshot — every member sees the
     // same instant, so the whole group hands off gap-free. Sequential: each
@@ -3121,18 +3356,11 @@ async fn bootstrap_group(
     // inside the memory cap); the CPU-bound SQL/CH/MySQL loads stay serial. Each
     // load is an independent replace from the ONE pinned snapshot, so gap-free
     // and duplicate-free are unchanged.
-    use futures::stream::StreamExt as _;
     let concurrency = bootstrap_lanes_for(dest.bootstrap_lanes(), budget_denom);
-    let drop_slot = || async {
-        let _ = sqlx::query("SELECT pg_drop_replication_slot($1)")
-            .bind(slot)
-            .execute(src)
-            .await;
-    };
-    let loaded: Vec<Result<(u64, usize)>> = futures::stream::iter(ctxs.iter().map(|c| {
-        let pinned_url = &pinned_url;
-        let dest = &dest;
-        async move {
+    let out = match run_bounded_bootstrap(
+        ctxs,
+        concurrency,
+        |_idx, c| {
             let mut o2 = opts.clone();
             o2.mode = Mode::Replace;
             o2.dest_table = Some(c.dest_table.clone());
@@ -3149,54 +3377,66 @@ async fn bootstrap_group(
                 }
             }
             dest.tweak_bootstrap_opts(&mut o2, &c.pk_cols);
-            let _turn = bootstrap_turn(dest).await;
-            crate::progress::set_label(&c.table_arg);
-            // Divide the container budget by BOTH concurrent bootstrap lanes
-            // (e.g. BigQuery's 2-table overlap) AND any sibling draining groups.
-            let denom = bootstrap_budget_denom(concurrency, draining_groups());
-            let r = Box::pin(crate::transfer_within(
-                run,
-                pinned_url,
-                dst_url,
-                &c.table_arg,
-                &o2,
-                denom,
-            ))
-            .await?;
-            // Iceberg, ClickHouse, and BigQuery count rows live in flight during
-            // transfer_within; Postgres raw COPY passthrough and MySQL TSV relay do not.
-            if matches!(dest, Dest::Pg(_) | Dest::My(_)) && r.rows > 0 {
-                crate::progress::add_rows(r.rows);
+            let pinned_url = pinned_url.clone();
+            let dst_url = dst_url.to_string();
+            let table_arg = c.table_arg.clone();
+            let ctrl_c = ctrl.clone();
+            async move {
+                let _turn = bootstrap_turn_cdc(dest, &ctrl_c).await?;
+                crate::progress::set_label(&table_arg);
+                // Divide the container budget by BOTH concurrent bootstrap lanes
+                // (e.g. BigQuery's 2-table overlap) AND any sibling draining groups.
+                let denom = bootstrap_budget_denom(concurrency, draining_groups());
+                let r = Box::pin(crate::transfer_within(
+                    run,
+                    &pinned_url,
+                    &dst_url,
+                    &table_arg,
+                    &o2,
+                    denom,
+                    Some(ctrl_c),
+                ))
+                .await?;
+                // Iceberg, ClickHouse, and BigQuery count rows live in flight during
+                // transfer_within; Postgres raw COPY passthrough and MySQL TSV relay do not.
+                if matches!(dest, Dest::Pg(_) | Dest::My(_)) && r.rows > 0 {
+                    crate::progress::add_rows(r.rows);
+                }
+                crate::progress::table_done();
+                Ok((r.rows, r.parallel))
             }
-            crate::progress::table_done();
-            Ok((r.rows, r.parallel))
+        },
+        || ctrl.is_cancelled(),
+        || ctrl.cancel(),
+        crate::pipeline::is_bootstrap_sibling_cancel,
+    )
+    .await
+    {
+        BoundedOutcome::Done(v) => v,
+        BoundedOutcome::Failed(idx, e) => {
+            // Failed bootstrap leaves no STATE behind: close walsender and
+            // conditionally drop our slot (idempotent if a sibling's cleanup
+            // already ran it before releasing its destination marker).
+            ctrl.run_before_release().await;
+            let msg = e.to_string();
+            return Err(Error::Transfer(format_pg_bootstrap_error(
+                &ctxs[idx].qualified,
+                &msg,
+            )));
         }
-    }))
-    .buffered(concurrency)
-    .collect()
-    .await;
-    let mut out = Vec::with_capacity(ctxs.len());
-    for (c, r) in ctxs.iter().zip(loaded) {
-        match r {
-            Ok(v) => out.push(v),
-            Err(e) => {
-                // Failed bootstrap leaves no STATE behind: drop the slot;
-                // already-loaded members are plain tables the re-run replaces.
-                drop_slot().await;
-                let msg = e.to_string();
-                return Err(Error::Transfer(format_pg_bootstrap_error(
-                    &c.qualified,
-                    &msg,
-                )));
-            }
+        BoundedOutcome::Stopped => {
+            ctrl.run_before_release().await;
+            return Err(crate::pipeline::bootstrap_exit_error());
         }
-    }
+    };
     let pgsnap_marks = if !opts.changelog && !ctxs.is_empty() && matches!(dest, Dest::Ch(_)) {
         crate::logbased::pgsnap::capture_bootstrap_markers(src_url, &snapshot, ctxs, lsn).await
     } else {
         HashMap::new()
     };
-    ws.stop_replication().await.ok();
+    if let Some(mut w) = ws_slot.lock().await.take() {
+        w.stop_replication().await.ok();
+    }
 
     // Finish (cluster large targets, write the watermark) — also job-bound on
     // BigQuery, so the same bounded fan-out.
@@ -3210,7 +3450,7 @@ async fn bootstrap_group(
         for c in ctxs.iter() {
             let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
             if let Err(e) = dest.validate_changelog_ddl(&c.dest_table, pb, ob).await {
-                drop_slot().await;
+                ctrl.run_before_release().await;
                 return Err(e);
             }
         }
@@ -3228,6 +3468,7 @@ async fn bootstrap_group(
     } else {
         concurrency
     };
+    use futures::stream::StreamExt as _;
     let fins: Vec<Result<()>> =
         futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
             let extra = pgsnap_marks.get(&c.relid).cloned();
@@ -5611,5 +5852,158 @@ mod tests {
                 strip_stale_pending: vec![]
             }
         );
+    }
+
+    #[test]
+    fn bounded_bootstrap_short_circuits_without_dropping_inflight_siblings() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let items = [0usize, 1, 2, 3, 4];
+            let started = Arc::new(Mutex::new(Vec::new()));
+            let cleaned = Arc::new(Mutex::new(Vec::new()));
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let outcome = run_bounded_bootstrap(
+                &items,
+                2,
+                |_idx, &id| {
+                    let started = started.clone();
+                    let cleaned = cleaned.clone();
+                    async move {
+                        started.lock().unwrap().push(id);
+                        if id == 0 {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            return Err(Error::Transfer("table 0 real failure".into()));
+                        }
+                        if id == 1 {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            cleaned.lock().unwrap().push(id);
+                            return Err(Error::Transfer(
+                                "cancelled: a sibling table bootstrap failed first — its error is the one reported"
+                                    .into(),
+                            ));
+                        }
+                        Ok(id)
+                    }
+                },
+                || cancelled.load(std::sync::atomic::Ordering::Acquire),
+                || cancelled.store(true, std::sync::atomic::Ordering::Release),
+                crate::pipeline::is_bootstrap_sibling_cancel,
+            )
+            .await;
+
+            match outcome {
+                BoundedOutcome::Failed(idx, e) => {
+                    assert_eq!(idx, 0);
+                    assert_eq!(e.to_string(), "table 0 real failure");
+                }
+                _ => panic!("expected Failed(0, real failure)"),
+            }
+            assert_eq!(*started.lock().unwrap(), vec![0, 1], "tables 2..4 must never start");
+            assert_eq!(
+                *cleaned.lock().unwrap(),
+                vec![1],
+                "in-flight sibling future must finish cleanup before returning"
+            );
+        });
+    }
+
+    #[test]
+    fn bounded_bootstrap_stops_on_process_exit_after_draining_inflight() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let items = [0usize, 1, 2, 3];
+            let started = Arc::new(Mutex::new(Vec::new()));
+            let finished = Arc::new(Mutex::new(Vec::new()));
+            let ctrl = crate::pipeline::BootstrapCtrl::new();
+            let outcome = run_bounded_bootstrap(
+                &items,
+                2,
+                |_idx, &id| {
+                    let started = started.clone();
+                    let finished = finished.clone();
+                    async move {
+                        started.lock().unwrap().push(id);
+                        if id == 0 {
+                            crate::shutdown::request_process_exit();
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        finished.lock().unwrap().push(id);
+                        Ok::<usize, Error>(id)
+                    }
+                },
+                || ctrl.is_cancelled(),
+                || ctrl.cancel(),
+                crate::pipeline::is_bootstrap_sibling_cancel,
+            )
+            .await;
+
+            assert!(matches!(outcome, BoundedOutcome::Stopped));
+            assert_eq!(*started.lock().unwrap(), vec![0, 1], "tables 2..3 must never start");
+            let mut done = finished.lock().unwrap().clone();
+            done.sort();
+            assert_eq!(done, vec![0, 1], "both in-flight futures must finish cleanly");
+        });
+    }
+
+    #[test]
+    fn bootstrap_ctrl_runs_before_release_strictly_before_marker_release_under_concurrency() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let hook_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let log_hook = log.clone();
+            let runs_hook = hook_runs.clone();
+            let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(move || async move {
+                runs_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                log_hook.lock().unwrap().push("drop_slot_start");
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                log_hook.lock().unwrap().push("drop_slot_done");
+            });
+
+            let c1 = ctrl.clone();
+            let c2 = ctrl.clone();
+            let l1 = log.clone();
+            let l2 = log.clone();
+            let t1 = tokio::spawn(async move {
+                c1.run_before_release().await;
+                l1.lock().unwrap().push("release_marker_1");
+            });
+            let t2 = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                c2.run_before_release().await;
+                l2.lock().unwrap().push("release_marker_2");
+            });
+            t1.await.unwrap();
+            t2.await.unwrap();
+
+            assert_eq!(hook_runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let events = log.lock().unwrap().clone();
+            assert_eq!(events[0], "drop_slot_start");
+            assert_eq!(events[1], "drop_slot_done");
+            assert!(events[2..].contains(&"release_marker_1"));
+            assert!(events[2..].contains(&"release_marker_2"));
+        });
+    }
+
+    #[test]
+    fn conditional_drop_slot_sql_checks_lsn_inactive_and_timeout() {
+        assert_eq!(
+            CONDITIONAL_DROP_SLOT_TIMEOUT_SQL,
+            "SET LOCAL statement_timeout = '2000ms'"
+        );
+        assert!(CONDITIONAL_DROP_SLOT_SQL.contains("pg_drop_replication_slot(slot_name)"));
+        assert!(CONDITIONAL_DROP_SLOT_SQL.contains("slot_name = $1"));
+        assert!(CONDITIONAL_DROP_SLOT_SQL.contains("confirmed_flush_lsn = $2::pg_lsn"));
+        assert!(CONDITIONAL_DROP_SLOT_SQL.contains("AND NOT active"));
     }
 }

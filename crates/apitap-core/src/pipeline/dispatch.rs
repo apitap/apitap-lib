@@ -182,6 +182,9 @@ struct SinkCfg {
     /// True when the caller explicitly passed `parallel=N` (BigQuery keeps the
     /// text/CSV lane on explicit `parallel<=3` for legacy INT64-bool / lane tests).
     explicit_parallel: bool,
+    /// True ONLY for CDC initial bootstrap runs (`transfer_within`). Never set
+    /// for bulk full loads or Resync.
+    is_cdc_bootstrap: bool,
 }
 /// The run identity every bulk transfer mints, from the source ORIGIN.
 ///
@@ -415,19 +418,24 @@ impl DstScheme for IceTo {
     type Shared = IcebergConn;
     const BARE_DEST: bool = true;
     async fn connect(url: &str, dest_table: &str, cfg: &SinkCfg) -> Result<IcebergSink> {
-        IcebergSink::bind_with_cap(
+        let mut s = IcebergSink::bind_with_cap(
             IcebergConn::parse(url).await?,
             dest_table,
             cfg.shape,
             &cfg.run,
             cfg.explicit_parallel,
-        )
+        )?;
+        s.is_cdc_bootstrap = cfg.is_cdc_bootstrap;
+        Ok(s)
     }
     async fn shared(url: &str, _cfg: &SinkCfg) -> Result<IcebergConn> {
         IcebergConn::parse(url).await
     }
     fn bind(shared: IcebergConn, table: &str, cfg: &SinkCfg) -> Result<IcebergSink> {
-        IcebergSink::bind_with_cap(shared, table, cfg.shape, &cfg.run, cfg.explicit_parallel)
+        let mut s =
+            IcebergSink::bind_with_cap(shared, table, cfg.shape, &cfg.run, cfg.explicit_parallel)?;
+        s.is_cdc_bootstrap = cfg.is_cdc_bootstrap;
+        Ok(s)
     }
 }
 struct BqTo;
@@ -438,6 +446,7 @@ impl DstScheme for BqTo {
     async fn connect(url: &str, dest_table: &str, cfg: &SinkCfg) -> Result<BqSink> {
         let mut s = BqSink::connect(url, dest_table, cfg.shape, &cfg.run).await?;
         s.publish_empty = cfg.publish_empty;
+        s.is_cdc_bootstrap = cfg.is_cdc_bootstrap;
         s.apply_explicit_parallel(cfg.explicit_parallel);
         s.apply_cluster_by(cfg.bq_cluster_by.as_deref());
         Ok(s)
@@ -452,6 +461,7 @@ impl DstScheme for BqTo {
         let bare = table.rsplit_once('.').map_or(table, |(_, b)| b);
         let mut s = BqSink::bind(shared, bare, cfg.shape, &cfg.run)?;
         s.publish_empty = cfg.publish_empty;
+        s.is_cdc_bootstrap = cfg.is_cdc_bootstrap;
         s.apply_explicit_parallel(cfg.explicit_parallel);
         s.apply_cluster_by(cfg.bq_cluster_by.as_deref());
         Ok(s)
@@ -472,6 +482,7 @@ async fn one<S: SrcScheme, D: DstScheme>(
     started: std::time::Instant,
     parent: Option<&crate::naming::RunId>,
     denom: usize,
+    bootstrap: Option<std::sync::Arc<super::BootstrapCtrl>>,
 ) -> Result<TransferReport> {
     let dest_table = opts.dest_table.as_deref().unwrap_or(table);
     let source_id = super::source_identity(src_url, table);
@@ -508,6 +519,7 @@ async fn one<S: SrcScheme, D: DstScheme>(
         publish_empty: opts.publish_empty,
         bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
+        is_cdc_bootstrap: bootstrap.is_some(),
     };
     let (src, sink) = tokio::try_join!(
         S::connect(src_url, reader_pipes + 1),
@@ -524,6 +536,7 @@ async fn one<S: SrcScheme, D: DstScheme>(
         exact(reader_pipes),
         started,
         &source_id,
+        bootstrap,
     )
     .await
 }
@@ -560,6 +573,7 @@ async fn many<S: SrcScheme, D: DstScheme>(
         publish_empty: opts.publish_empty,
         bq_cluster_by: opts.bq_cluster_by.clone(),
         explicit_parallel: opts.parallel.is_some(),
+        is_cdc_bootstrap: false,
     };
     let src = S::connect(src_url, budget.max(fan_in_budget) + 8).await?;
     let jobs = jobs_for(&src, &sel, D::BARE_DEST).await?;
@@ -599,11 +613,12 @@ macro_rules! routes {
             src_url: &str, dst_url: &str, table: &str,
             opts: &TransferOptions, ch_ddl: ChDdl, started: std::time::Instant,
             parent: Option<&crate::naming::RunId>, denom: usize,
+            bootstrap: Option<std::sync::Arc<super::BootstrapCtrl>>,
         ) -> Result<TransferReport> {
             match (s, d) {
                 $( ($sname, $dname) =>
                     one::<$S, $D>($prof, $ov, src_url, dst_url, table, opts, ch_ddl, started,
-                                  parent, denom).await, )+
+                                  parent, denom, bootstrap).await, )+
                 (s, d) => Err(unsupported(s, d)),
             }
         }
@@ -724,6 +739,7 @@ pub(crate) async fn single(
     opts: &TransferOptions,
     parent: Option<&crate::naming::RunId>,
     denom: usize,
+    bootstrap: Option<std::sync::Arc<super::BootstrapCtrl>>,
 ) -> Result<TransferReport> {
     let started = std::time::Instant::now();
     let src_scheme = norm(src_url.split("://").next().unwrap_or(""));
@@ -731,6 +747,7 @@ pub(crate) async fn single(
     let ch_ddl = ChDdl::from_opts(opts, dst_scheme == "clickhouse")?;
     route_single(
         src_scheme, dst_scheme, src_url, dst_url, table, opts, ch_ddl, started, parent, denom,
+        bootstrap,
     )
     .await
 }

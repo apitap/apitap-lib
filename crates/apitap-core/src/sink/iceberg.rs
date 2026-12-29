@@ -2675,6 +2675,13 @@ pub(crate) struct IcebergSink {
     /// The table this run created (its uuid): a run that fails before any
     /// snapshot takes it back (round I D4 — readers met a schema-only table).
     created: Option<uuid::Uuid>,
+    /// True ONLY for CDC initial bootstrap runs (`transfer_within`). Never set
+    /// for bulk full loads or Resync.
+    pub(crate) is_cdc_bootstrap: bool,
+    /// Set when a CDC bootstrap commit ends with an unknown outcome (including
+    /// shutdown grace expiry) so `discard()` leaves files, table, and marker
+    /// untouched.
+    commit_unknown: std::sync::atomic::AtomicBool,
 }
 
 impl IcebergSink {
@@ -2732,6 +2739,8 @@ impl IcebergSink {
             seeded: None,
             stored_tie: None,
             created: None,
+            is_cdc_bootstrap: false,
+            commit_unknown: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2775,10 +2784,33 @@ impl IcebergSink {
     /// next run's refusal rather than turned into a failure of this one.
     async fn release(&self) {
         let a = self.announced.lock().expect("announcement").take();
-        if let (Some(a), true) = (a, self.s3.is_some()) {
-            if let Err(a) = crate::guard::release(&self.guard(), a).await {
+        if let Some(a) = a {
+            if self.s3.is_some() {
+                if let Err(a) = crate::guard::release(&self.guard(), a).await {
+                    a.abandon();
+                }
+            } else {
                 a.abandon();
             }
+        }
+    }
+
+    async fn release_bounded(&self, limit: std::time::Duration) {
+        let a = self.announced.lock().expect("announcement").take();
+        if let Some(a) = a {
+            if self.s3.is_some() {
+                if let Err(a) = crate::guard::release_with_timeout(&self.guard(), a, limit).await {
+                    a.abandon();
+                }
+            } else {
+                a.abandon();
+            }
+        }
+    }
+
+    fn keep_announcement_for_uncertain_publish(&self) {
+        if let Some(a) = self.announced.lock().expect("announcement").take() {
+            a.keep_for_uncertain_publish();
         }
     }
 
@@ -3653,10 +3685,18 @@ impl crate::sink::Sink for IcebergSink {
     /// objects are swept on the same pass: no snapshot references them, so
     /// they are bytes nobody can reach and everybody pays for.
     async fn release_lock(&self) {
-        self.release().await;
+        if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
+            self.release_bounded(std::time::Duration::from_millis(2500))
+                .await;
+        } else {
+            self.release().await;
+        }
     }
 
     async fn discard(&self) -> Result<()> {
+        if self.commit_unknown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let Some(s3) = self.s3.clone() else {
             return Ok(()); // prepare never got as far as binding storage
         };
@@ -3664,8 +3704,34 @@ impl crate::sink::Sink for IcebergSink {
         // run's data/delete-file uploads all carry its run id under data/, and
         // an incomplete one has no completed object for `sweep` to reach.
         let prefix = format!("{}data/{}-", self.key_prefix, self.run_id);
-        s3.abort_stale_uploads(&prefix).await;
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
+        if self.is_cdc_bootstrap {
+            if crate::shutdown::process_exit_requested() {
+                // Skip `drop_table` on shutdown: an empty 0-snapshot table is
+                // harmless, and skipping guarantees we never drop a table out
+                // from under a new agent after releasing the marker.
+                self.release_bounded(std::time::Duration::from_millis(2500))
+                    .await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(2500), async {
+                    s3.abort_stale_uploads(&prefix).await;
+                    sweep(&s3, &files).await;
+                })
+                .await;
+                return Ok(());
+            }
+            if let Some(uuid) = self.created {
+                if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
+                    if m.metadata.uuid() == uuid && m.metadata.snapshots().next().is_none() {
+                        let _ = self.conn.drop_table(&self.table).await;
+                    }
+                }
+            }
+            self.release().await;
+            s3.abort_stale_uploads(&prefix).await;
+            sweep(&s3, &files).await;
+            return Ok(());
+        }
+        s3.abort_stale_uploads(&prefix).await;
         sweep(&s3, &files).await;
         if let Some(uuid) = self.created {
             // Still ours (same uuid) and zero snapshots (ruling 6): this
@@ -3685,12 +3751,59 @@ impl crate::sink::Sink for IcebergSink {
         let s3 = self.s3.clone().expect("prepare ran");
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
         if rows == 0 {
+            if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
+                self.release_bounded(std::time::Duration::from_millis(2500))
+                    .await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(2500),
+                    sweep(&s3, &files),
+                )
+                .await;
+                return Ok(());
+            }
             sweep(&s3, &files).await;
             if matches!(mode, Mode::Append | Mode::Merge) {
                 self.store_seeded_watermark().await;
             }
             self.release().await;
             return Ok(());
+        }
+        if self.is_cdc_bootstrap {
+            let commit_res = crate::pipeline::await_with_shutdown_grace(
+                self.commit(&s3, &files, mode),
+                std::time::Duration::from_secs(4),
+            )
+            .await
+            .unwrap_or_else(|()| {
+                Ok(CommitEnd::Unknown(crate::pipeline::bootstrap_exit_error()))
+            });
+            return match commit_res {
+                Ok(CommitEnd::Done) => {
+                    if crate::shutdown::process_exit_requested() {
+                        self.release_bounded(std::time::Duration::from_millis(2500))
+                            .await;
+                    } else {
+                        self.release().await;
+                    }
+                    Ok(())
+                }
+                Ok(CommitEnd::Unknown(e)) => {
+                    // The catalog might have landed the snapshot (or shutdown
+                    // grace expired while commit was still in flight): keep the
+                    // marker and skip sweeping so a live table cannot corrupt.
+                    self.commit_unknown.store(true, Ordering::Release);
+                    self.keep_announcement_for_uncertain_publish();
+                    Err(e)
+                }
+                Err(e) => {
+                    // Definite failure: restore `files` and keep the marker so
+                    // `pipeline::run` runs `ctrl.run_before_release()` strictly
+                    // BEFORE `discard()` drops any 0-snapshot table, releases
+                    // the marker, and sweeps `files`.
+                    *self.done.lock().expect("done list") = files;
+                    Err(e)
+                }
+            };
         }
         let out = match self.commit(&s3, &files, mode).await {
             Ok(CommitEnd::Done) => Ok(()),
@@ -4569,6 +4682,36 @@ pub(crate) async fn cdc_load_table(
     table: &str,
 ) -> Result<Option<LoadedTable>> {
     conn.load_table(table).await
+}
+
+/// Pre-check an Iceberg table's run markers (`metadata/apitap-runs/` or
+/// `apitap.run.*` catalog properties) using `guard::check_peers`. Returns
+/// `Ok(())` when the table does not exist yet or has no blocking peer markers.
+pub(crate) async fn cdc_check_run_markers(
+    conn: &IcebergConn,
+    table: &str,
+    run: &crate::naming::RunId,
+) -> Result<()> {
+    let bare = table.rsplit_once('.').map_or(table, |(_, t)| t);
+    let Some(loaded) = conn.load_table(bare).await? else {
+        return Ok(());
+    };
+    let (s3, _location, key_prefix, s3_tables_managed) =
+        storage_for(conn, &loaded.metadata, &loaded.vended)?;
+    let label = format!("{}.{}", conn.namespace_display(), bare);
+    let backend = if s3_tables_managed {
+        IceGuardBackend::CatalogProperties {
+            conn: conn.clone(),
+            table: bare.to_string(),
+        }
+    } else {
+        IceGuardBackend::ObjectStore {
+            s3,
+            prefix: format!("{key_prefix}metadata/apitap-runs/"),
+        }
+    };
+    let guard = IceGuard { backend, label };
+    crate::guard::check_peers(&guard, bare, run, crate::guard::Mine::Keep).await
 }
 
 pub(crate) fn cdc_state_from_meta(
@@ -9854,5 +9997,416 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_simple_ice_mock(
+        table_exists: HashMap<String, bool>,
+        initial_s3: HashMap<String, Vec<u8>>,
+        commit_504_then_reload_500: bool,
+    ) -> (
+        String,
+        Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        Arc<Mutex<Vec<String>>>,
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_port = s3_listener.local_addr().unwrap().port();
+        let s3_objs = Arc::new(Mutex::new(initial_s3));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s3_objs_srv = s3_objs.clone();
+        let s3_events = events.clone();
+        let s3_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = s3_listener.accept().await {
+                let objs = s3_objs_srv.clone();
+                let ev = s3_events.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, query) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    let key = path.trim_start_matches('/');
+                    match req.method.as_str() {
+                        "GET" if query.contains("uploads") => {
+                            let xml = b"<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>";
+                            write_http_resp(&mut sock, "200 OK", &[], xml).await;
+                        }
+                        "GET" if query.contains("list-type=2") => {
+                            let prefix = query
+                                .split('&')
+                                .find_map(|p| p.strip_prefix("prefix="))
+                                .and_then(|v| dec(v).ok())
+                                .unwrap_or_default();
+                            let bkt = key.trim_end_matches('/');
+                            let full_prefix = format!("{bkt}/{prefix}");
+                            let keys: Vec<String> = objs
+                                .lock()
+                                .unwrap()
+                                .keys()
+                                .filter(|k| k.starts_with(&full_prefix))
+                                .map(|k| {
+                                    k.strip_prefix(&format!("{bkt}/")).unwrap_or(k).to_string()
+                                })
+                                .collect();
+                            let mut xml =
+                                String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                            for k in keys {
+                                xml.push_str(&format!("<Contents><Key>{k}</Key></Contents>"));
+                            }
+                            xml.push_str("</ListBucketResult>");
+                            write_http_resp(&mut sock, "200 OK", &[], xml.as_bytes()).await;
+                        }
+                        "PUT" => {
+                            ev.lock().unwrap().push(format!("S3 PUT {key}"));
+                            objs.lock().unwrap().insert(key.to_string(), req.body);
+                            write_http_resp(
+                                &mut sock,
+                                "200 OK",
+                                &[("ETag", "\"mock-etag\"")],
+                                b"",
+                            )
+                            .await;
+                        }
+                        "DELETE" => {
+                            ev.lock().unwrap().push(format!("S3 DELETE {key}"));
+                            objs.lock().unwrap().remove(key);
+                            write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                        }
+                        _ => {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cat_port = cat_listener.local_addr().unwrap().port();
+        let tables = Arc::new(Mutex::new(table_exists));
+        let saw_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tables_srv = tables.clone();
+        let cat_events = events.clone();
+        let saw_srv = saw_commit.clone();
+        let cat_task = tokio::spawn(async move {
+            let uuid = "11111111-2222-3333-4444-555555555555";
+            let s3_ep = format!("http://127.0.0.1:{s3_port}");
+            while let Ok((mut sock, _)) = cat_listener.accept().await {
+                let tables = tables_srv.clone();
+                let ev = cat_events.clone();
+                let saw = saw_srv.clone();
+                let s3_ep = s3_ep.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req(&mut sock).await else {
+                        return;
+                    };
+                    let (path, _) = req
+                        .target
+                        .split_once('?')
+                        .unwrap_or((req.target.as_str(), ""));
+                    if req.method == "GET" && path.ends_with("/v1/config") {
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            b"{\"overrides\":{},\"defaults\":{}}",
+                        )
+                        .await;
+                    } else if req.method == "GET" && path.ends_with("/namespaces/analytics") {
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            b"{\"namespace\":[\"analytics\"]}",
+                        )
+                        .await;
+                    } else if req.method == "POST" && path.ends_with("/tables") {
+                        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let tname = v["name"].as_str().unwrap_or("orders").to_string();
+                        tables.lock().unwrap().insert(tname.clone(), true);
+                        let loc = format!("s3://my-bkt/wh/{tname}");
+                        let resp = serde_json::json!({
+                            "metadata": make_table_metadata_json(&loc, uuid, &[], None, &HashMap::new()),
+                            "config": {
+                                "s3.endpoint": s3_ep,
+                                "s3.access-key-id": "AK",
+                                "s3.secret-access-key": "SK",
+                                "client.region": "us-east-1"
+                            }
+                        })
+                        .to_string();
+                        write_http_resp(
+                            &mut sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json")],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else if let Some(tname) = path.rsplit("/tables/").next() {
+                        if path.contains("/tables/") {
+                            match req.method.as_str() {
+                                "GET" => {
+                                    if commit_504_then_reload_500 && saw.load(Ordering::SeqCst) {
+                                        write_http_resp(&mut sock, "500 Internal Server Error", &[], b"{}").await;
+                                        return;
+                                    }
+                                    let exists = tables.lock().unwrap().get(tname).copied().unwrap_or(false);
+                                    if !exists {
+                                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                                        return;
+                                    }
+                                    let loc = format!("s3://my-bkt/wh/{tname}");
+                                    let resp = serde_json::json!({
+                                        "metadata": make_table_metadata_json(&loc, uuid, &[], None, &HashMap::new()),
+                                        "config": {
+                                            "s3.endpoint": s3_ep,
+                                            "s3.access-key-id": "AK",
+                                            "s3.secret-access-key": "SK",
+                                            "client.region": "us-east-1"
+                                        }
+                                    })
+                                    .to_string();
+                                    write_http_resp(
+                                        &mut sock,
+                                        "200 OK",
+                                        &[("Content-Type", "application/json")],
+                                        resp.as_bytes(),
+                                    )
+                                    .await;
+                                }
+                                "POST" => {
+                                    saw.store(true, Ordering::SeqCst);
+                                    if commit_504_then_reload_500 {
+                                        write_http_resp(&mut sock, "504 Gateway Timeout", &[], b"{}").await;
+                                    } else {
+                                        let loc = format!("s3://my-bkt/wh/{tname}");
+                                        let resp = serde_json::json!({
+                                            "metadata": make_table_metadata_json(&loc, uuid, &[], None, &HashMap::new())
+                                        })
+                                        .to_string();
+                                        write_http_resp(
+                                            &mut sock,
+                                            "200 OK",
+                                            &[("Content-Type", "application/json")],
+                                            resp.as_bytes(),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                "DELETE" => {
+                                    ev.lock().unwrap().push(format!("CAT DELETE {path}"));
+                                    tables.lock().unwrap().remove(tname);
+                                    write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                                }
+                                _ => write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await,
+                            }
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                        }
+                    } else {
+                        write_http_resp(&mut sock, "404 Not Found", &[], b"{}").await;
+                    }
+                });
+            }
+        });
+
+        let url = format!("iceberg://127.0.0.1:{cat_port}/analytics?base=iceberg");
+        (url, s3_objs, events, saw_commit, cat_task, s3_task)
+    }
+
+    fn simple_ice_plan_and_lane() -> (TablePlan, Lane) {
+        use crate::plan::{ColumnPlan, LaneCol};
+        let plan = TablePlan {
+            engine: "postgres",
+            cols: vec![
+                ColumnPlan {
+                    name: "id".into(),
+                    nullable: false,
+                    int_pk: true,
+                    native_ddl: None,
+                    udt: "int8".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+                ColumnPlan {
+                    name: "name".into(),
+                    nullable: true,
+                    int_pk: false,
+                    native_ddl: None,
+                    udt: "text".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+            ],
+            pk_cols: vec!["id".into()],
+            cursor: Some("id".into()),
+            cursor_col: None,
+            pg_rel: None,
+        };
+        let lane = Lane {
+            format: WireFormat::PgCopyBinary,
+            cols: vec![
+                LaneCol {
+                    delivered: Delivered::Int {
+                        bytes: 8,
+                        unsigned: false,
+                    },
+                    select: "\"id\"".into(),
+                },
+                LaneCol {
+                    delivered: Delivered::Text,
+                    select: "\"name\"".into(),
+                },
+            ],
+            raw_frames: false,
+            push_where: None,
+        };
+        (plan, lane)
+    }
+
+    #[test]
+    fn cdc_bootstrap_shutdown_discard_skips_drop_table_and_releases_marker_before_sweep() {
+        use crate::sink::{Loader, Sink};
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (url, _s3_objs, events, _saw_commit, cat_task, s3_task) =
+                spawn_simple_ice_mock(HashMap::new(), HashMap::new(), false).await;
+            let conn = IcebergConn::parse(&url).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+            let shape = crate::pipeline::PipeShape {
+                chunk: 64 << 10,
+                row_group: RowGroup::Mib8,
+                pipes: 1,
+            };
+            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+            sink.is_cdc_bootstrap = true;
+            let (plan, lane) = simple_ice_plan_and_lane();
+            sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+            assert!(sink.created.is_some(), "prepare must record created table uuid");
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
+
+            crate::shutdown::request_process_exit();
+            sink.discard().await.unwrap();
+
+            let ev = events.lock().unwrap().clone();
+            assert!(
+                !ev.iter().any(|e| e.starts_with("CAT DELETE")),
+                "shutdown discard must skip drop_table: {ev:?}"
+            );
+            let marker_del = ev
+                .iter()
+                .position(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/"))
+                .expect("marker delete must run");
+            let data_del = ev
+                .iter()
+                .position(|e| e.starts_with("S3 DELETE ") && e.contains("/data/"))
+                .expect("data sweep must run");
+            assert!(
+                marker_del < data_del,
+                "marker release must precede data sweep: {ev:?}"
+            );
+
+            cat_task.abort();
+            s3_task.abort();
+        });
+    }
+
+    #[tokio::test]
+    async fn cdc_bootstrap_commit_unknown_and_shutdown_grace_never_sweep_or_release_marker() {
+        use crate::sink::{Loader, Sink};
+        let (url, s3_objs, events, saw_commit, cat_task, s3_task) =
+            spawn_simple_ice_mock(HashMap::new(), HashMap::new(), true).await;
+        let conn = IcebergConn::parse(&url).await.unwrap();
+        let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+        let shape = crate::pipeline::PipeShape {
+            chunk: 64 << 10,
+            row_group: RowGroup::Mib8,
+            pipes: 1,
+        };
+        let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+        sink.is_cdc_bootstrap = true;
+        let (plan, lane) = simple_ice_plan_and_lane();
+        sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+        let mut loader = sink.loader().await.unwrap();
+        loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+        assert_eq!(loader.finish().await.unwrap(), 1);
+
+        let err = sink
+            .finalize(1, Mode::Replace)
+            .await
+            .expect_err("ambiguous 504 + failing reload must return Err");
+        assert!(!err.to_string().is_empty());
+        assert!(saw_commit.load(Ordering::SeqCst));
+        sink.discard().await.unwrap();
+
+        let ev = events.lock().unwrap().clone();
+        assert!(
+            !ev.iter().any(|e| e.starts_with("CAT DELETE")),
+            "unknown commit must never drop table: {ev:?}"
+        );
+        assert!(
+            !ev.iter().any(|e| e.starts_with("S3 DELETE")),
+            "unknown commit must never sweep data or release marker: {ev:?}"
+        );
+        let objs = s3_objs.lock().unwrap();
+        assert!(objs.keys().any(|k| k.contains("metadata/apitap-runs/")));
+        assert!(objs.keys().any(|k| k.ends_with(".parquet")));
+
+        cat_task.abort();
+        s3_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cdc_check_run_markers_refuses_locked_table_and_passes_missing_or_clean() {
+        let mut tables = HashMap::new();
+        tables.insert("t1".to_string(), true);
+        tables.insert("t2".to_string(), false);
+        tables.insert("t3".to_string(), true);
+        let other = crate::naming::RunId::mint_drain("other-src");
+        let blocker = crate::naming::artifact_ident_run(
+            "t3",
+            crate::naming::Artifact::Staging,
+            crate::naming::ROOMY,
+            &other,
+        );
+        let marker_key = format!("my-bkt/wh/t3/metadata/apitap-runs/{blocker}");
+        let mut initial_s3 = HashMap::new();
+        initial_s3.insert(marker_key.clone(), b"held".to_vec());
+
+        let (url, s3_objs, _events, _saw_commit, cat_task, s3_task) =
+            spawn_simple_ice_mock(tables, initial_s3, false).await;
+        let store = crate::logbased::dest_ice::IceStore::connect(&url).await.unwrap();
+        let run = crate::naming::RunId::mint_drain("this-src");
+
+        let err = store
+            .precheck_bootstrap_locks(&["t1", "t2", "t3"], &run)
+            .await
+            .expect_err("locked t3 must refuse before any copy");
+        assert!(
+            matches!(err, Error::Locked(_)),
+            "expected Error::Locked, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("t3") && msg.contains(&blocker), "{msg}");
+
+        s3_objs.lock().unwrap().remove(&marker_key);
+        store
+            .precheck_bootstrap_locks(&["t1", "t2", "t3"], &run)
+            .await
+            .expect("clean/missing tables must pass precheck");
+
+        cat_task.abort();
+        s3_task.abort();
     }
 }

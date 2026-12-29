@@ -125,6 +125,18 @@ impl Announced {
         );
     }
 
+    /// Intentionally keep this run's markers in place because a commit or
+    /// publish may still be running or may have landed server-side. Consumes
+    /// the announcement without dropping markers or tripping the drop assert.
+    pub(crate) fn keep_for_uncertain_publish(mut self) {
+        self.done = true;
+        eprintln!(
+            "apitap: {}: keeping {} — publish outcome is uncertain; the next run will see it",
+            self.key,
+            self.names.join(", ")
+        );
+    }
+
     pub(crate) fn names(&self) -> &[String] {
         &self.names
     }
@@ -268,6 +280,44 @@ pub(crate) async fn release(
     for n in &a.names {
         if s.drop_object(n).await.is_err() {
             all = false;
+        }
+    }
+    if !all {
+        return Err(a);
+    }
+    a.done = true;
+    Ok(Released {
+        key: a.key.clone(),
+        token: a.token.clone(),
+        _priv: (),
+    })
+}
+
+/// Drop this run's markers within `limit`. Keeps `a` outside the timeout so a
+/// slow drop never drops an unreleased [`Announced`] (which would trip its
+/// debug assertion); returns `Err(a)` when any drop fails or times out.
+pub(crate) async fn release_with_timeout(
+    s: &dyn GuardStore,
+    mut a: Announced,
+    limit: std::time::Duration,
+) -> std::result::Result<Released, Announced> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut all = true;
+    for n in &a.names {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            all = false;
+            break;
+        }
+        match tokio::time::timeout(rem, s.drop_object(n)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                all = false;
+            }
+            Err(_) => {
+                all = false;
+                break;
+            }
         }
     }
     if !all {
@@ -677,5 +727,74 @@ mod tests {
             deciding, allowed,
             "guard decisions outside guard.rs must match the shrinking allow-list exactly"
         );
+    }
+
+    struct SlowDropStore {
+        inner: FakeStore,
+        drop_delay: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl GuardStore for SlowDropStore {
+        fn limit(&self) -> usize {
+            self.inner.limit()
+        }
+        fn dest_label(&self, bare: &str) -> String {
+            self.inner.dest_label(bare)
+        }
+        async fn list(&self, bare: &str, kinds: &[Artifact]) -> Result<Vec<Listed>> {
+            self.inner.list(bare, kinds).await
+        }
+        async fn create_marker(&self, raw: &str) -> Result<()> {
+            self.inner.create_marker(raw).await
+        }
+        async fn drop_object(&self, raw: &str) -> Result<()> {
+            tokio::time::sleep(self.drop_delay).await;
+            self.inner.drop_object(raw).await
+        }
+        async fn lease_get(&self, key: &str, token: &str) -> Result<Option<Lease>> {
+            self.inner.lease_get(key, token).await
+        }
+        async fn lease_claim(&self, key: &str, token: &str) -> Result<Claim> {
+            self.inner.lease_claim(key, token).await
+        }
+        async fn lease_close(&self, proof: Released) {
+            self.inner.lease_close(proof).await;
+        }
+    }
+
+    #[test]
+    fn release_with_timeout_returns_announcement_on_timeout_for_clean_abandon() {
+        rt().block_on(async {
+            let run = RunId::mint_drain("postgres://h/db");
+            let (lock, marker) = names_of(&run);
+            let s = SlowDropStore {
+                inner: FakeStore::default(),
+                drop_delay: std::time::Duration::from_millis(120),
+            };
+            let a = announce(&s, "orders", &run).await.unwrap();
+            let back = release_with_timeout(&s, a, std::time::Duration::from_millis(20))
+                .await
+                .expect_err("slow drop must time out and return announcement");
+            assert!(s.inner.has(&lock));
+            assert!(s.inner.has(&marker));
+            back.abandon();
+            assert!(s.inner.has(&lock));
+            assert!(s.inner.has(&marker));
+        });
+    }
+
+    #[test]
+    fn keep_for_uncertain_publish_consumes_announcement_without_dropping_markers() {
+        rt().block_on(async {
+            let run = RunId::mint_drain("postgres://h/db");
+            let (lock, marker) = names_of(&run);
+            let s = FakeStore::default();
+            let a = announce(&s, "orders", &run).await.unwrap();
+            a.keep_for_uncertain_publish();
+            assert!(s.has(&lock));
+            assert!(s.has(&marker));
+            assert_eq!(s.count("drop "), 0);
+        });
     }
 }
