@@ -295,11 +295,11 @@ fn format_limits_budgeted(limits: &[&str], budget: usize) -> String {
 /// preserving every distinct limit), keeps each entry strictly `name (source_type)`,
 /// writes each shared destination limit once under `Limits:`, and guarantees
 /// the ENTIRE message (including the column list, marker, full advice, and
-/// `Limits: ...`) fits inside 600 chars even with a ~175-char outer prefix
-/// (optional "slot group n/m (...) failed: " + CDC bootstrap prefix +
-/// `Error::InvalidInput`'s 15-char `"invalid input: "` Display prefix). When
-/// every rejection is an existing-destination mismatch, suggests Resync /
-/// altering the destination column without mentioning "cast".
+/// `Limits: ...`) fits inside 2000 chars (`WIRE_REJECTION_MAX_CHARS = 2000`)
+/// even with a ~175-char outer prefix (optional "slot group n/m (...) failed: "
+/// + CDC bootstrap prefix + `Error::InvalidInput`'s 15-char `"invalid input: "`
+/// Display prefix). When every rejection is an existing-destination mismatch,
+/// suggests Resync / altering the destination column without mentioning "cast".
 pub(crate) fn format_wire_rejection(
     cols: &[RejectedCol],
     own_prefix_chars: usize,
@@ -388,7 +388,7 @@ pub(crate) fn format_wire_rejection(
     };
 
     const CDC_OUTER_RESERVE: usize = 175;
-    const CAP: usize = 600;
+    const CAP: usize = 2000;
     const MIN_COL_BUDGET: usize = 60;
     // ". Limits: " (10 chars) + "." (1 char) = 11 chars.
     const LIMITS_OVERHEAD: usize = 11;
@@ -1159,7 +1159,7 @@ mod auto_cursor_tests {
         );
         assert!(mixed.contains("Columns its wire format can't carry: order-id (bigint), amt (decimal(40,2)) — cast or rename them"), "{mixed}");
 
-        // 10 realistic columns with 175-char outer CDC prefix fit ENTIRE message (advice + Limits:) inside 600 chars.
+        // 10 realistic columns with 175-char outer CDC prefix fit completely (advice + Limits:) inside 2000 chars.
         let ten: Vec<super::RejectedCol> = [
             ("total_amount_usd", "decimal(40,2)"),
             ("net_tax_rate", "decimal(50,6)"),
@@ -1178,28 +1178,29 @@ mod auto_cursor_tests {
         let cdc_prefix = "slot group 1/2 (public.orders_1) failed: invalid input: log_based: bootstrap of 'public.financial_transactions' failed (no state written; retry re-bootstraps): ";
         assert_eq!(cdc_prefix.chars().count(), 160);
         let msg10 = super::format_wire_rejection(&ten, "BigQuery: ".chars().count(), "");
-        assert!(175 + "BigQuery: ".chars().count() + msg10.chars().count() <= 600, "{msg10}");
+        assert!(175 + "BigQuery: ".chars().count() + msg10.chars().count() <= 2000, "{msg10}");
         let full10 = format!("{cdc_prefix}BigQuery: {msg10}");
-        assert!(full10.chars().count() <= 600, "{full10}");
-        assert!(full10.contains(" more — cast them"), "{full10}");
-        assert!(full10.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{full10}");
+        assert!(full10.chars().count() <= 2000, "{full10}");
+        assert!(!msg10.contains(" more — cast them"), "{msg10}");
+        assert!(full10.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{full10}");
         assert!(full10.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{full10}");
-        for c in &ten[..6] {
+        for c in &ten {
             assert!(full10.contains(&c.name), "missing {}: {full10}", c.name);
         }
 
-        // 25 columns truncate before ` — cast them`, keeping ENTIRE message strictly within 600 chars.
-        let many: Vec<super::RejectedCol> = (0..25)
-            .map(|i| super::RejectedCol::cast(format!("very_long_column_name_{i:02}"), "decimal(45,2)", "DECIMAL up to 38 digits"))
+        // 120 columns truncate before ` — cast them`, keeping ENTIRE message strictly within 2000 chars.
+        let many: Vec<super::RejectedCol> = (0..120)
+            .map(|i| super::RejectedCol::cast(format!("very_long_column_name_{i:03}"), "decimal(45,2)", "DECIMAL up to 38 digits"))
             .collect();
-        let msg25 = super::format_wire_rejection(&many, "BigQuery: ".chars().count(), "");
-        assert!(175 + "BigQuery: ".chars().count() + msg25.chars().count() <= 600, "{msg25}");
-        assert!(msg25.contains(" more — cast them"), "{msg25}");
-        assert!(msg25.contains("Limits: DECIMAL up to 38 digits."), "{msg25}");
+        let msg120 = super::format_wire_rejection(&many, "BigQuery: ".chars().count(), "");
+        assert!(175 + "BigQuery: ".chars().count() + msg120.chars().count() <= 2000, "{msg120}");
+        assert!(msg120.contains(" more — cast them"), "{msg120}");
+        assert!(msg120.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{msg120}");
+        assert!(msg120.contains("Limits: DECIMAL up to 38 digits."), "{msg120}");
     }
 
     #[test]
-    fn b327_40_bq_cols_one_type_fits_entire_message_in_600() {
+    fn b327_40_bq_cols_one_type_fits_entire_message_in_2000() {
         let cols: Vec<super::RejectedCol> = (0..40)
             .map(|i| {
                 super::RejectedCol::cast(
@@ -1212,15 +1213,17 @@ mod auto_cursor_tests {
         let pfx = "BigQuery: ";
         let msg = super::format_wire_rejection(&cols, pfx.chars().count(), "");
         let total = 175 + pfx.chars().count() + msg.chars().count();
-        assert!(total <= 600, "total={total}: {msg}");
+        assert!(total <= 2000, "total={total}: {msg}");
+        assert!(!msg.contains(" more — cast them"), "{msg}");
         assert!(msg.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{msg}");
         assert!(msg.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{msg}");
-        assert!(msg.contains(" more — cast them"), "{msg}");
-        assert!(msg.contains("col_00_amount (decimal(40,2))"), "{msg}");
+        for c in &cols {
+            assert!(msg.contains(&c.name), "missing {}: {msg}", c.name);
+        }
     }
 
     #[test]
-    fn b327_40_iceberg_cols_four_types_fits_entire_message_in_600() {
+    fn b327_40_iceberg_cols_four_types_fits_entire_message_in_2000() {
         let types = [
             ("decimal(40,2)", "Iceberg DECIMAL precision is up to 38 digits"),
             ("geometry", "geometry is not supported on Iceberg Parquet"),
@@ -1236,24 +1239,27 @@ mod auto_cursor_tests {
         for pfx in ["Iceberg: ", "table public.financial_transactions: "] {
             let msg = super::format_wire_rejection(&cols, pfx.chars().count(), "");
             let total = 175 + pfx.chars().count() + msg.chars().count();
-            assert!(total <= 600, "pfx={pfx:?} total={total}: {msg}");
+            assert!(total <= 2000, "pfx={pfx:?} total={total}: {msg}");
+            assert!(!msg.contains(" more — cast them"), "{pfx:?}: {msg}");
             assert!(msg.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{pfx:?}: {msg}");
             assert!(msg.contains("Limits: Iceberg DECIMAL precision is up to 38 digits; geometry is not supported on Iceberg Parquet; inet is not supported on Iceberg Parquet; interval is not supported on Iceberg Parquet."), "{pfx:?}: {msg}");
-            assert!(msg.contains(" more — cast them"), "{pfx:?}: {msg}");
+            for c in &cols {
+                assert!(msg.contains(&c.name), "{pfx:?} missing {}: {msg}", c.name);
+            }
         }
     }
 
     #[test]
-    fn b327_long_limits_list_caps_cleanly_within_600() {
-        let cols: Vec<super::RejectedCol> = (0..40)
+    fn b327_huge_cols_and_limits_cap_cleanly_within_2000() {
+        let cols: Vec<super::RejectedCol> = (0..120)
             .map(|i| {
                 super::RejectedCol::cast(
-                    format!("col_{i:02}_amount"),
-                    "decimal(40,2)",
+                    format!("very_long_column_name_{i:03}"),
+                    "decimal(45,2)",
                     format!(
-                        "Destination limit {}: column type variant_{} exceeds supported precision and wire constraints",
-                        i % 8,
-                        i % 8
+                        "Destination limit {:02}: column type variant_{:02} exceeds supported precision and wire constraints",
+                        i % 30,
+                        i % 30
                     ),
                 )
             })
@@ -1261,10 +1267,10 @@ mod auto_cursor_tests {
         let pfx = "BigQuery: ";
         let msg = super::format_wire_rejection(&cols, pfx.chars().count(), "");
         let total = 175 + pfx.chars().count() + msg.chars().count();
-        assert!(total <= 600, "total={total}: {msg}");
-        assert!(msg.contains("col_00_amount (decimal(40,2)) and 39 more — cast them"), "{msg}");
+        assert!(total <= 2000, "total={total}: {msg}");
+        assert!(msg.contains(" more — cast them"), "{msg}");
         assert!(msg.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{msg}");
-        assert!(msg.contains("Limits: Destination limit 0:"), "{msg}");
+        assert!(msg.contains("Limits: Destination limit 00:"), "{msg}");
         assert!(msg.contains("; and ") && msg.contains(" more limits."), "{msg}");
 
         // Singular remainder wording when exactly 1 limit is omitted.
@@ -1272,39 +1278,39 @@ mod auto_cursor_tests {
             super::RejectedCol::cast(
                 "col_00_amount",
                 "decimal(40,2)",
-                "First very long destination limit describing precision and scale constraints across binary Parquet writers on CDC pipelines",
+                format!("First long destination limit: {}", "precision ".repeat(80)),
             ),
             super::RejectedCol::cast(
                 "col_01_shape",
                 "geometry",
-                "Second very long destination limit describing spatial WKB encoding constraints across binary Parquet writers on CDC pipelines",
+                format!("Second long destination limit: {}", "spatial ".repeat(100)),
             ),
         ];
         let msg_two = super::format_wire_rejection(&two_lim_cols, pfx.chars().count(), "");
         let total_two = 175 + pfx.chars().count() + msg_two.chars().count();
-        assert!(total_two <= 600, "total_two={total_two}: {msg_two}");
+        assert!(total_two <= 2000, "total_two={total_two}: {msg_two}");
         assert!(msg_two.contains("; and 1 more limit."), "{msg_two}");
     }
 
     #[test]
-    fn b327_all_four_branches_fit_entire_message_in_600() {
+    fn b327_all_four_branches_fit_entire_message_in_2000() {
         let pfx = "BigQuery: ";
-        let cast_cols: Vec<super::RejectedCol> = (0..30)
-            .map(|i| super::RejectedCol::cast(format!("col_{i:02}"), "decimal(40,2)", "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"))
+        let cast_cols: Vec<super::RejectedCol> = (0..120)
+            .map(|i| super::RejectedCol::cast(format!("very_long_column_name_{i:03}"), "decimal(45,2)", "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"))
             .collect();
-        let rename_cols: Vec<super::RejectedCol> = (0..30)
-            .map(|i| super::RejectedCol::rename(format!("bad-col-{i:02}"), "text", "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters"))
+        let rename_cols: Vec<super::RejectedCol> = (0..120)
+            .map(|i| super::RejectedCol::rename(format!("very-long-bad-name-{i:03}"), "text", "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters"))
             .collect();
         let mut mixed_cols = Vec::new();
-        for i in 0..30 {
+        for i in 0..120 {
             if i % 2 == 0 {
-                mixed_cols.push(super::RejectedCol::rename(format!("bad-col-{i:02}"), "decimal(40,2)", "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters"));
+                mixed_cols.push(super::RejectedCol::rename(format!("very-long-bad-name-{i:03}"), "decimal(45,2)", "BigQuery column names must match [A-Za-z_][A-Za-z0-9_]* and be <= 300 characters"));
             } else {
-                mixed_cols.push(super::RejectedCol::cast(format!("bad-col-{i:02}"), "decimal(40,2)", "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"));
+                mixed_cols.push(super::RejectedCol::cast(format!("very-long-bad-name-{i:03}"), "decimal(45,2)", "BigQuery DECIMAL/NUMERIC precision is up to 38 digits"));
             }
         }
-        let dest_cols: Vec<super::RejectedCol> = (0..30)
-            .map(|i| super::RejectedCol::dest_mismatch(format!("col_{i:02}"), "bool", "existing BigQuery column is INT64 (legacy text lane) while Parquet/binary lane writes BOOL"))
+        let dest_cols: Vec<super::RejectedCol> = (0..120)
+            .map(|i| super::RejectedCol::dest_mismatch(format!("very_long_column_name_{i:03}"), "bool", "existing BigQuery column is INT64 (legacy text lane) while Parquet/binary lane writes BOOL"))
             .collect();
 
         for (label, cols, expected_mark, expected_advice) in [
@@ -1335,7 +1341,8 @@ mod auto_cursor_tests {
         ] {
             let msg = super::format_wire_rejection(cols, pfx.chars().count(), "");
             let total = 175 + pfx.chars().count() + msg.chars().count();
-            assert!(total <= 600, "{label} total={total}: {msg}");
+            assert!(total <= 2000, "{label} total={total}: {msg}");
+            assert!(msg.contains(" more — "), "{label}: {msg}");
             assert!(msg.contains(expected_mark), "{label}: {msg}");
             assert!(msg.contains(expected_advice), "{label}: {msg}");
             assert!(msg.contains("Limits: "), "{label}: {msg}");

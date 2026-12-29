@@ -1832,12 +1832,11 @@ mod tests {
         ] {
             let msg = super::format_negotiation_error("mysql", offered, &ten).to_string();
             let full = format!("{cdc_prefix}{msg}");
-            assert!(full.chars().count() <= 600, "{offered:?} len={}: {full}", full.chars().count());
-            assert!(full.contains(" — cast them"), "{offered:?}: {full}");
-            assert!(full.contains(" more — cast them"), "{offered:?}: {full}");
-            assert!(full.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{offered:?}: {full}");
+            assert!(full.chars().count() <= 2000, "{offered:?} len={}: {full}", full.chars().count());
+            assert!(!msg.contains(" more — cast them"), "{offered:?}: {msg}");
+            assert!(full.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{offered:?}: {full}");
             assert!(full.contains("Limits: BigQuery DECIMAL/NUMERIC precision is up to 38 digits."), "{offered:?}: {full}");
-            for c in &ten[..5] {
+            for c in &ten {
                 assert!(
                     full.contains(&c.name),
                     "{offered:?} missing {}: {full}",

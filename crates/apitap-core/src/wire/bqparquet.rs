@@ -7167,7 +7167,7 @@ mod tests {
     }
 
     #[test]
-    fn b321_ten_realistic_columns_fit_in_600_chars_with_cdc_prefix() {
+    fn b321_ten_realistic_columns_fit_in_2000_chars_with_cdc_prefix() {
         let mk = |name: &str, udt: &str, p: Option<i32>, s: Option<i32>| crate::plan::ColumnPlan {
             name: name.into(),
             nullable: true,
@@ -7206,12 +7206,11 @@ mod tests {
             };
             let msg = validate_parquet_cols(dest, &plan, "").unwrap_err().to_string();
             let full = format!("{cdc_prefix}{msg}");
-            assert!(full.chars().count() <= 600, "{dest} len={}: {full}", full.chars().count());
-            assert!(full.contains(" — cast them"), "{dest}: {full}");
-            assert!(full.contains(" more — cast them"), "{dest}: {full}");
-            assert!(full.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "{dest}: {full}");
+            assert!(full.chars().count() <= 2000, "{dest} len={}: {full}", full.chars().count());
+            assert!(!msg.contains(" more — cast them"), "{dest}: {msg}");
+            assert!(full.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "{dest}: {full}");
             assert!(full.contains("Limits: ") && full.contains("up to 38 digits."), "{dest}: {full}");
-            for c in &cols[..5] {
+            for c in &cols {
                 assert!(full.contains(&c.name), "{dest} missing {}: {full}", c.name);
             }
         }
@@ -7227,12 +7226,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         let pf_full = format!("{cdc_prefix}{ice_pf}");
-        assert!(pf_full.chars().count() <= 600, "iceberg preflight len={}: {pf_full}", pf_full.chars().count());
-        assert!(pf_full.contains(" — cast them"), "iceberg preflight: {pf_full}");
-        assert!(pf_full.contains(" more — cast them"), "iceberg preflight: {pf_full}");
-        assert!(pf_full.contains("in a source view (for CDC, alter the column type at the source instead of a view)."), "iceberg preflight: {pf_full}");
+        assert!(pf_full.chars().count() <= 2000, "iceberg preflight len={}: {pf_full}", pf_full.chars().count());
+        assert!(!ice_pf.contains(" more — cast them"), "iceberg preflight: {ice_pf}");
+        assert!(pf_full.contains(" — cast them in a source view (for CDC, alter the column type at the source instead of a view)."), "iceberg preflight: {pf_full}");
         assert!(pf_full.contains("Limits: ") && pf_full.contains("up to 38 digits."), "iceberg preflight: {pf_full}");
-        for c in &cols[..5] {
+        for c in &cols {
             assert!(pf_full.contains(&c.name), "iceberg preflight missing {}: {pf_full}", c.name);
         }
     }

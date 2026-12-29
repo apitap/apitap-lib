@@ -6500,9 +6500,10 @@ mod col_rejection_tests {
         assert!(err.contains("Columns its wire format can't carry: bad-name (decimal(40,2)), amt (decimal(40,2)), flag (bool) — cast or rename them"), "{err}");
         assert_eq!(err.matches("bad-name (decimal(40,2))").count(), 1, "{err}");
         assert!(!err.contains("9 fractional"), "{err}");
-        assert!(err.contains("and 2 more limits"), "{err}");
+        assert!(err.contains("INT64"), "{err}");
+        assert!(!err.contains("more limit"), "{err}");
         assert!(err.contains("run Resync (mode='replace')"), "{err}");
-        assert!(160 + err.chars().count() <= 600, "len={}: {err}", 160 + err.chars().count());
+        assert!(160 + err.chars().count() <= 2000, "len={}: {err}", 160 + err.chars().count());
 
         let flag_only_plan = TablePlan {
             engine: "mysql",
@@ -6521,7 +6522,7 @@ mod col_rejection_tests {
         let flag_err = sink.validate_prepare_cols(&flag_only_plan, &flag_only_lane).unwrap_err().to_string();
         assert!(flag_err.contains("INT64"), "{flag_err}");
         assert!(flag_err.contains("run Resync (mode='replace')"), "{flag_err}");
-        assert!(160 + flag_err.chars().count() <= 600, "len={}: {flag_err}", 160 + flag_err.chars().count());
+        assert!(160 + flag_err.chars().count() <= 2000, "len={}: {flag_err}", 160 + flag_err.chars().count());
     }
 
     #[test]
