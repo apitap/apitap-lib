@@ -6,6 +6,7 @@ pub(crate) mod bqparquet;
 pub(crate) mod pqfast;
 pub(crate) mod csvout;
 pub(crate) mod mybinlog;
+pub(crate) mod mybinlog_json;
 pub(crate) mod mytsv;
 pub(crate) mod mywire;
 pub(crate) mod pgbindec;

@@ -761,7 +761,7 @@ impl BinlogRawPlan {
                 }
                 MT_ENUM => ColSkip::Fixed(if c.meta & 0xFF == 1 { 1 } else { 2 }),
                 MT_SET => ColSkip::Fixed(((c.meta & 0xFF) as usize).max(1) as u16),
-                MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY | MT_JSON => {
+                MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY => {
                     match c.meta {
                         1 => ColSkip::Blob1,
                         2 => ColSkip::Blob2,
@@ -769,6 +769,10 @@ impl BinlogRawPlan {
                         _ => ColSkip::Blob4,
                     }
                 }
+                // Binary JSON envelopes must be decoded to canonical UTF-8 JSON
+                // text via `mybinlog_json::decode_json_into`; refuse the raw
+                // pass-through plan so ClickHouse never receives raw binary JSON bytes.
+                MT_JSON => return None,
                 MT_NULL => ColSkip::Fixed(0),
                 _ => return None,
             };
@@ -1919,7 +1923,7 @@ fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> 
             }
             render_set_into(&c.labels, v, out)?;
         }
-        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY | MT_JSON => {
+        MT_BLOB | MT_TINY_BLOB | MT_MEDIUM_BLOB | MT_LONG_BLOB | MT_GEOMETRY => {
             let n = match c.meta {
                 1 => r.u8()? as usize,
                 2 => r.u16le()? as usize,
@@ -1930,6 +1934,22 @@ fn decode_cell_into(r: &mut R<'_>, c: &ColDef, out: &mut Vec<u8>) -> Result<()> 
                 _ => r.u32le()? as usize,
             };
             out.extend_from_slice(r.take(n)?);
+        }
+        MT_JSON => {
+            let n = match c.meta {
+                1 => r.u8()? as usize,
+                2 => r.u16le()? as usize,
+                3 => {
+                    let b = r.take(3)?;
+                    u32::from_le_bytes([b[0], b[1], b[2], 0]) as usize
+                }
+                4 => r.u32le()? as usize,
+                other => {
+                    return Err(bad(&format!("invalid JSON length metadata {other}")));
+                }
+            };
+            let raw = r.take(n)?;
+            crate::wire::mybinlog_json::decode_json_into(raw, out)?;
         }
         MT_NULL => {}
         other => return Err(bad(&format!("unsupported column type {other:#04x}"))),
@@ -2209,12 +2229,18 @@ fn decode_decimal_into(
         for byte in rd.take(n)? {
             v = (v << 8) | *byte as u32;
         }
+        if v >= 10u32.pow(int_rest) {
+            return Err(bad("NEWDECIMAL digit group out of range"));
+        }
         if v != 0 {
             push_int(out, v);
         }
     }
     for _ in 0..int_full {
         let v = u32::from_be_bytes(rd.take(4)?.try_into().unwrap());
+        if v >= 1_000_000_000 {
+            return Err(bad("NEWDECIMAL digit group out of range"));
+        }
         if out.len() != int_start {
             push_padded(out, v, 9);
         } else if v != 0 {
@@ -2228,6 +2254,9 @@ fn decode_decimal_into(
         out.push(b'.');
         for _ in 0..frac_full {
             let v = u32::from_be_bytes(rd.take(4)?.try_into().unwrap());
+            if v >= 1_000_000_000 {
+                return Err(bad("NEWDECIMAL digit group out of range"));
+            }
             push_padded(out, v, 9);
         }
         if frac_rest > 0 {
@@ -2236,8 +2265,30 @@ fn decode_decimal_into(
             for byte in rd.take(n)? {
                 v = (v << 8) | *byte as u32;
             }
+            if v >= 10u32.pow(frac_rest) {
+                return Err(bad("NEWDECIMAL digit group out of range"));
+            }
             push_padded(out, v, frac_rest as usize);
         }
+    }
+    Ok(())
+}
+
+/// Decode an exact `decimal2bin` byte slice for `mybinlog_json.rs`
+/// (`JSONB_TYPE_OPAQUE` + `MYSQL_TYPE_NEWDECIMAL`), rejecting trailing bytes.
+pub(crate) fn decode_decimal_exact_into(
+    raw: &[u8],
+    precision: u32,
+    scale: u32,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut r = R::new(raw);
+    decode_decimal_into(&mut r, precision, scale, out)?;
+    if r.left() != 0 {
+        return Err(bad(&format!(
+            "NEWDECIMAL({precision},{scale}) has {} trailing byte(s)",
+            r.left()
+        )));
     }
     Ok(())
 }
@@ -3649,5 +3700,77 @@ mod tests {
             del_ids,
             vec!["9223372036854775808", "18446744073709551615"]
         );
+    }
+
+    #[test]
+    fn binlog_raw_plan_returns_none_for_json_column() {
+        let cols = vec![
+            ColDef {
+                kind: MT_LONG,
+                meta: 0,
+                nullable: false,
+                unsigned: false,
+                binary: false,
+                labels: None,
+            },
+            ColDef {
+                kind: MT_JSON,
+                meta: 4,
+                nullable: true,
+                unsigned: false,
+                binary: false,
+                labels: None,
+            },
+        ];
+        assert!(BinlogRawPlan::new(&cols, &[0]).is_none());
+    }
+
+    #[test]
+    fn decode_cell_json_valid_corrupt_and_invalid_meta() {
+        // meta = 4: u32 LE length prefix + JSONB_TYPE_LITERAL(true)
+        let col4 = ColDef {
+            kind: MT_JSON,
+            meta: 4,
+            nullable: true,
+            unsigned: false,
+            binary: false,
+            labels: None,
+        };
+        let mut r = R::new(&[2, 0, 0, 0, 0x04, 0x01]);
+        assert_eq!(decode_cell(&mut r, &col4).unwrap(), b"true");
+        assert_eq!(r.left(), 0);
+
+        // meta = 1: u8 length prefix + empty small object
+        let col1 = ColDef { meta: 1, ..col4.clone() };
+        let mut r = R::new(&[5, 0x00, 0, 0, 4, 0]);
+        assert_eq!(decode_cell(&mut r, &col1).unwrap(), b"{}");
+        assert_eq!(r.left(), 0);
+
+        // Corrupt JSON payload (invalid literal byte) must return Err, never NULL/empty
+        let mut r = R::new(&[2, 0, 0, 0, 0x04, 0x09]);
+        assert!(decode_cell(&mut r, &col4).is_err());
+
+        // Truncated JSON payload must return Err
+        let mut r = R::new(&[2, 0, 0, 0, 0x04]);
+        assert!(decode_cell(&mut r, &col4).is_err());
+
+        // Invalid JSON length metadata (0 and 5) must return Err
+        for bad_meta in [0u16, 5u16] {
+            let col_bad = ColDef {
+                meta: bad_meta,
+                ..col4.clone()
+            };
+            let mut r = R::new(&[2, 0, 0, 0, 0x04, 0x00]);
+            assert!(decode_cell(&mut r, &col_bad).is_err());
+        }
+    }
+
+    #[test]
+    fn partial_update_rows_event_39_is_refused_loudly() {
+        assert!(!skippable(39));
+        assert!(!is_rows(39));
+        let msg = unhandled(39).to_string();
+        assert!(msg.contains("partial JSON"), "got: {msg}");
+        assert!(msg.contains("binlog_row_value_options"), "got: {msg}");
     }
 }
