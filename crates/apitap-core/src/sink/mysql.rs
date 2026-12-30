@@ -2310,6 +2310,7 @@ mod finish_tests {
             conn_id: 0,
             pool: Pool::new("mysql://u:p@127.0.0.1:1/x"),
             release: Some(release),
+            done_rx: None,
         };
         let e = tokio::time::timeout(std::time::Duration::from_secs(5), l.finish()).await.expect("no hang").unwrap_err();
         assert!(e.to_string().contains("refused for its own reason"), "{e}");
@@ -2381,6 +2382,7 @@ mod finish_tests {
             conn_id: 0,
             pool: Pool::new("mysql://u:p@127.0.0.1:1/x"),
             release: Some(release),
+            done_rx: None,
         };
         let reader = tokio::spawn(async move {
             let mut frames = Vec::new();

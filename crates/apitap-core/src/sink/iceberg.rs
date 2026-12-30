@@ -13516,7 +13516,7 @@ mod tests {
             });
 
             let conn = IcebergConn::parse(&format!("iceberg://127.0.0.1:{cat_port}/analytics?base=iceberg")).await.unwrap();
-            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
             let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
             let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
             let (mut plan, lane) = simple_ice_plan_and_lane();
@@ -13607,7 +13607,7 @@ mod tests {
             });
 
             let conn = IcebergConn::parse(&format!("iceberg://127.0.0.1:{cat_port}/analytics?base=iceberg")).await.unwrap();
-            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
             let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
             let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
             let (mut plan, lane) = simple_ice_plan_and_lane();
@@ -13705,7 +13705,7 @@ mod tests {
             });
 
             let conn = IcebergConn::parse(&format!("iceberg://127.0.0.1:{cat_port}/analytics?base=iceberg")).await.unwrap();
-            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
             let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
             let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
             let (mut plan, lane) = simple_ice_plan_and_lane();
@@ -13728,7 +13728,7 @@ mod tests {
             let (url, s3_objs, events, _saw_commit, cat_task, s3_task) =
                 spawn_simple_ice_mock(HashMap::new(), HashMap::new(), false).await;
             let conn = IcebergConn::parse(&url).await.unwrap();
-            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
             let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
             let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
             sink.is_cdc_bootstrap = false;
@@ -13762,7 +13762,7 @@ mod tests {
             let (url, s3_objs, events, _saw_commit, cat_task, s3_task) =
                 spawn_simple_ice_mock(HashMap::new(), HashMap::new(), true).await;
             let conn = IcebergConn::parse(&url).await.unwrap();
-            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Incremental, "src1");
             let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
             let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
             sink.is_cdc_bootstrap = false;
