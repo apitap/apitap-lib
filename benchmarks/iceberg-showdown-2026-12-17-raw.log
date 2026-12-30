@@ -1,0 +1,150 @@
+=== START ICEBERG RIVAL SHOWDOWN 2026-12-17T10:23:31.126165+00:00 free=172.31G ===
+
+================ pg_1m_256m (pg:bench_data_1m, 0.5c/256m, n=3) ================
+--- pg_1m_256m Round 1/3 order=['apitap', 'duckdb_tuned', 'pyice_adbc', 'pyice_cx', 'ingestr_tun', 'dlt_tun'] ---
+  R1 apitap          status=OK                 xfer=3.052 wall=5.005 cpu=2.165 busy=0.43 peak=155.8MB pipes=8 free=172.22G load=5.35 5.67 5.73
+  R1 duckdb_tuned    status=OOM(engine_oom)    xfer=None wall=34.872 cpu=10.956 busy=0.31 peak=256.0MB pipes=None free=172.22G load=5.53 5.69 5.74
+    TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+  R1 pyice_adbc      status=OK                 xfer=23.283 wall=29.026 cpu=14.232 busy=0.49 peak=256.0MB pipes=None free=172.16G load=5.31 5.62 5.71
+  R1 pyice_cx        status=OOM(kernel_oom)    xfer=None wall=15.981 cpu=7.485 busy=0.47 peak=256.0MB pipes=None free=172.16G load=5.87 5.72 5.74
+    TAIL: Killed
+  R1 ingestr_tun     status=OOM(kernel_oom)    xfer=97.32 wall=99.988 cpu=49.296 busy=0.49 peak=256.0MB pipes=None free=172.17G load=5.98 5.75 5.75
+    TAIL: CGCPU_USEC=49296190
+  R1 dlt_tun         status=OOM(kernel_oom)    xfer=None wall=117.161 cpu=37.976 busy=0.32 peak=257.4MB pipes=None free=172.32G load=6.12 5.87 5.79
+    TAIL: Killed
+--- pg_1m_256m Round 2/3 order=['duckdb_tuned', 'pyice_adbc', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap'] ---
+  [SKIP R2] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+  R2 pyice_adbc      status=OK                 xfer=24.748 wall=30.882 cpu=15.176 busy=0.49 peak=255.7MB pipes=None free=172.26G load=5.34 5.79 5.78
+  [SKIP R2] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R2 apitap          status=OK                 xfer=2.394 wall=3.904 cpu=1.76 busy=0.45 peak=151.3MB pipes=8 free=172.16G load=6.44 6.02 5.86
+--- pg_1m_256m Round 3/3 order=['pyice_adbc', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap', 'duckdb_tuned'] ---
+  R3 pyice_adbc      status=OK                 xfer=22.935 wall=28.443 cpu=14.027 busy=0.49 peak=256.0MB pipes=None free=172.12G load=7.84 6.32 5.96
+  [SKIP R3] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R3 apitap          status=OK                 xfer=2.237 wall=3.727 cpu=1.69 busy=0.45 peak=150.9MB pipes=8 free=172.02G load=6.46 6.12 5.90
+  [SKIP R3] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+
+================ my_1m_256m (my:bench_my_1m, 0.5c/256m, n=3) ================
+--- my_1m_256m Round 1/3 order=['apitap', 'duckdb_tuned', 'pyice_cx', 'ingestr_tun', 'dlt_tun'] ---
+  R1 apitap          status=OK                 xfer=2.812 wall=4.265 cpu=1.945 busy=0.46 peak=106.9MB pipes=8 free=171.93G load=6.69 6.18 5.92
+  R1 duckdb_tuned    status=OOM(engine_oom)    xfer=None wall=31.453 cpu=11.984 busy=0.38 peak=256.0MB pipes=None free=171.93G load=8.08 6.48 6.02
+    TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+  R1 pyice_cx        status=OOM(kernel_oom)    xfer=None wall=9.334 cpu=4.405 busy=0.47 peak=256.0MB pipes=None free=171.94G load=7.02 6.37 6.00
+    TAIL: Killed
+  R1 ingestr_tun     status=OOM(kernel_oom)    xfer=14.812 wall=17.433 cpu=8.358 busy=0.48 peak=256.7MB pipes=None free=171.93G load=7.57 6.50 6.05
+    TAIL: CGCPU_USEC=8358235
+  R1 dlt_tun         status=OOM(kernel_oom)    xfer=None wall=195.557 cpu=77.067 busy=0.39 peak=256.0MB pipes=None free=172.5G load=7.60 6.57 6.08
+    TAIL: Killed
+--- my_1m_256m Round 2/3 order=['duckdb_tuned', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap'] ---
+  [SKIP R2] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R2 apitap          status=OK                 xfer=1.911 wall=3.614 cpu=1.644 busy=0.45 peak=140.0MB pipes=8 free=172.41G load=4.56 5.71 5.84
+--- my_1m_256m Round 3/3 order=['pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap', 'duckdb_tuned'] ---
+  [SKIP R3] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R3 apitap          status=OK                 xfer=2.238 wall=4.182 cpu=1.575 busy=0.38 peak=110.9MB pipes=8 free=172.33G load=4.91 5.77 5.85
+  [SKIP R3] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+
+================ pg_10m_256m (pg:bench_data_10m_cap, 0.5c/256m, n=3) ================
+--- pg_10m_256m Round 1/3 order=['apitap', 'duckdb_default', 'duckdb_tuned', 'pyice_adbc', 'pyice_cx', 'ingestr_tun', 'dlt_tun'] ---
+  R1 apitap          status=VERIFY_FAIL        xfer=12.613 wall=14.394 cpu=6.554 busy=0.46 peak=111.1MB pipes=8 free=172.08G load=5.31 5.82 5.87
+    TAIL: 2026-12-17T10:34:48Z apitap done table=public.bench_data_10m_cap rows=10000000 bytes=4652156128 rows_per_s=792876 bytes_per_s=368858542 elapsed_s=12.6 pipes=8
+  R1 duckdb_default  status=OOM(kernel_oom)    xfer=None wall=10.356 cpu=3.962 busy=0.38 peak=256.0MB pipes=None free=172.08G load=6.95 6.17 5.99
+    TAIL: Killed
+  R1 duckdb_tuned    status=OOM(kernel_oom)    xfer=None wall=200.599 cpu=73.735 busy=0.37 peak=256.0MB pipes=None free=172.07G load=6.82 6.17 5.99
+    TAIL: Killed
+  R1 pyice_adbc      status=OOM(kernel_oom)    xfer=None wall=165.198 cpu=82.309 busy=0.5 peak=256.0MB pipes=None free=172.52G load=5.82 5.99 5.96
+    TAIL: Killed
+  R1 pyice_cx        status=OOM(kernel_oom)    xfer=None wall=10.456 cpu=5.065 busy=0.48 peak=256.0MB pipes=None free=172.52G load=4.38 5.40 5.75
+    TAIL: Killed
+  R1 ingestr_tun     status=OOM(kernel_oom)    xfer=63.93 wall=66.279 cpu=32.887 busy=0.5 peak=256.0MB pipes=None free=172.52G load=4.31 5.35 5.73
+    TAIL: CGCPU_USEC=32886647
+  R1 dlt_tun         status=TIMEOUT            xfer=None wall=600.563 cpu=None busy=None peak=NoneMB pipes=None free=172.48G load=7.53 5.98 5.91
+    TAIL: 2026-12-17 10:42:37,402|[WARNING]|7|127051009184640|dlt|extractors.py|_compute_tables:576|In resource: t_pg_dlt_tun_r1, when merging arrow schema with dlt schema, several column hints were different. 
+--- pg_10m_256m Round 2/3 order=['duckdb_default', 'duckdb_tuned', 'pyice_adbc', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap'] ---
+  [SKIP R2] duckdb_default (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] pyice_adbc (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R2 apitap          status=VERIFY_FAIL        xfer=12.826 wall=14.666 cpu=6.825 busy=0.47 peak=135.5MB pipes=8 free=172.23G load=6.77 6.47 6.23
+    TAIL: 2026-12-17T10:52:42Z apitap done table=public.bench_data_10m_cap rows=10000000 bytes=4652156128 rows_per_s=779746 bytes_per_s=362750187 elapsed_s=12.8 pipes=8
+--- pg_10m_256m Round 3/3 order=['duckdb_tuned', 'pyice_adbc', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap', 'duckdb_default'] ---
+  [SKIP R3] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] pyice_adbc (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R3 apitap          status=VERIFY_FAIL        xfer=10.584 wall=12.297 cpu=5.826 busy=0.47 peak=109.2MB pipes=8 free=171.98G load=8.81 6.96 6.40
+    TAIL: 2026-12-17T10:52:58Z apitap done table=public.bench_data_10m_cap rows=10000000 bytes=4652156128 rows_per_s=944877 bytes_per_s=439571950 elapsed_s=10.6 pipes=8
+  [SKIP R3] duckdb_default (OOM/TIMEOUT in R1 at 256m)
+
+================ my_11m8_256m (my:bench_my_10m, 0.5c/256m, n=3) ================
+--- my_11m8_256m Round 1/3 order=['apitap', 'duckdb_default', 'duckdb_tuned', 'pyice_cx', 'ingestr_tun', 'dlt_tun'] ---
+  R1 apitap          status=OK                 xfer=17.007 wall=18.693 cpu=9.046 busy=0.48 peak=134.4MB pipes=8 free=170.93G load=9.83 7.28 6.52
+  R1 duckdb_default  status=OOM(engine_oom)    xfer=None wall=33.359 cpu=12.048 busy=0.36 peak=256.0MB pipes=None free=172.47G load=9.41 7.39 6.57
+    TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+  R1 duckdb_tuned    status=OOM(engine_oom)    xfer=None wall=34.291 cpu=11.694 busy=0.34 peak=256.0MB pipes=None free=172.46G load=7.36 7.11 6.51
+    TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+  R1 pyice_cx        status=OOM(kernel_oom)    xfer=None wall=9.436 cpu=4.46 busy=0.47 peak=257.4MB pipes=None free=172.47G load=6.87 7.03 6.51
+    TAIL: Killed
+  R1 ingestr_tun     status=OOM(kernel_oom)    xfer=18.182 wall=20.506 cpu=9.942 busy=0.48 peak=256.6MB pipes=None free=172.46G load=6.94 7.04 6.52
+    TAIL: CGCPU_USEC=9941709
+  R1 dlt_tun         status=TIMEOUT            xfer=None wall=600.694 cpu=None busy=None peak=NoneMB pipes=None free=172.39G load=7.27 7.12 6.55
+    TAIL: 2026-12-17 11:05:05,269|[WARNING]|7|126365252150144|dlt|pyarrow.py|convert_array_to_arrow:1275|Default conversion to `double` for `data_type=double` failed. Using fallback strategies.
+--- my_11m8_256m Round 2/3 order=['duckdb_default', 'duckdb_tuned', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap'] ---
+  [SKIP R2] duckdb_default (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R2] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R2 apitap          status=OK                 xfer=17.861 wall=19.624 cpu=9.486 busy=0.48 peak=137.3MB pipes=8 free=171.39G load=5.66 5.74 6.07
+--- my_11m8_256m Round 3/3 order=['duckdb_tuned', 'pyice_cx', 'ingestr_tun', 'dlt_tun', 'apitap', 'duckdb_default'] ---
+  [SKIP R3] duckdb_tuned (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] pyice_cx (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] ingestr_tun (OOM/TIMEOUT in R1 at 256m)
+  [SKIP R3] dlt_tun (OOM/TIMEOUT in R1 at 256m)
+  R3 apitap          status=OK                 xfer=18.543 wall=20.204 cpu=9.786 busy=0.48 peak=147.6MB pipes=8 free=170.39G load=6.98 6.05 6.16
+  [SKIP R3] duckdb_default (OOM/TIMEOUT in R1 at 256m)
+
+================ ladder_pg_10m (Memory Ladder 512m -> 1024m, 0.5c, n=1) ================
+  LADDER PG duckdb_default  @512m  status=VERIFY_FAIL        xfer=88.54 wall=93.314 cpu=43.704 busy=0.47 peak=346.0MB free=170.27G
+    TAIL: CGCPU_USEC=43704329
+  LADDER PG duckdb_default  @1024m status=VERIFY_FAIL        xfer=81.725 wall=86.879 cpu=42.526 busy=0.49 peak=311.7MB free=172.29G
+    TAIL: CGCPU_USEC=42526136
+  LADDER PG duckdb_tuned    @512m  status=VERIFY_FAIL        xfer=84.531 wall=89.413 cpu=43.026 busy=0.48 peak=288.5MB free=172.17G
+    TAIL: CGCPU_USEC=43026424
+  LADDER PG duckdb_tuned    @1024m status=VERIFY_FAIL        xfer=82.82 wall=87.46 cpu=42.743 busy=0.49 peak=305.0MB free=172.04G
+    TAIL: CGCPU_USEC=42743228
+  LADDER PG pyice_adbc      @512m  status=VERIFY_FAIL        xfer=150.159 wall=155.788 cpu=77.46 busy=0.5 peak=317.3MB free=172.31G
+    TAIL: CGCPU_USEC=77460265
+  LADDER PG pyice_adbc      @1024m status=VERIFY_FAIL        xfer=147.86 wall=153.133 cpu=76.36 busy=0.5 peak=307.7MB free=172.21G
+    TAIL: CGCPU_USEC=76360399
+  LADDER PG pyice_cx        @512m  status=VERIFY_FAIL        xfer=197.835 wall=203.829 cpu=101.58 busy=0.5 peak=424.6MB free=172.4G
+    TAIL: CGCPU_USEC=101580185
+  LADDER PG pyice_cx        @1024m status=VERIFY_FAIL        xfer=192.433 wall=197.798 cpu=98.582 busy=0.5 peak=396.1MB free=172.4G
+    TAIL: CGCPU_USEC=98581645
+  LADDER PG ingestr_tun     @512m  status=OOM(kernel_oom)    xfer=60.714 wall=63.078 cpu=31.158 busy=0.49 peak=512.2MB free=172.4G
+    TAIL: CGCPU_USEC=31158472
+  LADDER PG ingestr_tun     @1024m status=VERIFY_FAIL        xfer=118.427 wall=120.954 cpu=59.844 busy=0.49 peak=1024.0MB free=172.28G
+    TAIL: CGCPU_USEC=59844071
+
+================ ladder_my_11m8 (Memory Ladder 512m -> 1024m, 0.5c, n=1) ================
+  LADDER MY duckdb_default  @512m  status=OK                 xfer=181.713 wall=186.247 cpu=86.935 busy=0.47 peak=364.0MB free=172.25G
+  LADDER MY duckdb_tuned    @512m  status=OK                 xfer=177.148 wall=181.985 cpu=87.196 busy=0.48 peak=340.8MB free=171.99G
+  LADDER MY pyice_cx        @512m  status=OOM(kernel_oom)    xfer=None wall=29.361 cpu=14.39 busy=0.49 peak=512.1MB free=172.41G
+    TAIL: Killed
+  LADDER MY pyice_cx        @1024m status=OOM(kernel_oom)    xfer=None wall=92.882 cpu=46.22 busy=0.5 peak=1024.3MB free=172.4G
+    TAIL: Killed
+  LADDER MY ingestr_tun     @512m  status=OOM(kernel_oom)    xfer=35.414 wall=37.724 cpu=18.629 busy=0.49 peak=512.0MB free=172.38G
+    TAIL: CGCPU_USEC=18628626
+  LADDER MY ingestr_tun     @1024m status=OK                 xfer=179.327 wall=181.662 cpu=90.292 busy=0.5 peak=1024.0MB free=172.16G
+
+=== ALL SUITES DONE 2026-12-17T11:39:27.006333+00:00 free=172.16G ===

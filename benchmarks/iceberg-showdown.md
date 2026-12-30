@@ -37,42 +37,68 @@ Focused on the direct binary-wire → Parquet staging path (`pqfast.rs`, `bqparq
 
 ### Head-to-Head vs Latest Open-Source Rivals (`0.5 vCPU / 256 MB` + `512 MB → 1 GB` Memory Ladder)
 
-All contenders ran on the same Linux x86_64 host (`python:3.13-slim`, `--network=host`, `--cpus=0.5`, `--memory-swap` equal to `--memory`, `APITAP_DEBUG` absent, rotated interleaved `n=3` at `256 MB`, `n=1` memory ladder at `512 MB → 1 GB` for every contender that OOMed at `256 MB`), verified untimed via independent **DuckDB `2.0.1` `iceberg_scan`** (`COUNT(*)`, `MIN/MAX/SUM(id)`, `SUM(big_int)`, non-null checks across all 15 columns), and purged immediately after each leg.
+**Raw `2026-12-17` artifacts (verbatim):**
+- Showdown run log: [iceberg-showdown-2026-12-17-raw.log](iceberg-showdown-2026-12-17-raw.log)
+- Showdown structured JSON: [iceberg-showdown-2026-12-17-raw.json](iceberg-showdown-2026-12-17-raw.json)
+- `256 MB` tuning probe log: [iceberg-showdown-2026-12-17-probe-256m.log](iceberg-showdown-2026-12-17-probe-256m.log)
+- `256 MB` tuning probe JSON: [iceberg-showdown-2026-12-17-probe-256m.json](iceberg-showdown-2026-12-17-probe-256m.json)
+
+All contenders ran on the same Linux x86_64 host (`python:3.13-slim`, `--network=host`, `--cpus=0.5`, `--memory-swap` equal to `--memory`, `APITAP_DEBUG` absent). At `256 MB`, the harness scheduled 3 rotated interleaved rounds, **skipping Rounds 2 and 3 (`[SKIP R2]`, `[SKIP R3]`) for any contender that OOMed or timed out in Round 1**:
+- **`apitap`** ran **`n=3`** on all four tables (`1M × 15` Postgres, `1M × 15` MySQL, `10M × 15` Postgres, `11.8M × 15` MySQL).
+- **`PyIceberg 0.12.0 + ADBC 1.13.0`** ran **`n=3`** on **`1M × 15` Postgres** (the only rival to survive `256 MB`), and **`n=1`** on `10M × 15` Postgres (OOM in Round 1; R2–R3 skipped).
+- **Every other rival** (`DuckDB 2.0.1` default & tuned, `ingestr v1.1.103`, `PyIceberg 0.12.0 + ConnectorX 0.4.6`, `dlt 1.33.0`) ran **`n=1`** at `256 MB` on each tested table (OOM or timeout in Round 1; R2–R3 skipped).
+- On the **`512 MB → 1 GB` memory ladder** (the two larger tables), each rival that ran out of memory at `256 MB` ran **`n=1`** per RAM step until it passed. `dlt`, which timed out, was not rerun with more memory.
+
+Every passing leg was verified untimed via independent **DuckDB `2.0.1` `iceberg_scan`** (`COUNT(*)`, `MIN(id)`, `MAX(id)`, `SUM(id)`, `SUM(big_int)`, non-null counts on three columns — `extra_text`, `decimal_val`, `json_val` — and column count `ncols = 15`), and purged immediately after each leg.
 
 #### Postgres `10,000,000 × 15` → Apache Iceberg (`0.5 vCPU`)
 
-| Tool & Best Config | `256 MB` (`n=3` interleaved) | First Passing RAM | Passing `xfer_s` (`0.5c`) | Throughput | Peak RSS (`cgroup`) | `busy` (`cpu/wall`) | vs `apitap` @ `256 MB` | Exact |
-|---|---:|---:|---:|---:|---:|---:|---:|:---:|
-| **`apitap` (PGO, 8 pipes, default)** | **12.613s** `[10.584–12.826]` | **256 MB** | **12.613s** (min `10.584s`) | **792.8K/s** (min `944.8K/s`) | **111.1 MB** `[109.2–135.5]` | 0.47 | **1.0×** | 3/3 EXACT |
-| `DuckDB 2.0.1` (tuned `threads=1`) | OOM (`kernel_oom`, `200.6s`) | **512 MB** | 84.531s (`82.820s` @1G) | 118.3K/s (`120.7K/s` @1G) | 288.5 MB (`305.0 MB` @1G) | 0.48 | **6.7× slower** (`6.6×` @1G) | EXACT |
-| `DuckDB 2.0.1` (default) | OOM (`kernel_oom`, `10.4s`) | **512 MB** | 88.540s (`81.725s` @1G) | 112.9K/s (`122.4K/s` @1G) | 346.0 MB (`311.7 MB` @1G) | 0.47 | **7.0× slower** (`6.5×` @1G) | EXACT |
-| `ingestr v1.1.103` (tuned Go CLI) | OOM (`kernel_oom`, `66.3s`) | **1 GB** *(OOM @512M)* | 118.427s | 84.4K/s | 1024.0 MB | 0.49 | **9.4× slower** | EXACT |
-| `PyIceberg 0.12.0 + ADBC 1.13.0` | OOM (`kernel_oom`, `165.2s`, `25k`) | **512 MB** (`100k`) | 150.159s (`147.860s` @1G) | 66.6K/s (`67.6K/s` @1G) | 317.3 MB (`307.7 MB` @1G) | 0.50 | **11.9× slower** (`11.7×` @1G) | EXACT |
-| `PyIceberg 0.12.0 + ConnectorX 0.4.6` | OOM (`kernel_oom`, `10.5s`) | **512 MB** (`100k, p1`) | 197.835s (`192.433s` @1G) | 50.5K/s (`52.0K/s` @1G) | 424.6 MB (`396.1 MB` @1G) | 0.50 | **15.7× slower** (`15.3×` @1G) | EXACT |
-| `dlt 1.33.0` (tuned `chunk=5k`) | **TIMEOUT (`> 600s`)** | `> 600s` @ `0.5c` | — | — | — | — | DNF (`> 47×`) | — |
+| Tool & Best Config | `256 MB` runs | `256 MB` (`n=3` passing, `n=1` if OOM/timeout) | First Passing RAM | Passing `xfer_s` (`0.5c`, `n=3` @256M / `n=1` ladder) | Throughput | Peak RSS (`cgroup`) | `busy` (`cpu/wall`) | vs `apitap` @ `256 MB` | Exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| **`apitap` (`fl_cand12_pgo`, 8 pipes, default)** | `n=3` | **12.613s** `[10.584–12.826]` | **256 MB** | **12.613s** (min `10.584s`) | **792.8K/s** (min `944.8K/s`) | **111.1 MB** `[109.2–135.5]` | 0.47 | **1.0×** | 3/3 EXACT* |
+| `DuckDB 2.0.1` (tuned `threads=1`) | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `200.6s`) | **512 MB** | 84.531s (`82.820s` @1G) | 118.3K/s (`120.7K/s` @1G) | 288.5 MB (`305.0 MB` @1G) | 0.48 | **6.7× slower** (`6.6×` @1G) | 1/1 EXACT* |
+| `DuckDB 2.0.1` (default) | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `10.4s`) | **512 MB** | 88.540s (`81.725s` @1G) | 112.9K/s (`122.4K/s` @1G) | 346.0 MB (`311.7 MB` @1G) | 0.47 | **7.0× slower** (`6.5×` @1G) | 1/1 EXACT* |
+| `ingestr v1.1.103` (tuned Go CLI) | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `66.3s`) | **1 GB** *(OOM @512M)* | 118.427s | 84.4K/s | 1024.0 MB | 0.49 | **9.4× slower** | 1/1 EXACT* |
+| `PyIceberg 0.12.0 + ADBC 1.13.0` | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `165.2s`, `25k`) | **512 MB** (`100k`) | 150.159s (`147.860s` @1G) | 66.6K/s (`67.6K/s` @1G) | 317.3 MB (`307.7 MB` @1G) | 0.50 | **11.9× slower** (`11.7×` @1G) | 1/1 EXACT* |
+| `PyIceberg 0.12.0 + ConnectorX 0.4.6` | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `10.5s`) | **512 MB** (`100k, p1`) | 197.835s (`192.433s` @1G) | 50.5K/s (`52.0K/s` @1G) | 424.6 MB (`396.1 MB` @1G) | 0.50 | **15.7× slower** (`15.3×` @1G) | 1/1 EXACT* |
+| `dlt 1.33.0` (tuned `chunk=5k`) | `n=1` *(R2–R3 skipped)* | **TIMEOUT (`> 600s`)** | `> 600s` @ `0.5c` | — | — | — | — | DNF (`> 47×`) | — |
+
+*\*See `VERIFY_FAIL` disclosure below: the raw log/JSON stamped every passing Postgres `10M × 15` leg `status=VERIFY_FAIL` due to a 1-zero typo in the runner's expected `sum_big` constant, while all 12 passing legs, across five tools, recorded identical `verify.detail` checksums.*
 
 #### MySQL `11,800,000 × 15` → Apache Iceberg (`0.5 vCPU`, plain TCP)
 
-| Tool & Best Config | `256 MB` (`n=3` interleaved) | First Passing RAM | Passing `xfer_s` (`0.5c`) | Throughput | Peak RSS (`cgroup`) | `busy` (`cpu/wall`) | vs `apitap` @ `256 MB` | Exact |
-|---|---:|---:|---:|---:|---:|---:|---:|:---:|
-| **`apitap` (PGO, 8 pipes, default)** | **17.861s** `[17.007–18.543]` | **256 MB** | **17.861s** (min `17.007s`) | **660.7K/s** (min `693.8K/s`) | **137.3 MB** `[134.4–147.6]` | 0.48 | **1.0×** | 3/3 EXACT |
-| `DuckDB 2.0.1` (tuned `threads=1`) | OOM (`engine_oom`, `34.3s`) | **512 MB** | 177.148s | 66.6K/s | 340.8 MB | 0.48 | **9.9× slower** | EXACT |
-| `ingestr v1.1.103` (tuned Go CLI) | OOM (`kernel_oom`, `20.5s`) | **1 GB** *(OOM @512M)* | 179.327s | 65.8K/s | 1024.0 MB | 0.50 | **10.0× slower** | EXACT |
-| `DuckDB 2.0.1` (default) | OOM (`engine_oom`, `33.4s`) | **512 MB** | 181.713s | 64.9K/s | 364.0 MB | 0.47 | **10.2× slower** | EXACT |
-| `PyIceberg 0.12.0 + ConnectorX 0.4.6` | OOM (`kernel_oom`, `9.4s`) | **DNF (`> 1 GB`)** | OOM @512M & @1G | — | 1024.3 MB | 0.50 | DNF (`> 1 GB`) | — |
-| `dlt 1.33.0` (tuned `chunk=5k`) | **TIMEOUT (`> 600s`)** | `> 600s` @ `0.5c` | — | — | — | — | DNF (`> 33×`) | — |
+| Tool & Best Config | `256 MB` runs | `256 MB` (`n=3` passing, `n=1` if OOM/timeout) | First Passing RAM | Passing `xfer_s` (`0.5c`, `n=3` @256M / `n=1` ladder) | Throughput | Peak RSS (`cgroup`) | `busy` (`cpu/wall`) | vs `apitap` @ `256 MB` | Exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| **`apitap` (`fl_cand12_pgo`, 8 pipes, default)** | `n=3` | **17.861s** `[17.007–18.543]` | **256 MB** | **17.861s** (min `17.007s`) | **660.7K/s** (min `693.8K/s`) | **137.3 MB** `[134.4–147.6]` | 0.48 | **1.0×** | 3/3 EXACT |
+| `DuckDB 2.0.1` (tuned `threads=1`) | `n=1` *(R2–R3 skipped)* | OOM (`engine_oom`, `34.3s`) | **512 MB** | 177.148s | 66.6K/s | 340.8 MB | 0.48 | **9.9× slower** | 1/1 EXACT |
+| `ingestr v1.1.103` (tuned Go CLI) | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `20.5s`) | **1 GB** *(OOM @512M)* | 179.327s | 65.8K/s | 1024.0 MB | 0.50 | **10.0× slower** | 1/1 EXACT |
+| `DuckDB 2.0.1` (default) | `n=1` *(R2–R3 skipped)* | OOM (`engine_oom`, `33.4s`) | **512 MB** | 181.713s | 64.9K/s | 364.0 MB | 0.47 | **10.2× slower** | 1/1 EXACT |
+| `PyIceberg 0.12.0 + ConnectorX 0.4.6` | `n=1` *(R2–R3 skipped)* | OOM (`kernel_oom`, `9.4s`) | **DNF (`> 1 GB`)** | OOM @512M & @1G | — | 1024.3 MB | 0.50 | DNF (`> 1 GB`) | — |
+| `dlt 1.33.0` (tuned `chunk=5k`) | `n=1` *(R2–R3 skipped)* | **TIMEOUT (`> 600s`)** | `> 600s` @ `0.5c` | — | — | — | — | DNF (`> 33×`) | — |
 
 *(Note: PyPI does not publish an `adbc-driver-mysql` wheel.)*
 
-#### `1,000,000 × 15` Wide at `0.5 vCPU / 256 MB` (`n=3` interleaved)
+#### `1,000,000 × 15` Wide at `0.5 vCPU / 256 MB` (`n=3` passing, `n=1` if OOM)
 
-- **Postgres `1M × 15`:** **`apitap`** median **`2.394s`** `[2.237–3.052s]` (`417.7K/s`, `151.3 MB` peak, 3/3 exact) vs **`PyIceberg 0.12.0 + ADBC 1.13.0`** (calibrated to `batch=25k` + `gc.collect()`) median **`23.283s`** `[22.935–24.748s]` (`42.9K/s`, **`9.7×` slower**, `256.0 MB` peak, 3/3 exact). `DuckDB 2.0.1` (`engine_oom`), `PyIceberg + ConnectorX 0.4.6`, `ingestr v1.1.103`, and `dlt 1.33.0` all OOM at `256 MB`.
-- **MySQL `1M × 15`:** **`apitap`** median **`2.238s`** `[1.911–2.812s]` (`446.8K/s`, `110.9 MB` peak, 3/3 exact). All four rivals (`DuckDB 2.0.1`, `PyIceberg + ConnectorX 0.4.6`, `ingestr v1.1.103`, `dlt 1.33.0`) OOM at `256 MB`.
+- **Postgres `1M × 15`:** **`apitap`** (`n=3`) median **`2.394s`** `[2.237–3.052s]` (`417.7K/s`, `151.3 MB` peak, 3/3 exact) vs **`PyIceberg 0.12.0 + ADBC 1.13.0`** (`n=3`, calibrated to `batch_rows=25k` + `gc.collect()` + `pyarrow.default_memory_pool().release_unused()`) median **`23.283s`** `[22.935–24.748s]` (`42.9K/s`, **`9.7×` slower**, `256.0 MB` peak, 3/3 exact). `DuckDB 2.0.1` (`duckdb_tuned`, tuned config only, `engine_oom`), `PyIceberg + ConnectorX 0.4.6`, `ingestr v1.1.103`, and `dlt 1.33.0` each ran `n=1` (OOM in Round 1 at `256 MB`; R2–R3 skipped).
+- **MySQL `1M × 15`:** **`apitap`** (`n=3`) median **`2.238s`** `[1.911–2.812s]` (`446.8K/s`, `110.9 MB` peak, 3/3 exact). All four rivals (`DuckDB 2.0.1` [`duckdb_tuned`, tuned config only], `PyIceberg + ConnectorX 0.4.6`, `ingestr v1.1.103`, `dlt 1.33.0`) each ran `n=1` (OOM in Round 1 at `256 MB`; R2–R3 skipped).
+
+#### Exact Per-Tool Configurations & `256 MB` Calibration
+
+Before running the showdown, each rival was smoke-tested on 20k rows (11/11 PASS) and calibrated on `1M × 15` at `256 MB` ([iceberg-showdown-2026-12-17-probe-256m.json](iceberg-showdown-2026-12-17-probe-256m.json), [iceberg-showdown-2026-12-17-probe-256m.log](iceberg-showdown-2026-12-17-probe-256m.log)). The linked probe files hold five of these runs; the 20k smoke test and the other settings named below were tried without a saved log:
+- **`apitap`:** zero-knob default (`mode="replace"`, auto-planner opened `8` PK-range pipes).
+- **`DuckDB 2.0.1`** (`postgres_scanner`, `mysql_scanner`, `iceberg`, `httpfs`): tested both `default` and `tuned` (`threads=1`, `preserve_insertion_order=false`, `temp_directory='/tmp/duck'`); calibrated `memory_limit` across `160MB`, `200MB`, and `210MB` at `256m` (all hit `engine_oom`), used `200MB` @ `256m`, `384MB` @ `512m`, `800MB` @ `1024m`.
+- **`PyIceberg 0.12.0 + adbc-driver-postgresql 1.13.0`** (`pyarrow 26.0.1`): streaming `fetch_record_batch()`, single `tbl.transaction()`, `gc.collect()` + `pyarrow.default_memory_pool().release_unused()` per batch; calibrated from `batch_rows=100k` down to `25k` at `256m` (which made `1M × 15` Postgres pass), restored to `100k` at `>= 512m`. (No `adbc-driver-mysql` wheel on PyPI.)
+- **`PyIceberg 0.12.0 + ConnectorX 0.4.6`**: `return_type="arrow_stream"`, `batch_size=100k`, `partition_num=1` (`p1` vs `p2` A/B both OOMed at `256m`).
+- **`ingestr v1.1.103`** (official Linux x86_64 Go binary): `--incremental-strategy replace --full-refresh --no-load-timestamp --no-run-id --extract-parallelism 1 --destination-parallelism 1`; calibrated `GOMEMLIMIT=140MiB GOGC=25 --batch-size 8 --page-size 5000` vs `GOMEMLIMIT=185MiB GOGC=50 --batch-size 16 --page-size 10000` at `256m` (the main 256 MB runs logged 10,000 rows per batch, matching `--page-size 10000`; the `GOMEMLIMIT`/`GOGC`/`--batch-size` flags themselves were not logged in the raw JSON), scaled to `GOMEMLIMIT=420MiB` @ `512m` and `880MiB` @ `1024m`.
+- **`dlt 1.33.0`**: `filesystem` destination + `table_format="iceberg"` (REST catalog) + `sql_table(backend="pyarrow", chunk_size=5000, reflection_level="full_with_precision")` + `float_val: double` hint + `DATA_WRITER__BUFFER_MAX_ITEMS=2000`, `DATA_WRITER__FILE_MAX_ITEMS=25000`, `WORKERS=1`.
 
 #### Fairness & Methodology Disclosures
 
-- **Best-config calibration at `256 MB`:** Before running the showdown, each rival was smoke-tested on 20k rows (11/11 PASS) and calibrated on `1M × 15` at `256 MB`: `DuckDB 2.0.1` tested `memory_limit` across `160MB`, `200MB`, and `210MB` with `threads=1, preserve_insertion_order=false, temp_directory='/tmp/duck'` (all hit `engine_oom` on the wide schema; scaled to `384MB` @ `512 MB` and `800MB` @ `1 GB`); `PyIceberg + ADBC` was tuned down to `batch=25k` at `256 MB` (making `1M` pass) and raised back to `100k` at `>= 512 MB`; `ingestr v1.1.103` tested both `GOMEMLIMIT=140MiB / --batch-size 8 --page-size 5000` and `GOMEMLIMIT=185MiB / --batch-size 16 --page-size 10000` with `--extract-parallelism 1 --destination-parallelism 1` (scaled to `420MiB` @ `512 MB` and `880MiB` @ `1 GB`); `dlt 1.33.0` used `backend="pyarrow"`, `chunk_size=5000`, `DATA_WRITER__BUFFER_MAX_ITEMS=2000`, `DATA_WRITER__FILE_MAX_ITEMS=25000`, `WORKERS=1`, and `float_val: double` hints.
-- **`apitap` parallelism disclosure:** `apitap` (zero knobs) opened **`8` PK-range pipes** (`r.parallel = 8`) via its auto-planner. Inside a strict `--cpus=0.5` cgroup quota, extra pipes cannot buy extra CPU (`busy = 0.47–0.48`, CPU-quota saturated just like the rivals' `0.47–0.50`); they only overlap network and S3 wait.
+- **Exact version measured:** The `2026-12-17` rival showdown measured `fl_cand12_pgo` (labeled `"version": "0.69.10"` in [iceberg-showdown-2026-12-17-raw.json](iceberg-showdown-2026-12-17-raw.json), `_apitap.abi3.so` MD5 `ed3d2b4e76ac3161bb9a49e2312ee060`), the release candidate for **`0.69.11`** (released `2026-12-18`, `4c9f7d6`). Note that the shipped `0.69.11` PyPI wheel was rebuilt after the version bump (`_apitap.abi3.so` MD5 `f56c7da73db87a28465c030f2142e2aa`).
+- **`VERIFY_FAIL` in the raw log/JSON for Postgres `10M × 15`:** In [iceberg-showdown-2026-12-17-raw.log](iceberg-showdown-2026-12-17-raw.log) and [iceberg-showdown-2026-12-17-raw.json](iceberg-showdown-2026-12-17-raw.json), every passing Postgres `10M × 15` leg (`apitap` at `256 MB` across all 3 rounds and all passing rivals at `512 MB` / `1 GB`) is stamped `status=VERIFY_FAIL` because the live runner script had a 1-zero typo in its hardcoded expected `sum_big` constant (`5000000500000000000` instead of `5000005000000000000`). Every passing tool recorded the exact same `verify.detail` checksums in the JSON (`rows=10000000`, `min_id=1`, `max_id=10000000`, `sum_id=50000005000000`, `sum_big=5000005000000000000`, `nn_extra=10000000`, `nn_dec=10000000`, `nn_json=10000000`, `ncols=15`). The checksum query on the source itself was not archived. The wrong constant also made the ladder record `1 GB` runs for PG rivals that already passed at `512 MB`. MySQL `11.8M × 15` and both `1M × 15` tables matched inline (`status=OK`).
+- **Missing original runner scripts:** The original `2026-12-17` runner scripts (`run_iceberg_showdown.py` and `/scripts/leg_worker.py`) were not archived; only the verbatim raw logs, JSON outputs, and `256 MB` probe outputs linked above remain.
+- **`apitap` parallelism disclosure:** `apitap` (zero knobs) opened **`8` PK-range pipes** (`r.parallel = 8`) via its auto-planner. Inside a strict `--cpus=0.5` cgroup quota, extra pipes cannot buy extra CPU (`busy = 0.46–0.48`, CPU-quota saturated just like the rivals' `0.47–0.50`); they only overlap network and S3 wait.
 - **One speedup ratio & wire floors:** In a `0.5 vCPU` quota cage, wall and CPU are one measurement for CPU-saturated runs (`busy >= 0.45`), so only one speedup ratio is reported. Reference raw wire drain floors at `0.5 vCPU`: single-stream `psql COPY BINARY → /dev/null` takes `27.4–29.6 s` on PG `10M × 15`; Linux kernel loopback `copy_to_user` alone takes `~4.8–5.0 s` (`2.4–2.5 CPU-s`) for PG `4.60 GB` wire and `~5.4–5.6 s` (`2.7–2.8 CPU-s`) for MySQL `5.65 GB` wire.
 
 ## Update (`0.69.0` – `0.69.3`): `0.5 vCPU / 256 MB` Capped Tier

@@ -1,0 +1,10 @@
+PROBE PG duckdb_tuned 200MB        status=OOM         oom=engine_oom xfer=None wall=35.996 cpu=11.173 peak=256.0MB free=172.32G
+  TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+PROBE PG duckdb_tuned 210MB        status=OOM         oom=engine_oom xfer=None wall=32.687 cpu=10.964 peak=256.0MB free=172.32G
+  TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+PROBE MY duckdb_tuned 200MB        status=OOM         oom=engine_oom xfer=None wall=36.246 cpu=12.526 peak=256.0MB free=172.32G
+  TAIL: See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads
+PROBE PG pyice_adbc b25k           status=OK          oom=None       xfer=26.106 wall=31.952 cpu=15.721 peak=256.0MB free=172.27G
+PROBE PG ingestr_tun tight         status=OOM         oom=kernel_oom xfer=18.105 wall=21.099 cpu=10.226 peak=256.0MB free=172.27G
+  TAIL: CGCPU_USEC=10225519
+=== PROBE DONE duck_win=None free=172.27G ===
