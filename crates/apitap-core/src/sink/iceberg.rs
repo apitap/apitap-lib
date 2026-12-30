@@ -13464,7 +13464,8 @@ mod tests {
                             objs.lock().unwrap().remove(key);
                             write_http_resp(&mut sock, "204 No Content", &[], b"").await;
                         } else if req.method == "GET" {
-                            match objs.lock().unwrap().get(key).cloned() {
+                            let obj = objs.lock().unwrap().get(key).cloned();
+                            match obj {
                                 Some(b) => write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], &b).await,
                                 None => write_http_resp(&mut sock, "404 Not Found", &[], b"").await,
                             }
@@ -13558,7 +13559,8 @@ mod tests {
                             objs.lock().unwrap().remove(key);
                             write_http_resp(&mut sock, "204 No Content", &[], b"").await;
                         } else if req.method == "GET" {
-                            match objs.lock().unwrap().get(key).cloned() {
+                            let obj = objs.lock().unwrap().get(key).cloned();
+                            match obj {
                                 Some(b) => write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], &b).await,
                                 None => write_http_resp(&mut sock, "404 Not Found", &[], b"").await,
                             }
@@ -13650,7 +13652,8 @@ mod tests {
                             objs.lock().unwrap().remove(key);
                             write_http_resp(&mut sock, "204 No Content", &[], b"").await;
                         } else if req.method == "GET" {
-                            match objs.lock().unwrap().get(key).cloned() {
+                            let obj = objs.lock().unwrap().get(key).cloned();
+                            match obj {
                                 Some(b) => write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], &b).await,
                                 None => write_http_resp(&mut sock, "404 Not Found", &[], b"").await,
                             }
