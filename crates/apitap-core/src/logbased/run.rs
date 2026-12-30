@@ -6230,14 +6230,6 @@ async fn wait_slot_inactive(src: &PgPool, slot: &str) {
     }
 }
 
-/// Refuse a member whose source table is not the one it was bootstrapped
-/// from (N7). A DROP + CREATE (apitap's own Postgres replace, a migration)
-/// emits nothing into the slot, and putting the new table back into the
-/// publication — which that replace does, for its downstream consumers —
-/// hid it from the membership check: the drain mapped the new oid onto the
-/// old table by name and went on, green, without the rows the new table was
-/// loaded with. A member with no record (bootstrapped before 0.63.0) is
-/// adopted as it is now.
 /// Changelog destination kind for history-safe recovery wording (B339, B342).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ChangelogDest {
@@ -6270,6 +6262,14 @@ impl ChangelogDest {
     }
 }
 
+/// Refuse a member whose source table is not the one it was bootstrapped
+/// from (N7). A DROP + CREATE (apitap's own Postgres replace, a migration)
+/// emits nothing into the slot, and putting the new table back into the
+/// publication — which that replace does, for its downstream consumers —
+/// hid it from the membership check: the drain mapped the new oid onto the
+/// old table by name and went on, green, without the rows the new table was
+/// loaded with. A member with no record (bootstrapped before 0.63.0) is
+/// adopted as it is now.
 async fn check_source_rels(dest: &Dest, ctxs: &[TableCtx], changelog: bool) -> Result<()> {
     let changelog_dest = ChangelogDest::from_dest(dest, changelog);
     let mut adopt: Vec<(&str, &str, u32)> = Vec::new();
@@ -6357,6 +6357,20 @@ pub(crate) fn publication_missing_member_error(
     ))
 }
 
+const B128_MAX_INLINE_TABLES: usize = 8;
+const B128_MAX_TABLE_LIST_CHARS: usize = 350;
+const B128_MAX_INLINE_SQL_CHARS: usize = 400;
+
+fn publication_with_clause(viaroot: bool, gencols: bool) -> &'static str {
+    match (viaroot, gencols) {
+        (true, true) => {
+            " WITH (publish_via_partition_root = true, publish_generated_columns = stored)"
+        }
+        (true, false) => " WITH (publish_via_partition_root = true)",
+        (false, _) => "",
+    }
+}
+
 fn create_publication_sql(
     publication: &str,
     qualified_tables: &[&str],
@@ -6368,16 +6382,58 @@ fn create_publication_sql(
         .map(|q| format!("ONLY {}", quote_table(q)))
         .collect::<Vec<_>>()
         .join(", ");
-    let with = match (viaroot, gencols) {
-        (true, true) => {
-            " WITH (publish_via_partition_root = true, publish_generated_columns = stored)"
-        }
-        (true, false) => " WITH (publish_via_partition_root = true)",
-        (false, _) => "",
-    };
+    let with = publication_with_clause(viaroot, gencols);
     format!(
         "CREATE PUBLICATION {} FOR TABLE {list}{with}",
         quote_ident(publication)
+    )
+}
+
+/// Format `tables` once for B128 diagnostics, bounding length so large slots
+/// never push recovery steps or SQL past downstream truncation limits.
+fn summarize_table_list(tables: &[&str]) -> String {
+    let total = tables.len();
+    let mut shown = Vec::new();
+    let mut chars = 0usize;
+    for &t in tables.iter().take(B128_MAX_INLINE_TABLES) {
+        let add = if shown.is_empty() { t.len() } else { 2 + t.len() };
+        if !shown.is_empty() && chars + add > B128_MAX_TABLE_LIST_CHARS {
+            break;
+        }
+        shown.push(t);
+        chars += add;
+    }
+    if shown.len() == total {
+        shown.join(", ")
+    } else {
+        let more = total - shown.len();
+        format!("{} ... (+{more} more, {total} total)", shown.join(", "))
+    }
+}
+
+/// Render a complete `CREATE PUBLICATION ...;` statement for B128 recovery
+/// when all tables fit within the inline cap, or an explicit placeholder
+/// (`<all N tables in this slot>`) so partial/truncated SQL is never emitted.
+fn recovery_create_publication_sql(
+    publication: &str,
+    tables: &[&str],
+    viaroot: bool,
+    gencols: bool,
+) -> String {
+    if tables.len() <= B128_MAX_INLINE_TABLES {
+        let full = format!(
+            "{};",
+            create_publication_sql(publication, tables, viaroot, gencols)
+        );
+        if full.len() <= B128_MAX_INLINE_SQL_CHARS {
+            return full;
+        }
+    }
+    let with = publication_with_clause(viaroot, gencols);
+    format!(
+        "CREATE PUBLICATION {} FOR TABLE <all {} tables in this slot>{with};",
+        quote_ident(publication),
+        tables.len()
     )
 }
 
@@ -6397,41 +6453,45 @@ pub(crate) fn publication_missing_with_state_error(
     if drained.is_empty() {
         return None;
     }
-    let drained_tables = drained.join(", ");
+    let table_count = drained.len();
+    let table_noun = if table_count == 1 { "table" } else { "tables" };
+    let affected_list = summarize_table_list(drained);
     if let Some((engine, new_target)) = changelog_dest.target_labels() {
         return Some(Error::Transfer(format!(
-            "log_based: Postgres publication {publication} is missing, but this pipeline \
-             already has saved CDC state for {drained_tables} — refusing to silently \
-             recreate it because changes made while the publication was gone (or in-flight \
-             transactions on Postgres 18) would be skipped. Your existing changelog history \
-             in {engine} is safe and untouched. Do not run Resync or re-bootstrap, because \
-             re-bootstrapping replaces the existing change history. Remove the affected \
-             table(s) via Edit if other tables should continue, or create a new pipeline \
-             pointing to {new_target} to continue tracking {drained_tables}."
+            "log_based: Postgres publication {publication} is missing while CDC state \
+             exists ({table_count} {table_noun}) — refusing to recreate it (changes \
+             while gone or in-flight Postgres 18 transactions would be skipped). \
+             Existing changelog history in {engine} is safe and untouched. Do not run \
+             Resync or re-bootstrap, because re-bootstrapping replaces the existing change \
+             history. Remove affected tables via Edit if other tables should continue, or \
+             create a new pipeline pointing to {new_target}. \
+             Affected tables ({table_count}): {affected_list}."
         )));
     }
     // Keep the two slice lifetimes separate (no `&[&str]` unification across
     // distinct anonymous lifetimes).
     let create_sql = if qualified_tables.is_empty() {
-        create_publication_sql(publication, drained, viaroot, gencols)
+        recovery_create_publication_sql(publication, drained, viaroot, gencols)
     } else {
-        create_publication_sql(publication, qualified_tables, viaroot, gencols)
+        recovery_create_publication_sql(publication, qualified_tables, viaroot, gencols)
     };
     let extra_opts_note = if !viaroot || gencols {
         ""
     } else {
-        " (also include publish_generated_columns = stored if used)"
+        " (add publish_generated_columns = stored if used)"
     };
     Some(Error::Transfer(format!(
-        "log_based: Postgres publication {publication} is missing, but this pipeline already \
-         has saved CDC state for {drained_tables} — refusing to silently recreate it because \
-         changes made while the publication was gone (or in-flight transactions on Postgres 18) \
-         would be skipped. Recovery: \
+        "log_based: Postgres publication {publication} is missing while CDC state \
+         exists ({table_count} {table_noun}) — refusing to recreate it (changes \
+         while gone or in-flight Postgres 18 transactions would be skipped). \
+         Recovery: \
          Step 1: Pause the pipeline FIRST. \
-         Step 2: Recreate publication {publication} on the source: `{create_sql}`{extra_opts_note}. \
-         Step 3: Wait for any source transactions that were already open when the publication was recreated to finish. \
-         Step 4: Resync every table in this slot ({drained_tables}) — or use Resync all where available (ClickHouse/Iceberg). \
-         Step 5: Resume the pipeline."
+         Step 2: Recreate publication {publication} with the SQL below{extra_opts_note}. \
+         Step 3: Wait for open source transactions to finish. \
+         Step 4: Resync every table in this slot (or Resync all on ClickHouse/Iceberg). \
+         Step 5: Resume the pipeline. \
+         Affected tables ({table_count}): {affected_list}. \
+         SQL: `{create_sql}`"
     )))
 }
 
@@ -8072,6 +8132,7 @@ mod tests {
         );
         assert!(matches!(direct, Error::InvalidInput(_)));
         let dm = direct.to_string();
+        assert!(dm.len() < 1000, "len={}: {dm}", dm.len());
         assert!(dm.contains("relation oids 16384 and 16999"), "{dm}");
         assert!(dm.contains("safe"), "{dm}");
         assert!(dm.contains("replaces the existing change history"), "{dm}");
@@ -8349,23 +8410,32 @@ mod tests {
         assert!(msg.contains("Postgres 18"), "{msg}");
         assert!(
             msg.contains(
-                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"orders\", ONLY \"public\".\"items\" WITH (publish_via_partition_root = true)"
+                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"orders\", ONLY \"public\".\"items\" WITH (publish_via_partition_root = true);"
             ),
             "{msg}"
         );
         assert!(msg.contains("publish_generated_columns = stored"), "{msg}");
         assert!(
-            msg.contains("Resync all where available (ClickHouse/Iceberg)"),
+            msg.contains("Resync all on ClickHouse/Iceberg"),
             "{msg}"
         );
         let p1 = msg.find("Step 1: Pause the pipeline FIRST.").expect("Step 1");
         let p2 = msg.find("Step 2: Recreate publication apitap_pub_1").expect("Step 2");
-        let p3 = msg.find("Step 3: Wait for any source transactions").expect("Step 3");
+        let p3 = msg
+            .find("Step 3: Wait for open source transactions to finish.")
+            .expect("Step 3");
         let p4 = msg
-            .find("Step 4: Resync every table in this slot (public.orders, public.items)")
+            .find("Step 4: Resync every table in this slot (or Resync all on ClickHouse/Iceberg).")
             .expect("Step 4");
         let p5 = msg.find("Step 5: Resume the pipeline.").expect("Step 5");
-        assert!(p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5, "{msg}");
+        let p_tables = msg
+            .find("Affected tables (2): public.orders, public.items.")
+            .expect("Affected tables");
+        let p_sql = msg.find("SQL: `CREATE PUBLICATION").expect("SQL");
+        assert!(
+            p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5 && p5 < p_tables && p_tables < p_sql,
+            "{msg}"
+        );
 
         let gen_err = publication_missing_with_state_error(
             "apitap_pub_1",
@@ -8379,7 +8449,7 @@ mod tests {
         let gm = gen_err.to_string();
         assert!(
             gm.contains(
-                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"orders\" WITH (publish_via_partition_root = true, publish_generated_columns = stored)"
+                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"orders\" WITH (publish_via_partition_root = true, publish_generated_columns = stored);"
             ),
             "{gm}"
         );
@@ -8406,6 +8476,11 @@ mod tests {
         assert!(msg.contains("public.orders"), "{msg}");
         assert!(!msg.contains("_apitap_state"), "{msg}");
         assert!(!msg.contains("Step 4: Resync"), "{msg}");
+        assert!(
+            msg.find("Do not run Resync or re-bootstrap").unwrap()
+                < msg.find("Affected tables (1): public.orders.").unwrap(),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -8526,6 +8601,7 @@ mod tests {
         );
         assert!(matches!(direct, Error::InvalidInput(_)), "got {direct:?}");
         let dm = direct.to_string();
+        assert!(dm.len() < 1000, "len={}: {dm}", dm.len());
         assert!(dm.contains("relation oids 16384 and 16999"), "{dm}");
         assert!(dm.contains("safe"), "{dm}");
         assert!(dm.contains("replaces the existing change history"), "{dm}");
@@ -8619,6 +8695,7 @@ mod tests {
         );
         assert!(matches!(missing_member, Error::Transfer(_)));
         let mm = missing_member.to_string();
+        assert!(mm.len() < 1000, "len={}: {mm}", mm.len());
         assert!(mm.contains("safe"), "{mm}");
         assert!(mm.contains("ClickHouse"), "{mm}");
         assert!(mm.contains("replaces the existing change history"), "{mm}");
@@ -8639,6 +8716,7 @@ mod tests {
             publication_missing_gencols_error("pub_1", ChangelogDest::ClickHouse);
         assert!(matches!(gencols_ch, Error::InvalidInput(_)));
         let gcm = gencols_ch.to_string();
+        assert!(gcm.len() < 1000, "len={}: {gcm}", gcm.len());
         assert!(gcm.contains("safe"), "{gcm}");
         assert!(gcm.contains("ClickHouse"), "{gcm}");
         assert!(gcm.contains("replaces the existing change history"), "{gcm}");
@@ -8650,6 +8728,7 @@ mod tests {
             publication_missing_gencols_error("pub_1", ChangelogDest::BigQuery);
         assert!(matches!(gencols_bq, Error::InvalidInput(_)));
         let gbm = gencols_bq.to_string();
+        assert!(gbm.len() < 1000, "len={}: {gbm}", gbm.len());
         assert!(gbm.contains("safe"), "{gbm}");
         assert!(gbm.contains("BigQuery"), "{gbm}");
         assert!(gbm.contains("replaces the existing change history"), "{gbm}");
@@ -8666,6 +8745,137 @@ mod tests {
              Re-bootstrap: clear the pipeline's _apitap_state rows, drop the slot and \
              DROP PUBLICATION pub_1; the next run creates it with \
              publish_generated_columns = stored"
+        );
+    }
+
+    #[test]
+    fn publication_missing_with_state_scales_for_1_10_20_50_tables() {
+        for count in [1usize, 10, 20, 50] {
+            let names: Vec<String> = (1..=count)
+                .map(|i| format!("public.table_{i:02}"))
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+
+            let rep_msg = publication_missing_with_state_error(
+                "apitap_pub_1",
+                &refs,
+                &refs,
+                true,
+                false,
+                ChangelogDest::None,
+            )
+            .expect("replica B128 error")
+            .to_string();
+            assert!(rep_msg.len() < 1500, "count={count} len={}: {rep_msg}", rep_msg.len());
+            let p1 = rep_msg.find("Step 1: Pause the pipeline FIRST.").unwrap();
+            let p2 = rep_msg.find("Step 2: Recreate publication apitap_pub_1").unwrap();
+            let p3 = rep_msg
+                .find("Step 3: Wait for open source transactions to finish.")
+                .unwrap();
+            let p4 = rep_msg
+                .find("Step 4: Resync every table in this slot (or Resync all on ClickHouse/Iceberg).")
+                .unwrap();
+            let p5 = rep_msg.find("Step 5: Resume the pipeline.").unwrap();
+            let p_tables = rep_msg.find(&format!("Affected tables ({count}):")).unwrap();
+            let p_sql = rep_msg.find("SQL: `CREATE PUBLICATION").unwrap();
+            assert!(
+                p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5 && p5 < p_tables && p_tables < p_sql,
+                "count={count}: {rep_msg}"
+            );
+            assert!(
+                p5 + "Step 5: Resume the pipeline.".len() <= 550,
+                "count={count} step5_end={}: {rep_msg}",
+                p5 + "Step 5: Resume the pipeline.".len()
+            );
+            if count == 1 {
+                assert!(rep_msg.contains("Affected tables (1): public.table_01."), "{rep_msg}");
+                assert!(!rep_msg.contains("... (+"), "{rep_msg}");
+                assert!(
+                    rep_msg.contains(
+                        "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"table_01\" WITH (publish_via_partition_root = true);"
+                    ),
+                    "{rep_msg}"
+                );
+            } else {
+                assert!(
+                    rep_msg.contains(&format!("... (+{} more, {count} total)", count - 8)),
+                    "count={count}: {rep_msg}"
+                );
+                assert!(rep_msg.contains("public.table_01"), "{rep_msg}");
+                assert!(rep_msg.contains("public.table_08"), "{rep_msg}");
+                assert!(!rep_msg.contains("public.table_09"), "{rep_msg}");
+                assert!(
+                    rep_msg.contains(&format!(
+                        "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE <all {count} tables in this slot> WITH (publish_via_partition_root = true);"
+                    )),
+                    "count={count}: {rep_msg}"
+                );
+                assert!(!rep_msg[p_sql..].contains("ONLY "), "partial SQL emitted: {rep_msg}");
+            }
+
+            for dest in [ChangelogDest::BigQuery, ChangelogDest::ClickHouse] {
+                let cl_msg = publication_missing_with_state_error(
+                    "apitap_pub_1",
+                    &refs,
+                    &refs,
+                    true,
+                    false,
+                    dest,
+                )
+                .expect("changelog B128 error")
+                .to_string();
+                assert!(
+                    cl_msg.len() < 1500,
+                    "dest={dest:?} count={count} len={}: {cl_msg}",
+                    cl_msg.len()
+                );
+                assert!(!cl_msg.contains("_apitap_state"), "{cl_msg}");
+                assert!(!cl_msg.contains("CREATE PUBLICATION"), "{cl_msg}");
+                let p_proh = cl_msg.find("Do not run Resync or re-bootstrap").unwrap();
+                let p_rep = cl_msg.find("replaces the existing change history").unwrap();
+                let p_cl_tables = cl_msg.find(&format!("Affected tables ({count}):")).unwrap();
+                assert!(p_proh < p_rep && p_rep < p_cl_tables, "{cl_msg}");
+                assert!(
+                    p_cl_tables <= 550,
+                    "dest={dest:?} count={count} tables_at={p_cl_tables}: {cl_msg}"
+                );
+                if count > 8 {
+                    assert!(
+                        cl_msg.contains(&format!("... (+{} more, {count} total)", count - 8)),
+                        "dest={dest:?} count={count}: {cl_msg}"
+                    );
+                    assert!(!cl_msg.contains("public.table_09"), "{cl_msg}");
+                }
+            }
+        }
+
+        // 8 long table names trigger both the 350-char list cap and the 400-char SQL cap.
+        let long_names: Vec<String> = (1..=8)
+            .map(|i| format!("public.very_long_business_table_name_for_truncation_check_{i:02}"))
+            .collect();
+        let long_refs: Vec<&str> = long_names.iter().map(String::as_str).collect();
+        let long_msg = publication_missing_with_state_error(
+            "apitap_pub_1",
+            &long_refs,
+            &long_refs,
+            true,
+            false,
+            ChangelogDest::None,
+        )
+        .expect("long-name B128 error")
+        .to_string();
+        assert!(long_msg.len() < 1500, "len={}: {long_msg}", long_msg.len());
+        assert!(long_msg.contains("... (+"), "{long_msg}");
+        let p_sql = long_msg.find("SQL: `CREATE PUBLICATION").unwrap();
+        assert!(
+            long_msg.contains(
+                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE <all 8 tables in this slot> WITH (publish_via_partition_root = true);"
+            ),
+            "{long_msg}"
+        );
+        assert!(
+            !long_msg[p_sql..].contains("ONLY "),
+            "partial SQL emitted for long names: {long_msg}"
         );
     }
 }
