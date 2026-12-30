@@ -4010,7 +4010,6 @@ pub(crate) struct GroupMarkerHandle {
     fence_signal: crate::ice_marker::FenceSignal,
     entries: tokio::sync::Mutex<std::collections::BTreeMap<String, TableMarkerEntry>>,
     interval_override: Option<std::time::Duration>,
-    bootstrap_ctrl: std::sync::Mutex<Option<Arc<crate::pipeline::BootstrapCtrl>>>,
 }
 
 impl GroupMarkerHandle {
@@ -4037,20 +4036,7 @@ impl GroupMarkerHandle {
             fence_signal,
             entries: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             interval_override,
-            bootstrap_ctrl: std::sync::Mutex::new(None),
         })
-    }
-
-    pub(crate) fn set_bootstrap_ctrl(&self, ctrl: Arc<crate::pipeline::BootstrapCtrl>) {
-        *self.bootstrap_ctrl.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctrl);
-    }
-
-    fn before_release_ok(&self) -> bool {
-        self.bootstrap_ctrl
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_none_or(|c| c.before_release_ok())
     }
 
     pub(crate) fn lease(&self) -> &crate::ice_marker::EpochLease {
@@ -4233,15 +4219,6 @@ impl GroupMarkerHandle {
         .await;
 
         // Phase 2: release every marker concurrently, bounded by exit cleanup budget.
-        // Never release markers if pre-release slot drop failed or timed out.
-        if !self.before_release_ok() {
-            for (_, mut entry) in drained {
-                if let Some(a) = entry.announced.take() {
-                    a.abandon();
-                }
-            }
-            return;
-        }
         let exiting = crate::shutdown::process_exit_requested();
         let exit_budget = exiting.then(|| {
             crate::shutdown::exit_cleanup_budget(crate::shutdown::PROCESS_EXIT_BUDGET)
@@ -6297,9 +6274,9 @@ impl crate::sink::Sink for IcebergSink {
                 Ok(CommitEnd::Unknown(e)) => {
                     // The catalog might have landed the snapshot (or shutdown
                     // grace expired while commit was still in flight): skip
-                    // sweeping files and skip `drop_table`, but release the
-                    // marker in `discard()` ONLY if `ctrl.run_before_release()`
-                    // succeeded. Iceberg's `RefSnapshotIdMatch` protects the table.
+                    // sweeping files and skip `drop_table`; release the marker
+                    // in `discard()` after `ctrl.run_before_release()` finishes
+                    // (slot drop first, then marker release).
                     self.commit_unknown.store(true, Ordering::Release);
                     Err(e)
                 }
@@ -6320,7 +6297,10 @@ impl crate::sink::Sink for IcebergSink {
                 // files would corrupt a live table. Orphans are the cheaper
                 // risk; a re-run settles it (review P0-5).
                 self.commit_unknown.store(true, Ordering::Release);
-                if matches!(mode, Mode::Append) && self.cursor.is_none() {
+                if matches!(mode, Mode::Append)
+                    && self.cursor.is_none()
+                    && crate::shutdown::process_exit_requested()
+                {
                     self.keep_marker_on_unknown.store(true, Ordering::Release);
                 }
                 Err(e)
@@ -6359,7 +6339,6 @@ impl IcebergSink {
 
     fn must_keep_marker(&self) -> bool {
         self.keep_marker_on_unknown.load(Ordering::Acquire)
-            || self.bootstrap_ctrl.as_ref().is_some_and(|c| !c.before_release_ok())
     }
 
     async fn release_or_exit(&self) {
@@ -6565,6 +6544,16 @@ impl IcebergSink {
                         self.fence_signal.trip(e.to_string());
                     }
                     return Err(e);
+                }
+            }
+            if matches!(mode, Mode::Append) && self.cursor.is_some() {
+                if let Some(ref initial) = self.initial_wm_prop {
+                    if meta.properties().get(&self.wm_prop()) != initial.as_ref() {
+                        return Err(Error::Transfer(
+                            "iceberg append watermark changed before commit; refusing to duplicate rows"
+                                .into(),
+                        ));
+                    }
                 }
             }
             // The files were written with the schema and spec the load began
@@ -6896,15 +6885,6 @@ impl IcebergSink {
                             return Err(fe);
                         }
                     }
-                    if matches!(mode, Mode::Append) && self.cursor.is_some() {
-                        if let Some(ref initial) = self.initial_wm_prop {
-                            if fresh.properties().get(&self.wm_prop()) != initial.as_ref() {
-                                return Err(Error::Transfer(
-                                    "iceberg append watermark changed during commit retry; refusing to duplicate rows".into(),
-                                ));
-                            }
-                        }
-                    }
                     if attempt == 2 {
                         return Ok(CommitEnd::Unknown(e));
                     }
@@ -6934,15 +6914,6 @@ impl IcebergSink {
                         self.fence_signal.trip(fe.to_string());
                     }
                     return Err(fe);
-                }
-            }
-            if matches!(mode, Mode::Append) && self.cursor.is_some() {
-                if let Some(ref initial) = self.initial_wm_prop {
-                    if meta.properties().get(&self.wm_prop()) != initial.as_ref() {
-                        return Err(Error::Transfer(
-                            "iceberg append watermark changed during commit retry; refusing to duplicate rows".into(),
-                        ));
-                    }
                 }
             }
         }
@@ -13371,36 +13342,45 @@ mod tests {
         use crate::sink::{Loader, Sink};
         let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let (url, s3_objs, events, _saw_commit, cat_task, s3_task) =
-                spawn_simple_ice_mock(HashMap::new(), HashMap::new(), false).await;
-            let conn = IcebergConn::parse(&url).await.unwrap();
-            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
-            let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
-            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
-            sink.is_cdc_bootstrap = false;
-            let (plan, lane) = simple_ice_plan_and_lane();
-            sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
-            let mut loader = sink.loader().await.unwrap();
-            loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
-            assert_eq!(loader.finish().await.unwrap(), 1);
+        for elapsed_ms in [7450u64, 9000u64] {
+            crate::shutdown::reset_process_exit_for_test();
+            rt.block_on(async {
+                let (url, s3_objs, events, _saw_commit, cat_task, s3_task) =
+                    spawn_simple_ice_mock(HashMap::new(), HashMap::new(), false).await;
+                let conn = IcebergConn::parse(&url).await.unwrap();
+                let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+                let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
+                let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+                sink.is_cdc_bootstrap = false;
+                let (plan, lane) = simple_ice_plan_and_lane();
+                sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+                let mut loader = sink.loader().await.unwrap();
+                loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+                assert_eq!(loader.finish().await.unwrap(), 1);
 
-            crate::shutdown::request_process_exit();
-            crate::shutdown::set_process_exit_at_for_test(
-                std::time::Instant::now() - std::time::Duration::from_secs(9),
-            );
-            let _ = sink.finalize(1, Mode::Replace).await;
-            let ev = events.lock().unwrap().clone();
-            assert!(ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")), "2s fallback must release marker: {ev:?}");
-            assert!(!s3_objs.lock().unwrap().keys().any(|k| k.contains("metadata/apitap-runs/")));
+                crate::shutdown::request_process_exit();
+                crate::shutdown::set_process_exit_at_for_test(
+                    std::time::Instant::now() - std::time::Duration::from_millis(elapsed_ms),
+                );
+                let _ = sink.finalize(1, Mode::Replace).await;
+                let ev = events.lock().unwrap().clone();
+                assert!(
+                    ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")),
+                    "2s floor at t={elapsed_ms}ms must release marker: {ev:?}"
+                );
+                assert!(
+                    !s3_objs.lock().unwrap().keys().any(|k| k.contains("metadata/apitap-runs/")),
+                    "marker must be gone at t={elapsed_ms}ms"
+                );
 
-            cat_task.abort();
-            s3_task.abort();
-        });
+                cat_task.abort();
+                s3_task.abort();
+            });
+        }
     }
 
     #[test]
-    fn bootstrap_slot_drop_failed_keeps_marker_held() {
+    fn bootstrap_slot_drop_runs_first_and_releases_marker_on_slot_failure() {
         use crate::sink::{Loader, Sink};
         let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -13414,7 +13394,11 @@ mod tests {
                 let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
                 let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
                 sink.is_cdc_bootstrap = true;
-                let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(|| async { false });
+                let ev_hook = events.clone();
+                let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(move || async move {
+                    ev_hook.lock().unwrap().push("before_release".into());
+                    false
+                });
                 sink.attach_bootstrap_ctrl(ctrl.clone());
                 let (plan, lane) = simple_ice_plan_and_lane();
                 sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
@@ -13429,13 +13413,21 @@ mod tests {
                 sink.discard().await.unwrap();
 
                 let ev = events.lock().unwrap().clone();
+                let br_idx = ev
+                    .iter()
+                    .position(|e| e == "before_release")
+                    .expect("before_release hook must run");
+                let del_idx = ev
+                    .iter()
+                    .position(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/"))
+                    .expect("marker must be released even when slot drop fails");
                 assert!(
-                    !ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")),
-                    "failed slot drop must keep marker (with_exit={with_exit}): {ev:?}"
+                    br_idx < del_idx,
+                    "slot drop must run strictly before marker release (with_exit={with_exit}): {ev:?}"
                 );
                 assert!(
-                    s3_objs.lock().unwrap().keys().any(|k| k.contains("metadata/apitap-runs/")),
-                    "marker object must remain present (with_exit={with_exit})"
+                    !s3_objs.lock().unwrap().keys().any(|k| k.contains("metadata/apitap-runs/")),
+                    "marker object must be removed (with_exit={with_exit})"
                 );
 
                 cat_task.abort();
@@ -13505,7 +13497,7 @@ mod tests {
                         } else if req.method == "GET" && path.contains("/tables/") {
                             let n = gets.fetch_add(1, Ordering::SeqCst);
                             let mut props = HashMap::new();
-                            props.insert("apitap.watermark.src1".into(), if n == 0 { "10".into() } else { "20".into() });
+                            props.insert("apitap.watermark.src1".into(), if n <= 1 { "10".into() } else { "20".into() });
                             props.insert("apitap.cursor.src1".into(), "id".into());
                             let resp = serde_json::json!({
                                 "metadata": make_table_metadata_json("s3://my-bkt/wh/orders", uuid, &[], None, &props),
@@ -13542,7 +13534,192 @@ mod tests {
             cat_task.abort();
             s3_task.abort();
         });
-        // Part B: cursorless bulk Append with unknown commit keeps its run marker.
+        // Part A2: 1st-attempt drift caught at top of attempt loop before any POST.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let s3_port = s3_listener.local_addr().unwrap().port();
+            let s3_objs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+            let s3_objs_srv = s3_objs.clone();
+            let s3_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = s3_listener.accept().await {
+                    let objs = s3_objs_srv.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_req(&mut sock).await else { return; };
+                        let (path, q) = req.target.split_once('?').unwrap_or((req.target.as_str(), ""));
+                        let key = path.trim_start_matches('/');
+                        if req.method == "GET" && q.contains("list-type=2") {
+                            let body = b"<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListBucketResult>";
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/xml")], body).await;
+                        } else if req.method == "PUT" {
+                            objs.lock().unwrap().insert(key.to_string(), req.body);
+                            write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], b"").await;
+                        } else if req.method == "DELETE" {
+                            objs.lock().unwrap().remove(key);
+                            write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                        } else if req.method == "GET" {
+                            match objs.lock().unwrap().get(key).cloned() {
+                                Some(b) => write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], &b).await,
+                                None => write_http_resp(&mut sock, "404 Not Found", &[], b"").await,
+                            }
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    });
+                }
+            });
+            let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cat_port = cat_listener.local_addr().unwrap().port();
+            let commits = Arc::new(AtomicU64::new(0));
+            let commits_srv = commits.clone();
+            let cat_task = tokio::spawn(async move {
+                let uuid = "11111111-2222-3333-4444-555555555555";
+                let s3_ep = format!("http://127.0.0.1:{s3_port}");
+                while let Ok((mut sock, _)) = cat_listener.accept().await {
+                    let commits = commits_srv.clone();
+                    let s3_ep = s3_ep.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_req(&mut sock).await else { return; };
+                        let (path, _) = req.target.split_once('?').unwrap_or((req.target.as_str(), ""));
+                        if req.method == "GET" && path.ends_with("/v1/config") {
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], b"{\"overrides\":{},\"defaults\":{}}").await;
+                        } else if req.method == "GET" && path.ends_with("/namespaces/analytics") {
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], b"{\"namespace\":[\"analytics\"]}").await;
+                        } else if req.method == "GET" && path.contains("/tables/") {
+                            let mut props = HashMap::new();
+                            props.insert("apitap.watermark.src1".into(), "10".into());
+                            props.insert("apitap.cursor.src1".into(), "id".into());
+                            let resp = serde_json::json!({
+                                "metadata": make_table_metadata_json("s3://my-bkt/wh/orders", uuid, &[], None, &props),
+                                "config": { "s3.endpoint": s3_ep, "s3.access-key-id": "AK", "s3.secret-access-key": "SK", "client.region": "us-east-1" }
+                            }).to_string();
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                        } else if req.method == "POST" && path.contains("/tables/") {
+                            commits.fetch_add(1, Ordering::SeqCst);
+                            write_http_resp(&mut sock, "500 Internal Server Error", &[], b"{}").await;
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    });
+                }
+            });
+
+            let conn = IcebergConn::parse(&format!("iceberg://127.0.0.1:{cat_port}/analytics?base=iceberg")).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
+            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+            let (mut plan, lane) = simple_ice_plan_and_lane();
+            plan.cursor = Some("id".into());
+            sink.dest_state(&mut plan, Mode::Append, "id", "src1").await.unwrap();
+            sink.prepare(&plan, &lane, false, Mode::Append).await.unwrap();
+            // Simulate metadata having moved from "5" to "10" before attempt 0.
+            sink.initial_wm_prop = Some(Some("5".into()));
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(15, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
+
+            let err = sink.finalize(1, Mode::Append).await.expect_err("attempt-0 drift must abort before commit");
+            assert!(err.to_string().contains("refusing to duplicate rows"), "unexpected err: {err}");
+            assert_eq!(commits.load(Ordering::SeqCst), 0, "must catch drift before first POST");
+            assert!(!s3_objs.lock().unwrap().keys().any(|k| k.ends_with(".parquet")), "definite refusal sweeps staged file");
+
+            cat_task.abort();
+            s3_task.abort();
+        });
+        // Part A3: own late-landing 504 snapshot is recognized as Done BEFORE drift check.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let s3_port = s3_listener.local_addr().unwrap().port();
+            let s3_objs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+            let s3_objs_srv = s3_objs.clone();
+            let s3_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = s3_listener.accept().await {
+                    let objs = s3_objs_srv.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_req(&mut sock).await else { return; };
+                        let (path, q) = req.target.split_once('?').unwrap_or((req.target.as_str(), ""));
+                        let key = path.trim_start_matches('/');
+                        if req.method == "GET" && q.contains("list-type=2") {
+                            let body = b"<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>false</IsTruncated></ListBucketResult>";
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/xml")], body).await;
+                        } else if req.method == "PUT" {
+                            objs.lock().unwrap().insert(key.to_string(), req.body);
+                            write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], b"").await;
+                        } else if req.method == "DELETE" {
+                            objs.lock().unwrap().remove(key);
+                            write_http_resp(&mut sock, "204 No Content", &[], b"").await;
+                        } else if req.method == "GET" {
+                            match objs.lock().unwrap().get(key).cloned() {
+                                Some(b) => write_http_resp(&mut sock, "200 OK", &[("ETag", "\"etag\"")], &b).await,
+                                None => write_http_resp(&mut sock, "404 Not Found", &[], b"").await,
+                            }
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    });
+                }
+            });
+            let mut init_props = HashMap::new();
+            init_props.insert("apitap.watermark.src1".into(), "10".into());
+            init_props.insert("apitap.cursor.src1".into(), "id".into());
+            let state = Arc::new(Mutex::new((Vec::<serde_json::Value>::new(), None::<i64>, init_props)));
+            let commits = Arc::new(AtomicU64::new(0));
+            let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cat_port = cat_listener.local_addr().unwrap().port();
+            let state_srv = state.clone();
+            let commits_srv = commits.clone();
+            let cat_task = tokio::spawn(async move {
+                let uuid = "11111111-2222-3333-4444-555555555555";
+                let s3_ep = format!("http://127.0.0.1:{s3_port}");
+                while let Ok((mut sock, _)) = cat_listener.accept().await {
+                    let state = state_srv.clone();
+                    let commits = commits_srv.clone();
+                    let s3_ep = s3_ep.clone();
+                    tokio::spawn(async move {
+                        let Some(req) = read_http_req(&mut sock).await else { return; };
+                        let (path, _) = req.target.split_once('?').unwrap_or((req.target.as_str(), ""));
+                        if req.method == "GET" && path.ends_with("/v1/config") {
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], b"{\"overrides\":{},\"defaults\":{}}").await;
+                        } else if req.method == "GET" && path.ends_with("/namespaces/analytics") {
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], b"{\"namespace\":[\"analytics\"]}").await;
+                        } else if req.method == "GET" && path.contains("/tables/") {
+                            let s = state.lock().unwrap().clone();
+                            let resp = serde_json::json!({
+                                "metadata": make_table_metadata_json("s3://my-bkt/wh/orders", uuid, &s.0, s.1, &s.2),
+                                "config": { "s3.endpoint": s3_ep, "s3.access-key-id": "AK", "s3.secret-access-key": "SK", "client.region": "us-east-1" }
+                            }).to_string();
+                            write_http_resp(&mut sock, "200 OK", &[("Content-Type", "application/json")], resp.as_bytes()).await;
+                        } else if req.method == "POST" && path.contains("/tables/") {
+                            commits.fetch_add(1, Ordering::SeqCst);
+                            apply_mock_commit(&mut state.lock().unwrap(), &req.body);
+                            write_http_resp(&mut sock, "504 Gateway Timeout", &[], b"{}").await;
+                        } else {
+                            write_http_resp(&mut sock, "404 Not Found", &[], b"").await;
+                        }
+                    });
+                }
+            });
+
+            let conn = IcebergConn::parse(&format!("iceberg://127.0.0.1:{cat_port}/analytics?base=iceberg")).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
+            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+            let (mut plan, lane) = simple_ice_plan_and_lane();
+            plan.cursor = Some("id".into());
+            sink.dest_state(&mut plan, Mode::Append, "id", "src1").await.unwrap();
+            sink.prepare(&plan, &lane, false, Mode::Append).await.unwrap();
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(15, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
+
+            sink.finalize(1, Mode::Append).await.expect("own late-landing 504 snapshot must succeed");
+            assert_eq!(commits.load(Ordering::SeqCst), 1);
+
+            cat_task.abort();
+            s3_task.abort();
+        });
+        // Part B: cursorless bulk Append with unknown commit on process exit keeps its run marker.
         rt.block_on(async {
             crate::shutdown::reset_process_exit_for_test();
             let (url, s3_objs, events, _saw_commit, cat_task, s3_task) =
@@ -13572,6 +13749,43 @@ mod tests {
             let ev = events.lock().unwrap().clone();
             assert!(!ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")), "cursorless append unknown must keep marker: {ev:?}");
             assert!(s3_objs.lock().unwrap().keys().any(|k| k.contains("metadata/apitap-runs/")));
+
+            cat_task.abort();
+            s3_task.abort();
+        });
+        // Part C (QA #3): cursorless bulk Append unknown commit WITHOUT process exit releases marker.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let (url, s3_objs, events, _saw_commit, cat_task, s3_task) =
+                spawn_simple_ice_mock(HashMap::new(), HashMap::new(), true).await;
+            let conn = IcebergConn::parse(&url).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Append, "src1");
+            let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
+            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+            sink.is_cdc_bootstrap = false;
+            let (mut plan, lane) = simple_ice_plan_and_lane();
+            plan.cursor = None;
+            sink.prepare(&plan, &lane, false, Mode::Append).await.unwrap();
+            assert!(sink.cursor.is_none());
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
+
+            let _err = sink.finalize(1, Mode::Append).await.expect_err("504+500 unknown commit must fail");
+            assert!(sink.commit_unknown.load(Ordering::Acquire));
+            assert!(
+                !sink.keep_marker_on_unknown.load(Ordering::Acquire),
+                "non-exit 5xx on cursorless Append must not keep marker permanently"
+            );
+
+            let ev = events.lock().unwrap().clone();
+            assert!(
+                ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")),
+                "non-exit cursorless Append unknown must release marker: {ev:?}"
+            );
+            let objs = s3_objs.lock().unwrap();
+            assert!(!objs.keys().any(|k| k.contains("metadata/apitap-runs/")));
+            assert!(objs.keys().any(|k| k.ends_with(".parquet")), "unknown commit must not sweep staged parquet");
 
             cat_task.abort();
             s3_task.abort();

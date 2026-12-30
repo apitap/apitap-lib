@@ -685,8 +685,8 @@ mod tests {
     type Log = Arc<Mutex<Vec<String>>>;
 
     /// The guard side of the fake: no peers, and every call logged. Flags make
-    /// `sweep_run` fail or hang.
-    struct FakeGuard(Log, bool, bool);
+    /// `sweep_run` fail, hang, or sleep briefly.
+    struct FakeGuard(Log, bool, bool, Duration);
 
     #[async_trait::async_trait]
     impl GuardStore for FakeGuard {
@@ -727,6 +727,9 @@ mod tests {
             if self.2 {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
+            if !self.3.is_zero() {
+                tokio::time::sleep(self.3).await;
+            }
             if self.1 {
                 return Err(Error::Transfer("sweep: injected".into()));
             }
@@ -748,6 +751,7 @@ mod tests {
         close_waits: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         sweep_fails: bool,
         sweep_hangs: bool,
+        sweep_delay: Duration,
         close_run_fails: bool,
     }
 
@@ -796,7 +800,7 @@ mod tests {
         type Unit<'a> = ();
         fn guard(&self, t: &str) -> (Box<dyn GuardStore + '_>, String) {
             (
-                Box::new(FakeGuard(self.log.clone(), self.sweep_fails, self.sweep_hangs)),
+                Box::new(FakeGuard(self.log.clone(), self.sweep_fails, self.sweep_hangs, self.sweep_delay)),
                 t.to_string(),
             )
         }
@@ -1349,11 +1353,15 @@ mod tests {
             let t = tenure(f.clone(), SLOW).await;
             crate::shutdown::request_process_exit();
             crate::shutdown::set_process_exit_at_for_test(
-                std::time::Instant::now() - Duration::from_millis(7480),
+                std::time::Instant::now() - Duration::from_millis(7450),
             );
             let t0 = std::time::Instant::now();
             t.release().await;
-            assert!(t0.elapsed() < Duration::from_millis(500), "release hung: {:?}", t0.elapsed());
+            let el = t0.elapsed();
+            assert!(
+                el >= Duration::from_millis(1800) && el < Duration::from_millis(3500),
+                "expected single shared 2s floor across both members at t=7.45s, got {el:?}"
+            );
             let ev = f.events();
             assert!(!ev.iter().any(|e| e == "lease_close"), "timed-out sweep must abandon without lease_close: {ev:?}");
         });
@@ -1362,17 +1370,29 @@ mod tests {
     #[test]
     fn tenure_release_post_7500ms_uses_2s_fallback_to_release_marker_and_lease() {
         let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
-        rt().block_on(async {
-            let f = Arc::new(FakeFence::default());
-            let t = tenure(f.clone(), SLOW).await;
-            crate::shutdown::request_process_exit();
-            crate::shutdown::set_process_exit_at_for_test(
-                std::time::Instant::now() - Duration::from_secs(9),
-            );
-            t.release().await;
-            let ev = f.events();
-            assert!(ev.iter().any(|e| e == "drop_marker"), "fallback must release marker: {ev:?}");
-            assert!(ev.iter().any(|e| e == "lease_close"), "fallback must close lease: {ev:?}");
-        });
+        for elapsed_ms in [7450u64, 9000u64] {
+            crate::shutdown::reset_process_exit_for_test();
+            rt().block_on(async {
+                let f = Arc::new(FakeFence {
+                    sweep_delay: Duration::from_millis(80),
+                    ..Default::default()
+                });
+                let t = tenure(f.clone(), SLOW).await;
+                crate::shutdown::request_process_exit();
+                crate::shutdown::set_process_exit_at_for_test(
+                    std::time::Instant::now() - Duration::from_millis(elapsed_ms),
+                );
+                t.release().await;
+                let ev = f.events();
+                assert!(
+                    ev.iter().any(|e| e == "drop_marker"),
+                    "2s floor at t={elapsed_ms}ms must release marker: {ev:?}"
+                );
+                assert!(
+                    ev.iter().any(|e| e == "lease_close"),
+                    "2s floor at t={elapsed_ms}ms must close lease: {ev:?}"
+                );
+            });
+        }
     }
 }

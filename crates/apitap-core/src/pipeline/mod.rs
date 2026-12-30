@@ -874,10 +874,6 @@ impl BootstrapCtrl {
         }
     }
 
-    pub(crate) fn before_release_ok(&self) -> bool {
-        self.before_release_ok.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     /// Execute the pre-release hook at most once; concurrent callers await
     /// the same `OnceCell` so no sibling releases its destination marker
     /// before the hook (walsender close + conditional `drop_slot`) finishes.
@@ -892,7 +888,7 @@ impl BootstrapCtrl {
                 }
             })
             .await;
-        self.before_release_ok()
+        self.before_release_ok.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

@@ -935,7 +935,7 @@ impl ChConn {
                 self.build_raw_insert_head(&target.host_header, query, settings, Some(body.len()))?;
             let mut stream = ChRawConn::connect(&target).await?;
             if let Err(e) = write_vectored_all(&mut stream.tcp, [&head, &body, &[], &[]]).await {
-                return Err(stream.finish_after_write_err(e).await);
+                return Err(stream.finish_after_write_err(e, false).await);
             }
             return stream.read_insert_response().await;
         }
@@ -955,7 +955,7 @@ impl ChConn {
         if max_body_bytes() == 0 {
             if let Some(target) = self.raw_http_target() {
                 return Ok(ChOwnedRbStream::Raw(
-                    ChRawLoader::open_with_settings(self, &target, query, settings).await?,
+                    ChRawLoader::open_with_settings(self, &target, query, settings, false).await?,
                 ));
             }
         }
@@ -2104,12 +2104,17 @@ async fn drop_own_deadline(ch: &ChConn, sql: &str, dl: &mut Option<tokio::time::
     if !crate::shutdown::process_exit_requested() {
         return drop_own(ch, sql).await;
     }
-    if dl.is_none() && !crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET).is_zero() {
-        return drop_own_maybe_exit(ch, sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await;
+    let d = *dl.get_or_insert_with(|| {
+        tokio::time::Instant::now()
+            + crate::shutdown::exit_cleanup_budget(crate::shutdown::PROCESS_EXIT_BUDGET)
+    });
+    let rem = d
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(crate::shutdown::EXIT_MARKER_RESERVE)
+        .min(std::time::Duration::from_millis(2000));
+    if rem.is_zero() {
+        return Err(Error::Transfer("exit budget exhausted".into()));
     }
-    let d = *dl.get_or_insert_with(|| tokio::time::Instant::now() + crate::shutdown::EXIT_FALLBACK_CLEANUP);
-    let rem = d.saturating_duration_since(tokio::time::Instant::now());
-    if rem.is_zero() { return Err(Error::Transfer("exit budget exhausted".into())); }
     match ch.exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem).await {
         Err(e) if setting_refused(&e.to_string()) => ch.exec_timeout(sql, rem).await,
         r => r,
@@ -3262,8 +3267,8 @@ impl ChRawConn {
         Ok(Self { tcp })
     }
 
-    async fn finish_after_write_err(&mut self, write_err: std::io::Error) -> Error {
-        if crate::shutdown::process_exit_requested() {
+    async fn finish_after_write_err(&mut self, write_err: std::io::Error, abort_on_exit: bool) -> Error {
+        if abort_on_exit && crate::shutdown::process_exit_requested() {
             return Error::Transfer(format!("clickhouse insert: {write_err}"));
         }
         if let Ok(Ok(raw)) = tokio::time::timeout(
@@ -3557,11 +3562,12 @@ pub(crate) struct ChRawLoader {
     conn: ChRawConn,
     pending_head: Vec<u8>,
     reclaimed: Option<Vec<u8>>,
+    abort_on_exit: bool,
 }
 
 impl ChRawLoader {
     async fn open(ch: &ChConn, target: &RawHttpTarget, insert_sql: &str) -> Result<Self> {
-        Self::open_with_settings(ch, target, insert_sql, &[]).await
+        Self::open_with_settings(ch, target, insert_sql, &[], true).await
     }
 
     async fn open_with_settings(
@@ -3569,6 +3575,7 @@ impl ChRawLoader {
         target: &RawHttpTarget,
         insert_sql: &str,
         settings: &[(&str, &str)],
+        abort_on_exit: bool,
     ) -> Result<Self> {
         let pending_head =
             ch.build_raw_insert_head(&target.host_header, insert_sql, settings, None)?;
@@ -3577,6 +3584,7 @@ impl ChRawLoader {
             conn,
             pending_head,
             reclaimed: None,
+            abort_on_exit,
         })
     }
 
@@ -3587,11 +3595,15 @@ impl ChRawLoader {
         let mut hex_buf = [0u8; 20];
         let hex = format_chunk_hex(buf.len(), &mut hex_buf);
         let head = std::mem::take(&mut self.pending_head);
-        let written = crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]))
-            .await
-            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        let written = if self.abort_on_exit {
+            crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]))
+                .await
+                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+        } else {
+            write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]).await
+        };
         if let Err(e) = written {
-            return Err(self.conn.finish_after_write_err(e).await);
+            return Err(self.conn.finish_after_write_err(e, self.abort_on_exit).await);
         }
         Ok(())
     }
@@ -3614,22 +3626,34 @@ impl ChRawLoader {
     async fn finish(mut self) -> Result<u64> {
         use tokio::io::AsyncWriteExt as _;
         let head = std::mem::take(&mut self.pending_head);
-        let written = crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]))
-            .await
-            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        let written = if self.abort_on_exit {
+            crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]))
+                .await
+                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+        } else {
+            write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]).await
+        };
         if let Err(e) = written {
-            return Err(self.conn.finish_after_write_err(e).await);
+            return Err(self.conn.finish_after_write_err(e, self.abort_on_exit).await);
         }
-        let flushed = crate::shutdown::race_exit(self.conn.tcp.flush())
-            .await
-            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        let flushed = if self.abort_on_exit {
+            crate::shutdown::race_exit(self.conn.tcp.flush())
+                .await
+                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+        } else {
+            self.conn.tcp.flush().await
+        };
         if let Err(e) = flushed {
-            return Err(self.conn.finish_after_write_err(e).await);
+            return Err(self.conn.finish_after_write_err(e, self.abort_on_exit).await);
         }
-        crate::shutdown::race_exit(self.conn.read_insert_response())
-            .await
-            .map_err(|()| crate::pipeline::bootstrap_exit_error())?
-            .map(|_| 0)
+        if self.abort_on_exit {
+            crate::shutdown::race_exit(self.conn.read_insert_response())
+                .await
+                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+                .map(|_| 0)
+        } else {
+            self.conn.read_insert_response().await.map(|_| 0)
+        }
     }
 
     async fn abort(self, cause: Error) -> Error {
@@ -3864,7 +3888,7 @@ impl ChHttpLoader {
             Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
             Ok(Some(Ok(r))) => r.map(|_| 0),
             Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
-            None => Err(Error::Transfer("clickhouse insert closed early".into())),
+            Ok(None) => Err(Error::Transfer("clickhouse insert closed early".into())),
         }
     }
 
@@ -4849,5 +4873,121 @@ mod state_mode_tests {
                 "got: {sqls:?}"
             );
         }
+    }
+
+    #[test]
+    fn ch_raw_loader_live_cdc_completes_on_exit_while_bulk_aborts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            crate::shutdown::request_process_exit();
+
+            // Mock server 1: live CDC server that reads until chunk terminator,
+            // sleeps briefly, then replies 200 OK.
+            let listener_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port_ok = listener_ok.local_addr().unwrap().port();
+            let srv_ok = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener_ok.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            let n = match sock.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+                                || buf.windows(9).any(|w| w == b"\r\n\r\n0\r\n\r\n")
+                            {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    });
+                }
+            });
+
+            let ch = ChConn::parse(&format!("clickhouse://127.0.0.1:{port_ok}/testdb")).unwrap();
+            let target = RawHttpTarget {
+                connect_host: "127.0.0.1".into(),
+                port: port_ok,
+                host_header: format!("127.0.0.1:{port_ok}"),
+            };
+            let mut live = ChOwnedRbStream::Raw(
+                ChRawLoader::open_with_settings(
+                    &ch,
+                    &target,
+                    "INSERT INTO t FORMAT RowBinary",
+                    &[],
+                    false,
+                )
+                .await
+                .unwrap(),
+            );
+            live.send_slice(b"abc").await.expect("live CDC send must finish during exit");
+            live.finish().await.expect("live CDC finish must complete during exit");
+
+            if max_body_bytes() == 0 && ch.raw_http_target().is_some() {
+                let mut stream = ch
+                    .open_owned_rb_streamer("INSERT INTO t FORMAT RowBinary", &[])
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(&stream, ChOwnedRbStream::Raw(r) if !r.abort_on_exit),
+                    "open_owned_rb_streamer must disable abort_on_exit for live CDC"
+                );
+                stream.send_slice(b"xyz").await.unwrap();
+                stream.finish().await.unwrap();
+            }
+
+            // Mock server 2: stalled server for bulk ChRawLoader (abort_on_exit = true).
+            let listener_stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port_stall = listener_stall.local_addr().unwrap().port();
+            let srv_stall = tokio::spawn(async move {
+                if let Ok((_sock, _)) = listener_stall.accept().await {
+                    std::future::pending::<()>().await;
+                }
+            });
+
+            let ch2 = ChConn::parse(&format!("clickhouse://127.0.0.1:{port_stall}/testdb")).unwrap();
+            let target2 = RawHttpTarget {
+                connect_host: "127.0.0.1".into(),
+                port: port_stall,
+                host_header: format!("127.0.0.1:{port_stall}"),
+            };
+            let mut bulk = ChRawLoader::open(&ch2, &target2, "INSERT INTO t FORMAT RowBinary")
+                .await
+                .unwrap();
+            let t0 = std::time::Instant::now();
+            let res = async {
+                bulk.send_slice(b"abc").await?;
+                bulk.finish().await
+            }
+            .await;
+            let err = res.expect_err("bulk ChRawLoader must abort promptly on process exit");
+            assert_eq!(
+                err.to_string(),
+                crate::pipeline::bootstrap_exit_error().to_string(),
+                "expected bootstrap exit error, got: {err}"
+            );
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(500),
+                "bulk ChRawLoader abort took {:?}",
+                t0.elapsed()
+            );
+
+            srv_ok.abort();
+            srv_stall.abort();
+        });
     }
 }

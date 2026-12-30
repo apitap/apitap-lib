@@ -233,12 +233,14 @@ pub(crate) async fn timeout_reserved<T>(
     timeout_on_exit(cap, EXIT_MARKER_RESERVE, fut).await
 }
 
-/// Remaining shared exit budget capped at `cap`, falling back to a single
-/// `cap.min(EXIT_FALLBACK_CLEANUP)` window when 7.5s already elapsed.
+/// Remaining shared exit budget capped at `cap`, with a per-step floor of
+/// `cap.min(EXIT_FALLBACK_CLEANUP)` (2s) so no cleanup step hits a 50ms cliff
+/// near 7.5s or 0ms past 7.5s.
 pub(crate) fn exit_cleanup_budget(cap: std::time::Duration) -> std::time::Duration {
-    if !process_exit_requested() { return cap; }
-    let rem = exit_remaining(cap);
-    if rem.is_zero() { cap.min(EXIT_FALLBACK_CLEANUP) } else { rem }
+    if !process_exit_requested() {
+        return cap;
+    }
+    exit_remaining(cap).max(cap.min(EXIT_FALLBACK_CLEANUP))
 }
 
 /// Await `fut` normally when `dl` is `None`, or bound it to `dl`.
@@ -854,5 +856,48 @@ pub(crate) mod tests {
     fn exit_cleanup_budget_preserves_cap_off_exit() {
         let _guard = ProcessExitTestGuard::acquire();
         assert_eq!(exit_cleanup_budget(PROCESS_EXIT_BUDGET), PROCESS_EXIT_BUDGET);
+    }
+
+    #[test]
+    fn exit_cleanup_budget_per_step_floor_eliminates_cliffs() {
+        let _guard = ProcessExitTestGuard::acquire();
+        let cap2500 = std::time::Duration::from_millis(2500);
+        let cap500 = std::time::Duration::from_millis(500);
+        request_process_exit();
+
+        let now = std::time::Instant::now();
+        set_process_exit_at_for_test(now - std::time::Duration::from_secs(1));
+        let early = exit_cleanup_budget(PROCESS_EXIT_BUDGET);
+        assert!(
+            early > std::time::Duration::from_secs(6)
+                && early <= std::time::Duration::from_millis(6600),
+            "at t=1.0s remaining > 2s must win, got {early:?}"
+        );
+
+        for elapsed_ms in [5950u64, 7450u64, 9000u64] {
+            set_process_exit_at_for_test(now - std::time::Duration::from_millis(elapsed_ms));
+            assert_eq!(
+                exit_cleanup_budget(PROCESS_EXIT_BUDGET),
+                EXIT_FALLBACK_CLEANUP,
+                "t={elapsed_ms}ms must get 2s floor"
+            );
+            assert_eq!(
+                exit_cleanup_budget(cap2500),
+                EXIT_FALLBACK_CLEANUP,
+                "t={elapsed_ms}ms with 2.5s cap must get 2s floor"
+            );
+            assert_eq!(
+                exit_cleanup_budget(cap500),
+                cap500,
+                "t={elapsed_ms}ms with 500ms cap must not exceed cap"
+            );
+            if elapsed_ms >= 7450 {
+                assert_eq!(
+                    exit_remaining_reserved(cap2500, EXIT_MARKER_RESERVE),
+                    std::time::Duration::ZERO,
+                    "t={elapsed_ms}ms must leave reserved reader/loader/sweep budget at 0"
+                );
+            }
+        }
     }
 }

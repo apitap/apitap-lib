@@ -2548,7 +2548,6 @@ async fn run_group_mysql(
                 ctrl_f.mark_fenced(reason);
             }));
             ctrl.set_group_markers(Some(Arc::clone(gm)));
-        gm.set_bootstrap_ctrl(Arc::clone(&ctrl));
         }
         if ctrl.is_fenced() {
             return Err(Error::Fenced(
@@ -2703,6 +2702,7 @@ async fn run_group_mysql(
         } else {
         let finished = finish_non_iceberg_members(
             ctxs.len(),
+            1,
             |idx| {
                 let ((c, (bcols, bcharsets)), (rows, _)) =
                     ((&ctxs[idx], &bootstrap_cols[idx]), &out[idx]);
@@ -3581,30 +3581,27 @@ async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&
 /// conditional `drop_slot`) and closing cleanup retain budget before SIGKILL.
 const CLEAR_GROUP_EXIT_RESERVE: std::time::Duration = std::time::Duration::from_millis(1500);
 
+fn clear_group_exit_budget() -> std::time::Duration {
+    crate::shutdown::exit_remaining_reserved(
+        crate::shutdown::PROCESS_EXIT_BUDGET,
+        CLEAR_GROUP_EXIT_RESERVE,
+    )
+    .max(crate::shutdown::EXIT_FALLBACK_CLEANUP)
+}
+
 async fn run_clear_group_with_shutdown_grace<F, T>(fut: F) -> std::result::Result<T, ()>
 where
     F: std::future::Future<Output = T>,
 {
-    let calc = || {
-        let r = crate::shutdown::exit_remaining_reserved(
-            crate::shutdown::PROCESS_EXIT_BUDGET,
-            CLEAR_GROUP_EXIT_RESERVE,
-        );
-        if r.is_zero() {
-            crate::shutdown::EXIT_FALLBACK_CLEANUP
-        } else {
-            r
-        }
-    };
     if crate::shutdown::process_exit_requested() {
-        return tokio::time::timeout(calc(), fut).await.map_err(|_| ());
+        return tokio::time::timeout(clear_group_exit_budget(), fut).await.map_err(|_| ());
     }
     tokio::pin!(fut);
     tokio::select! {
         biased;
         v = &mut fut => Ok(v),
         _ = crate::shutdown::wait_process_exit() => {
-            tokio::time::timeout(calc(), fut).await.map_err(|_| ())
+            tokio::time::timeout(clear_group_exit_budget(), fut).await.map_err(|_| ())
         }
     }
 }
@@ -3618,6 +3615,7 @@ async fn clear_group_with_shutdown_grace<'a>(
 
 async fn finish_non_iceberg_members<F, Fut, C, CFut, S, SFut>(
     n: usize,
+    concurrency: usize,
     mut finish_one: F,
     mut rollback_written: C,
     drop_slot: S,
@@ -3630,27 +3628,66 @@ where
     S: FnOnce() -> SFut,
     SFut: std::future::Future<Output = ()>,
 {
-    for idx in 0..n {
-        if crate::shutdown::process_exit_requested()
-            && crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
-                < std::time::Duration::from_secs(4)
-        {
-            let all_cleared = if idx == 0 { true } else { rollback_written(idx).await };
-            if idx == 0 || all_cleared {
-                drop_slot().await;
+    use futures::stream::StreamExt as _;
+    let cap = concurrency.max(1);
+    let mut in_flight: futures::stream::FuturesUnordered<Fut> =
+        futures::stream::FuturesUnordered::new();
+    let mut next_idx = 0usize;
+    let mut first_err: Option<Error> = None;
+    let mut stopped_on_exit = false;
+
+    loop {
+        while first_err.is_none() && !stopped_on_exit && next_idx < n && in_flight.len() < cap {
+            if crate::shutdown::process_exit_requested()
+                && crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
+                    < std::time::Duration::from_secs(4)
+            {
+                stopped_on_exit = true;
+                break;
             }
-            return Err(crate::pipeline::bootstrap_exit_error());
+            in_flight.push(finish_one(next_idx));
+            next_idx += 1;
         }
-        if let Err(e) = finish_one(idx).await {
-            if matches!(&e, Error::Fenced(_)) {
-                return Err(e);
-            }
-            let all_cleared = rollback_written(idx + 1).await;
-            if all_cleared {
-                drop_slot().await;
-            }
+        match in_flight.next().await {
+            Some(Ok(())) => {}
+            Some(Err(e)) => match (&first_err, &e) {
+                (None, _) => first_err = Some(e),
+                (Some(prev), Error::Fenced(_)) if !matches!(prev, Error::Fenced(_)) => {
+                    first_err = Some(e);
+                }
+                _ => {}
+            },
+            None => break,
+        }
+    }
+    drop(in_flight);
+
+    if let Some(e) = first_err {
+        if matches!(&e, Error::Fenced(_)) {
             return Err(e);
         }
+        let all_cleared = if next_idx == 0 {
+            true
+        } else {
+            rollback_written(next_idx).await
+        };
+        // QA #6: outside process exit, always drop the PG slot (as in 7cb0efb)
+        // even if clear_group failed so WAL never leaks indefinitely.
+        if !crate::shutdown::process_exit_requested() || next_idx == 0 || all_cleared {
+            drop_slot().await;
+        }
+        return Err(e);
+    }
+    if stopped_on_exit {
+        let all_cleared = if next_idx == 0 {
+            true
+        } else {
+            rollback_written(next_idx).await
+        };
+        if !crate::shutdown::process_exit_requested() || next_idx == 0 || all_cleared {
+            drop_slot().await;
+        }
+        return Err(crate::pipeline::bootstrap_exit_error());
     }
     Ok(())
 }
@@ -4542,7 +4579,6 @@ async fn bootstrap_group(
             ctrl_f.mark_fenced(reason);
         }));
         ctrl.set_group_markers(Some(Arc::clone(gm)));
-        gm.set_bootstrap_ctrl(Arc::clone(&ctrl));
     }
     if ctrl.is_fenced() {
         if let Some(mut w) = ws_slot.lock().await.take() {
@@ -4827,13 +4863,13 @@ async fn bootstrap_group(
             if matches!(&e, Error::Fenced(_)) || crate::shutdown::process_exit_requested() {
                 return Err(e);
             }
-            if clear_group_with_shutdown_grace(
+            let all_cleared = clear_group_with_shutdown_grace(
                 tenure,
                 ctxs.iter()
                     .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
             )
-            .await
-            {
+            .await;
+            if !crate::shutdown::process_exit_requested() || all_cleared {
                 ctrl.run_before_release().await;
             }
             return Err(e);
@@ -4841,6 +4877,7 @@ async fn bootstrap_group(
     } else {
         finish_non_iceberg_members(
             ctxs.len(),
+            concurrency,
             |idx| {
                 let (c, (rows, _)) = (&ctxs[idx], &out[idx]);
                 let extra = pgsnap_marks.get(&c.relid).cloned();
@@ -7580,39 +7617,54 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Part A: ~1.6s left in shared 7.5s budget -> ~100ms left after 1.5s reserve.
             crate::shutdown::request_process_exit();
-            crate::shutdown::set_process_exit_at_for_test(
-                Instant::now() - Duration::from_millis(5900),
-            );
-            let t0 = Instant::now();
-            let res = run_clear_group_with_shutdown_grace(std::future::pending::<()>()).await;
-            assert_eq!(res, Err(()));
+            let now = Instant::now();
+            // Budget helper checks across t = 1.0s, 5.95s, 7.45s, 9.0s.
+            crate::shutdown::set_process_exit_at_for_test(now - Duration::from_secs(1));
+            let b_early = clear_group_exit_budget();
             assert!(
-                t0.elapsed() < Duration::from_secs(1),
-                "rollback must abort promptly once post-reserve budget expires: {:?}",
-                t0.elapsed()
+                b_early > Duration::from_millis(4500) && b_early <= Duration::from_millis(5100),
+                "at t=1.0s expected ~5.0s, got {b_early:?}"
             );
-            assert!(
-                crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
-                    >= Duration::from_millis(1000),
-                "1.5s reserve must remain for run_before_release"
-            );
+            for elapsed_ms in [5950u64, 7450u64, 9000u64] {
+                crate::shutdown::set_process_exit_at_for_test(
+                    now - Duration::from_millis(elapsed_ms),
+                );
+                assert_eq!(
+                    clear_group_exit_budget(),
+                    crate::shutdown::EXIT_FALLBACK_CLEANUP,
+                    "clear_group at t={elapsed_ms}ms must get 2s floor"
+                );
+                if elapsed_ms >= 7450 {
+                    assert_eq!(
+                        crate::shutdown::exit_cleanup_budget(Duration::from_millis(2500)),
+                        crate::shutdown::EXIT_FALLBACK_CLEANUP,
+                        "slot/lease/marker at t={elapsed_ms}ms must get 2s floor"
+                    );
+                }
+            }
 
-            // Part B: ~1.3s left <= 1.5s reserve -> 2s EXIT_FALLBACK_CLEANUP window.
-            let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let polled_fut = polled.clone();
-            crate::shutdown::set_process_exit_at_for_test(
-                Instant::now() - Duration::from_millis(6200),
-            );
+            // At t = 5.95s, a 100ms rollback completes instead of hitting a 50ms cliff.
+            crate::shutdown::set_process_exit_at_for_test(now - Duration::from_millis(5950));
+            let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let completed_fut = completed.clone();
             let res = run_clear_group_with_shutdown_grace(async move {
-                polled_fut.store(true, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                completed_fut.store(true, std::sync::atomic::Ordering::SeqCst);
             })
             .await;
             assert_eq!(res, Ok(()));
+            assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+
+            // Hung rollback at t = 5.95s still times out cleanly at the 2s floor.
+            crate::shutdown::set_process_exit_at_for_test(Instant::now() - Duration::from_millis(5950));
+            let t0 = Instant::now();
+            let res = run_clear_group_with_shutdown_grace(std::future::pending::<()>()).await;
+            assert_eq!(res, Err(()));
+            let el = t0.elapsed();
             assert!(
-                polled.load(std::sync::atomic::Ordering::SeqCst),
-                "rollback future must run inside the 2s fallback window"
+                el >= Duration::from_millis(1800) && el < Duration::from_millis(3500),
+                "expected ~2s fallback bound at t=5.95s, got {el:?}"
             );
         });
     }
@@ -7632,7 +7684,7 @@ mod tests {
                 s_trig.notified().await;
                 crate::shutdown::request_process_exit();
                 crate::shutdown::set_process_exit_at_for_test(
-                    Instant::now() - Duration::from_millis(5900),
+                    Instant::now() - Duration::from_millis(5950),
                 );
             });
             let t0 = Instant::now();
@@ -7643,15 +7695,10 @@ mod tests {
             .await;
             trigger.await.unwrap();
             assert_eq!(res, Err(()));
+            let el = t0.elapsed();
             assert!(
-                t0.elapsed() < Duration::from_secs(1),
-                "mid-flight process exit must abort hung rollback promptly: {:?}",
-                t0.elapsed()
-            );
-            assert!(
-                crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
-                    >= Duration::from_millis(1000),
-                "1.5s reserve must remain for run_before_release"
+                el >= Duration::from_millis(1800) && el < Duration::from_millis(3500),
+                "mid-flight process exit must honor 2s floor and still bound rollback: {el:?}"
             );
         });
     }
@@ -7943,6 +7990,7 @@ mod tests {
             let ev_s = ev.clone();
             let res = finish_non_iceberg_members(
                 3,
+                1,
                 |idx| {
                     let ev = ev_f.clone();
                     async move {
@@ -7972,6 +8020,7 @@ mod tests {
             let ev_s = ev.clone();
             let res = finish_non_iceberg_members(
                 3,
+                1,
                 |idx| {
                     let ev = ev_f.clone();
                     async move {
@@ -7992,7 +8041,7 @@ mod tests {
             assert!(res.is_err());
             assert_eq!(*ev.lock().unwrap(), vec!["finish_0", "finish_1", "clear_2", "drop_slot"]);
         });
-        // Scenario C: rollback fails -> slot MUST NOT be dropped.
+        // Scenario C: rollback fails during process exit -> slot MUST NOT be dropped.
         rt.block_on(async {
             crate::shutdown::reset_process_exit_for_test();
             let ev = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -8001,6 +8050,7 @@ mod tests {
             let ev_s = ev.clone();
             let res = finish_non_iceberg_members(
                 3,
+                1,
                 |idx| {
                     let ev = ev_f.clone();
                     async move {
@@ -8021,6 +8071,113 @@ mod tests {
             assert!(res.is_err());
             let got = ev.lock().unwrap().clone();
             assert_eq!(got, vec!["finish_0", "finish_1", "clear_fail_2"]);
+        });
+        // Scenario D: concurrent normal path (concurrency = 2, 4 tables).
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let res = finish_non_iceberg_members(
+                4,
+                2,
+                |_idx| {
+                    let active = active.clone();
+                    let max_active = max_active.clone();
+                    async move {
+                        let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+                |_count| async move { true },
+                || async move {},
+            )
+            .await;
+            assert!(res.is_ok());
+            assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+        // Scenario E: concurrent exit mid-group waits for in-flight members, skips unstarted.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let ev = Arc::new(Mutex::new(Vec::<String>::new()));
+            let ev_f = ev.clone();
+            let ev_c = ev.clone();
+            let ev_s = ev.clone();
+            let res = finish_non_iceberg_members(
+                4,
+                2,
+                |idx| {
+                    let ev = ev_f.clone();
+                    async move {
+                        if idx == 0 {
+                            crate::shutdown::request_process_exit();
+                            crate::shutdown::set_process_exit_at_for_test(
+                                Instant::now() - Duration::from_secs(5),
+                            );
+                        } else if idx == 1 {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
+                        ev.lock().unwrap().push(format!("finish_{idx}"));
+                        Ok(())
+                    }
+                },
+                |count| {
+                    let ev = ev_c.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("clear_{count}"));
+                        true
+                    }
+                },
+                || async move {
+                    ev_s.lock().unwrap().push("drop_slot".into());
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            let got = ev.lock().unwrap().clone();
+            assert!(got.contains(&"finish_0".to_string()), "{got:?}");
+            assert!(got.contains(&"finish_1".to_string()), "{got:?}");
+            assert!(!got.iter().any(|x| x == "finish_2" || x == "finish_3"), "{got:?}");
+            assert_eq!(&got[got.len() - 2..], &["clear_2", "drop_slot"]);
+        });
+        // Scenario F (QA #6): non-exit error with failed rollback still drops PG slot.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let ev = Arc::new(Mutex::new(Vec::<String>::new()));
+            let ev_f = ev.clone();
+            let ev_c = ev.clone();
+            let ev_s = ev.clone();
+            let res = finish_non_iceberg_members(
+                3,
+                2,
+                |idx| {
+                    let ev = ev_f.clone();
+                    async move {
+                        if idx == 0 {
+                            return Err(Error::Transfer("boom".into()));
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        ev.lock().unwrap().push(format!("finish_{idx}"));
+                        Ok(())
+                    }
+                },
+                |count| {
+                    let ev = ev_c.clone();
+                    async move {
+                        ev.lock().unwrap().push(format!("clear_fail_{count}"));
+                        false
+                    }
+                },
+                || async move {
+                    ev_s.lock().unwrap().push("drop_slot".into());
+                },
+            )
+            .await;
+            assert!(res.is_err());
+            let got = ev.lock().unwrap().clone();
+            assert_eq!(got, vec!["finish_1", "clear_fail_2", "drop_slot"]);
         });
     }
 }
