@@ -1415,7 +1415,7 @@ mod store {
                         .into_iter()
                         .map(|(sid, (rt, wm, r))| (rt, sid, wm, r))
                         .collect();
-                    self.commit_set_batch(&bt, batch, &[]).await?;
+                    self.commit_set_batch(&bt, batch, &[], None).await?;
                 }
             }
             Ok(())

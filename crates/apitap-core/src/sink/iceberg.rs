@@ -4326,6 +4326,14 @@ struct TableMarkerScan {
 /// Legacy `<= 0.75.21` markers, invalid JSON markers, and `v:2` markers with
 /// `epoch == 0` (Append/Merge without `apitap.epoch` fencing) are NEVER
 /// auto-recoverable and always return the manual refusal immediately.
+fn take_legacy_refusal(legacy_refusal: &mut Option<Error>, label: &str) -> Error {
+    legacy_refusal.take().unwrap_or_else(|| {
+        Error::Locked(format!(
+            "{label}: another apitap run holds a non-recoverable marker on this table"
+        ))
+    })
+}
+
 /// Re-read a stale completed-bootstrap `v:2` marker immediately before
 /// deleting it on the fast path (zero fence commit). Deletes strictly when the
 /// re-read still matches `(expected.epoch, expected.holder)` with
@@ -4338,6 +4346,7 @@ async fn try_fast_delete_stale_completed_marker(
     expected: &crate::ice_marker::RunMarkerV2,
     observer: &crate::ice_marker::ProofOfDeath,
 ) -> bool {
+    use crate::guard::GuardStore as _;
     let re_read = match guard.read_marker_raw(raw).await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -4544,23 +4553,18 @@ async fn inspect_group_run_markers_with(
                 false,
                 None,
             )?;
-            let inspection = crate::guard::inspect_peers(&guard, &bare, run).await?;
+            let crate::guard::PeerInspection {
+                blockers,
+                mut legacy_refusal,
+            } = crate::guard::inspect_peers(&guard, &bare, run).await?;
             let mut marker_epochs = Vec::new();
             let mut active = Vec::new();
             let mut dead = Vec::new();
             let mut live_keys = std::collections::HashSet::new();
-            let legacy_err = || {
-                inspection.legacy_refusal.clone().unwrap_or_else(|| {
-                    Error::Locked(format!(
-                        "{}: another apitap run holds a non-recoverable marker on this table",
-                        guard.label
-                    ))
-                })
-            };
-            for pb in &inspection.blockers {
+            for pb in &blockers {
                 if pb.is_legacy_name {
                     observer.clear_prefix(&prefix);
-                    return Err(legacy_err());
+                    return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label));
                 }
                 let marker_name = match &guard.backend {
                     IceGuardBackend::ObjectStore { prefix: p, .. } => {
@@ -4620,7 +4624,7 @@ async fn inspect_group_run_markers_with(
                                 });
                             }
                             crate::ice_marker::LivenessVerdict::LegacyManualOnly => {
-                                return Err(legacy_err());
+                                return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label));
                             }
                         }
                     }
@@ -4630,7 +4634,7 @@ async fn inspect_group_run_markers_with(
                         // `epoch == 0` (Append/Merge), legacy <= 0.75.21, or invalid
                         // markers are NEVER auto-recoverable.
                         observer.clear(&obs_key);
-                        return Err(legacy_err());
+                        return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label));
                     }
                 }
             }
@@ -4699,6 +4703,7 @@ async fn delete_dead_markers(
     group_markers: Option<&GroupMarkerHandle>,
     cat_mu_override: Option<&Arc<tokio::sync::Mutex<()>>>,
 ) -> Result<()> {
+    use crate::guard::GuardStore as _;
     for dm in dead_markers {
         if let Some(gm) = group_markers {
             if gm.is_own_marker(&dm.table, &dm.raw).await {
@@ -4755,6 +4760,7 @@ async fn cleanup_lower_epoch_peers_after_fence(
     own_names: &[String],
     cat_mu_override: Option<&Arc<tokio::sync::Mutex<()>>>,
 ) -> Result<()> {
+    use crate::guard::GuardStore as _;
     let bare = table.rsplit_once('.').map_or(table, |(_, t)| t);
     let (guard, s3_tables_managed) = build_ice_guard_for_loaded(
         conn,
@@ -4765,16 +4771,11 @@ async fn cleanup_lower_epoch_peers_after_fence(
         lease.from_takeover,
         None,
     )?;
-    let inspection = crate::guard::inspect_peers(&guard, bare, run).await?;
-    let legacy_err = || {
-        inspection.legacy_refusal.clone().unwrap_or_else(|| {
-            Error::Locked(format!(
-                "{}: another apitap run holds a non-recoverable marker on this table",
-                guard.label
-            ))
-        })
-    };
-    for pb in &inspection.blockers {
+    let crate::guard::PeerInspection {
+        blockers,
+        mut legacy_refusal,
+    } = crate::guard::inspect_peers(&guard, bare, run).await?;
+    for pb in &blockers {
         if own_names.iter().any(|n| n == &pb.raw || pb.raw.ends_with(n)) {
             continue;
         }
@@ -4784,7 +4785,7 @@ async fn cleanup_lower_epoch_peers_after_fence(
             }
         }
         if pb.is_legacy_name {
-            return Err(legacy_err());
+            return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label));
         }
         let _gm_guard = match group_markers {
             Some(gm) => gm.lock_catalog_commit(bare).await,
@@ -4810,7 +4811,7 @@ async fn cleanup_lower_epoch_peers_after_fence(
                     std::time::Duration::ZERO,
                 ));
             }
-            _ => return Err(legacy_err()),
+            _ => return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label)),
         }
     }
     Ok(())
@@ -4824,19 +4825,14 @@ async fn check_iceberg_peers_v2_aware(
     bare: &str,
     run: &crate::naming::RunId,
 ) -> Result<()> {
-    let inspection = crate::guard::inspect_peers(guard, bare, run).await?;
-    let legacy_err = || {
-        inspection.legacy_refusal.clone().unwrap_or_else(|| {
-            Error::Locked(format!(
-                "{}: another apitap run holds a non-recoverable marker on this table",
-                guard.label
-            ))
-        })
-    };
+    let crate::guard::PeerInspection {
+        blockers,
+        mut legacy_refusal,
+    } = crate::guard::inspect_peers(guard, bare, run).await?;
     let mut active: Option<(crate::ice_marker::RunMarkerV2, std::time::Duration)> = None;
-    for pb in &inspection.blockers {
+    for pb in &blockers {
         if pb.is_legacy_name {
-            return Err(legacy_err());
+            return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label));
         }
         let Some(bytes) = guard.read_marker_raw(&pb.raw).await? else {
             // Vanished mid-read; keep inspecting remaining peer markers.
@@ -4852,7 +4848,7 @@ async fn check_iceberg_peers_v2_aware(
                     active = Some((m, dead_after));
                 }
             }
-            _ => return Err(legacy_err()),
+            _ => return Err(take_legacy_refusal(&mut legacy_refusal, &guard.label)),
         }
     }
     if let Some((m, _)) = active {
@@ -14715,7 +14711,7 @@ mod tests {
             crate::naming::ROOMY,
             &old_run,
         );
-        let old_data_key = format!("my-bkt/wh/t1/data/{}-00000.parquet", old_run.as_str());
+        let old_data_key = format!("my-bkt/wh/t1/data/{}-00000.parquet", old_run.token());
         let old_mk1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{old_marker_name}");
         let old_mk2 = format!("my-bkt/wh/t2/metadata/apitap-runs/{old_marker_name_t2}");
         let old_v2 = RunMarkerV2::new("dead-holder", 2, 4, OBJECT_STORE_RENEW_SECS).unwrap();
@@ -14891,7 +14887,7 @@ mod tests {
         let mock = spawn_commit2_mock("my-bkt").await;
         let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
         let old_run = crate::naming::RunId::mint_drain("dead-src");
-        let old_m1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{}", old_run.as_str());
+        let old_m1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{}", old_run.token());
         let old_v2 = RunMarkerV2::new("dead-holder", 1, 1, OBJECT_STORE_RENEW_SECS).unwrap();
         {
             let mut tbls = mock.tables.lock().unwrap();
@@ -14921,7 +14917,7 @@ mod tests {
         let loaded_t2 = conn.load_table("t2").await.unwrap().unwrap();
         let dead = vec![DeadMarker {
             table: "t1".into(),
-            raw: old_run.as_str().to_string(),
+            raw: old_run.token().to_string(),
             obs_key: "t1::dead".into(),
             marker: old_v2,
         }];
@@ -14971,9 +14967,9 @@ mod tests {
         let conn = IcebergConn::parse(&mock.cat_url).await.unwrap();
         let old_run = crate::naming::RunId::mint_drain("dead-src");
         let old_v2 = RunMarkerV2::new("dead-holder", 1, 2, OBJECT_STORE_RENEW_SECS).unwrap();
-        let old_m1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{}", old_run.as_str());
+        let old_m1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{}", old_run.token());
         let other_run = crate::naming::RunId::mint_drain("other-src");
-        let other_m1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{}", other_run.as_str());
+        let other_m1 = format!("my-bkt/wh/t1/metadata/apitap-runs/{}", other_run.token());
         let other_v2 = RunMarkerV2::new("other-holder", 9, 1, OBJECT_STORE_RENEW_SECS).unwrap();
         {
             let mut tbls = mock.tables.lock().unwrap();
@@ -15009,7 +15005,7 @@ mod tests {
             vec![("t1".into(), loaded_t1), ("t2".into(), loaded_t2)],
             vec![DeadMarker {
                 table: "t1".into(),
-                raw: old_run.as_str().to_string(),
+                raw: old_run.token().to_string(),
                 obs_key: "t1::dead".into(),
                 marker: old_v2,
             }],
@@ -15512,12 +15508,9 @@ mod tests {
             crate::naming::ROOMY,
             &r2,
         );
-        let (first_n, _second_n) = if n1 <= n2 { (n1, n2) } else { (n2, n1) };
+        let (first_n, second_n) = if n1 <= n2 { (n1, n2) } else { (n2, n1) };
         let k1 = format!("my-bkt/wh/t_two/metadata/apitap-runs/{first_n}");
-        let k2 = format!(
-            "my-bkt/wh/t_two/metadata/apitap-runs/{}",
-            if first_n == n1 { n2 } else { n1 }
-        );
+        let k2 = format!("my-bkt/wh/t_two/metadata/apitap-runs/{second_n}");
         let mk = RunMarkerV2::new("other", 2, 1, OBJECT_STORE_RENEW_SECS).unwrap();
         {
             let mut objs = mock.s3_objs.lock().unwrap();

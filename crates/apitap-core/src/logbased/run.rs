@@ -4268,7 +4268,7 @@ fn check_pg_complete_watermarks(
 }
 
 fn mysql_watermarks_from_loaded(
-    ctxs: &[myrun::MyCtx],
+    ctxs: &[crate::logbased::myrun::MyCtx],
     fenced_tables: &HashMap<String, crate::sink::iceberg::LoadedTable>,
 ) -> Result<Vec<Option<crate::naming::CdcWatermark>>> {
     let mut out = Vec::with_capacity(ctxs.len());
@@ -4290,7 +4290,7 @@ fn mysql_watermarks_from_loaded(
 }
 
 fn check_mysql_complete_watermarks(
-    ctxs: &[myrun::MyCtx],
+    ctxs: &[crate::logbased::myrun::MyCtx],
     fenced_tables: &HashMap<String, crate::sink::iceberg::LoadedTable>,
     group_sig: &str,
     server_id: u64,
