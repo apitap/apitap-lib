@@ -13861,7 +13861,8 @@ mod tests {
                     } else if req.method == "POST" && path.ends_with("/tables") {
                         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                         let tname = v["name"].as_str().unwrap_or("orders").to_string();
-                        if let Some(existing_props) = c409.lock().unwrap().take() {
+                        let existing_props = c409.lock().unwrap().take();
+                        if let Some(existing_props) = existing_props {
                             ev.lock().unwrap().push(format!("CAT CREATE 409 {tname}"));
                             tbls.lock()
                                 .unwrap()
@@ -15597,7 +15598,7 @@ mod tests {
         let run = crate::naming::RunId::mint_drain("resume-src");
 
         let cdc_snap = Snapshot::builder()
-            .with_manifest_list("s3://my-bkt/wh/t_takeover_true/metadata/snap-10-cdc.avro".into())
+            .with_manifest_list("s3://my-bkt/wh/t_takeover_true/metadata/snap-10-cdc.avro")
             .with_snapshot_id(10)
             .with_sequence_number(2)
             .with_summary(Summary {
@@ -15985,7 +15986,7 @@ mod tests {
             old_ml_bytes,
         );
         let old_snap = Snapshot::builder()
-            .with_manifest_list("s3://my-bkt/wh/t_fence_race/metadata/snap-7777-old.avro".into())
+            .with_manifest_list("s3://my-bkt/wh/t_fence_race/metadata/snap-7777-old.avro")
             .with_snapshot_id(7777)
             .with_sequence_number(1)
             .with_summary(Summary {
