@@ -383,6 +383,42 @@ impl<T> JoinOnce<T> {
             self.join().await
         }
     }
+
+    pub(crate) async fn join_or_exit(&mut self, cap: std::time::Duration) -> std::result::Result<Option<std::result::Result<T, tokio::task::JoinError>>, ()> {
+        let Some(mut h) = self.h.take() else { return Ok(None); };
+        if !crate::shutdown::process_exit_requested() {
+            tokio::select! {
+                biased;
+                r = &mut h => return Ok(Some(r)),
+                _ = crate::shutdown::wait_process_exit() => {}
+            }
+        }
+        let lim = crate::shutdown::exit_remaining_reserved(cap, crate::shutdown::EXIT_MARKER_RESERVE);
+        if !lim.is_zero() {
+            let _ = tokio::time::timeout(lim, &mut h).await;
+        }
+        if !h.is_finished() {
+            h.abort();
+            let _ = h.await;
+        }
+        Err(())
+    }
+
+    pub(crate) async fn wait_or_exit(&mut self) -> std::result::Result<Option<std::result::Result<T, tokio::task::JoinError>>, ()> {
+        let Some(mut h) = self.h.take() else { return Ok(None); };
+        if crate::shutdown::process_exit_requested() {
+            self.h = Some(h);
+            return Err(());
+        }
+        tokio::select! {
+            biased;
+            r = &mut h => Ok(Some(r)),
+            _ = crate::shutdown::wait_process_exit() => {
+                self.h = Some(h);
+                Err(())
+            }
+        }
+    }
 }
 
 /// `PendingJob` derives `Debug` and holds one of these, so the handle stays

@@ -2457,7 +2457,6 @@ impl Source for MySqlSource {
         pipes
             .run(stmts, |_| match &wire {
                 Some(w) => MyBody::Raw {
-                    pool: self.pool.clone(),
                     url: self.url.clone(),
                     enc: enc.clone(),
                     wire: w.clone(),
@@ -2487,7 +2486,6 @@ enum MyBody {
         source_deadline: Option<std::time::Instant>,
     },
     Raw {
-        pool: MySqlPool,
         url: std::sync::Arc<str>,
         enc: MyEnc,
         wire: std::sync::Arc<Vec<MyAr>>,
@@ -2508,7 +2506,6 @@ impl<L: Loader> PipeBody<L> for MyBody {
                 source_deadline,
             } => row_worker(pool, spans, enc, pipe, chunk, source_deadline).await,
             MyBody::Raw {
-                pool,
                 url,
                 enc,
                 wire,
@@ -2518,7 +2515,6 @@ impl<L: Loader> PipeBody<L> for MyBody {
                 source_deadline,
             } => {
                 raw_transfer_worker(
-                    pool,
                     url,
                     spans,
                     enc,
@@ -2535,14 +2531,12 @@ impl<L: Loader> PipeBody<L> for MyBody {
     }
 }
 
-async fn race_my<T>(spans: &Spans, pool: &MySqlPool, conn_id: Option<u64>, fut: impl std::future::Future<Output = T>) -> Result<T> {
+async fn race_my<T>(spans: &Spans, fut: impl std::future::Future<Output = T>) -> Result<T> {
+    if spans.is_cancelled() { return Err(spans.cancel_error()); }
     tokio::select! {
         biased;
-        _ = spans.wait_cancelled() => {
-            if let Some(cid) = conn_id { crate::wire::mywire::spawn_mysql_kill_query(pool.clone(), cid); }
-            Err(spans.cancel_error())
-        }
         v = fut => Ok(v),
+        _ = spans.wait_cancelled() => Err(spans.cancel_error()),
     }
 }
 
@@ -2551,25 +2545,21 @@ async fn acquire_mysql_sqlx(
     spans: &Spans,
     is_mariadb: &mut Option<bool>,
     source_deadline: Option<std::time::Instant>,
-) -> Result<(sqlx::pool::PoolConnection<sqlx::MySql>, Option<u64>, bool)> {
-    let mut conn = race_my(spans, pool, None, pool.acquire()).await?.map_err(|e| Error::Transfer(format!("mysql acquire: {e}")))?;
-    let cid = match race_my(spans, pool, None, sqlx::query_scalar::<_, u64>("SELECT CONNECTION_ID()").fetch_one(&mut *conn)).await {
-        Ok(r) => r.ok(),
-        Err(e) => { conn.close_on_drop(); return Err(e); }
-    };
+) -> Result<(sqlx::pool::PoolConnection<sqlx::MySql>, bool)> {
+    let mut conn = race_my(spans, pool.acquire()).await?.map_err(|e| Error::Transfer(format!("mysql acquire: {e}")))?;
     let mut timeout_set = false;
     if source_deadline.is_some() {
         let md = match *is_mariadb {
             Some(b) => b,
             None => {
-                let b = match race_my(spans, pool, cid, probe_mysql_is_mariadb(&mut conn)).await { Ok(b) => b, Err(e) => { conn.close_on_drop(); return Err(e); } };
+                let b = match race_my(spans, probe_mysql_is_mariadb(&mut conn)).await { Ok(b) => b, Err(e) => { conn.close_on_drop(); return Err(e); } };
                 *is_mariadb = Some(b);
                 b
             }
         };
-        timeout_set = match race_my(spans, pool, cid, apply_mysql_sqlx_timeout(&mut conn, md, source_deadline)).await { Ok(r) => r?, Err(e) => { conn.close_on_drop(); return Err(e); } };
+        timeout_set = match race_my(spans, apply_mysql_sqlx_timeout(&mut conn, md, source_deadline)).await { Ok(r) => r?, Err(e) => { conn.close_on_drop(); return Err(e); } };
     }
-    Ok((conn, cid, timeout_set))
+    Ok((conn, timeout_set))
 }
 
 #[derive(Clone)]
@@ -2605,14 +2595,14 @@ async fn row_worker<L: Loader>(
     }
     let mut is_mariadb: Option<bool> = None;
     while let Some(sql) = spans.next()? {
-        let (mut conn, cid, timeout_set) =
+        let (mut conn, timeout_set) =
             acquire_mysql_sqlx(&pool, &spans, &mut is_mariadb, source_deadline).await?;
         let mut cancel_err = None;
         {
             let mut rows = sqlx::query(&sql).fetch(&mut *conn);
             loop {
                 let tf = dbg.then(std::time::Instant::now);
-                let row = match race_my(&spans, &pool, cid, rows.try_next()).await {
+                let row = match race_my(&spans, rows.try_next()).await {
                     Ok(Ok(Some(r))) => r,
                     Ok(Ok(None)) => break,
                     Err(e) => { cancel_err = Some(e); break; }
@@ -2749,7 +2739,6 @@ fn mysql_row_pkt_err(p: &[u8]) -> Error {
 
 #[allow(clippy::too_many_arguments)]
 async fn raw_transfer_worker<L: Loader>(
-    pool: MySqlPool,
     url: std::sync::Arc<str>,
     spans: Spans,
     enc: MyEnc,
@@ -2804,14 +2793,13 @@ async fn raw_transfer_worker<L: Loader>(
         Vec::new()
     };
     let mut w = if source_deadline.is_some() {
-        race_my(&spans, &pool, None, MyWire::connect(&url)).await??
+        race_my(&spans, MyWire::connect(&url)).await??
     } else {
         match idle_wires.lock().ok().and_then(|mut g| g.pop()) {
             Some(conn) => conn,
-            None => race_my(&spans, &pool, None, MyWire::connect(&url)).await??,
+            None => race_my(&spans, MyWire::connect(&url)).await??,
         }
     };
-    let cid = Some(u64::from(w.connection_id()));
     let _rcv = if use_parquet_direct && sockets.pipes > 2 {
         if w.raw_fd() >= 0 {
             crate::rcvbuf::apply(
@@ -2827,8 +2815,8 @@ async fn raw_transfer_worker<L: Loader>(
         crate::rcvbuf::Reservation::default()
     };
     while let Some(sql) = spans.next()? {
-        race_my(&spans, &pool, cid, apply_mysql_wire_timeout(&mut w, source_deadline)).await??;
-        let (sid, ncols) = match race_my(&spans, &pool, cid, w.prepare(&sql)).await? {
+        race_my(&spans, apply_mysql_wire_timeout(&mut w, source_deadline)).await??;
+        let (sid, ncols) = match race_my(&spans, w.prepare(&sql)).await? {
             Ok(v) => v,
             Err(e) => return Err(crate::read::map_source_timeout_err(e, source_deadline)),
         };
@@ -2838,7 +2826,7 @@ async fn raw_transfer_worker<L: Loader>(
                 wire.len()
             )));
         }
-        race_my(&spans, &pool, cid, w.execute(sid))
+        race_my(&spans, w.execute(sid))
             .await?
             .map_err(|e| crate::read::map_source_timeout_err(e, source_deadline))?;
         loop {
@@ -2975,7 +2963,7 @@ async fn raw_transfer_worker<L: Loader>(
                             })
                         }
                     });
-                    race_my(&spans, &pool, cid, fut).await??
+                    race_my(&spans, fut).await??
                 }
                 MyEnc::RowBinary(rb_plan) => {
                     let fut = w.raw_frames_until(|view| match view {
@@ -3060,7 +3048,7 @@ async fn raw_transfer_worker<L: Loader>(
                             })
                         }
                     });
-                    race_my(&spans, &pool, cid, fut).await??
+                    race_my(&spans, fut).await??
                 }
                 MyEnc::PgCopy(_) if use_parquet_direct => {
                     let more = if let Some(pq_plan) = &my_pq_plan {
@@ -3135,7 +3123,7 @@ async fn raw_transfer_worker<L: Loader>(
                                 })
                             }
                         });
-                        race_my(&spans, &pool, cid, fut).await??
+                        race_my(&spans, fut).await??
                     } else {
                         let fut = w.raw_frames_until(|view| {
                             pipe.with_parquet_encoder(|pq| match view {
@@ -3224,7 +3212,7 @@ async fn raw_transfer_worker<L: Loader>(
                                 }
                             })
                         });
-                        race_my(&spans, &pool, cid, fut).await??
+                        race_my(&spans, fut).await??
                     };
                     more
                 }
@@ -3257,7 +3245,7 @@ async fn raw_transfer_worker<L: Loader>(
                         pending_rows += 1;
                         Ok(out.len() < chunk)
                     });
-                    race_my(&spans, &pool, cid, fut).await??
+                    race_my(&spans, fut).await??
                 }
             };
             if let Some(tf) = tf {
@@ -3305,7 +3293,7 @@ async fn raw_transfer_worker<L: Loader>(
                 break;
             }
         }
-        race_my(&spans, &pool, cid, w.stmt_close(sid)).await??;
+        race_my(&spans, w.stmt_close(sid)).await??;
     }
     if spans.is_cancelled() {
         return Err(spans.cancel_error());
@@ -3411,7 +3399,6 @@ impl MySqlSource {
                 }
                 if raw {
                     ArrowBody::Raw {
-                        pool: self.pool.clone(),
                         url: self.url.clone(),
                         snap: self.snap.clone(),
                         encs: encs.clone(),
@@ -3449,7 +3436,6 @@ enum ArrowBody {
         source_deadline: Option<std::time::Instant>,
     },
     Raw {
-        pool: MySqlPool,
         url: std::sync::Arc<str>,
         snap: Option<String>,
         encs: std::sync::Arc<Vec<MyAr>>,
@@ -3474,7 +3460,6 @@ impl crate::pipe::SpanBody for ArrowBody {
                 source_deadline,
             } => arrow_row_worker(pool, spans, encs, bb, tx, source_deadline).await,
             ArrowBody::Raw {
-                pool,
                 url,
                 snap,
                 encs,
@@ -3485,7 +3470,6 @@ impl crate::pipe::SpanBody for ArrowBody {
                 source_deadline,
             } => {
                 raw_arrow_worker(
-                    pool,
                     url,
                     snap,
                     spans,
@@ -5086,7 +5070,6 @@ fn my_wire_gates_pass(
 /// walked in place from the socket buffer into the column builders.
 #[allow(clippy::too_many_arguments)]
 async fn raw_arrow_worker(
-    pool: MySqlPool,
     url: std::sync::Arc<str>,
     snap: Option<String>,
     spans: Spans,
@@ -5105,12 +5088,11 @@ async fn raw_arrow_worker(
     let (mut w, mut from_pool) = match &snap {
         Some(t) => (take_snapshot_conn(t)?, false),
         None if source_deadline.is_some() => (
-            race_my(&spans, &pool, None, MyWire::connect(&url)).await??,
+            race_my(&spans, MyWire::connect(&url)).await??,
             false,
         ),
-        None => race_my(&spans, &pool, None, MyWire::connect_pooled(&url)).await??,
+        None => race_my(&spans, MyWire::connect_pooled(&url)).await??,
     };
-    let mut cid = Some(u64::from(w.connection_id()));
     // An explicit receive buffer by the law (autotuning grew each socket to
     // tcp_rmem's 6 MiB behind a 0.5-core reader), held in the account while
     // the worker lives.
@@ -5130,20 +5112,19 @@ async fn raw_arrow_worker(
     }
     let mut first_span = true;
     while let Some(sql) = spans.next()? {
-        race_my(&spans, &pool, cid, apply_mysql_wire_timeout(&mut w, source_deadline)).await??;
-        let (sid, ncols) = match race_my(&spans, &pool, cid, w.prepare(&sql)).await? {
+        race_my(&spans, apply_mysql_wire_timeout(&mut w, source_deadline)).await??;
+        let (sid, ncols) = match race_my(&spans, w.prepare(&sql)).await? {
             Ok(v) => v,
             Err(_) if first_span && from_pool && snap.is_none() => {
                 // Pooled idle socket went stale; redial fresh once seamlessly.
-                w = race_my(&spans, &pool, None, MyWire::connect(&url)).await??;
-                cid = Some(u64::from(w.connection_id()));
+                w = race_my(&spans, MyWire::connect(&url)).await??;
                 from_pool = false;
                 _rcv = if w.raw_fd() >= 0 {
                     crate::rcvbuf::apply(w.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::My, &crate::rcvbuf::endpoint_of(&url))
                 } else {
                     crate::rcvbuf::unsized_pipe(crate::rcvbuf::Plane::My)
                 };
-                race_my(&spans, &pool, cid, w.prepare(&sql)).await??
+                race_my(&spans, w.prepare(&sql)).await??
             }
             Err(e) => return Err(crate::read::map_source_timeout_err(e, source_deadline)),
         };
@@ -5154,7 +5135,7 @@ async fn raw_arrow_worker(
                 encs.len()
             )));
         }
-        race_my(&spans, &pool, cid, w.execute(sid))
+        race_my(&spans, w.execute(sid))
             .await?
             .map_err(|e| crate::read::map_source_timeout_err(e, source_deadline))?;
         loop {
@@ -5162,7 +5143,7 @@ async fn raw_arrow_worker(
             // batch is sealed between passes (a pass is at most the 1 MiB
             // read buffer, so a batch overshoots its size by that at most).
             let tf = dbg.then(std::time::Instant::now);
-            let more = race_my(&spans, &pool, cid, w
+            let more = race_my(&spans, w
                 .rows_buffered(|p| {
                     if !gates.is_empty()
                         && my_wire_gates_pass(p, &encs, nbm, &gates_by_col, gate_max) == Some(false)
@@ -5189,7 +5170,7 @@ async fn raw_arrow_worker(
                 break;
             }
         }
-        race_my(&spans, &pool, cid, w.stmt_close(sid)).await??;
+        race_my(&spans, w.stmt_close(sid)).await??;
     }
     if spans.is_cancelled() {
         return Err(spans.cancel_error());
@@ -5241,14 +5222,14 @@ async fn arrow_row_worker(
     let mut since_seal = 0u32;
     let mut is_mariadb: Option<bool> = None;
     while let Some(sql) = spans.next()? {
-        let (mut conn, cid, timeout_set) =
+        let (mut conn, timeout_set) =
             acquire_mysql_sqlx(&pool, &spans, &mut is_mariadb, source_deadline).await?;
         let mut cancel_err = None;
         {
             let mut rows = sqlx::query(&sql).fetch(&mut *conn);
             loop {
                 let tf = dbg.then(std::time::Instant::now);
-                let row = match race_my(&spans, &pool, cid, rows.try_next()).await {
+                let row = match race_my(&spans, rows.try_next()).await {
                     Ok(Ok(Some(r))) => r,
                     Ok(Ok(None)) => break,
                     Err(e) => { cancel_err = Some(e); break; }
@@ -6391,7 +6372,6 @@ mod tests {
     fn race_my_returns_err_on_cancel() {
         let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         struct Body {
-            pool: sqlx::MySqlPool,
             pre_armed: bool,
         }
         impl crate::pipe::SpanBody for Body {
@@ -6404,7 +6384,7 @@ mod tests {
                         crate::shutdown::request_process_exit();
                     });
                 }
-                let r = super::race_my(&spans, &self.pool, None, std::future::pending::<Option<()>>()).await;
+                let r = super::race_my(&spans, std::future::pending::<Option<()>>()).await;
                 assert!(r.is_err(), "cancelled wait must return Err, never Ok(None)");
                 r.map(|_| 0)
             }
@@ -6412,10 +6392,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for pre_armed in [true, false] {
             crate::shutdown::reset_process_exit_for_test();
-            let pool = rt.block_on(async {
-                sqlx::mysql::MySqlPoolOptions::new().connect_lazy("mysql://u:p@127.0.0.1:1/db").unwrap()
-            });
-            let err = rt.block_on(crate::pipe::run_tasks(vec!["s".into()], vec![Body { pool, pre_armed }]))
+            let err = rt.block_on(crate::pipe::run_tasks(vec!["s".into()], vec![Body { pre_armed }]))
                 .expect_err("race_my must propagate cancel error");
             assert_eq!(err.to_string(), format!("transfer: {}", crate::pipeline::BOOTSTRAP_EXIT_ERR));
         }

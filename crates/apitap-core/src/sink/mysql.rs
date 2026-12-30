@@ -1685,6 +1685,7 @@ impl crate::sink::Sink for MySqlSink {
         // the connection to the pool; `false` (an abort) closes it, so a KILL
         // that landed on it idle cannot reach whoever would take it next.
         let (release, released) = tokio::sync::oneshot::channel::<bool>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let reg = self.registry.clone();
         let join = pipe::JoinOnce::new(tokio::spawn(async move {
             let r: Result<u64> = async {
@@ -1723,6 +1724,7 @@ impl crate::sink::Sink for MySqlSink {
                 Ok(loaded)
             }
             .await;
+            let _ = done_tx.send(());
             if !released.await.unwrap_or(false) {
                 let _ = conn.disconnect().await;
             }
@@ -1736,6 +1738,7 @@ impl crate::sink::Sink for MySqlSink {
             conn_id,
             pool: self.pool.clone(),
             release: Some(release),
+            done_rx: Some(done_rx),
         })
     }
 
@@ -2112,6 +2115,8 @@ pub(crate) struct MySqlLoader {
     /// Lets the load task drop its connection: `true` back to the pool,
     /// `false` closed (see `loader`). Until then `conn_id` is ours.
     release: Option<tokio::sync::oneshot::Sender<bool>>,
+    /// Signaled right before the load task parks on `released.await`.
+    done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 /// How long `abort` waits to have a pooled connection issue the KILL. An abort
@@ -2209,10 +2214,17 @@ impl Loader for MySqlLoader {
         // `Finish` then close: the server sees a clean EOF and LOAD DATA commits.
         // A load that ended first (refused before it read the file) is
         // reported by its own error, as in `send`.
-        if self.tx.send(Msg::Finish).await.is_err() {
-            return Err(self.ended().await);
+        match crate::shutdown::race_exit(self.tx.send(Msg::Finish)).await {
+            Err(()) => return Err(self.abort(crate::pipeline::bootstrap_exit_error()).await),
+            Ok(Err(_)) => return Err(self.ended().await),
+            Ok(Ok(())) => {}
         }
         self.tx.close_channel();
+        if let Some(done_rx) = self.done_rx.take() {
+            if crate::shutdown::race_exit(done_rx).await.is_err() {
+                return Err(self.abort(crate::pipeline::bootstrap_exit_error()).await);
+            }
+        }
         if let Some(r) = self.release.take() {
             let _ = r.send(true);
         }

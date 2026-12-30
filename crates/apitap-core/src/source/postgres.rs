@@ -2381,15 +2381,16 @@ async fn close_holder(conn: sqlx::PgConnection) {
 }
 
 async fn race_spans<T>(spans: &Spans, fut: impl std::future::Future<Output = T>) -> Result<T> {
-    tokio::select! { biased; _ = spans.wait_cancelled() => Err(spans.cancel_error()), v = fut => Ok(v) }
+    if spans.is_cancelled() { return Err(spans.cancel_error()); }
+    tokio::select! {
+        biased;
+        v = fut => Ok(v),
+        _ = spans.wait_cancelled() => Err(spans.cancel_error()),
+    }
 }
 
 async fn race_ws<T>(spans: &Spans, cancel: Option<&(String, u16, i32, i32)>, fut: impl std::future::Future<Output = T>) -> Result<T> {
     race_spans(spans, fut).await.inspect_err(|_| if let Some((h, p, pid, s)) = cancel { crate::wire::walsender::spawn_cancel_request(h.clone(), *p, *pid, *s); })
-}
-
-async fn race_pg_sqlx<T>(spans: &Spans, pool: &PgPool, pid: Option<i32>, fut: impl std::future::Future<Output = T>) -> Result<T> {
-    race_spans(spans, fut).await.inspect_err(|_| if let Some(pid) = pid { crate::wire::walsender::spawn_pg_cancel_backend(pool.clone(), pid); })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2780,17 +2781,13 @@ async fn copy_out_worker<L: Loader>(
             Some(_) => None,
             None => Some(race_spans(&spans, acquire_waiting(&pool, &url, "read", report_wait)).await??),
         };
-        let copy_res: Result<Option<i32>> = 'copy_sqlx: {
+        let copy_res: Result<()> = 'copy_sqlx: {
             let pg_conn: &mut sqlx::PgConnection = match (&mut pinned_conn, &mut plain_conn) {
                 (Some(tx), _) => tx.conn_mut(),
                 (None, Some(conn)) => &mut **conn,
                 (None, None) => unreachable!("one connection is held"),
             };
-            let backend_pid = match race_spans(&spans, sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *pg_conn)).await {
-                Ok(r) => r.ok(),
-                Err(e) => break 'copy_sqlx Err(e),
-            };
-            let mut stream = match race_pg_sqlx(&spans, &pool, backend_pid, pg_conn.copy_out_raw(&sql)).await {
+            let mut stream = match race_spans(&spans, pg_conn.copy_out_raw(&sql)).await {
                 Ok(Ok(s)) => s,
                 Err(e) => break 'copy_sqlx Err(e),
                 Ok(Err(e)) => {
@@ -2815,7 +2812,7 @@ async fn copy_out_worker<L: Loader>(
                 PgReadMode::Text => SpanState::Raw,
             };
             loop {
-                let piece = match race_pg_sqlx(&spans, &pool, backend_pid, stream.try_next()).await {
+                let piece = match race_spans(&spans, stream.try_next()).await {
                     Ok(Ok(Some(b))) => b,
                     Ok(Ok(None)) => break,
                     Err(e) => break 'copy_sqlx Err(e),
@@ -2846,28 +2843,25 @@ async fn copy_out_worker<L: Loader>(
             if !state.finished() {
                 break 'copy_sqlx Err(Error::Transfer("pg binary COPY ended mid-stream".into()));
             }
-            Ok(backend_pid)
+            Ok(())
         };
-        let backend_pid = match copy_res {
-            Ok(pid) => pid,
-            Err(e) => {
-                if spans.is_cancelled() {
-                    if let Some(mut c) = plain_conn { c.close_on_drop(); }
-                    drop(pinned_conn);
-                    return Err(e);
-                }
-                if let Some(tx) = pinned_conn { tx.rollback().await; }
+        if let Err(e) = copy_res {
+            if spans.is_cancelled() {
+                if let Some(mut c) = plain_conn { c.close_on_drop(); }
+                drop(pinned_conn);
                 return Err(e);
             }
-        };
+            if let Some(tx) = pinned_conn { tx.rollback().await; }
+            return Err(e);
+        }
         if let Some(mut tx) = pinned_conn {
             if let Some(ref guard) = rel_guard {
-                if let Err(e) = race_pg_sqlx(&spans, &pool, backend_pid, verify_pg_copy_guard_sqlx(tx.conn_mut(), guard)).await? {
+                if let Err(e) = race_spans(&spans, verify_pg_copy_guard_sqlx(tx.conn_mut(), guard)).await? {
                     tx.rollback().await;
                     return Err(e);
                 }
             }
-            let _ = race_pg_sqlx(&spans, &pool, backend_pid, tx.commit()).await?;
+            let _ = race_spans(&spans, tx.commit()).await?;
         }
     }
     if spans.is_cancelled() {

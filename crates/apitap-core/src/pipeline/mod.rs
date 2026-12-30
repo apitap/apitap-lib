@@ -713,9 +713,8 @@ pub(crate) fn is_bootstrap_sibling_cancel(e: &Error) -> bool {
     matches!(e, Error::Transfer(m) if is_bootstrap_sibling_cancel_msg(m))
 }
 
-type BeforeReleaseHook = Box<
-    dyn FnOnce() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send,
->;
+type BeforeReleaseHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
 
 /// Shared cancellation and pre-release coordination for ONE CDC initial
 /// bootstrap group. Never used by bulk full loads or Resync.
@@ -732,6 +731,7 @@ pub(crate) struct BootstrapCtrl {
     group_markers: std::sync::Mutex<Option<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>>>,
     first_err: std::sync::Mutex<Option<(String, String)>>,
     before_release_done: tokio::sync::OnceCell<()>,
+    before_release_ok: std::sync::atomic::AtomicBool,
     before_release: tokio::sync::Mutex<Option<BeforeReleaseHook>>,
 }
 
@@ -745,6 +745,7 @@ impl BootstrapCtrl {
             group_markers: std::sync::Mutex::new(None),
             first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
+            before_release_ok: std::sync::atomic::AtomicBool::new(true),
             before_release: tokio::sync::Mutex::new(None),
         })
     }
@@ -752,7 +753,7 @@ impl BootstrapCtrl {
     pub(crate) fn with_before_release<F, Fut>(hook: F) -> std::sync::Arc<Self>
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
     {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -762,6 +763,7 @@ impl BootstrapCtrl {
             group_markers: std::sync::Mutex::new(None),
             first_err: std::sync::Mutex::new(None),
             before_release_done: tokio::sync::OnceCell::new(),
+            before_release_ok: std::sync::atomic::AtomicBool::new(true),
             before_release: tokio::sync::Mutex::new(Some(Box::new(move || Box::pin(hook())))),
         })
     }
@@ -872,19 +874,25 @@ impl BootstrapCtrl {
         }
     }
 
+    pub(crate) fn before_release_ok(&self) -> bool {
+        self.before_release_ok.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Execute the pre-release hook at most once; concurrent callers await
     /// the same `OnceCell` so no sibling releases its destination marker
     /// before the hook (walsender close + conditional `drop_slot`) finishes.
-    pub(crate) async fn run_before_release(&self) {
+    pub(crate) async fn run_before_release(&self) -> bool {
         let _ = self
             .before_release_done
             .get_or_init(|| async {
                 let hook = self.before_release.lock().await.take();
                 if let Some(h) = hook {
-                    h().await;
+                    let ok = h().await;
+                    self.before_release_ok.store(ok, std::sync::atomic::Ordering::Release);
                 }
             })
             .await;
+        self.before_release_ok()
     }
 }
 

@@ -151,6 +151,11 @@ impl Announced {
     pub(crate) fn names(&self) -> &[String] {
         &self.names
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(names: Vec<String>) -> Self {
+        Self { key: "test".into(), token: "tok".into(), names, done: false }
+    }
 }
 
 impl Drop for Announced {
@@ -472,7 +477,7 @@ pub(crate) async fn release_with_timeout(
 /// Drop markers normally, or within the remaining [`crate::shutdown::PROCESS_EXIT_BUDGET`] on exit.
 pub(crate) async fn release_or_exit(s: &dyn GuardStore, a: Announced) -> std::result::Result<Released, Announced> {
     if crate::shutdown::process_exit_requested() {
-        release_with_timeout(s, a, crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)).await
+        release_with_timeout(s, a, crate::shutdown::exit_cleanup_budget(crate::shutdown::PROCESS_EXIT_BUDGET)).await
     } else {
         release(s, a).await
     }

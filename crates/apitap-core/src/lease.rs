@@ -605,12 +605,13 @@ async fn give_back<F: Fence>(
     dest: &F,
     held: Vec<(String, crate::guard::Announced)>,
     token: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> bool {
     let mut all = true;
     for (t, a) in held {
         let (g, bare) = dest.guard(&t);
         if !dest.own_scratch_clean(&t, token) {
-            let sweep_res = crate::shutdown::timeout_on_exit(crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO, g.sweep_run(&bare, token)).await;
+            let sweep_res = crate::shutdown::timeout_deadline(deadline, g.sweep_run(&bare, token)).await;
             if !matches!(sweep_res, Ok(Ok(()))) {
                 let why = match sweep_res { Ok(Err(e)) => e.to_string(), _ => "timed out within exit budget".into() };
                 eprintln!(
@@ -623,9 +624,13 @@ async fn give_back<F: Fence>(
                 continue;
             }
         }
-        match crate::guard::release_or_exit(&*g, a).await {
+        let rel_res = match deadline {
+            Some(dl) => crate::guard::release_with_timeout(&*g, a, dl.saturating_duration_since(tokio::time::Instant::now())).await,
+            None => crate::guard::release(&*g, a).await,
+        };
+        match rel_res {
             Ok(proof) => {
-                let _ = crate::shutdown::timeout_on_exit(crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO, g.lease_close(proof)).await;
+                let _ = crate::shutdown::timeout_deadline(deadline, g.lease_close(proof)).await;
             }
             Err(a) => {
                 a.abandon();
@@ -650,7 +655,11 @@ async fn give_back_run<F: Fence>(
     held: Vec<(String, crate::guard::Announced)>,
     token: &str,
 ) {
-    let close_res = crate::shutdown::timeout_on_exit(crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO, dest.close_run(token)).await;
+    let deadline = crate::shutdown::process_exit_requested().then(|| {
+        tokio::time::Instant::now()
+            + crate::shutdown::exit_cleanup_budget(crate::shutdown::PROCESS_EXIT_BUDGET)
+    });
+    let close_res = crate::shutdown::timeout_deadline(deadline, dest.close_run(token)).await;
     if !matches!(close_res, Ok(Ok(()))) {
         let why = match close_res { Ok(Err(e)) => e.to_string(), _ => "timed out within exit budget".into() };
         eprintln!(
@@ -662,7 +671,7 @@ async fn give_back_run<F: Fence>(
         }
         return;
     }
-    give_back(dest, held, token).await;
+    give_back(dest, held, token, deadline).await;
 }
 
 #[cfg(test)]
@@ -1347,6 +1356,23 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_millis(500), "release hung: {:?}", t0.elapsed());
             let ev = f.events();
             assert!(!ev.iter().any(|e| e == "lease_close"), "timed-out sweep must abandon without lease_close: {ev:?}");
+        });
+    }
+
+    #[test]
+    fn tenure_release_post_7500ms_uses_2s_fallback_to_release_marker_and_lease() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        rt().block_on(async {
+            let f = Arc::new(FakeFence::default());
+            let t = tenure(f.clone(), SLOW).await;
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                std::time::Instant::now() - Duration::from_secs(9),
+            );
+            t.release().await;
+            let ev = f.events();
+            assert!(ev.iter().any(|e| e == "drop_marker"), "fallback must release marker: {ev:?}");
+            assert!(ev.iter().any(|e| e == "lease_close"), "fallback must close lease: {ev:?}");
         });
     }
 }

@@ -1580,7 +1580,31 @@ impl PgCopyLoader {
         // worker + 1 here); a full channel just drops the buffer instead of blocking.
         let (mut back_tx, back) = futures::channel::mpsc::channel::<Vec<u8>>(4);
         let join = tokio::spawn(async move {
-            let mut copier = pool
+            struct DetachOnAbort {
+                conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+                clean: bool,
+            }
+            impl Drop for DetachOnAbort {
+                fn drop(&mut self) {
+                    if !self.clean {
+                        if let Some(c) = self.conn.take() {
+                            drop(c.detach());
+                        }
+                    }
+                }
+            }
+            let mut guard = DetachOnAbort {
+                conn: Some(
+                    pool.acquire()
+                        .await
+                        .map_err(|e| Error::Transfer(format!("COPY IN: {e}")))?,
+                ),
+                clean: false,
+            };
+            let mut copier = guard
+                .conn
+                .as_mut()
+                .expect("conn")
                 .copy_in_raw(&copy_in_sql)
                 .await
                 .map_err(|e| Error::Transfer(format!("COPY IN: {e}")))?;
@@ -1588,9 +1612,6 @@ impl PgCopyLoader {
             while let Some(item) = rx.next().await {
                 match item {
                     Ok(mut buf) => {
-                        // Borrow, don't consume: sqlx memcpys into its write buffer
-                        // either way, and keeping ownership lets the emptied Vec go
-                        // back to the worker for reuse.
                         copier
                             .send(&buf[..])
                             .await
@@ -1600,15 +1621,19 @@ impl PgCopyLoader {
                         let _ = back_tx.try_send(buf);
                     }
                     Err(_) => {
-                        let _ = copier.abort("apitap: source failed").await;
+                        if copier.abort("apitap: source failed").await.is_ok() {
+                            guard.clean = true;
+                        }
                         return Err(Error::Transfer("copy aborted".into()));
                     }
                 }
             }
-            copier
+            let rows = copier
                 .finish()
                 .await
-                .map_err(|e| Error::Transfer(format!("pg finish: {e}")))
+                .map_err(|e| Error::Transfer(format!("pg finish: {e}")))?;
+            guard.clean = true;
+            Ok(rows)
         });
         Ok(Self::Overlap {
             tx,
@@ -1665,24 +1690,33 @@ impl Loader for PgCopyLoader {
                 mut tx, mut join, ..
             } => {
                 use futures::SinkExt;
-                if tx.send(Msg::Finish).await.is_err() {
-                    // Sender died before it could be told this is a finish —
-                    // surface ITS error, not the closed channel.
-                    return Err(match join.join().await {
-                        Some(Ok(Ok(_))) => Error::Transfer("pg copy closed early".into()),
-                        Some(Ok(Err(e))) => e,
-                        Some(Err(e)) => Error::Transfer(format!("join: {e}")),
-                        None => Error::Transfer(
-                            "pg copy closed early: the sender task had already ended".into(),
-                        ),
-                    });
+                match crate::shutdown::race_exit(tx.send(Msg::Finish)).await {
+                    Err(()) => {
+                        drop(tx);
+                        let _ = join.join_or_abort_on_exit(std::time::Duration::from_millis(1500)).await;
+                        return Err(crate::pipeline::bootstrap_exit_error());
+                    }
+                    Ok(Err(_)) => {
+                        // Sender died before it could be told this is a finish —
+                        // surface ITS error, not the closed channel.
+                        return Err(match join.join().await {
+                            Some(Ok(Ok(_))) => Error::Transfer("pg copy closed early".into()),
+                            Some(Ok(Err(e))) => e,
+                            Some(Err(e)) => Error::Transfer(format!("join: {e}")),
+                            None => Error::Transfer(
+                                "pg copy closed early: the sender task had already ended".into(),
+                            ),
+                        });
+                    }
+                    Ok(Ok(())) => {}
                 }
                 drop(tx); // close the channel; the sender task then finishes the COPY
-                match join.join().await {
-                    Some(Ok(r)) => r,
-                    Some(Err(e)) => Err(Error::Transfer(format!("join: {e}"))),
+                match join.join_or_exit(std::time::Duration::from_millis(1500)).await {
+                    Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
+                    Ok(Some(Ok(r))) => r,
+                    Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
                     // Nothing left to wait for, so nothing proved the COPY committed.
-                    None => Err(Error::Transfer("pg copy closed early".into())),
+                    Ok(None) => Err(Error::Transfer("pg copy closed early".into())),
                 }
             }
         }

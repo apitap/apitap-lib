@@ -1035,16 +1035,6 @@ pub(crate) fn spawn_cancel_request(host: String, port: u16, pid: i32, secret: i3
     tokio::spawn(async move { send_cancel_request(&host, port, pid, secret).await; });
 }
 
-pub(crate) fn spawn_pg_cancel_backend(pool: sqlx::PgPool, pid: i32) {
-    tokio::spawn(async move {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            sqlx::query("SELECT pg_cancel_backend($1)").bind(pid).execute(&pool),
-        )
-        .await;
-    });
-}
-
 impl Walsender {
     /// Open a `replication=database` session and authenticate.
     ///

@@ -2548,6 +2548,7 @@ async fn run_group_mysql(
                 ctrl_f.mark_fenced(reason);
             }));
             ctrl.set_group_markers(Some(Arc::clone(gm)));
+        gm.set_bootstrap_ctrl(Arc::clone(&ctrl));
         }
         if ctrl.is_fenced() {
             return Err(Error::Fenced(
@@ -2700,19 +2701,22 @@ async fn run_group_mysql(
                 return Err(e);
             }
         } else {
-            for ((c, (bcols, bcharsets)), (rows, _)) in ctxs.iter().zip(bootstrap_cols).zip(&out) {
+        let finished = finish_non_iceberg_members(
+            ctxs.len(),
+            |idx| {
+                let ((c, (bcols, bcharsets)), (rows, _)) =
+                    ((&ctxs[idx], &bootstrap_cols[idx]), &out[idx]);
                 let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
                 let extra = mysnap_mark.clone();
-                let col_state_json = mysource::MyColState::from_cols_and_charsets(
-                    &bcols, &bcharsets, false, false,
-                )
-                .to_json();
+                let col_state_json =
+                    mysource::MyColState::from_cols_and_charsets(bcols, bcharsets, false, false)
+                        .to_json();
                 let cols_mark = Watermark::SetText {
                     table: c.dest_table.clone(),
                     source_id: mysource::mysql_cols_source_id(&c.source_id),
                     value: col_state_json,
                 };
-                let finished = async {
+                async move {
                     let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
                     let m = dest
                         .bootstrap_finish(
@@ -2735,21 +2739,21 @@ async fn run_group_mysql(
                     }
                     tenure.close(h, wmarks).await
                 }
-                .await;
-                if let Err(e) = finished {
-                    // Non-Iceberg destinations have no B316 recovery, so always
-                    // roll back partial state (bounded by the shared exit
-                    // budget minus the 1.5s reserve, including when exit fires
-                    // mid-rollback) to prevent a torn group.
-                    clear_group_with_shutdown_grace(
-                        tenure,
-                        ctxs.iter()
-                            .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
-                    )
-                    .await;
-                    return Err(e);
-                }
-            }
+            },
+            |count| {
+                clear_group_with_shutdown_grace(
+                    tenure,
+                    ctxs[..count]
+                        .iter()
+                        .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+                )
+            },
+            || async {},
+        )
+        .await;
+        if let Err(e) = finished {
+            return Err(e);
+        }
         }
         Ok(out)
     }
@@ -3545,22 +3549,31 @@ async fn run_group_mysql(
 /// write its watermark must lose it, or the group is torn. Best-effort, each a
 /// unit of its own; a member the tenure can no longer open (evicted) is left to
 /// the run that collected it.
-async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&'a str, &'a str)>) {
+async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut all = true;
     for (table, source_id) in members {
-        if let Ok(h) = tenure.open(&[table]).await {
-            let mut marks = vec![Watermark::Clear {
-                table: table.into(),
-                source_id: source_id.into(),
-            }];
-            if source_id.starts_with("mysql:") {
-                marks.push(Watermark::Clear {
+        match tenure.open(&[table]).await {
+            Ok(h) => {
+                let mut marks = vec![Watermark::Clear {
                     table: table.into(),
-                    source_id: mysource::mysql_cols_source_id(source_id),
-                });
+                    source_id: source_id.into(),
+                }];
+                if source_id.starts_with("mysql:") {
+                    marks.push(Watermark::Clear {
+                        table: table.into(),
+                        source_id: mysource::mysql_cols_source_id(source_id),
+                    });
+                }
+                if tenure.close(h, marks).await.is_err() {
+                    all = false;
+                }
             }
-            let _ = tenure.close(h, marks).await;
+            Err(_) => {
+                all = false;
+            }
         }
     }
+    all
 }
 
 /// Reserve kept inside [`crate::shutdown::PROCESS_EXIT_BUDGET`] after
@@ -3568,23 +3581,78 @@ async fn clear_group<'a>(tenure: &Tenure<Dest>, members: impl Iterator<Item = (&
 /// conditional `drop_slot`) and closing cleanup retain budget before SIGKILL.
 const CLEAR_GROUP_EXIT_RESERVE: std::time::Duration = std::time::Duration::from_millis(1500);
 
-async fn run_clear_group_with_shutdown_grace<F>(fut: F) -> std::result::Result<(), ()>
+async fn run_clear_group_with_shutdown_grace<F, T>(fut: F) -> std::result::Result<T, ()>
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = T>,
 {
-    crate::pipeline::await_with_shutdown_grace_reserved(
-        fut,
-        crate::shutdown::PROCESS_EXIT_BUDGET,
-        CLEAR_GROUP_EXIT_RESERVE,
-    )
-    .await
+    let calc = || {
+        let r = crate::shutdown::exit_remaining_reserved(
+            crate::shutdown::PROCESS_EXIT_BUDGET,
+            CLEAR_GROUP_EXIT_RESERVE,
+        );
+        if r.is_zero() {
+            crate::shutdown::EXIT_FALLBACK_CLEANUP
+        } else {
+            r
+        }
+    };
+    if crate::shutdown::process_exit_requested() {
+        return tokio::time::timeout(calc(), fut).await.map_err(|_| ());
+    }
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        v = &mut fut => Ok(v),
+        _ = crate::shutdown::wait_process_exit() => {
+            tokio::time::timeout(calc(), fut).await.map_err(|_| ())
+        }
+    }
 }
 
 async fn clear_group_with_shutdown_grace<'a>(
     tenure: &Tenure<Dest>,
     members: impl Iterator<Item = (&'a str, &'a str)>,
-) {
-    let _ = run_clear_group_with_shutdown_grace(clear_group(tenure, members)).await;
+) -> bool {
+    matches!(run_clear_group_with_shutdown_grace(clear_group(tenure, members)).await, Ok(true))
+}
+
+async fn finish_non_iceberg_members<F, Fut, C, CFut, S, SFut>(
+    n: usize,
+    mut finish_one: F,
+    mut rollback_written: C,
+    drop_slot: S,
+) -> Result<()>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+    C: FnMut(usize) -> CFut,
+    CFut: std::future::Future<Output = bool>,
+    S: FnOnce() -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    for idx in 0..n {
+        if crate::shutdown::process_exit_requested()
+            && crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)
+                < std::time::Duration::from_secs(4)
+        {
+            let all_cleared = if idx == 0 { true } else { rollback_written(idx).await };
+            if idx == 0 || all_cleared {
+                drop_slot().await;
+            }
+            return Err(crate::pipeline::bootstrap_exit_error());
+        }
+        if let Err(e) = finish_one(idx).await {
+            if matches!(&e, Error::Fenced(_)) {
+                return Err(e);
+            }
+            let all_cleared = rollback_written(idx + 1).await;
+            if all_cleared {
+                drop_slot().await;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// The slot/publication names a group may use: `(current, legacy)`.
@@ -3901,13 +3969,13 @@ async fn drop_slot_conditional(
     slot: &str,
     consistent_point: &str,
     budget: std::time::Duration,
-) {
-    let _ = tokio::time::timeout(budget, async {
+) -> bool {
+    let res = tokio::time::timeout(budget, async {
         for attempt in 0..3 {
             match drop_slot_conditional_once(src, slot, consistent_point).await {
-                Ok(true) => break,
-                Ok(false) if attempt < 2 => {
-                    let still_ours_active: Option<bool> = sqlx::query_scalar(
+                Ok(true) => return true,
+                Ok(false) => {
+                    let still_ours_active: Option<Option<bool>> = sqlx::query_scalar(
                         "SELECT active FROM pg_replication_slots \
                          WHERE slot_name = $1 AND confirmed_flush_lsn = $2::pg_lsn",
                     )
@@ -3915,19 +3983,23 @@ async fn drop_slot_conditional(
                     .bind(consistent_point)
                     .fetch_optional(src)
                     .await
-                    .ok()
-                    .flatten();
-                    if still_ours_active == Some(true) {
+                    .ok();
+                    if matches!(still_ours_active, Some(None)) {
+                        return true;
+                    }
+                    if attempt < 2 && matches!(still_ours_active, Some(Some(true))) {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     }
-                    break;
+                    return false;
                 }
-                Ok(false) | Err(_) => break,
+                Err(_) => return false,
             }
         }
+        false
     })
     .await;
+    matches!(res, Ok(true))
 }
 
 async fn close_ws_and_drop_slot_conditional(
@@ -3935,26 +4007,27 @@ async fn close_ws_and_drop_slot_conditional(
     src: PgPool,
     slot: String,
     consistent_point: String,
-) {
-    if let Some(mut w) = ws_slot.lock().await.take() {
-        let ws_budget = if crate::shutdown::process_exit_requested() {
-            crate::shutdown::exit_remaining(std::time::Duration::from_millis(500))
+) -> bool {
+    let dl = tokio::time::Instant::now()
+        + if crate::shutdown::process_exit_requested() {
+            crate::shutdown::exit_cleanup_budget(std::time::Duration::from_millis(2500))
         } else {
-            std::time::Duration::from_millis(500)
+            std::time::Duration::from_millis(3000)
         };
+    if let Some(mut w) = ws_slot.lock().await.take() {
+        let ws_budget = dl
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(std::time::Duration::from_millis(500));
         if !ws_budget.is_zero() {
             let _ = tokio::time::timeout(ws_budget, w.stop_replication()).await;
         }
         drop(w);
     }
-    let drop_budget = if crate::shutdown::process_exit_requested() {
-        crate::shutdown::exit_remaining(std::time::Duration::from_millis(2500))
-    } else {
-        std::time::Duration::from_millis(2500)
-    };
-    if !drop_budget.is_zero() {
-        drop_slot_conditional(&src, &slot, &consistent_point, drop_budget).await;
+    let drop_budget = dl.saturating_duration_since(tokio::time::Instant::now());
+    if drop_budget.is_zero() {
+        return false;
     }
+    drop_slot_conditional(&src, &slot, &consistent_point, drop_budget).await
 }
 
 /// Groups of THIS process currently on the drain side. A slots=N retry
@@ -4469,6 +4542,7 @@ async fn bootstrap_group(
             ctrl_f.mark_fenced(reason);
         }));
         ctrl.set_group_markers(Some(Arc::clone(gm)));
+        gm.set_bootstrap_ctrl(Arc::clone(&ctrl));
     }
     if ctrl.is_fenced() {
         if let Some(mut w) = ws_slot.lock().await.take() {
@@ -4684,97 +4758,129 @@ async fn bootstrap_group(
     // on the tenure's commit gate (every one updates the run's fence row).
     // On `Dest::Ice`, only metadata-only finish commits fan out up to 8 tables;
     // data loading `concurrency` (`bootstrap_lanes()`) is unchanged.
-    let finish_concurrency = if matches!(dest, Dest::Ice(_)) {
-        crate::logbased::ice_recovery::ice_meta_concurrency(
+    if matches!(dest, Dest::Ice(_)) {
+        let finish_concurrency = crate::logbased::ice_recovery::ice_meta_concurrency(
             ctxs.iter().map(|c| c.dest_table.as_str()),
+        );
+        let gm_fin = group_markers.as_deref();
+        use futures::stream::StreamExt as _;
+        let fins_fut =
+            futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
+                let extra = pgsnap_marks.get(&c.relid).cloned();
+                async move {
+                    if crate::shutdown::process_exit_requested() {
+                        return Err(crate::pipeline::bootstrap_exit_error());
+                    }
+                    let _cat_guard = match gm_fin {
+                        Some(gm) => gm.lock_catalog_commit(&c.dest_table).await,
+                        None => None,
+                    };
+                    let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                    let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
+                    let m = dest
+                        .bootstrap_finish(
+                            &mut h.unit,
+                            &c.dest_table,
+                            &c.source_id,
+                            &c.pk_cols,
+                            lsn,
+                            *rows,
+                            opts.changelog,
+                            pb,
+                            ob,
+                        )
+                        .await?;
+                    if let (Some(lease), Unit::Ice(iu)) = (ice_epoch, &mut h.unit) {
+                        iu.set_epoch_lease(lease.clone());
+                    }
+                    if let (Some((group_sig, slot_name)), Unit::Ice(iu)) = (ice_pending, &mut h.unit) {
+                        let marker = crate::sink::iceberg::BootstrapPendingMarker::new_pg(
+                            group_sig,
+                            lsn,
+                            c.relid,
+                            slot_name,
+                        );
+                        iu.stage_raw_prop(
+                            &c.dest_table,
+                            crate::sink::iceberg::bootstrap_pending_prop_for(&c.source_id),
+                            marker.to_json(),
+                        );
+                    }
+                    let mut marks = Vec::with_capacity(3);
+                    marks.push(m);
+                    if let Some(ex) = extra {
+                        marks.extend(ex);
+                    }
+                    tenure.close(h, marks).await
+                }
+            }))
+            .buffered(finish_concurrency)
+            .collect();
+        let fins: Vec<Result<()>> = crate::pipeline::await_with_shutdown_grace_reserved(
+            fins_fut,
+            crate::shutdown::PROCESS_EXIT_BUDGET,
+            CLEAR_GROUP_EXIT_RESERVE,
         )
-    } else {
-        concurrency
-    };
-    let gm_fin = group_markers.as_deref();
-    use futures::stream::StreamExt as _;
-    let fins_fut =
-        futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
-            let extra = pgsnap_marks.get(&c.relid).cloned();
-            async move {
-                if crate::shutdown::process_exit_requested() {
-                    return Err(crate::pipeline::bootstrap_exit_error());
-                }
-                let _cat_guard = match gm_fin {
-                    Some(gm) => gm.lock_catalog_commit(&c.dest_table).await,
-                    None => None,
-                };
-                let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
-                let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
-                let m = dest
-                    .bootstrap_finish(
-                        &mut h.unit,
-                        &c.dest_table,
-                        &c.source_id,
-                        &c.pk_cols,
-                        lsn,
-                        *rows,
-                        opts.changelog,
-                        pb,
-                        ob,
-                    )
-                    .await?;
-                if let (Some(lease), Unit::Ice(iu)) = (ice_epoch, &mut h.unit) {
-                    iu.set_epoch_lease(lease.clone());
-                }
-                if let (Some((group_sig, slot_name)), Unit::Ice(iu)) = (ice_pending, &mut h.unit) {
-                    let marker = crate::sink::iceberg::BootstrapPendingMarker::new_pg(
-                        group_sig,
-                        lsn,
-                        c.relid,
-                        slot_name,
-                    );
-                    iu.stage_raw_prop(
-                        &c.dest_table,
-                        crate::sink::iceberg::bootstrap_pending_prop_for(&c.source_id),
-                        marker.to_json(),
-                    );
-                }
-                let mut marks = Vec::with_capacity(3);
-                marks.push(m);
-                if let Some(ex) = extra {
-                    marks.extend(ex);
-                }
-                tenure.close(h, marks).await
+        .await
+        .unwrap_or_else(|()| vec![Err(crate::pipeline::bootstrap_exit_error())]);
+        if let Some(e) = pick_bootstrap_finish_error(fins, &ctrl) {
+            if matches!(&e, Error::Fenced(_)) || crate::shutdown::process_exit_requested() {
+                return Err(e);
             }
-        }))
-        .buffered(finish_concurrency)
-        .collect();
-    let fins: Vec<Result<()>> = crate::pipeline::await_with_shutdown_grace_reserved(
-        fins_fut,
-        crate::shutdown::PROCESS_EXIT_BUDGET,
-        CLEAR_GROUP_EXIT_RESERVE,
-    )
-    .await
-    .unwrap_or_else(|()| vec![Err(crate::pipeline::bootstrap_exit_error())]);
-    if let Some(e) = pick_bootstrap_finish_error(fins, &ctrl) {
-        if matches!(&e, Error::Fenced(_)) {
+            if clear_group_with_shutdown_grace(
+                tenure,
+                ctxs.iter()
+                    .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+            )
+            .await
+            {
+                ctrl.run_before_release().await;
+            }
             return Err(e);
         }
-        if matches!(dest, Dest::Ice(_)) && crate::shutdown::process_exit_requested() {
-            // Iceberg has 0.75.21 B316 bootstrap-pending recovery: preserve
-            // written watermarks and slot on process exit so the next run
-            // resumes without re-copying.
-            return Err(e);
-        }
-        // PG/MySQL/CH/BQ (and non-shutdown Iceberg errors) must roll back
-        // partial state so the group never wedges with "the group has state
-        // for N of M tables". Bound rollback by the shared exit budget minus
-        // the 1.5s reserve both when exit was already requested and when it
-        // fires mid-rollback.
-        clear_group_with_shutdown_grace(
-            tenure,
-            ctxs.iter()
-                .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+    } else {
+        finish_non_iceberg_members(
+            ctxs.len(),
+            |idx| {
+                let (c, (rows, _)) = (&ctxs[idx], &out[idx]);
+                let extra = pgsnap_marks.get(&c.relid).cloned();
+                async move {
+                    let (pb, ob) = ddl_for(opts, &c.table_arg, &c.qualified);
+                    let mut h = tenure.open(&[c.dest_table.as_str()]).await?;
+                    let m = dest
+                        .bootstrap_finish(
+                            &mut h.unit,
+                            &c.dest_table,
+                            &c.source_id,
+                            &c.pk_cols,
+                            lsn,
+                            *rows,
+                            opts.changelog,
+                            pb,
+                            ob,
+                        )
+                        .await?;
+                    let mut marks = Vec::with_capacity(3);
+                    marks.push(m);
+                    if let Some(ex) = extra {
+                        marks.extend(ex);
+                    }
+                    tenure.close(h, marks).await
+                }
+            },
+            |count| {
+                clear_group_with_shutdown_grace(
+                    tenure,
+                    ctxs[..count]
+                        .iter()
+                        .map(|c| (c.dest_table.as_str(), c.source_id.as_str())),
+                )
+            },
+            || async {
+                let _ = ctrl.run_before_release().await;
+            },
         )
-        .await;
-        ctrl.run_before_release().await;
-        return Err(e);
+        .await?;
     }
     Ok(out)
 }
@@ -7280,6 +7386,7 @@ mod tests {
                 log_hook.lock().unwrap().push("drop_slot_start");
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 log_hook.lock().unwrap().push("drop_slot_done");
+                true
             });
 
             let c1 = ctrl.clone();
@@ -7492,7 +7599,7 @@ mod tests {
                 "1.5s reserve must remain for run_before_release"
             );
 
-            // Part B: ~1.3s left <= 1.5s reserve -> 0ms budget, future is never polled.
+            // Part B: ~1.3s left <= 1.5s reserve -> 2s EXIT_FALLBACK_CLEANUP window.
             let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let polled_fut = polled.clone();
             crate::shutdown::set_process_exit_at_for_test(
@@ -7502,10 +7609,10 @@ mod tests {
                 polled_fut.store(true, std::sync::atomic::Ordering::SeqCst);
             })
             .await;
-            assert_eq!(res, Err(()));
+            assert_eq!(res, Ok(()));
             assert!(
-                !polled.load(std::sync::atomic::Ordering::SeqCst),
-                "rollback future must not be polled when post-reserve budget is zero"
+                polled.load(std::sync::atomic::Ordering::SeqCst),
+                "rollback future must run inside the 2s fallback window"
             );
         });
     }
@@ -7824,22 +7931,96 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_exit_runs_before_release_strictly_before_group_marker_release_all() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+    fn non_iceberg_group_finish_is_all_or_nothing_with_slot_order() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Scenario A: >= 4s remaining after slow 2nd finish -> all 3 written, slot kept.
         rt.block_on(async {
-            let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-            let ev_hook = events.clone();
-            let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(move || async move {
-                ev_hook.lock().unwrap().push("before_release");
-            });
-            ctrl.cancel();
-            ctrl.run_before_release().await;
-            events.lock().unwrap().push("marker_release");
-            ctrl.run_before_release().await;
-            assert_eq!(*events.lock().unwrap(), vec!["before_release", "marker_release"]);
+            crate::shutdown::reset_process_exit_for_test();
+            let ev = Arc::new(Mutex::new(Vec::<String>::new()));
+            let ev_f = ev.clone();
+            let ev_c = ev.clone();
+            let ev_s = ev.clone();
+            let res = finish_non_iceberg_members(
+                3,
+                |idx| {
+                    let ev = ev_f.clone();
+                    async move {
+                        if idx == 1 {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            crate::shutdown::request_process_exit();
+                        }
+                        ev.lock().unwrap().push(format!("finish_{idx}"));
+                        Ok(())
+                    }
+                },
+                |count| {
+                    let ev = ev_c.clone();
+                    async move { ev.lock().unwrap().push(format!("rollback_{count}")); true }
+                },
+                || async move { ev_s.lock().unwrap().push("drop_slot".into()); },
+            ).await;
+            assert!(res.is_ok());
+            assert_eq!(*ev.lock().unwrap(), vec!["finish_0", "finish_1", "finish_2"]);
+        });
+        // Scenario B: < 4s remaining after slow 2nd finish -> 3rd skipped, rollback 0..2 then drop_slot.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let ev = Arc::new(Mutex::new(Vec::<String>::new()));
+            let ev_f = ev.clone();
+            let ev_c = ev.clone();
+            let ev_s = ev.clone();
+            let res = finish_non_iceberg_members(
+                3,
+                |idx| {
+                    let ev = ev_f.clone();
+                    async move {
+                        if idx == 1 {
+                            crate::shutdown::request_process_exit();
+                            crate::shutdown::set_process_exit_at_for_test(Instant::now() - Duration::from_secs(5));
+                        }
+                        ev.lock().unwrap().push(format!("finish_{idx}"));
+                        Ok(())
+                    }
+                },
+                |count| {
+                    let ev = ev_c.clone();
+                    async move { ev.lock().unwrap().push(format!("clear_{count}")); true }
+                },
+                || async move { ev_s.lock().unwrap().push("drop_slot".into()); },
+            ).await;
+            assert!(res.is_err());
+            assert_eq!(*ev.lock().unwrap(), vec!["finish_0", "finish_1", "clear_2", "drop_slot"]);
+        });
+        // Scenario C: rollback fails -> slot MUST NOT be dropped.
+        rt.block_on(async {
+            crate::shutdown::reset_process_exit_for_test();
+            let ev = Arc::new(Mutex::new(Vec::<String>::new()));
+            let ev_f = ev.clone();
+            let ev_c = ev.clone();
+            let ev_s = ev.clone();
+            let res = finish_non_iceberg_members(
+                3,
+                |idx| {
+                    let ev = ev_f.clone();
+                    async move {
+                        if idx == 1 {
+                            crate::shutdown::request_process_exit();
+                            crate::shutdown::set_process_exit_at_for_test(Instant::now() - Duration::from_secs(5));
+                        }
+                        ev.lock().unwrap().push(format!("finish_{idx}"));
+                        Ok(())
+                    }
+                },
+                |count| {
+                    let ev = ev_c.clone();
+                    async move { ev.lock().unwrap().push(format!("clear_fail_{count}")); false }
+                },
+                || async move { ev_s.lock().unwrap().push("drop_slot".into()); },
+            ).await;
+            assert!(res.is_err());
+            let got = ev.lock().unwrap().clone();
+            assert_eq!(got, vec!["finish_0", "finish_1", "clear_fail_2"]);
         });
     }
 }

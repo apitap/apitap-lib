@@ -1390,13 +1390,21 @@ impl ChSink {
 
     /// Take the announcement back, if this run still holds one. Best-effort by
     /// contract: a failure to drop a marker must not fail a finished run.
-    async fn release(&self) {
+    async fn release_with_deadline(&self, dl: Option<tokio::time::Instant>) {
         let a = self.announced.lock().expect("announcement").take();
         if let Some(a) = a {
-            if let Err(a) = crate::guard::release_or_exit(&self.guard(), a).await {
+            let res = match dl {
+                Some(d) => crate::guard::release_with_timeout(&self.guard(), a, d.saturating_duration_since(tokio::time::Instant::now())).await,
+                None => crate::guard::release_or_exit(&self.guard(), a).await,
+            };
+            if let Err(a) = res {
                 a.abandon();
             }
         }
+    }
+
+    async fn release(&self) {
+        self.release_with_deadline(None).await;
     }
 
     /// A replace without `engine=` rebuilds the table as plain MergeTree and
@@ -1475,9 +1483,9 @@ impl ChSink {
     /// already live and its watermark written. A failure leaves the table
     /// for the next run's scan to name rather than failing a run that
     /// landed (or, for an append, re-landing it).
-    async fn drop_staging_after_publish(&self) {
+    async fn drop_staging_after_publish(&self, dl: &mut Option<tokio::time::Instant>) {
         let sql = format!("DROP TABLE IF EXISTS {}", self.staging_t);
-        if let Err(e) = drop_own_maybe_exit(&self.ch, &sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await {
+        if let Err(e) = drop_own_deadline(&self.ch, &sql, dl).await {
             crate::progress::warn(&format!(
                 "clickhouse: published, but dropping {} failed ({e}); the next run of \
                  this table will name it — drop it by hand (a table over \
@@ -2085,6 +2093,22 @@ fn replace_losses(
 pub(crate) async fn drop_own_maybe_exit(ch: &ChConn, sql: &str, cap: std::time::Duration, reserve: std::time::Duration) -> Result<String> {
     if !crate::shutdown::process_exit_requested() { return drop_own(ch, sql).await; }
     let rem = crate::shutdown::exit_remaining_reserved(cap, reserve);
+    if rem.is_zero() { return Err(Error::Transfer("exit budget exhausted".into())); }
+    match ch.exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem).await {
+        Err(e) if setting_refused(&e.to_string()) => ch.exec_timeout(sql, rem).await,
+        r => r,
+    }
+}
+
+async fn drop_own_deadline(ch: &ChConn, sql: &str, dl: &mut Option<tokio::time::Instant>) -> Result<String> {
+    if !crate::shutdown::process_exit_requested() {
+        return drop_own(ch, sql).await;
+    }
+    if dl.is_none() && !crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET).is_zero() {
+        return drop_own_maybe_exit(ch, sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await;
+    }
+    let d = *dl.get_or_insert_with(|| tokio::time::Instant::now() + crate::shutdown::EXIT_FALLBACK_CLEANUP);
+    let rem = d.saturating_duration_since(tokio::time::Instant::now());
     if rem.is_zero() { return Err(Error::Transfer("exit budget exhausted".into())); }
     match ch.exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem).await {
         Err(e) if setting_refused(&e.to_string()) => ch.exec_timeout(sql, rem).await,
@@ -2780,15 +2804,22 @@ impl crate::sink::Sink for ChSink {
     }
 
     async fn finalize(&self, rows: u64, mode: Mode) -> Result<()> {
-        let r = self.finalize_inner(rows, mode).await;
+        let mut cleanup_dl = None;
+        let r = self.finalize_inner_dl(rows, mode, &mut cleanup_dl).await;
         // Either outcome ends the run, so the announcement goes either way.
-        self.release().await;
+        self.release_with_deadline(cleanup_dl).await;
         r
     }
 }
 
 impl ChSink {
+    #[cfg(test)]
     async fn finalize_inner(&self, rows: u64, mode: Mode) -> Result<()> {
+        let mut cleanup_dl = None;
+        self.finalize_inner_dl(rows, mode, &mut cleanup_dl).await
+    }
+
+    async fn finalize_inner_dl(&self, rows: u64, mode: Mode, cleanup_dl: &mut Option<tokio::time::Instant>) -> Result<()> {
         // 0-row guard, every mode — except `log_based` bootstrap (`publish_empty`)
         // on `Mode::Replace` when the destination table is PROVEN absent. An
         // existing destination or an uncertain lookup keeps the 0-row guard so a
@@ -2946,7 +2977,7 @@ impl ChSink {
                             ))
                             .await?;
                         let sql = format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t);
-                        let _ = drop_own_maybe_exit(&self.ch, &sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await;
+                        let _ = drop_own_deadline(&self.ch, &sql, cleanup_dl).await;
                     }
                 } else if self.ddl.engine.is_some() {
                     // The final table needs the USER's engine, so a name swap with
@@ -3085,7 +3116,7 @@ impl ChSink {
                         // drop does fail, the next run refuses and names the
                         // object rather than collecting it on a guess.
                         let sql = format!("DROP TABLE {tmp}{oc}");
-                        let _ = drop_own_maybe_exit(&self.ch, &sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await;
+                        let _ = drop_own_deadline(&self.ch, &sql, cleanup_dl).await;
                     }
                 } else if flipped || publish_empty_missing {
                     // Atomic claim (M-11): fails with TABLE_ALREADY_EXISTS when
@@ -3147,7 +3178,7 @@ impl ChSink {
                     }
                 }
                 if drop_after {
-                    self.drop_staging_after_publish().await;
+                    self.drop_staging_after_publish(cleanup_dl).await;
                 }
                 Ok(())
             }
@@ -3172,7 +3203,7 @@ impl ChSink {
                 if let Some(wm) = &staged_wm {
                     self.write_state(wm, rows).await?;
                 }
-                self.drop_staging_after_publish().await;
+                self.drop_staging_after_publish(cleanup_dl).await;
                 Ok(())
             }
             Mode::LogBased => Err(Error::InvalidInput(
@@ -3232,6 +3263,9 @@ impl ChRawConn {
     }
 
     async fn finish_after_write_err(&mut self, write_err: std::io::Error) -> Error {
+        if crate::shutdown::process_exit_requested() {
+            return Error::Transfer(format!("clickhouse insert: {write_err}"));
+        }
         if let Ok(Ok(raw)) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             read_http_response(&mut self.tcp),
@@ -3553,9 +3587,10 @@ impl ChRawLoader {
         let mut hex_buf = [0u8; 20];
         let hex = format_chunk_hex(buf.len(), &mut hex_buf);
         let head = std::mem::take(&mut self.pending_head);
-        if let Err(e) =
-            write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]).await
-        {
+        let written = crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]))
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        if let Err(e) = written {
             return Err(self.conn.finish_after_write_err(e).await);
         }
         Ok(())
@@ -3579,15 +3614,22 @@ impl ChRawLoader {
     async fn finish(mut self) -> Result<u64> {
         use tokio::io::AsyncWriteExt as _;
         let head = std::mem::take(&mut self.pending_head);
-        if let Err(e) =
-            write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]).await
-        {
+        let written = crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]))
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        if let Err(e) = written {
             return Err(self.conn.finish_after_write_err(e).await);
         }
-        if let Err(e) = self.conn.tcp.flush().await {
+        let flushed = crate::shutdown::race_exit(self.conn.tcp.flush())
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        if let Err(e) = flushed {
             return Err(self.conn.finish_after_write_err(e).await);
         }
-        self.conn.read_insert_response().await.map(|_| 0)
+        crate::shutdown::race_exit(self.conn.read_insert_response())
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+            .map(|_| 0)
     }
 
     async fn abort(self, cause: Error) -> Error {
@@ -3744,16 +3786,21 @@ impl ChHttpLoader {
         let (tx, join) = Self::spawn_request(self.ch.clone(), self.insert_sql.clone());
         let mut old_tx = std::mem::replace(&mut self.tx, tx);
         let mut old_join = std::mem::replace(&mut self.join, pipe::JoinOnce::new(join));
-        let _ = old_tx.send(Msg::Finish).await; // clean end-of-body: this request commits
+        if crate::shutdown::race_exit(old_tx.send(Msg::Finish)).await.is_err() {
+            drop(old_tx);
+            let _ = old_join.join_or_abort_on_exit(std::time::Duration::from_millis(1000)).await;
+            return Err(crate::pipeline::bootstrap_exit_error());
+        }
         drop(old_tx);
-        match old_join.join().await {
-            Some(Ok(Ok(()))) => {
+        match old_join.join_or_exit(std::time::Duration::from_millis(1000)).await {
+            Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
+            Ok(Some(Ok(Ok(())))) => {
                 self.sent = 0;
                 Ok(())
             }
-            Some(Ok(Err(e))) => Err(e),
-            Some(Err(e)) => Err(Error::Transfer(format!("join: {e}"))),
-            None => Err(Error::Transfer(
+            Ok(Some(Ok(Err(e)))) => Err(e),
+            Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
+            Ok(None) => Err(Error::Transfer(
                 "clickhouse insert closed early: its request had already ended".into(),
             )),
         }
@@ -3807,11 +3854,16 @@ impl ChHttpLoader {
         let Self {
             mut tx, mut join, ..
         } = self;
-        let _ = tx.send(Msg::Finish).await;
+        if crate::shutdown::race_exit(tx.send(Msg::Finish)).await.is_err() {
+            drop(tx);
+            let _ = join.join_or_abort_on_exit(std::time::Duration::from_millis(1000)).await;
+            return Err(crate::pipeline::bootstrap_exit_error());
+        }
         drop(tx);
-        match join.join().await {
-            Some(Ok(r)) => r.map(|_| 0),
-            Some(Err(e)) => Err(Error::Transfer(format!("join: {e}"))),
+        match join.join_or_exit(std::time::Duration::from_millis(1000)).await {
+            Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
+            Ok(Some(Ok(r))) => r.map(|_| 0),
+            Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
             None => Err(Error::Transfer("clickhouse insert closed early".into())),
         }
     }

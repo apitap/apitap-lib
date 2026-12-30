@@ -2866,19 +2866,18 @@ impl SharedBqWriter {
             return Ok(());
         }
         let t_wait = std::time::Instant::now();
-        let _seal = self.seal_lock.lock().await;
+        let _seal = crate::shutdown::race_exit(self.seal_lock.lock())
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
         if !final_seal && !self.data_out.has_ready() {
             return Ok(());
         }
         if self.enc.lock().expect("bq pq enc").file_rows == 0 {
             return Ok(());
         }
-        let permit = self
-            .hub
-            .upload_sem
-            .clone()
-            .acquire_owned()
+        let permit = crate::shutdown::race_exit(self.hub.upload_sem.clone().acquire_owned())
             .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?
             .map_err(|_| Error::Transfer("bigquery upload semaphore closed".into()))?;
         let (expect_rows, raw) = {
             let mut st = self.enc.lock().expect("bq pq enc");
@@ -3530,13 +3529,15 @@ impl BqLoader {
     async fn await_jobs(jobs: &mut std::collections::VecDeque<PendingJob>) -> Result<u64> {
         let mut committed = 0u64;
         // pop_front, not remove(0): each removal shifted the rest (P-e).
-        while let Some(mut p) = jobs.pop_front() {
-            // `JoinOnce`, so a handle can never be polled twice: `quiesce`
-            // reaches the same field on the error path.
-            committed += p
+        while let Some(p) = jobs.front_mut() {
+            // Keep `p` in `jobs` until joined so `quiesce()` still sees it on exit.
+            let joined = p
                 .handle
-                .join()
+                .wait_or_exit()
                 .await
+                .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+            let _ = jobs.pop_front();
+            committed += joined
                 .ok_or_else(|| Error::Transfer("bigquery job task had already been joined".into()))?
                 .map_err(|e| Error::Transfer(format!("bigquery job task: {e}")))??;
         }
@@ -3671,20 +3672,59 @@ impl BqLoader {
                 }
             }
         }
-        let exit_dl = crate::shutdown::process_exit_requested().then(|| tokio::time::Instant::now() + crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE));
+        let exit_dl = crate::shutdown::process_exit_requested().then(|| tokio::time::Instant::now() + crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(4500), crate::shutdown::EXIT_MARKER_RESERVE));
+        let jobs: Vec<PendingJob> = std::mem::take(&mut self.pending_jobs).into_iter().collect();
+        let csv_uri = match &mut self.mode {
+            BqLoaderMode::Csv(csv) => csv.session_uri.take(),
+            BqLoaderMode::Parquet(_) => None,
+        };
+        if let Some(dl) = exit_dl {
+            let conn = &self.conn;
+            for p in &jobs { p.stop.store(true, std::sync::atomic::Ordering::SeqCst); }
+            let phase1_ids: Vec<(String, Option<String>)> = jobs.iter().map(|p| p.job.lock().expect("job lock").clone()).collect();
+            let cancels = futures::future::join_all(phase1_ids.iter().filter(|(id, _)| !id.is_empty()).map(|(id, loc)| {
+                let q = loc.as_deref().map(|l| format!("?location={}", crate::sink::s3::enc_seg(l))).unwrap_or_default();
+                crate::shutdown::timeout_deadline(Some(dl), conn.api(reqwest::Method::POST, format!("{}/projects/{}/jobs/{}/cancel{q}", conn.api_base(), conn.project, id), None))
+            }));
+            let del_csv = async {
+                if let Some(uri) = csv_uri {
+                    let _ = crate::shutdown::timeout_deadline(Some(dl), async {
+                        if let Ok(token) = conn.bearer().await { let _ = conn.client.delete(uri).bearer_auth(token).send().await; }
+                    }).await;
+                }
+            };
+            let _ = tokio::join!(cancels, del_csv);
+            let outcomes = futures::future::join_all(jobs.into_iter().zip(phase1_ids).map(|(mut p, (p1_id, _))| async move {
+                let mut incomplete = false;
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if matches!(p.handle.join_or_abort(rem).await, Some(Err(je)) if je.is_cancelled()) { incomplete = true; }
+                let (id, location) = p.job.lock().expect("job lock").clone();
+                if !id.is_empty() {
+                    let q = location.as_deref().map(|l| format!("?location={}", crate::sink::s3::enc_seg(l))).unwrap_or_default();
+                    if id != p1_id {
+                        let _ = crate::shutdown::timeout_deadline(Some(dl), conn.api(reqwest::Method::POST, format!("{}/projects/{}/jobs/{}/cancel{q}", conn.api_base(), conn.project, id), None)).await;
+                    }
+                    match crate::shutdown::timeout_deadline(Some(dl), conn.poll(&id, location.as_deref())).await {
+                        Ok(Ok(_)) | Ok(Err(ScriptErr::Failed(_))) => {}
+                        _ => incomplete = true,
+                    }
+                }
+                incomplete
+            })).await;
+            if outcomes.into_iter().any(|b| b) {
+                self.quiesce_incomplete.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
         // Sealed files' jobs may already have committed into STAGING — harmless,
         // staging never reaches the final table on a failed run and the caller's
         // discard drops it. What must NOT happen is a job outliving `discard`
         // and re-creating a dropped table (CREATE_IF_NEEDED), so every job is
         // cancelled and then awaited to DONE before this returns.
-        if exit_dl.is_some() {
-            for p in &self.pending_jobs { p.stop.store(true, std::sync::atomic::Ordering::SeqCst); }
-        }
-        for mut p in std::mem::take(&mut self.pending_jobs) {
+        for mut p in jobs {
             // No new job for the file from here on (a retry after a
             // transient failure would start one this cancel never saw).
             p.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            let mut incomplete = false;
             let (id, location) = p.job.lock().expect("job lock").clone();
             if !id.is_empty() {
                 let loc = location
@@ -3692,41 +3732,28 @@ impl BqLoader {
                     .map(|l| format!("?location={}", crate::sink::s3::enc_seg(l)))
                     .unwrap_or_default();
                 // best effort: jobs.cancel is asynchronous and may not stop a load job
-                if opt_deadline(exit_dl, self.conn.api(reqwest::Method::POST, format!("{}/projects/{}/jobs/{}/cancel{loc}", self.conn.api_base(), self.conn.project, id), None)).await.is_err() { incomplete = true; }
+                let _ = self.conn.api(reqwest::Method::POST, format!("{}/projects/{}/jobs/{}/cancel{loc}", self.conn.api_base(), self.conn.project, id), None).await;
             }
             // MANDATORY: return only once the job is TERMINAL (DONE, succeeded
             // or failed), so discard deletes a table no job can re-create.
-            if let Some(dl) = exit_dl {
-                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                if matches!(p.handle.join_or_abort(rem).await, Some(Err(je)) if je.is_cancelled()) { incomplete = true; }
-            } else {
-                let _ = p.handle.join().await;
-            }
+            let _ = p.handle.join().await;
             // One extra poll: a transient error in the background task, or a
             // task aborted with the runtime, must not leave the end unproven.
             // The file's job as it stands now (a retry or just-finished POST may
             // have installed an id between the cancel and the join).
             let (id, location) = p.job.lock().expect("job lock").clone();
             if !id.is_empty() {
-                if !matches!(opt_deadline(exit_dl, self.conn.poll_job(&id, location.as_deref())).await, Ok(Ok(_))) && exit_dl.is_some() { incomplete = true; }
+                let _ = self.conn.poll_job(&id, location.as_deref()).await;
             }
-            if incomplete { self.quiesce_incomplete.store(true, std::sync::atomic::Ordering::Release); }
         }
         // Cancel the resumable session (CSV lane) so BigQuery DISCARDS the partial
         // upload — never finalize it into a load job.
-        if let BqLoaderMode::Csv(csv) = &mut self.mode {
-            if let Some(uri) = csv.session_uri.take() {
-                let _ = opt_deadline(exit_dl, async { if let Ok(token) = self.conn.bearer().await { let _ = self.conn.client.delete(uri).bearer_auth(token).send().await; } }).await;
+        if let Some(uri) = csv_uri {
+            if let Ok(token) = self.conn.bearer().await {
+                let _ = self.conn.client.delete(uri).bearer_auth(token).send().await;
             }
         }
     }
-}
-
-async fn opt_deadline<T>(dl: Option<tokio::time::Instant>, fut: impl std::future::Future<Output = T>) -> std::result::Result<T, ()> {
-    let Some(dl) = dl else { return Ok(fut.await); };
-    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-    if rem.is_zero() { return Err(()); }
-    tokio::time::timeout(rem, fut).await.map_err(|_| ())
 }
 
 impl Loader for BqLoader {
@@ -3986,8 +4013,13 @@ pub(crate) struct BqSink {
 }
 
 impl BqSink {
-    fn keep_if_quiesce_incomplete(&self) -> bool {
-        if !self.quiesce_incomplete.load(std::sync::atomic::Ordering::Acquire) { return false; }
+    fn keep_if_lock_must_stay(&self) -> bool {
+        if !(self.quiesce_incomplete.load(std::sync::atomic::Ordering::Acquire)
+            || self.publish_uncertain.load(std::sync::atomic::Ordering::Acquire)
+            || self.copy_in_flight.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
         self.keep_announcement_for_uncertain_publish();
         true
     }
@@ -5307,9 +5339,9 @@ impl crate::sink::Sink for BqSink {
     /// fans out into `<base>_0 … _N` and only the registry knows which ones
     /// this run actually created. Every one of them carries this run's token.
     async fn release_lock(&self) {
-        if self.keep_if_quiesce_incomplete() { return; }
+        if self.keep_if_lock_must_stay() { return; }
         if crate::shutdown::process_exit_requested() {
-            self.release_bounded(crate::shutdown::exit_remaining(
+            self.release_bounded(crate::shutdown::exit_cleanup_budget(
                 crate::shutdown::PROCESS_EXIT_BUDGET,
             ))
             .await;
@@ -5328,11 +5360,11 @@ impl crate::sink::Sink for BqSink {
         if let Some(hub) = &self.pq_hub {
             hub.clear_pool();
         }
-        if self.keep_if_quiesce_incomplete() { return Ok(()); }
+        if self.keep_if_lock_must_stay() { return Ok(()); }
         let stagings: Vec<String> = self.staging_registry.lock().expect("registry lock").clone();
         if crate::shutdown::process_exit_requested() {
             let drop_budget = crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2500), crate::shutdown::EXIT_MARKER_RESERVE);
-            let rel_budget = crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET);
+            let rel_budget = crate::shutdown::exit_cleanup_budget(crate::shutdown::PROCESS_EXIT_BUDGET);
             let a = self.announced.lock().expect("announcement").take();
             tokio::join!(
                 async {
@@ -5368,7 +5400,7 @@ impl crate::sink::Sink for BqSink {
         {
             Ok(Ok(())) => {
                 if crate::shutdown::process_exit_requested() {
-                    self.release_bounded(crate::shutdown::exit_remaining(
+                    self.release_bounded(crate::shutdown::exit_cleanup_budget(
                         crate::shutdown::PROCESS_EXIT_BUDGET,
                     ))
                     .await;
@@ -8759,6 +8791,79 @@ mod col_rejection_tests {
             assert!(!sink.parquet_lane, "{label}");
             assert_eq!(sink.validate_prepare_cols(&plan, &lane).unwrap(), expected_types, "{label}");
         }
+    }
+
+    #[test]
+    fn bq_quiesce_incomplete_and_poll_failed_terminal_behavior() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            // Part A: quiesce_incomplete keeps __apitap_lock held even at t = 9s.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let saw_delete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saw_del_srv = saw_delete.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let saw_del = saw_del_srv.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("DELETE ") {
+                            saw_del.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if req.contains("j_slow") && req.starts_with("GET ") {
+                            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                            return;
+                        }
+                        let body = if req.starts_with("POST ") {
+                            "{}"
+                        } else {
+                            "{\"status\":{\"state\":\"DONE\",\"errorResult\":{\"message\":\"cancelled\"}}}"
+                        };
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(format!("http://127.0.0.1:{port}"), "proj", "ds", Some("US".into()));
+            let sink = BqSink::bind(conn.clone(), "orders", PipeShape { chunk: 4 << 20, row_group: RowGroup::Mib8, pipes: 1 }, &RunId::mint_bulk(BulkKind::Swap, "src1")).unwrap();
+            *sink.announced.lock().unwrap() = Some(crate::guard::Announced::for_test(vec!["lock_tbl".into()]));
+            sink.quiesce_incomplete.store(true, std::sync::atomic::Ordering::Release);
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                std::time::Instant::now() - std::time::Duration::from_secs(9),
+            );
+            sink.release_lock().await;
+            sink.discard().await.unwrap();
+            assert!(!saw_delete.load(std::sync::atomic::Ordering::SeqCst), "quiesce_incomplete must keep lock held at t = 9s");
+
+            // Part B: DONE+errorResult (ScriptErr::Failed) counts as terminal; hung job sets quiesce_incomplete.
+            let flag_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut l_ok = BqLoader::open_csv(conn.clone(), &json!({"configuration":{"load":{"destinationTable":{}}}}), "stg".into(), Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(Vec::new()), false, None, Arc::new(std::sync::Mutex::new(None)), flag_ok.clone()).unwrap();
+            l_ok.pending_jobs.push_back(PendingJob {
+                job: Arc::new(std::sync::Mutex::new(("j_done_err".into(), None))),
+                stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle: pipe::JoinOnce::new(tokio::spawn(async { Ok(0u64) })),
+            });
+            crate::shutdown::set_process_exit_at_for_test(std::time::Instant::now());
+            l_ok.quiesce().await;
+            assert!(!flag_ok.load(std::sync::atomic::Ordering::Acquire), "DONE+errorResult must be terminal");
+
+            let flag_slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut l_slow = BqLoader::open_csv(conn, &json!({"configuration":{"load":{"destinationTable":{}}}}), "stg".into(), Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(Vec::new()), false, None, Arc::new(std::sync::Mutex::new(None)), flag_slow.clone()).unwrap();
+            l_slow.pending_jobs.push_back(PendingJob {
+                job: Arc::new(std::sync::Mutex::new(("j_slow".into(), None))),
+                stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle: pipe::JoinOnce::new(tokio::spawn(async { Ok(0u64) })),
+            });
+            crate::shutdown::set_process_exit_at_for_test(std::time::Instant::now() - std::time::Duration::from_millis(6900));
+            l_slow.quiesce().await;
+            assert!(flag_slow.load(std::sync::atomic::Ordering::Acquire), "timed-out poll must set quiesce_incomplete");
+            srv.abort();
+        });
     }
 
 }

@@ -91,6 +91,9 @@ pub(crate) const PROCESS_EXIT_BUDGET: std::time::Duration =
 /// Reserved inside [`PROCESS_EXIT_BUDGET`] (7.5s) for final marker/lock release.
 pub(crate) const EXIT_MARKER_RESERVE: std::time::Duration =
     std::time::Duration::from_millis(500);
+/// Single shared fallback cleanup window once [`PROCESS_EXIT_BUDGET`] has already elapsed.
+pub(crate) const EXIT_FALLBACK_CLEANUP: std::time::Duration =
+    std::time::Duration::from_secs(2);
 /// Wall-clock instant when [`request_process_exit`] first fired. Stored under
 /// a `Mutex` (resettable in `#[cfg(test)]`) and populated strictly BEFORE
 /// `PROCESS_EXIT.store(true, Release)`.
@@ -228,6 +231,25 @@ pub(crate) async fn timeout_reserved<T>(
     fut: impl std::future::Future<Output = T>,
 ) -> std::result::Result<T, ()> {
     timeout_on_exit(cap, EXIT_MARKER_RESERVE, fut).await
+}
+
+/// Remaining shared exit budget capped at `cap`, falling back to a single
+/// `cap.min(EXIT_FALLBACK_CLEANUP)` window when 7.5s already elapsed.
+pub(crate) fn exit_cleanup_budget(cap: std::time::Duration) -> std::time::Duration {
+    if !process_exit_requested() { return cap; }
+    let rem = exit_remaining(cap);
+    if rem.is_zero() { cap.min(EXIT_FALLBACK_CLEANUP) } else { rem }
+}
+
+/// Await `fut` normally when `dl` is `None`, or bound it to `dl`.
+pub(crate) async fn timeout_deadline<T>(
+    dl: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, ()> {
+    let Some(dl) = dl else { return Ok(fut.await); };
+    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() { return Err(()); }
+    tokio::time::timeout(rem, fut).await.map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -821,5 +843,16 @@ pub(crate) mod tests {
         set_process_exit_at_for_test(now - std::time::Duration::from_millis(7600));
         assert_eq!(exit_remaining(cap), std::time::Duration::ZERO);
         assert_eq!(exit_remaining_reserved(cap, EXIT_MARKER_RESERVE), std::time::Duration::ZERO);
+        assert_eq!(exit_cleanup_budget(PROCESS_EXIT_BUDGET), EXIT_FALLBACK_CLEANUP);
+        assert_eq!(exit_cleanup_budget(std::time::Duration::from_millis(500)), std::time::Duration::from_millis(500));
+
+        set_process_exit_at_for_test(now - std::time::Duration::from_secs(9));
+        assert_eq!(exit_cleanup_budget(PROCESS_EXIT_BUDGET), EXIT_FALLBACK_CLEANUP);
+    }
+
+    #[test]
+    fn exit_cleanup_budget_preserves_cap_off_exit() {
+        let _guard = ProcessExitTestGuard::acquire();
+        assert_eq!(exit_cleanup_budget(PROCESS_EXIT_BUDGET), PROCESS_EXIT_BUDGET);
     }
 }
