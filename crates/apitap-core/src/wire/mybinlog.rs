@@ -34,6 +34,7 @@ const EV_TABLE_MAP: u8 = 19;
 const EV_WRITE_ROWS: u8 = 30;
 const EV_UPDATE_ROWS: u8 = 31;
 const EV_DELETE_ROWS: u8 = 32;
+pub(crate) const EV_PARTIAL_UPDATE_ROWS: u8 = 39;
 const EV_HEARTBEAT: u8 = 27;
 const EV_HEARTBEAT_V2: u8 = 41;
 const EV_TRANSACTION_PAYLOAD: u8 = 40;
@@ -2809,6 +2810,21 @@ pub(crate) fn unhandled(t: u8) -> Error {
     ))
 }
 
+/// Loud refusal when `PARTIAL_UPDATE_ROWS_EVENT` (39) hits a tracked table:
+/// names the table and gives actionable recovery instructions without silent
+/// skipping.
+pub(crate) fn unhandled_partial_json_table(table: &str) -> Error {
+    bad(&format!(
+        "log_based: binlog event type 39 not handled (partial JSON update rows on \
+         tracked table {table} — this UPDATE on {table} was written while \
+         binlog_row_value_options was enabled). Set binlog_row_value_options='', \
+         reconnect existing application connections (which keep their old session \
+         settings), then Resync all, or Resync each table where Resync all is not \
+         available. On a changelog pipeline, a Resync replaces the change history. \
+         Refusing rather than skipping it — a skipped event is silent data loss."
+    ))
+}
+
 pub(crate) const TYPE_QUERY: u8 = EV_QUERY;
 pub(crate) const TYPE_XID: u8 = EV_XID;
 pub(crate) const TYPE_TABLE_MAP: u8 = EV_TABLE_MAP;
@@ -2816,7 +2832,47 @@ pub(crate) const TYPE_ROTATE: u8 = EV_ROTATE;
 pub(crate) const TYPE_FDE: u8 = EV_FORMAT_DESCRIPTION;
 pub(crate) const TYPE_HEARTBEAT: u8 = EV_HEARTBEAT;
 pub(crate) const TYPE_HEARTBEAT_V2: u8 = EV_HEARTBEAT_V2;
+pub(crate) const TYPE_PARTIAL_UPDATE_ROWS: u8 = EV_PARTIAL_UPDATE_ROWS;
 pub(crate) const TYPE_TX_PAYLOAD: u8 = EV_TRANSACTION_PAYLOAD;
+
+/// Read `post_header_len[event_type - 1]` from a MySQL binlog v4
+/// `FORMAT_DESCRIPTION_EVENT` body (`2B binlog_version + 50B server_version +
+/// 4B create_timestamp + 1B event_header_length = offset 57`). Returns `None`
+/// for non-v4, truncated, or `event_type == 0`.
+pub(crate) fn fde_post_header_len(body: &[u8], event_type: u8) -> Option<u8> {
+    if event_type == 0 || body.len() < 57 {
+        return None;
+    }
+    let binlog_version = u16::from_le_bytes([body[0], body[1]]);
+    if binlog_version != 4 {
+        return None;
+    }
+    body.get(57 + usize::from(event_type - 1)).copied()
+}
+
+/// Extract the 6-byte LE `table_id` from a `PARTIAL_UPDATE_ROWS_EVENT` (39)
+/// body whose v2 post-header is 10 bytes (`6B table_id + 2B flags +
+/// 2B extra_data_len`). Rejects truncated bodies, invalid `extra_data_len`,
+/// and the `0x00ff_ffff` sentinel table-map reset id.
+pub(crate) fn partial_update_rows_table_id(body: &[u8]) -> Option<u64> {
+    const ROWS_HEADER_LEN_V2: usize = 10;
+    if body.len() < ROWS_HEADER_LEN_V2 {
+        return None;
+    }
+    let extra_data_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+    if extra_data_len < 2 {
+        return None;
+    }
+    let end = ROWS_HEADER_LEN_V2.checked_add(extra_data_len - 2)?;
+    if end > body.len() {
+        return None;
+    }
+    let tid = u64::from_le_bytes([body[0], body[1], body[2], body[3], body[4], body[5], 0, 0]);
+    if tid == 0x00ff_ffff {
+        return None;
+    }
+    Some(tid)
+}
 
 #[cfg(test)]
 mod tests {
@@ -3987,6 +4043,67 @@ mod tests {
         let msg = unhandled(39).to_string();
         assert!(msg.contains("partial JSON"), "got: {msg}");
         assert!(msg.contains("binlog_row_value_options"), "got: {msg}");
+    }
+
+    #[test]
+    fn b335_fde_post_header_len_and_partial_update_rows_table_id() {
+        assert_eq!(TYPE_PARTIAL_UPDATE_ROWS, 39);
+        assert_eq!(EV_PARTIAL_UPDATE_ROWS, 39);
+
+        // Valid v4 FDE with post_header_len[38] = 10.
+        let mut fde = vec![0u8; 57 + 41];
+        fde[0..2].copy_from_slice(&4u16.to_le_bytes());
+        fde[56] = 19; // header_length
+        fde[57 + 38] = 10; // event_type 39
+        assert_eq!(fde_post_header_len(&fde, 39), Some(10));
+        assert_eq!(fde_post_header_len(&fde, 0), None);
+        assert_eq!(fde_post_header_len(&fde, 45), None);
+        assert_eq!(fde_post_header_len(&fde[..56], 39), None);
+
+        // Non-v4 FDE rejected.
+        let mut fde_v3 = fde.clone();
+        fde_v3[0..2].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(fde_post_header_len(&fde_v3, 39), None);
+
+        // Valid EV39 body with extra_data_len = 2 and table_id = 0x123456.
+        let mut body = vec![0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00];
+        assert_eq!(partial_update_rows_table_id(&body), Some(0x123456));
+
+        // Valid EV39 body with extra_data_len = 4 and 2 extra bytes.
+        body[8..10].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(partial_update_rows_table_id(&body), None); // truncated extra data
+        body.extend_from_slice(&[0xAA, 0xBB]);
+        assert_eq!(partial_update_rows_table_id(&body), Some(0x123456));
+
+        // Invalid extra_data_len < 2.
+        body[8..10].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(partial_update_rows_table_id(&body), None);
+
+        // Truncated < 10 bytes.
+        assert_eq!(partial_update_rows_table_id(&body[..9]), None);
+
+        // Sentinel 0x00ff_ffff rejected.
+        let sentinel = [0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00];
+        assert_eq!(partial_update_rows_table_id(&sentinel), None);
+
+        // Tracked-table refusal names the table and carries exact recovery wording.
+        let err = unhandled_partial_json_table("app.orders");
+        assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("log_based: binlog event type 39 not handled"), "{msg}");
+        assert!(msg.contains("partial JSON"), "{msg}");
+        assert!(msg.contains("binlog_row_value_options"), "{msg}");
+        assert!(msg.contains("app.orders"), "{msg}");
+        assert!(msg.contains("was written while binlog_row_value_options was enabled"), "{msg}");
+        assert!(msg.contains("reconnect existing application connections"), "{msg}");
+        assert!(
+            msg.contains("then Resync all, or Resync each table where Resync all is not available"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("On a changelog pipeline, a Resync replaces the change history."),
+            "{msg}"
+        );
     }
 
     fn push_lenenc_test(out: &mut Vec<u8>, v: u64) {

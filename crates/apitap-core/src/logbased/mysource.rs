@@ -320,37 +320,62 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     }
 }
 
+fn is_unknown_sysvar_errno_or_msg(errno: Option<u16>, msg: &str) -> bool {
+    errno == Some(1193) || msg.contains("Unknown system variable")
+}
+
+fn is_unknown_sysvar_err(err: &sqlx::Error) -> bool {
+    is_unknown_sysvar_errno_or_msg(mysql_error_number(err), &err.to_string())
+}
+
 /// Refuse non-empty `binlog_row_value_options` (e.g. `PARTIAL_JSON`), checking
 /// BOTH `@@global` and `@@session` so a `SET GLOBAL ...` enabled mid-run after
-/// a pool connection opened is still caught.
+/// a pool connection opened is still caught. Only MySQL `Unknown system variable`
+/// (error 1193 / matching message) falls back / returns `Ok(())`; network and
+/// permission errors propagate loudly.
 pub(crate) async fn check_binlog_row_value_options(pool: &sqlx::MySqlPool) -> Result<()> {
-    if let Ok((global_v, session_v)) = sqlx::query_as::<_, (String, String)>(
+    match sqlx::query_as::<_, (String, String)>(
         "SELECT CAST(IFNULL(@@global.binlog_row_value_options, '') AS CHAR), \
                 CAST(IFNULL(@@session.binlog_row_value_options, '') AS CHAR)",
     )
     .fetch_one(pool)
     .await
     {
-        for v in [global_v.as_str(), session_v.as_str()] {
-            if !v.is_empty() {
-                return Err(Error::InvalidInput(format!(
-                    "log_based: binlog_row_value_options={v} ships JSON diffs — set it empty"
-                )));
+        Ok((global_v, session_v)) => {
+            for v in [global_v.as_str(), session_v.as_str()] {
+                if !v.is_empty() {
+                    return Err(Error::InvalidInput(format!(
+                        "log_based: binlog_row_value_options={v} ships JSON diffs — set it empty"
+                    )));
+                }
             }
+            return Ok(());
         }
-        return Ok(());
+        Err(ref e) if is_unknown_sysvar_err(e) => {}
+        Err(e) => {
+            return Err(Error::Transfer(format!(
+                "probe binlog_row_value_options: {e}"
+            )));
+        }
     }
     for stmt in [
         "SHOW GLOBAL VARIABLES LIKE 'binlog_row_value_options'",
         "SHOW VARIABLES LIKE 'binlog_row_value_options'",
     ] {
-        if let Ok(Some((_, v))) = sqlx::query_as::<_, (String, String)>(stmt)
+        match sqlx::query_as::<_, (String, String)>(stmt)
             .fetch_optional(pool)
             .await
         {
-            if !v.is_empty() {
+            Ok(Some((_, v))) if !v.is_empty() => {
                 return Err(Error::InvalidInput(format!(
                     "log_based: binlog_row_value_options={v} ships JSON diffs — set it empty"
+                )));
+            }
+            Ok(_) => {}
+            Err(ref e) if is_unknown_sysvar_err(e) => {}
+            Err(e) => {
+                return Err(Error::Transfer(format!(
+                    "probe binlog_row_value_options: {e}"
                 )));
             }
         }
@@ -1760,6 +1785,72 @@ pub(crate) struct MySession {
     /// stream explicitly mentioned `latin1` / `latin1_*` (catches
     /// `utf8 -> latin1 -> utf8` within a single binlog window on non-TLV servers).
     pub charset_ddl_latin1_seen: std::collections::HashSet<String>,
+    /// B335: `post_header_len` for `PARTIAL_UPDATE_ROWS_EVENT` (39) from the
+    /// most recent `FORMAT_DESCRIPTION_EVENT`. Must be `Some(10)` (MySQL 8 v2
+    /// rows post-header) before any event 39 for an untracked table is skipped.
+    pub fde_ev39_post_header_len: Option<u8>,
+}
+
+/// B335: Per-transaction table-map classification used strictly to decide
+/// whether a `PARTIAL_UPDATE_ROWS_EVENT` (39) may be skipped safely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TxTableMapKind {
+    Untracked,
+    Tracked(String),
+    FloorSkipped(String),
+}
+
+#[derive(Default)]
+struct Ev39TxState {
+    maps: HashMap<u64, TxTableMapKind>,
+}
+
+impl Ev39TxState {
+    fn clear(&mut self) {
+        self.maps.clear();
+    }
+
+    fn on_table_map_id(&mut self, table_id: u64) {
+        if table_id == 0x00ff_ffff {
+            self.maps.clear();
+        }
+    }
+
+    fn record(&mut self, table_id: u64, kind: TxTableMapKind) {
+        if table_id == 0x00ff_ffff {
+            self.maps.clear();
+        } else {
+            self.maps.insert(table_id, kind);
+        }
+    }
+
+    fn check_ev39(
+        &self,
+        is_mariadb: bool,
+        fde_ev39_post_header_len: Option<u8>,
+        body: &[u8],
+        member_floors: &HashMap<String, u64>,
+        ev_pos: Option<u64>,
+    ) -> Result<()> {
+        if is_mariadb || fde_ev39_post_header_len != Some(10) {
+            return Err(bl::unhandled(bl::TYPE_PARTIAL_UPDATE_ROWS));
+        }
+        let Some(tid) = bl::partial_update_rows_table_id(body) else {
+            return Err(bl::unhandled(bl::TYPE_PARTIAL_UPDATE_ROWS));
+        };
+        match self.maps.get(&tid) {
+            Some(TxTableMapKind::Untracked) => Ok(()),
+            Some(TxTableMapKind::FloorSkipped(q))
+                if should_skip_by_member_floor(member_floors, q, ev_pos) =>
+            {
+                Ok(())
+            }
+            Some(TxTableMapKind::FloorSkipped(q)) | Some(TxTableMapKind::Tracked(q)) => {
+                Err(bl::unhandled_partial_json_table(q))
+            }
+            None => Err(bl::unhandled(bl::TYPE_PARTIAL_UPDATE_ROWS)),
+        }
+    }
 }
 
 impl MySession {
@@ -2106,6 +2197,7 @@ pub(crate) async fn drain_binlog(
     // The open transaction's ops past `tx_limit`, on disk (A2).
     let mut tx_spill: Option<TxSpill> = None;
     let mut tx_ncols: HashMap<String, usize> = HashMap::new();
+    let mut tx_table_maps = Ev39TxState::default();
     let mut tx_start_pos: Option<u64> = None;
     let mut window_last_applied_ncols: HashMap<String, usize> = HashMap::new();
     let mut window_ddl_passed: std::collections::HashSet<String> =
@@ -2256,8 +2348,15 @@ pub(crate) async fn drain_binlog(
                     sess.file = name;
                     tx_start_pos = None;
                 }
+                if h.timestamp != 0 || h.log_pos != 0 {
+                    tx_table_maps.clear();
+                }
             }
-            bl::TYPE_FDE => {}
+            bl::TYPE_FDE => {
+                sess.fde_ev39_post_header_len =
+                    bl::fde_post_header_len(body, bl::TYPE_PARTIAL_UPDATE_ROWS);
+                tx_table_maps.clear();
+            }
             bl::TYPE_TX_PAYLOAD => {
                 return Err(Error::InvalidInput(
                     "log_based: compressed transaction payload — set \
@@ -2267,13 +2366,19 @@ pub(crate) async fn drain_binlog(
             }
             bl::TYPE_TABLE_MAP => {
                 let table_id = rows_table_id(body)?;
+                tx_table_maps.on_table_map_id(table_id);
                 let ev_pos = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
-                if sess
-                    .map_cache
-                    .get(&table_id)
-                    .is_some_and(|c| c.raw.as_slice() == body)
-                {
-                    continue;
+                if let Some(cached) = sess.map_cache.get(&table_id) {
+                    if cached.raw.as_slice() == body {
+                        tx_table_maps.record(
+                            table_id,
+                            match &cached.tracked {
+                                Some(t) => TxTableMapKind::Tracked(t.qname.to_string()),
+                                None => TxTableMapKind::Untracked,
+                            },
+                        );
+                        continue;
+                    }
                 }
                 let map = bl::parse_table_map(body)?;
                 let q = format!("{}.{}", map.db, map.table);
@@ -2289,6 +2394,7 @@ pub(crate) async fn drain_binlog(
                     if should_skip_by_member_floor(&sess.member_floors, &q, ev_pos) {
                         sess.st.maps.remove(&map.table_id);
                         sess.map_cache.remove(&table_id);
+                        tx_table_maps.record(table_id, TxTableMapKind::FloorSkipped(q));
                         continue;
                     }
                     if !sess.st.schemas.contains_key(&q) {
@@ -2611,6 +2717,7 @@ pub(crate) async fn drain_binlog(
                     let qname: Arc<str> = Arc::from(q.as_str());
                     let slot = sess.slot_for(&qname);
                     sess.st.maps.insert(map.table_id, map);
+                    tx_table_maps.record(table_id, TxTableMapKind::Tracked(q.clone()));
                     sess.map_cache.insert(
                         table_id,
                         CachedTableMap {
@@ -2626,6 +2733,7 @@ pub(crate) async fn drain_binlog(
                     );
                 } else {
                     sess.st.maps.remove(&map.table_id);
+                    tx_table_maps.record(table_id, TxTableMapKind::Untracked);
                     sess.map_cache.insert(
                         table_id,
                         CachedTableMap {
@@ -2634,6 +2742,17 @@ pub(crate) async fn drain_binlog(
                         },
                     );
                 }
+            }
+            bl::TYPE_PARTIAL_UPDATE_ROWS => {
+                let ev_pos = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
+                tx_table_maps.check_ev39(
+                    sess.is_mariadb,
+                    sess.fde_ev39_post_header_len,
+                    body,
+                    &sess.member_floors,
+                    ev_pos,
+                )?;
+                continue;
             }
             t if bl::is_rows(t) => {
                 // Cheap skip for untracked tables: the TABLE_MAP was never
@@ -2849,6 +2968,7 @@ pub(crate) async fn drain_binlog(
                     raw_tx_bpr = 0;
                     tx_spill = None;
                     tx_ncols.clear();
+                    tx_table_maps.clear();
                     if h.log_pos > 0 {
                         tx_start_pos = Some(pack_pos(&sess.file, h.log_pos));
                     } else if !in_tx {
@@ -2871,6 +2991,7 @@ pub(crate) async fn drain_binlog(
                     raw_tx_bpr = 0;
                     tx_spill = None;
                     tx_ncols.clear();
+                    tx_table_maps.clear();
                     if h.log_pos > 0 {
                         tx_start_pos = Some(pack_pos(&sess.file, h.log_pos));
                     } else if !in_tx {
@@ -2889,6 +3010,7 @@ pub(crate) async fn drain_binlog(
                     raw_tx_bpr = 0;
                     tx_spill = None;
                     tx_ncols.clear();
+                    tx_table_maps.clear();
                     in_tx = false;
                     tx_start_pos = None;
                 } else if verb == QueryVerb::RollbackTo {
@@ -2934,6 +3056,7 @@ pub(crate) async fn drain_binlog(
                     // next GTID event cleared the buffer before it was drained
                     // (the rows vanished silently) and MySQL held them until the
                     // next XID (system review 2026-10-07, R1).
+                    tx_table_maps.clear();
                     let commit_pos =
                         resolve_commit_pos(&sess.file, h.log_pos, tx_start_pos, end_mark)?;
                     if let Some((f, names)) = tx_spill.take() {
@@ -3008,6 +3131,7 @@ pub(crate) async fn drain_binlog(
                         break;
                     }
                 } else if verb == QueryVerb::Ddl {
+                    tx_table_maps.clear();
                     let ddl_pos_opt = effective_event_pos(&sess.file, h.log_pos, tx_start_pos);
                     let ddl_pos = ddl_pos_opt.unwrap_or(end_mark).max(end_mark);
                     // A DDL that removes rows without row events (D13): the
@@ -3362,6 +3486,7 @@ pub(crate) async fn drain_binlog(
                     sess.layouts.clear();
                     sess.st.maps.clear();
                     sess.map_cache.clear();
+                    tx_table_maps.clear();
                     // …and a TRUNCATE is not only a schema event: it empties the
                     // table, and the destination has to hear about it. MySQL
                     // writes it as a QUERY, so there is no rows event and no XID
@@ -3473,6 +3598,7 @@ pub(crate) async fn drain_binlog(
                 }
             }
             bl::TYPE_XID => {
+                tx_table_maps.clear();
                 // Commit boundary: the buffered ops become real, and the
                 // watermark advances to the position AFTER this event.
                 let commit_pos =
@@ -3560,6 +3686,7 @@ pub(crate) async fn drain_binlog(
                 raw_tx_bpr = 0;
                 tx_spill = None;
                 tx_ncols.clear();
+                tx_table_maps.clear();
                 in_tx = true;
                 tx_start_pos = (h.log_pos > 0).then(|| pack_pos(&sess.file, h.log_pos));
             }
@@ -12315,5 +12442,213 @@ mod tests {
         let _ = sqlx::query(&format!("DROP TABLE IF EXISTS `{my_db}`.`{bad_tbl}`"))
             .execute(&pool)
             .await;
+    }
+
+    #[test]
+    fn b335_unknown_sysvar_classification() {
+        assert!(is_unknown_sysvar_errno_or_msg(Some(1193), "any text"));
+        assert!(is_unknown_sysvar_errno_or_msg(
+            None,
+            "error returned from database: Unknown system variable 'binlog_row_value_options'"
+        ));
+        assert!(!is_unknown_sysvar_errno_or_msg(Some(1142), "Access denied"));
+        assert!(!is_unknown_sysvar_errno_or_msg(None, "connection reset by peer"));
+    }
+
+    #[test]
+    fn b335_partial_update_rows_untracked_mixed_cache_hit_fail_closed_and_floors() {
+        let mk_ev39 = |tid: u64| -> Vec<u8> {
+            let mut b = vec![0u8; 10];
+            let tb = tid.to_le_bytes();
+            b[..6].copy_from_slice(&tb[..6]);
+            b[8..10].copy_from_slice(&2u16.to_le_bytes());
+            b
+        };
+        let mut fde = vec![0u8; 57 + 41];
+        fde[0..2].copy_from_slice(&4u16.to_le_bytes());
+        fde[56] = 19;
+        fde[57 + 38] = 10;
+        let fde_len = bl::fde_post_header_len(&fde, bl::TYPE_PARTIAL_UPDATE_ROWS);
+        assert_eq!(fde_len, Some(10));
+
+        let mut sess = MySession {
+            file: "mysql-bin.000001".into(),
+            fde_ev39_post_header_len: fde_len,
+            ..Default::default()
+        };
+        let mut tx_maps = Ev39TxState::default();
+
+        // 1. Untracked TABLE_MAP + EV39 in same tx -> skipped.
+        let tid_untracked = 101u64;
+        let raw_untracked = vec![101, 0, 0, 0, 0, 0, 0, 0];
+        sess.map_cache.insert(
+            tid_untracked,
+            CachedTableMap {
+                raw: raw_untracked.clone(),
+                tracked: None,
+            },
+        );
+        tx_maps.on_table_map_id(tid_untracked);
+        tx_maps.record(tid_untracked, TxTableMapKind::Untracked);
+        assert!(tx_maps
+            .check_ev39(
+                false,
+                sess.fde_ev39_post_header_len,
+                &mk_ev39(tid_untracked),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 500)),
+            )
+            .is_ok());
+
+        // 2. Mixed tx: untracked EV39 + tracked WRITE_ROWS_V2 (tracked table map recorded too).
+        let tid_tracked = 202u64;
+        tx_maps.on_table_map_id(tid_tracked);
+        tx_maps.record(tid_tracked, TxTableMapKind::Tracked("app.tracked_tbl".into()));
+        assert!(tx_maps
+            .check_ev39(
+                false,
+                sess.fde_ev39_post_header_len,
+                &mk_ev39(tid_untracked),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 600)),
+            )
+            .is_ok());
+        // Tracked EV39 in same mixed tx MUST fail closed with table name + recovery hint.
+        let tracked_err = tx_maps
+            .check_ev39(
+                false,
+                sess.fde_ev39_post_header_len,
+                &mk_ev39(tid_tracked),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 610)),
+            )
+            .expect_err("tracked EV39 must fail closed");
+        assert!(matches!(tracked_err, Error::Transfer(_)), "got {tracked_err:?}");
+        let tracked_msg = tracked_err.to_string();
+        assert!(
+            tracked_msg.contains("log_based: binlog event type 39 not handled"),
+            "{tracked_msg}"
+        );
+        assert!(tracked_msg.contains("partial JSON"), "{tracked_msg}");
+        assert!(tracked_msg.contains("binlog_row_value_options"), "{tracked_msg}");
+        assert!(tracked_msg.contains("app.tracked_tbl"), "{tracked_msg}");
+        assert!(
+            tracked_msg.contains("was written while binlog_row_value_options was enabled"),
+            "{tracked_msg}"
+        );
+        assert!(
+            tracked_msg.contains("reconnect existing application connections"),
+            "{tracked_msg}"
+        );
+        assert!(
+            tracked_msg.contains(
+                "then Resync all, or Resync each table where Resync all is not available"
+            ),
+            "{tracked_msg}"
+        );
+        assert!(
+            tracked_msg.contains("On a changelog pipeline, a Resync replaces the change history."),
+            "{tracked_msg}"
+        );
+
+        // 3. After XID clears tx_maps, second tx hits map_cache byte-equality for untracked
+        //    and re-records Untracked -> EV39 still skipped!
+        tx_maps.clear();
+        assert!(tx_maps
+            .check_ev39(
+                false,
+                sess.fde_ev39_post_header_len,
+                &mk_ev39(tid_untracked),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 700)),
+            )
+            .is_err());
+        let cached = sess.map_cache.get(&tid_untracked).expect("cached map");
+        assert_eq!(cached.raw, raw_untracked);
+        tx_maps.on_table_map_id(tid_untracked);
+        tx_maps.record(
+            tid_untracked,
+            match &cached.tracked {
+                Some(t) => TxTableMapKind::Tracked(t.qname.to_string()),
+                None => TxTableMapKind::Untracked,
+            },
+        );
+        assert!(tx_maps
+            .check_ev39(
+                false,
+                sess.fde_ev39_post_header_len,
+                &mk_ev39(tid_untracked),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 720)),
+            )
+            .is_ok());
+
+        // 4. Fail-closed checks: unknown tid, sentinel reset, truncated body, bad FDE len, MariaDB.
+        let unknown_err = tx_maps
+            .check_ev39(false, Some(10), &mk_ev39(999), &sess.member_floors, Some(800))
+            .expect_err("unknown tid must fail closed");
+        let unknown_msg = unknown_err.to_string();
+        assert!(
+            unknown_msg.contains("log_based: binlog event type 39 not handled"),
+            "{unknown_msg}"
+        );
+        assert!(!unknown_msg.contains("tracked table"), "{unknown_msg}");
+        tx_maps.on_table_map_id(0x00ff_ffff);
+        assert!(tx_maps
+            .check_ev39(false, Some(10), &mk_ev39(tid_untracked), &sess.member_floors, Some(810))
+            .is_err());
+        tx_maps.record(tid_untracked, TxTableMapKind::Untracked);
+        assert!(tx_maps
+            .check_ev39(false, Some(10), &mk_ev39(0x00ff_ffff), &sess.member_floors, Some(820))
+            .is_err());
+        assert!(tx_maps
+            .check_ev39(false, Some(10), &[101, 0, 0, 0], &sess.member_floors, Some(830))
+            .is_err());
+        assert!(tx_maps
+            .check_ev39(false, None, &mk_ev39(tid_untracked), &sess.member_floors, Some(840))
+            .is_err());
+        assert!(tx_maps
+            .check_ev39(false, Some(8), &mk_ev39(tid_untracked), &sess.member_floors, Some(840))
+            .is_err());
+        assert!(tx_maps
+            .check_ev39(true, Some(10), &mk_ev39(tid_untracked), &sess.member_floors, Some(840))
+            .is_err());
+
+        // 5. member_floors: FloorSkipped EV39 <= floor skipped; > floor refused.
+        let tid_floor = 303u64;
+        let floor_pos = pack_pos(&sess.file, 1000);
+        sess.member_floors.insert("app.orders".into(), floor_pos);
+        tx_maps.record(tid_floor, TxTableMapKind::FloorSkipped("app.orders".into()));
+        assert!(tx_maps
+            .check_ev39(
+                false,
+                Some(10),
+                &mk_ev39(tid_floor),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 900)),
+            )
+            .is_ok());
+        assert!(tx_maps
+            .check_ev39(
+                false,
+                Some(10),
+                &mk_ev39(tid_floor),
+                &sess.member_floors,
+                Some(floor_pos),
+            )
+            .is_ok());
+        let floor_err = tx_maps
+            .check_ev39(
+                false,
+                Some(10),
+                &mk_ev39(tid_floor),
+                &sess.member_floors,
+                Some(pack_pos(&sess.file, 1001)),
+            )
+            .expect_err("floor-skipped EV39 past floor must fail closed");
+        assert!(floor_err.to_string().contains("app.orders"), "{floor_err}");
+        assert!(tx_maps
+            .check_ev39(false, Some(10), &mk_ev39(tid_floor), &sess.member_floors, None)
+            .is_err());
     }
 }

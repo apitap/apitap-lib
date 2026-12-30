@@ -301,6 +301,29 @@ enum TxState {
     OwnedTx,
 }
 
+/// B335: Allow `PARTIAL_UPDATE_ROWS_EVENT` (39) in a parallel worker only when
+/// skipping pre-cut events (the owning worker `j-1` validates its copy) or in
+/// `OwnedTx` for a non-MariaDB v2 post-header whose `table_id` is recorded as
+/// untracked in the current transaction.
+fn allow_partial_update_rows_in_worker(
+    state: TxState,
+    is_mariadb: bool,
+    fde_ev39_post_header_len: Option<u8>,
+    body: &[u8],
+    tx_table_maps: &HashMap<u64, bool>,
+) -> bool {
+    match state {
+        TxState::SkippingPreCut => true,
+        TxState::OwnedTx => {
+            !is_mariadb
+                && fde_ev39_post_header_len == Some(10)
+                && bl::partial_update_rows_table_id(body)
+                    .is_some_and(|tid| tx_table_maps.get(&tid) == Some(&true))
+        }
+        TxState::Idle => false,
+    }
+}
+
 struct WorkerCachedMap {
     raw: Vec<u8>,
     plan: Option<Arc<bl::BinlogRawPlan>>,
@@ -504,6 +527,8 @@ async fn run_binlog_worker(
     };
     let wait_threshold = my_cut.saturating_add((stop_pos - start_pos) / 8);
     let mut map_cache: HashMap<u64, WorkerCachedMap> = HashMap::new();
+    let mut tx_table_maps: HashMap<u64, bool> = HashMap::new();
+    let mut fde_ev39_post_header_len: Option<u8> = None;
     let mut events = 0u64;
     let mut max_end_pos = my_cut;
     let silence = Duration::from_secs(30);
@@ -551,7 +576,13 @@ async fn run_binlog_worker(
         };
 
         match h.event_type {
-            bl::TYPE_FDE | bl::TYPE_HEARTBEAT | bl::TYPE_HEARTBEAT_V2 => continue,
+            bl::TYPE_FDE => {
+                fde_ev39_post_header_len =
+                    bl::fde_post_header_len(body, bl::TYPE_PARTIAL_UPDATE_ROWS);
+                tx_table_maps.clear();
+                continue;
+            }
+            bl::TYPE_HEARTBEAT | bl::TYPE_HEARTBEAT_V2 => continue,
             bl::TYPE_ROTATE => {
                 // Artificial rotate at dump start has timestamp == 0 or log_pos == 0.
                 if h.timestamp != 0 && h.log_pos != 0 {
@@ -612,6 +643,7 @@ async fn run_binlog_worker(
                             if state == TxState::OwnedTx {
                                 max_end_pos = max_end_pos.max(ev_end);
                                 state = TxState::Idle;
+                                tx_table_maps.clear();
                                 if let Some(hi) = hi_cut {
                                     if ev_end >= hi {
                                         break;
@@ -652,12 +684,14 @@ async fn run_binlog_worker(
                         continue;
                     }
                     state = TxState::OwnedTx;
+                    tx_table_maps.clear();
                 }
             }
             bl::TYPE_XID => {
                 if state == TxState::OwnedTx {
                     max_end_pos = max_end_pos.max(ev_end);
                     state = TxState::Idle;
+                    tx_table_maps.clear();
                     if let Some(hi) = hi_cut {
                         if ev_end >= hi {
                             break;
@@ -679,11 +713,15 @@ async fn run_binlog_worker(
                     coll.set_abort();
                     return None;
                 };
-                if map_cache
-                    .get(&tid)
-                    .is_some_and(|c| c.raw.as_slice() == body)
-                {
+                if tid == 0x00ff_ffff {
+                    tx_table_maps.clear();
                     continue;
+                }
+                if let Some(cached) = map_cache.get(&tid) {
+                    if cached.raw.as_slice() == body {
+                        tx_table_maps.insert(tid, cached.plan.is_none());
+                        continue;
+                    }
                 }
                 let Some(plan_opt) = validate_and_plan_table_map(
                     body,
@@ -696,6 +734,7 @@ async fn run_binlog_worker(
                     coll.set_abort();
                     return None;
                 };
+                tx_table_maps.insert(tid, plan_opt.is_none());
                 map_cache.insert(
                     tid,
                     WorkerCachedMap {
@@ -739,6 +778,19 @@ async fn run_binlog_worker(
                         return None;
                     }
                 }
+            }
+            bl::TYPE_PARTIAL_UPDATE_ROWS => {
+                if allow_partial_update_rows_in_worker(
+                    state,
+                    is_mariadb,
+                    fde_ev39_post_header_len,
+                    body,
+                    &tx_table_maps,
+                ) {
+                    continue;
+                }
+                coll.set_abort();
+                return None;
             }
             t if bl::skippable(t) => {
                 // GTID / ANONYMOUS_GTID / PREVIOUS_GTIDS / ROWS_QUERY / etc.
@@ -1823,6 +1875,80 @@ mod tests {
     fn partial_update_rows_event_39_is_not_skippable_in_mypar() {
         assert!(!bl::skippable(39));
         assert!(!bl::is_rows(39));
+    }
+
+    #[test]
+    fn b335_mypar_partial_update_rows_worker_decisions() {
+        let mk_ev39 = |tid: u64| -> Vec<u8> {
+            let mut b = vec![0u8; 10];
+            let tb = tid.to_le_bytes();
+            b[..6].copy_from_slice(&tb[..6]);
+            b[8..10].copy_from_slice(&2u16.to_le_bytes());
+            b
+        };
+        let mut tx_maps = HashMap::new();
+        tx_maps.insert(42u64, true); // untracked
+        tx_maps.insert(99u64, false); // tracked
+
+        // SkippingPreCut always skips (owner worker validates).
+        assert!(allow_partial_update_rows_in_worker(
+            TxState::SkippingPreCut,
+            false,
+            None,
+            &mk_ev39(99),
+            &tx_maps,
+        ));
+        // OwnedTx untracked with MySQL v2 post_header_len=10 skips.
+        assert!(allow_partial_update_rows_in_worker(
+            TxState::OwnedTx,
+            false,
+            Some(10),
+            &mk_ev39(42),
+            &tx_maps,
+        ));
+        // Fail-closed: Idle, tracked, unknown/stale, sentinel, wrong FDE len, MariaDB.
+        assert!(!allow_partial_update_rows_in_worker(
+            TxState::Idle,
+            false,
+            Some(10),
+            &mk_ev39(42),
+            &tx_maps,
+        ));
+        assert!(!allow_partial_update_rows_in_worker(
+            TxState::OwnedTx,
+            false,
+            Some(10),
+            &mk_ev39(99),
+            &tx_maps,
+        ));
+        assert!(!allow_partial_update_rows_in_worker(
+            TxState::OwnedTx,
+            false,
+            Some(10),
+            &mk_ev39(777),
+            &tx_maps,
+        ));
+        assert!(!allow_partial_update_rows_in_worker(
+            TxState::OwnedTx,
+            false,
+            Some(10),
+            &mk_ev39(0x00ff_ffff),
+            &tx_maps,
+        ));
+        assert!(!allow_partial_update_rows_in_worker(
+            TxState::OwnedTx,
+            false,
+            Some(8),
+            &mk_ev39(42),
+            &tx_maps,
+        ));
+        assert!(!allow_partial_update_rows_in_worker(
+            TxState::OwnedTx,
+            true,
+            Some(10),
+            &mk_ev39(42),
+            &tx_maps,
+        ));
     }
 
     #[test]
