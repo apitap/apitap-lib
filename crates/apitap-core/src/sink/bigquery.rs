@@ -56,6 +56,144 @@ const ROTATE_BYTES: u64 = 12 * 1024 * 1024;
 const ROTATE_SECS: u64 = 6;
 const ROTATE_HARD_BYTES: u64 = 96 * 1024 * 1024;
 const STATE_TABLE: &str = "_apitap_state";
+pub(crate) const SOURCE_REL_TABLE: &str = "_apitap_source_rel";
+
+/// Strip any dataset/schema prefix so `_apitap_source_rel` keys match across
+/// `dest_table` spellings (`ds.orders` vs `orders`).
+fn bare_table(dest_table: &str) -> &str {
+    dest_table.rsplit_once('.').map_or(dest_table, |(_, t)| t)
+}
+
+/// The `_apitap_source_rel` schema (B339): append-only, written via load jobs
+/// (0 MiB billed, never `insertAll`), read via free `tables.get` +
+/// `tabledata.list` with SQL fallback only past row/page caps or exact
+/// microsecond ties.
+fn source_rel_schema_fields() -> Value {
+    json!([
+        {"name": "dest_table", "type": "STRING", "mode": "REQUIRED"},
+        {"name": "source_id", "type": "STRING", "mode": "REQUIRED"},
+        {"name": "relid", "type": "INT64", "mode": "NULLABLE"},
+        {"name": "synced_at", "type": "TIMESTAMP", "mode": "REQUIRED"},
+    ])
+}
+
+/// Parse a BigQuery TIMESTAMP cell from `tabledata.list`
+/// (`formatOptions.useInt64Timestamp=true` returns integer epoch microseconds;
+/// RFC3339 and float-seconds strings are accepted as fallbacks).
+fn parse_bq_timestamp_us(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Ok(us) = t.parse::<i64>() {
+        return Some(us);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return dt
+            .timestamp()
+            .checked_mul(1_000_000)?
+            .checked_add(i64::from(dt.timestamp_subsec_micros()));
+    }
+    let secs = t.parse::<f64>().ok()?;
+    if !secs.is_finite() {
+        return None;
+    }
+    let us = (secs * 1_000_000.0).round();
+    if us < i64::MIN as f64 || us > i64::MAX as f64 {
+        return None;
+    }
+    Some(us as i64)
+}
+
+fn datetime_to_bq_us(dt: chrono::DateTime<chrono::Utc>) -> i64 {
+    dt.timestamp()
+        .saturating_mul(1_000_000)
+        .saturating_add(i64::from(dt.timestamp_subsec_micros()))
+}
+
+fn format_bq_timestamp_us(us: i64) -> Result<String> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_micros(us)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+        .ok_or_else(|| Error::Transfer(format!("bigquery timestamp out of range: {us}")))
+}
+
+fn compute_source_rel_barrier_ts_us(
+    server_now: chrono::DateTime<chrono::Utc>,
+    max_active_oid_ts_us: i64,
+) -> i64 {
+    datetime_to_bq_us(server_now)
+        .saturating_sub(1_000)
+        .max(max_active_oid_ts_us.saturating_add(1))
+}
+
+enum ResolveSourceRels {
+    Resolved(std::collections::HashMap<(String, String), u32>),
+    Ambiguous,
+}
+
+enum ResolveSourceRelsWithTs {
+    Resolved(std::collections::HashMap<(String, String), (u32, i64)>),
+    Ambiguous,
+}
+
+/// Resolve append-only `_apitap_source_rel` rows per `(bare(dest_table), source_id)`:
+/// keep only the newest non-`*` row strictly newer than the table's latest `*`
+/// replace barrier, along with its `synced_at` epoch-microsecond timestamp.
+/// Returns `Ambiguous` on an exact microsecond tie between different `relid`
+/// values so the caller falls back to SQL `QUALIFY`.
+fn resolve_source_rels_rows_with_ts(
+    rows: &[(String, String, Option<u32>, i64)],
+) -> ResolveSourceRelsWithTs {
+    use std::collections::HashMap;
+    let mut barriers: HashMap<&str, i64> = HashMap::new();
+    for (dt, sid, _, ts) in rows {
+        if sid == "*" {
+            let b = bare_table(dt);
+            barriers
+                .entry(b)
+                .and_modify(|cur| *cur = (*cur).max(*ts))
+                .or_insert(*ts);
+        }
+    }
+    let mut best: HashMap<(String, String), (i64, u32)> = HashMap::new();
+    for (dt, sid, relid, ts) in rows {
+        if sid == "*" {
+            continue;
+        }
+        let Some(oid) = *relid else {
+            continue;
+        };
+        let b = bare_table(dt);
+        if barriers.get(b).is_some_and(|&bts| *ts <= bts) {
+            continue;
+        }
+        let key = (b.to_string(), sid.clone());
+        match best.get_mut(&key) {
+            None => {
+                best.insert(key, (*ts, oid));
+            }
+            Some((best_ts, best_oid)) => {
+                if *ts > *best_ts {
+                    *best_ts = *ts;
+                    *best_oid = oid;
+                } else if *ts == *best_ts && *best_oid != oid {
+                    return ResolveSourceRelsWithTs::Ambiguous;
+                }
+            }
+        }
+    }
+    ResolveSourceRelsWithTs::Resolved(
+        best.into_iter()
+            .map(|(k, (ts, oid))| (k, (oid, ts)))
+            .collect(),
+    )
+}
+
+fn resolve_source_rels_rows(rows: &[(String, String, Option<u32>, i64)]) -> ResolveSourceRels {
+    match resolve_source_rels_rows_with_ts(rows) {
+        ResolveSourceRelsWithTs::Resolved(m) => {
+            ResolveSourceRels::Resolved(m.into_iter().map(|(k, (oid, _))| (k, oid)).collect())
+        }
+        ResolveSourceRelsWithTs::Ambiguous => ResolveSourceRels::Ambiguous,
+    }
+}
 
 /// The lock table's schema. BigQuery has no zero-column table, and nothing ever
 /// reads this one — only the table's NAME is the message.
@@ -573,12 +711,19 @@ impl BqConn {
         // partial state to reason about, because a load job that fails writes
         // nothing.
         let mut attempt = 0u32;
+        #[cfg(test)]
+        const LOAD_ROWS_BACKOFF_MS: u64 = 1;
+        #[cfg(not(test))]
+        const LOAD_ROWS_BACKOFF_MS: u64 = 400;
         loop {
             match self.load_rows_once(table, &ndjson).await {
                 Ok(()) => return Ok(()),
                 Err(Error::Transfer(m)) if attempt < 5 && retryable(&m) => {
                     attempt += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(400u64 << attempt)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        LOAD_ROWS_BACKOFF_MS << attempt,
+                    ))
+                    .await;
                 }
                 Err(e) => return Err(e),
             }
@@ -843,6 +988,298 @@ impl BqConn {
     /// The state table, fully qualified.
     pub(crate) fn state_fq(&self) -> String {
         self.fq(STATE_TABLE)
+    }
+
+    /// The `_apitap_source_rel` table, fully qualified.
+    pub(crate) fn source_rel_fq(&self) -> String {
+        self.fq(SOURCE_REL_TABLE)
+    }
+
+    /// BigQuery's own clock (`SELECT CURRENT_TIMESTAMP()` — 0 bytes billed).
+    /// State, replace-barrier, and `_apitap_source_rel` ordering must NEVER
+    /// use the client's wall clock.
+    pub(crate) async fn server_now(&self) -> Result<chrono::DateTime<chrono::Utc>> {
+        let rows = self
+            .query("SELECT FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', CURRENT_TIMESTAMP())")
+            .await?;
+        let txt = rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next())
+            .flatten()
+            .ok_or_else(|| Error::Transfer("bigquery CURRENT_TIMESTAMP returned nothing".into()))?;
+        chrono::DateTime::parse_from_rfc3339(&txt)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .map_err(|e| Error::Transfer(format!("bigquery CURRENT_TIMESTAMP parse: {e}")))
+    }
+
+    /// Free REST `tabledata.list` (0 MiB billed) with int64 microsecond
+    /// timestamps for exact barrier comparisons.
+    pub(crate) async fn tabledata_list(
+        &self,
+        table: &str,
+        max_results: usize,
+        page_token: Option<&str>,
+    ) -> Result<Value> {
+        let mut url = format!(
+            "{}/projects/{}/datasets/{}/tables/{table}/data?maxResults={max_results}&formatOptions.useInt64Timestamp=true",
+            self.api_base(),
+            self.project,
+            self.dataset
+        );
+        if let Some(tok) = page_token {
+            url.push_str(&format!("&pageToken={}", crate::sink::s3::enc_seg(tok)));
+        }
+        self.api(reqwest::Method::GET, url, None).await
+    }
+
+    /// Read active `(bare(dest_table), source_id) -> relid` entries from
+    /// `_apitap_source_rel` strictly after each table's latest `*` barrier.
+    ///
+    /// Steady-state cost: 0 MiB billed (`tables.get` + paginated
+    /// `tabledata.list`). Returns `Ok(None)` only when the table (or dataset)
+    /// returns 404; HTTP 403/429/5xx propagate as `Err`. Falls back to SQL
+    /// `QUALIFY ROW_NUMBER()` only past 50,000 rows, past 10 pages, on an
+    /// unparseable timestamp cell, or on an exact microsecond tie with
+    /// conflicting `relid`s.
+    pub(crate) async fn read_source_rels(
+        &self,
+    ) -> Result<Option<std::collections::HashMap<(String, String), u32>>> {
+        Ok(self
+            .read_source_rels_with_ts()
+            .await?
+            .map(|m| m.into_iter().map(|(k, (oid, _))| (k, oid)).collect()))
+    }
+
+    async fn read_source_rels_with_ts(
+        &self,
+    ) -> Result<Option<std::collections::HashMap<(String, String), (u32, i64)>>> {
+        use std::collections::HashMap;
+        const MAX_FREE_ROWS: u64 = 50_000;
+        const PAGE_SIZE: usize = 10_000;
+        const MAX_PAGES: usize = 10;
+
+        let Some(meta) = self.table_get(SOURCE_REL_TABLE).await? else {
+            return Ok(None);
+        };
+        let num_rows: u64 = meta["numRows"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let mut use_sql_fallback = num_rows > MAX_FREE_ROWS;
+        let mut parsed: Vec<(String, String, Option<u32>, i64)> = Vec::new();
+        if !use_sql_fallback {
+            let mut page_token: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                if pages >= MAX_PAGES {
+                    use_sql_fallback = true;
+                    break;
+                }
+                pages += 1;
+                let v = self
+                    .tabledata_list(SOURCE_REL_TABLE, PAGE_SIZE, page_token.as_deref())
+                    .await?;
+                if let Some(rows) = v["rows"].as_array() {
+                    for row in rows {
+                        let Some(cols) = row["f"].as_array() else {
+                            return Err(Error::Transfer(
+                                "bigquery _apitap_source_rel: malformed row without 'f'".into(),
+                            ));
+                        };
+                        if cols.len() < 4 {
+                            return Err(Error::Transfer(format!(
+                                "bigquery _apitap_source_rel: expected 4 columns, got {}",
+                                cols.len()
+                            )));
+                        }
+                        let dt = cols[0]["v"]
+                            .as_str()
+                            .ok_or_else(|| {
+                                Error::Transfer(
+                                    "bigquery _apitap_source_rel: missing dest_table".into(),
+                                )
+                            })?
+                            .to_string();
+                        let sid = cols[1]["v"]
+                            .as_str()
+                            .ok_or_else(|| {
+                                Error::Transfer(
+                                    "bigquery _apitap_source_rel: missing source_id".into(),
+                                )
+                            })?
+                            .to_string();
+                        let relid = if cols[2]["v"].is_null() {
+                            None
+                        } else if let Some(s) = cols[2]["v"].as_str() {
+                            Some(s.parse::<u32>().map_err(|_| {
+                                Error::Transfer(format!(
+                                    "bigquery _apitap_source_rel: invalid relid '{s}'"
+                                ))
+                            })?)
+                        } else if let Some(n) = cols[2]["v"].as_u64() {
+                            Some(u32::try_from(n).map_err(|_| {
+                                Error::Transfer(format!(
+                                    "bigquery _apitap_source_rel: relid out of range: {n}"
+                                ))
+                            })?)
+                        } else {
+                            return Err(Error::Transfer(
+                                "bigquery _apitap_source_rel: unexpected relid type".into(),
+                            ));
+                        };
+                        let ts_opt = cols[3]["v"]
+                            .as_str()
+                            .and_then(parse_bq_timestamp_us)
+                            .or_else(|| cols[3]["v"].as_i64());
+                        let Some(ts) = ts_opt else {
+                            use_sql_fallback = true;
+                            break;
+                        };
+                        parsed.push((dt, sid, relid, ts));
+                    }
+                }
+                if use_sql_fallback {
+                    break;
+                }
+                let next = v["pageToken"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if next.is_some() && next == page_token {
+                    use_sql_fallback = true;
+                    break;
+                }
+                page_token = next;
+                if page_token.is_none() {
+                    break;
+                }
+            }
+        }
+
+        if !use_sql_fallback {
+            if let ResolveSourceRelsWithTs::Resolved(map) = resolve_source_rels_rows_with_ts(&parsed)
+            {
+                return Ok(Some(map));
+            }
+        }
+
+        let sql = format!(
+            "WITH base AS ( \
+               SELECT REGEXP_EXTRACT(dest_table, r'[^.]+$') AS dt, source_id, relid, synced_at \
+               FROM {fq} \
+             ), \
+             barriers AS ( \
+               SELECT dt, MAX(synced_at) AS barrier_ts \
+               FROM base WHERE source_id = '*' GROUP BY dt \
+             ) \
+             SELECT b.dt, b.source_id, CAST(b.relid AS STRING), CAST(UNIX_MICROS(b.synced_at) AS STRING) \
+             FROM base b \
+             LEFT JOIN barriers r ON b.dt = r.dt \
+             WHERE b.source_id != '*' AND b.relid IS NOT NULL \
+               AND (r.barrier_ts IS NULL OR b.synced_at > r.barrier_ts) \
+             QUALIFY ROW_NUMBER() OVER (PARTITION BY b.dt, b.source_id ORDER BY b.synced_at DESC) = 1",
+            fq = self.source_rel_fq()
+        );
+        let rows = self.cdc_query(&sql).await?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let cell = |i: usize| row.get(i).cloned().flatten();
+            if let (Some(dt), Some(sid), Some(oid_s)) = (cell(0), cell(1), cell(2)) {
+                let oid = oid_s.parse::<u32>().map_err(|_| {
+                    Error::Transfer(format!(
+                        "bigquery _apitap_source_rel: invalid relid '{oid_s}'"
+                    ))
+                })?;
+                let ts = cell(3)
+                    .and_then(|s| parse_bq_timestamp_us(&s))
+                    .unwrap_or(0);
+                out.insert((bare_table(&dt).to_string(), sid), (oid, ts));
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Maximum `synced_at` (epoch microseconds) among active oid rows for
+    /// `bare_table(dest_table)` in `_apitap_source_rel` strictly newer than its
+    /// latest `*` barrier, or `Ok(None)` if `_apitap_source_rel` does not exist
+    /// or holds no active oid row for this table. Propagates 403/429/5xx loudly.
+    pub(crate) async fn active_source_rel_max_ts_us(&self, dest_table: &str) -> Result<Option<i64>> {
+        let Some(map) = self.read_source_rels_with_ts().await? else {
+            return Ok(None);
+        };
+        let target = bare_table(dest_table);
+        Ok(map
+            .iter()
+            .filter(|((dt, _), _)| dt == target)
+            .map(|(_, &(_, ts))| ts)
+            .max())
+    }
+
+    /// Create `_apitap_source_rel` if missing, tolerating 409 Conflict races.
+    pub(crate) async fn ensure_source_rel_table(&self) -> Result<()> {
+        if self.table_get(SOURCE_REL_TABLE).await?.is_some() {
+            return Ok(());
+        }
+        match self
+            .table_create(SOURCE_REL_TABLE, &source_rel_schema_fields())
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(Error::Transfer(m)) if is_conflict(&m) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Append one batch of `_apitap_source_rel` entries at an already-fetched
+    /// BigQuery epoch-microsecond timestamp via a single `WRITE_APPEND` load
+    /// job (0 MiB billed, never `insertAll`, zero extra `server_now()` query).
+    pub(crate) async fn write_source_rels_at_us(
+        &self,
+        entries: &[(String, String, Option<u32>)],
+        ts_us: i64,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let ts_str = format_bq_timestamp_us(ts_us)?;
+        let mut ndjson = Vec::new();
+        for (dt, sid, relid) in entries {
+            let mut row = json!({
+                "dest_table": bare_table(dt),
+                "source_id": sid,
+                "synced_at": ts_str,
+            });
+            if let Some(oid) = relid {
+                row["relid"] = json!(i64::from(*oid));
+            }
+            ndjson.extend_from_slice(row.to_string().as_bytes());
+            ndjson.push(b'\n');
+        }
+        self.load_rows(SOURCE_REL_TABLE, ndjson).await
+    }
+
+    /// Append one batch of `_apitap_source_rel` entries via a single
+    /// `WRITE_APPEND` load job (0 MiB billed, never `insertAll`), stamped with
+    /// BigQuery's own `CURRENT_TIMESTAMP()`. When `barrier_offset_us` is true
+    /// (`Mode::Replace` `*` barriers), subtract 1 ms so any immediately
+    /// following CDC adoption sorts strictly newer.
+    pub(crate) async fn write_source_rels(
+        &self,
+        entries: &[(String, String, Option<u32>)],
+        barrier_offset_us: bool,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = self.server_now().await?;
+        let ts_us = if barrier_offset_us {
+            datetime_to_bq_us(now).saturating_sub(1_000)
+        } else {
+            datetime_to_bq_us(now)
+        };
+        self.write_source_rels_at_us(entries, ts_us).await
     }
 
     pub(crate) async fn cdc_state_table_exists(&self) -> Result<bool> {
@@ -3815,19 +4252,7 @@ impl BqSink {
     /// case) with a few seconds of skew could let a stale watermark outlive a
     /// replace barrier, silently skipping rows. A table-free SELECT bills 0.
     async fn server_now(&self) -> Result<chrono::DateTime<chrono::Utc>> {
-        let rows = self
-            .conn
-            .query("SELECT FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', CURRENT_TIMESTAMP())")
-            .await?;
-        let txt = rows
-            .into_iter()
-            .next()
-            .and_then(|r| r.into_iter().next())
-            .flatten()
-            .ok_or_else(|| Error::Transfer("bigquery CURRENT_TIMESTAMP returned nothing".into()))?;
-        chrono::DateTime::parse_from_rfc3339(&txt)
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .map_err(|e| Error::Transfer(format!("bigquery CURRENT_TIMESTAMP parse: {e}")))
+        self.conn.server_now().await
     }
 
     fn state_row(
@@ -5059,9 +5484,35 @@ impl BqSink {
             // is a Replace, so it lands what the source holds: nothing, in a
             // table with the source's columns.
             if self.publish_empty && mode == Mode::Replace {
+                // `self.announced` (`__apitap_lock`) is held continuously from
+                // `BqSink::prepare()` through all of `finalize_inner()` until
+                // `self.release().await` runs after `finalize_inner()` returns.
+                // Check `_apitap_source_rel` (and pre-fetch `server_now` only
+                // if active oid rows exist) STRICTLY BEFORE modifying the target.
+                let active_oid_ts_us = self
+                    .conn
+                    .active_source_rel_max_ts_us(&self.final_table)
+                    .await?;
+                let sr_barrier_ts_us = if let Some(max_oid_ts_us) = active_oid_ts_us {
+                    let now = self.conn.server_now().await?;
+                    Some(compute_source_rel_barrier_ts_us(now, max_oid_ts_us))
+                } else {
+                    None
+                };
                 self.publish_empty_target().await?;
                 if self.conn.table_get(STATE_TABLE).await?.is_some() || self.source_id.is_some() {
                     self.write_barrier_and_state(None, 0).await?;
+                }
+                // B339: write `_apitap_source_rel` `*` barrier strictly AFTER
+                // target publish and `_apitap_state` barrier finish cleanly,
+                // using the pre-fetched timestamp; propagate any failure loudly.
+                if let Some(ts_us) = sr_barrier_ts_us {
+                    self.conn
+                        .write_source_rels_at_us(
+                            &[(self.final_table.clone(), "*".to_string(), None)],
+                            ts_us,
+                        )
+                        .await?;
                 }
             }
             return Ok(());
@@ -5071,11 +5522,36 @@ impl BqSink {
         let t_fin = std::time::Instant::now();
         match mode {
             Mode::Replace => {
-                // Overlap the atomic copy job with probing `_apitap_state` + server clock.
-                let ((), barrier_now) = tokio::try_join!(
-                    self.copy_stagings_into_final(&stagings, "WRITE_TRUNCATE"),
-                    self.probe_replace_barrier_time(),
-                )?;
+                // `self.announced` (`__apitap_lock`) is held continuously from
+                // `BqSink::prepare()` through all of `finalize_inner()` until
+                // `self.release().await` runs after `finalize_inner()` returns.
+                // Read `_apitap_source_rel` STRICTLY BEFORE submitting any copy
+                // job so 403/5xx aborts without touching the destination table.
+                let active_oid_ts_us = self
+                    .conn
+                    .active_source_rel_max_ts_us(&self.final_table)
+                    .await?;
+                // Overlap the atomic copy job with probing `_apitap_state` + server clock
+                // on non-CDC full loads; when `_apitap_source_rel` has active rows,
+                // pre-fetch the clock (reusing `probe_replace_barrier_time`'s `now`)
+                // strictly before publishing so zero `server_now()` runs after publish.
+                let (barrier_now, sr_barrier_ts_us) = if let Some(max_oid_ts_us) = active_oid_ts_us {
+                    let barrier_now = self.probe_replace_barrier_time().await?;
+                    let sr_now = match barrier_now {
+                        Some(now) => now,
+                        None => self.conn.server_now().await?,
+                    };
+                    let sr_ts = compute_source_rel_barrier_ts_us(sr_now, max_oid_ts_us);
+                    self.copy_stagings_into_final(&stagings, "WRITE_TRUNCATE")
+                        .await?;
+                    (barrier_now, Some(sr_ts))
+                } else {
+                    let ((), barrier_now) = tokio::try_join!(
+                        self.copy_stagings_into_final(&stagings, "WRITE_TRUNCATE"),
+                        self.probe_replace_barrier_time(),
+                    )?;
+                    (barrier_now, None)
+                };
                 if std::env::var("APITAP_DEBUG").is_ok() {
                     eprintln!(
                         "[bq finalize] copy={:.2}s stagings={} barrier={}",
@@ -5097,6 +5573,21 @@ impl BqSink {
                     Ok(())
                 };
                 tokio::try_join!(self.delete_stagings(&stagings), state_fut)?;
+                // B339: write `_apitap_source_rel` `*` barrier strictly AFTER
+                // target publish AND `_apitap_state` barrier + staging cleanup
+                // finish cleanly, never racing inside `try_join!` where a
+                // `_apitap_source_rel` failure could cancel `state_fut` and
+                // leave old watermarks active over replaced data; uses the
+                // pre-fetched timestamp (zero post-publish `server_now()`) and
+                // propagates any failure loudly.
+                if let Some(ts_us) = sr_barrier_ts_us {
+                    self.conn
+                        .write_source_rels_at_us(
+                            &[(self.final_table.clone(), "*".to_string(), None)],
+                            ts_us,
+                        )
+                        .await?;
+                }
                 if std::env::var("APITAP_DEBUG").is_ok() {
                     eprintln!("[bq finalize] total={:.2}s", t_fin.elapsed().as_secs_f64());
                 }
@@ -5936,8 +6427,9 @@ pub async fn live_table_stats(dst_url: &str, tables: &[String]) -> Result<(u64, 
 #[cfg(test)]
 mod location_tests {
     use super::{
-        is_status, lease_get, query_body, resumable_begin_once, upload_whole, with_job_reference,
-        BqConn, BqSink,
+        compute_source_rel_barrier_ts_us, is_status, lease_get, parse_bq_timestamp_us, query_body,
+        resolve_source_rels_rows, resumable_begin_once, upload_whole, with_job_reference, BqConn,
+        BqSink, ResolveSourceRels,
     };
     use crate::error::Error;
     use crate::naming::{BulkKind, RunId};
@@ -6945,6 +7437,925 @@ mod location_tests {
             );
         });
     }
+
+    fn bq_ts_us(rfc3339: &str) -> i64 {
+        parse_bq_timestamp_us(rfc3339).expect("valid rfc3339")
+    }
+
+    fn parse_multipart_ndjson(body: &str) -> Vec<Value> {
+        let payload = body
+            .split("Content-Type: application/octet-stream\r\n\r\n")
+            .nth(1)
+            .and_then(|s| s.split("\r\n--apitap_state_boundary").next())
+            .expect("multipart octet-stream payload");
+        payload
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("ndjson row"))
+            .collect()
+    }
+
+    fn rows_json_from_source_rel(entries: &[(String, String, Option<u32>, i64)]) -> Value {
+        let rows: Vec<Value> = entries
+            .iter()
+            .map(|(dt, sid, relid, ts)| {
+                let rel_v = match relid {
+                    Some(o) => json!(o.to_string()),
+                    None => Value::Null,
+                };
+                json!({
+                    "f": [
+                        {"v": dt},
+                        {"v": sid},
+                        {"v": rel_v},
+                        {"v": ts.to_string()},
+                    ]
+                })
+            })
+            .collect();
+        json!({ "rows": rows })
+    }
+
+    #[tokio::test]
+    async fn dest_bq_source_rel_steady_state_issues_zero_billed_queries_and_zero_jobs() {
+        let t1 = bq_ts_us("2026-12-29T01:00:00.000000Z");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body));
+                    if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                        let b = rows_json_from_source_rel(&[
+                            ("orders".into(), "src1".into(), Some(1001), t1),
+                            ("users".into(), "src1".into(), Some(1002), t1),
+                        ]);
+                        write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"2"}"#).await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        let map = conn.read_source_rels().await.unwrap().unwrap();
+        assert_eq!(map.get(&("orders".into(), "src1".into())), Some(&1001));
+        assert_eq!(map.get(&("users".into(), "src1".into())), Some(&1002));
+        srv.abort();
+
+        let seen = log.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|(l, _)| l.contains("/queries")).count(),
+            0,
+            "steady state must issue zero SQL queries: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter().filter(|(l, _)| l.contains("/jobs")).count(),
+            0,
+            "steady state must issue zero jobs: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|(l, _)| l.contains("/tables/_apitap_source_rel/data?"))
+                .count(),
+            1,
+            "expected exactly 1 tabledata.list: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dest_bq_source_rel_legacy_adopts_in_one_batch_and_does_not_rewrite_on_next_run() {
+        let rows_store: Arc<Mutex<Vec<(String, String, Option<u32>, i64)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let table_exists = Arc::new(AtomicBool::new(false));
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let rows_srv = rows_store.clone();
+        let exists_srv = table_exists.clone();
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rows_srv = rows_srv.clone();
+                let exists_srv = exists_srv.clone();
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body.clone()));
+                    if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                        let b = rows_json_from_source_rel(&rows_srv.lock().unwrap());
+                        write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        if exists_srv.load(Ordering::SeqCst) {
+                            let n = rows_srv.lock().unwrap().len();
+                            write_http_response(&mut sock, "200 OK", "", &format!(r#"{{"numRows":"{n}"}}"#)).await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
+                        exists_srv.store(true, Ordering::SeqCst);
+                        write_http_response(&mut sock, "200 OK", "", "{}").await;
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_ts","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T02:00:00.000000Z"}]}]}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                        for row in parse_multipart_ndjson(&body) {
+                            rows_srv.lock().unwrap().push((
+                                row["dest_table"].as_str().unwrap().into(),
+                                row["source_id"].as_str().unwrap().into(),
+                                row["relid"].as_u64().map(|v| v as u32),
+                                bq_ts_us(row["synced_at"].as_str().unwrap()),
+                            ));
+                        }
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobReference":{"jobId":"j_sr","location":"US"}}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("GET /projects/proj/jobs/j_sr?location=US ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        // Run 1: table 404 -> create once + 1 server_now + 1 batched load job.
+        assert!(conn.read_source_rels().await.unwrap().is_none());
+        conn.ensure_source_rel_table().await.unwrap();
+        conn.write_source_rels(
+            &[
+                ("ds.orders".into(), "src1".into(), Some(10)),
+                ("users".into(), "src1".into(), Some(20)),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+        let jobs_after_r1 = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, _)| l.starts_with("POST /projects/proj/jobs?uploadType=multipart "))
+            .count();
+        let ts_after_r1 = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, _)| l.starts_with("POST /projects/proj/queries "))
+            .count();
+        assert_eq!(jobs_after_r1, 1);
+        assert_eq!(ts_after_r1, 1);
+
+        // Run 2: reads both normalized entries with 0 writes / 0 queries / 0 jobs.
+        let r2 = conn.read_source_rels().await.unwrap().unwrap();
+        assert_eq!(r2.get(&("orders".into(), "src1".into())), Some(&10));
+        assert_eq!(r2.get(&("users".into(), "src1".into())), Some(&20));
+        srv.abort();
+        let seen = log.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|(l, _)| l.starts_with("POST /projects/proj/jobs?uploadType=multipart "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|(l, _)| l.starts_with("POST /projects/proj/queries "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn dest_bq_source_rel_clock_skew_10m_behind_resync_adopt_then_recreate_refuses() {
+        // Server barrier is 10 minutes ahead of a skewed agent clock (represented by
+        // using a far-future BigQuery timestamp `2099-01-01T00:10:00Z` while agent's
+        // wall clock is centuries behind — adoption MUST use server_now `T+1s`).
+        let barrier_ts = bq_ts_us("2099-01-01T00:10:00.000000Z");
+        let rows_store: Arc<Mutex<Vec<(String, String, Option<u32>, i64)>>> = Arc::new(Mutex::new(
+            vec![("orders".into(), "*".into(), None, barrier_ts)],
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let rows_srv = rows_store.clone();
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let load_srv = load_count.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rows_srv = rows_srv.clone();
+                let load_srv = load_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                        let b = rows_json_from_source_rel(&rows_srv.lock().unwrap());
+                        write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        let n = rows_srv.lock().unwrap().len();
+                        write_http_response(&mut sock, "200 OK", "", &format!(r#"{{"numRows":"{n}"}}"#)).await;
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_clk","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2099-01-01T00:10:01.000000Z"}]}]}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                        load_srv.fetch_add(1, Ordering::SeqCst);
+                        for row in parse_multipart_ndjson(&body) {
+                            rows_srv.lock().unwrap().push((
+                                row["dest_table"].as_str().unwrap().into(),
+                                row["source_id"].as_str().unwrap().into(),
+                                row["relid"].as_u64().map(|v| v as u32),
+                                bq_ts_us(row["synced_at"].as_str().unwrap()),
+                            ));
+                        }
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobReference":{"jobId":"j_ld","location":"US"}}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("GET /projects/proj/jobs/j_ld?location=US ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        // Run 1: behind barrier -> None -> adopt oid 16384 using server_now (T + 1s).
+        let m1 = conn.read_source_rels().await.unwrap().unwrap();
+        assert_eq!(m1.get(&("orders".into(), "src1".into())), None);
+        conn.write_source_rels(&[("orders".into(), "src1".into(), Some(16384))], false)
+            .await
+            .unwrap();
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+
+        // Run 2: sees 16384 (strictly newer than barrier) -> 0 additional writes.
+        let m2 = conn.read_source_rels().await.unwrap().unwrap();
+        assert_eq!(m2.get(&("orders".into(), "src1".into())), Some(&16384));
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dest_bq_full_load_non_cdc_table_writes_nothing_to_source_rel() {
+        let t1 = bq_ts_us("2026-12-29T01:00:00.000000Z");
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push((req_line.clone(), body));
+                    if req_line.starts_with("POST /projects/proj/jobs ") && !req_line.contains("uploadType=") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobReference":{"jobId":"j_copy","location":"US"}}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("GET /projects/proj/jobs/") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                        let b = rows_json_from_source_rel(&[("orders".into(), "src1".into(), Some(100), t1)]);
+                        write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"1"}"#).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ") {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
+                        write_http_response(&mut sock, "200 OK", "", "{}").await;
+                    } else if req_line.starts_with("DELETE /projects/proj/datasets/ds/tables/") {
+                        write_http_response(&mut sock, "200 OK", "", "{}").await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        let mut sink = BqSink::bind(
+            conn,
+            "analytics_full",
+            PipeShape { chunk: 4 << 20, row_group: RowGroup::Mib8, pipes: 1 },
+            &RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::analytics_full"),
+        )
+        .unwrap();
+        sink.staging_registry.lock().unwrap().push("analytics_full_tok__apitap_staging_0".into());
+        sink.finalize_inner(10, Mode::Replace).await.unwrap();
+
+        // Also verify empty publish_empty Replace writes nothing to _apitap_source_rel.
+        sink.staging_registry.lock().unwrap().clear();
+        sink.publish_empty = true;
+        sink.job_config = json!({"configuration": {"load": {"schema": {"fields": [{"name": "id", "type": "INT64"}]}}}});
+        sink.finalize_inner(0, Mode::Replace).await.unwrap();
+
+        srv.abort();
+        let seen = log.lock().unwrap();
+        assert!(
+            !seen.iter().any(|(l, _)| l.starts_with("POST /projects/proj/queries ")),
+            "non-CDC full load must not call server_now: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|(l, _)| l.contains("uploadType=multipart")),
+            "non-CDC full load must not write _apitap_source_rel: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dest_bq_replace_barrier_written_after_publish_and_error_propagates() {
+        let t1 = bq_ts_us("2026-12-29T01:00:00.000000Z");
+        // (a) `_apitap_source_rel` barrier write fails (403 & 503) ->
+        // finalize_inner returns Err, AND target publish + `_apitap_state` `*`
+        // barrier both completed strictly BEFORE `_apitap_source_rel` was attempted.
+        for (status, needle) in [("403 Forbidden", "403"), ("503 Service Unavailable", "503")] {
+            let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let ev_srv = events.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let ev_srv = ev_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("POST /projects/proj/jobs ") && !req_line.contains("uploadType=") {
+                            if body.contains("_apitap_state") {
+                                assert!(
+                                    body.contains("replace-barrier"),
+                                    "state write must be a replace-barrier: {body}"
+                                );
+                                ev_srv.lock().unwrap().push("state_barrier".into());
+                                write_http_response(&mut sock, "200 OK", "", r#"{"jobReference":{"jobId":"j_state","location":"US"}}"#).await;
+                            } else {
+                                ev_srv.lock().unwrap().push("copy".into());
+                                write_http_response(&mut sock, "200 OK", "", r#"{"jobReference":{"jobId":"j_copy","location":"US"}}"#).await;
+                            }
+                        } else if req_line.starts_with("GET /projects/proj/jobs/") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                            let b = rows_json_from_source_rel(&[("orders".into(), "src1".into(), Some(100), t1)]);
+                            write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"1"}"#).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"1"}"#).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/orders ") {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
+                            ev_srv.lock().unwrap().push("empty_create".into());
+                            write_http_response(&mut sock, "200 OK", "", "{}").await;
+                        } else if req_line.starts_with("POST /projects/proj/queries ") {
+                            if body.contains("_apitap_state") {
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "",
+                                    r#"{"jobComplete":true,"jobReference":{"jobId":"j_probe","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"true"},{"v":"2026-12-29T02:00:00.000000Z"}]}]}"#,
+                                )
+                                .await;
+                            } else {
+                                ev_srv.lock().unwrap().push("server_now".into());
+                                write_http_response(
+                                    &mut sock,
+                                    "200 OK",
+                                    "",
+                                    r#"{"jobComplete":true,"jobReference":{"jobId":"j_ts","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T02:00:00.000000Z"}]}]}"#,
+                                )
+                                .await;
+                            }
+                        } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                            ev_srv.lock().unwrap().push("source_rel_barrier".into());
+                            write_http_response(&mut sock, status, "", r#"{"error":{"message":"backend failure"}}"#).await;
+                        } else if req_line.starts_with("DELETE ") {
+                            write_http_response(&mut sock, "200 OK", "", "{}").await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let mut sink = BqSink::bind(
+                conn,
+                "orders",
+                PipeShape { chunk: 4 << 20, row_group: RowGroup::Mib8, pipes: 1 },
+                &RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders"),
+            )
+            .unwrap();
+            sink.staging_registry.lock().unwrap().push("orders_tok__apitap_staging_0".into());
+            let err = sink.finalize_inner(5, Mode::Replace).await.expect_err("barrier write error must propagate");
+            assert!(err.to_string().contains(needle), "expected {needle} in {err}");
+            {
+                let evs = events.lock().unwrap();
+                let copy_i = evs.iter().position(|e| e == "copy").expect("copy ran");
+                let state_i = evs.iter().position(|e| e == "state_barrier").expect("state barrier must have been written");
+                let sr_i = evs.iter().position(|e| e == "source_rel_barrier").expect("source_rel barrier attempted");
+                assert!(
+                    copy_i < state_i && state_i < sr_i,
+                    "rows > 0 ({status}): state_barrier must finish strictly before source_rel_barrier: {evs:?}"
+                );
+                assert!(
+                    !evs[copy_i..].iter().any(|e| e == "server_now"),
+                    "rows > 0 ({status}): no post-publish server_now query allowed: {evs:?}"
+                );
+            }
+
+            // Empty publish_empty Replace must also commit `_apitap_state` barrier
+            // strictly before attempting `_apitap_source_rel` barrier, with no
+            // post-publish `server_now()` query after `state_barrier`.
+            events.lock().unwrap().clear();
+            sink.staging_registry.lock().unwrap().clear();
+            sink.publish_empty = true;
+            sink.job_config = json!({"configuration": {"load": {"schema": {"fields": [{"name": "id", "type": "INT64"}]}}}});
+            let err_empty = sink.finalize_inner(0, Mode::Replace).await.expect_err("empty barrier write error must propagate");
+            assert!(err_empty.to_string().contains(needle), "expected {needle} in {err_empty}");
+            srv.abort();
+            let evs = events.lock().unwrap();
+            let create_i = evs.iter().position(|e| e == "empty_create").expect("empty target created");
+            let state_i = evs.iter().position(|e| e == "state_barrier").expect("empty state barrier must have been written");
+            let sr_i = evs.iter().position(|e| e == "source_rel_barrier").expect("empty source_rel barrier attempted");
+            assert!(
+                create_i < state_i && state_i < sr_i,
+                "rows == 0 ({status}): state_barrier must finish strictly before source_rel_barrier: {evs:?}"
+            );
+            assert!(
+                !evs[state_i..].iter().any(|e| e == "server_now"),
+                "rows == 0 ({status}): no server_now query allowed after state_barrier: {evs:?}"
+            );
+        }
+
+        // Tight `< 1 ms` clock guard: barrier timestamp stays strictly > max active oid
+        // timestamp and strictly < server_now; normal case subtracts 1_000 us.
+        let base_ts = bq_ts_us("2026-12-29T02:00:00.000000Z");
+        let tight_now = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(base_ts + 500).unwrap();
+        let tight_barrier = compute_source_rel_barrier_ts_us(tight_now, base_ts);
+        assert_eq!(tight_barrier, base_ts + 1);
+        assert!(tight_barrier > base_ts && tight_barrier < base_ts + 500);
+        let normal_now =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_micros(base_ts + 10_000).unwrap();
+        assert_eq!(
+            compute_source_rel_barrier_ts_us(normal_now, base_ts),
+            base_ts + 9_000
+        );
+
+        // (b) Barrier succeeds for `orders` without clearing sibling `users`.
+        {
+            let rows_store: Arc<Mutex<Vec<(String, String, Option<u32>, i64)>>> = Arc::new(Mutex::new(vec![
+                ("orders".into(), "src1".into(), Some(100), t1),
+                ("users".into(), "src1".into(), Some(200), t1),
+            ]));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let rows_srv = rows_store.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rows_srv = rows_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("POST /projects/proj/jobs ") && !req_line.contains("uploadType=") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"jobReference":{"jobId":"j_copy","location":"US"}}"#).await;
+                        } else if req_line.starts_with("GET /projects/proj/jobs/") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                            let b = rows_json_from_source_rel(&rows_srv.lock().unwrap());
+                            write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                            let n = rows_srv.lock().unwrap().len();
+                            write_http_response(&mut sock, "200 OK", "", &format!(r#"{{"numRows":"{n}"}}"#)).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ") {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        } else if req_line.starts_with("POST /projects/proj/queries ") {
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "",
+                                r#"{"jobComplete":true,"jobReference":{"jobId":"j_ts","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T02:00:00.000000Z"}]}]}"#,
+                            )
+                            .await;
+                        } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                            for row in parse_multipart_ndjson(&body) {
+                                rows_srv.lock().unwrap().push((
+                                    row["dest_table"].as_str().unwrap().into(),
+                                    row["source_id"].as_str().unwrap().into(),
+                                    row["relid"].as_u64().map(|v| v as u32),
+                                    bq_ts_us(row["synced_at"].as_str().unwrap()),
+                                ));
+                            }
+                            write_http_response(&mut sock, "200 OK", "", r#"{"jobReference":{"jobId":"j_bw","location":"US"}}"#).await;
+                        } else if req_line.starts_with("DELETE ") {
+                            write_http_response(&mut sock, "200 OK", "", "{}").await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let sink = BqSink::bind(
+                conn.clone(),
+                "orders",
+                PipeShape { chunk: 4 << 20, row_group: RowGroup::Mib8, pipes: 1 },
+                &RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders"),
+            )
+            .unwrap();
+            sink.staging_registry.lock().unwrap().push("orders_tok__apitap_staging_0".into());
+            sink.finalize_inner(5, Mode::Replace).await.unwrap();
+            let after = conn.read_source_rels().await.unwrap().unwrap();
+            assert_eq!(after.get(&("orders".into(), "src1".into())), None);
+            assert_eq!(after.get(&("users".into(), "src1".into())), Some(&200));
+            // Next CDC run adopts the recreated table's new oid cleanly.
+            conn.write_source_rels(&[("orders".into(), "src1".into(), Some(999))], false)
+                .await
+                .unwrap();
+            let adopted = conn.read_source_rels().await.unwrap().unwrap();
+            assert_eq!(adopted.get(&("orders".into(), "src1".into())), Some(&999));
+            assert_eq!(adopted.get(&("users".into(), "src1".into())), Some(&200));
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dest_bq_replace_source_rel_read_403_aborts_before_publish() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_srv = seen_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, _)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    seen_srv.lock().unwrap().push(req_line.clone());
+                    if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        write_http_response(
+                            &mut sock,
+                            "403 Forbidden",
+                            "",
+                            r#"{"error":{"message":"permission denied"}}"#,
+                        )
+                        .await;
+                    } else {
+                        write_http_response(&mut sock, "500 Internal Server Error", "", "unexpected call")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        let mut sink = BqSink::bind(
+            conn,
+            "orders",
+            PipeShape { chunk: 4 << 20, row_group: RowGroup::Mib8, pipes: 1 },
+            &RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders"),
+        )
+        .unwrap();
+
+        // Case 1: rows > 0 -> 403 aborts before any copy job, query, or target delete.
+        sink.staging_registry
+            .lock()
+            .unwrap()
+            .push("orders_tok__apitap_staging_0".into());
+        let err = sink
+            .finalize_inner(5, Mode::Replace)
+            .await
+            .expect_err("403 reading _apitap_source_rel must abort before publish");
+        assert!(err.to_string().contains("403"), "got {err}");
+        {
+            let log = seen.lock().unwrap();
+            assert!(!log.iter().any(|l| l.starts_with("POST /projects/proj/jobs")), "must not submit jobs: {log:?}");
+            assert!(!log.iter().any(|l| l.starts_with("POST /projects/proj/queries")), "must not run queries: {log:?}");
+            assert!(!log.iter().any(|l| l.starts_with("DELETE /projects/proj/datasets/ds/tables/orders")), "must not delete orders: {log:?}");
+        }
+
+        // Case 2: rows == 0 && publish_empty -> 403 aborts before deleting/creating target table.
+        seen.lock().unwrap().clear();
+        sink.staging_registry.lock().unwrap().clear();
+        sink.publish_empty = true;
+        sink.job_config = json!({"configuration": {"load": {"schema": {"fields": [{"name": "id", "type": "INT64"}]}}}});
+        let err_empty = sink
+            .finalize_inner(0, Mode::Replace)
+            .await
+            .expect_err("403 reading _apitap_source_rel must abort before empty publish");
+        assert!(err_empty.to_string().contains("403"), "got {err_empty}");
+        srv.abort();
+        let log = seen.lock().unwrap();
+        assert!(!log.iter().any(|l| l.starts_with("DELETE /projects/proj/datasets/ds/tables/orders")), "must not delete orders: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("POST /projects/proj/datasets/ds/tables")), "must not create target table: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("POST /projects/proj/queries")), "must not run queries: {log:?}");
+    }
+
+    #[tokio::test]
+    async fn dest_bq_source_rel_propagates_403_and_500_fail_closed() {
+        for (status, needle) in [("403 Forbidden", "403"), ("500 Internal Server Error", "500")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let Some((_, _)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        write_http_response(&mut sock, status, "", r#"{"error":{"message":"denied"}}"#).await;
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let err = conn.read_source_rels().await.expect_err("must fail closed");
+            assert!(err.to_string().contains(needle), "expected {needle} in {err}");
+            srv.abort();
+        }
+    }
+
+    #[test]
+    fn dest_bq_source_rel_normalizes_schema_qualified_and_bare_dest_table() {
+        let rows = vec![
+            ("ds.orders".into(), "src1".into(), Some(10), 100),
+            ("orders".into(), "*".into(), None, 200),
+            ("orders".into(), "src1".into(), Some(20), 300),
+            ("other_ds.users".into(), "src1".into(), Some(30), 150),
+        ];
+        match resolve_source_rels_rows(&rows) {
+            ResolveSourceRels::Resolved(m) => {
+                assert_eq!(m.get(&("orders".into(), "src1".into())), Some(&20));
+                assert_eq!(m.get(&("users".into(), "src1".into())), Some(&30));
+            }
+            ResolveSourceRels::Ambiguous => panic!("unexpected ambiguity"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dest_bq_source_rel_falls_back_to_query_past_cap_and_handles_pagination() {
+        // Case A: 2-page tabledata.list with zero SQL queries.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let queries = Arc::new(AtomicUsize::new(0));
+            let q_srv = queries.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let q_srv = q_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, _)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.contains("pageToken=p2") {
+                            let b = rows_json_from_source_rel(&[("orders".into(), "src1".into(), Some(22), 200)]);
+                            write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                            let mut b = rows_json_from_source_rel(&[("orders".into(), "src1".into(), Some(11), 100)]);
+                            b["pageToken"] = json!("p2");
+                            write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"2"}"#).await;
+                        } else if req_line.starts_with("POST /projects/proj/queries ") {
+                            q_srv.fetch_add(1, Ordering::SeqCst);
+                            write_http_response(&mut sock, "500 Internal Server Error", "", "no sql expected").await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let m = conn.read_source_rels().await.unwrap().unwrap();
+            assert_eq!(m.get(&("orders".into(), "src1".into())), Some(&22));
+            assert_eq!(queries.load(Ordering::SeqCst), 0);
+            srv.abort();
+        }
+
+        // Case B: numRows > 50_000 -> falls back to SQL QUALIFY ROW_NUMBER().
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let saw_qualify = Arc::new(AtomicBool::new(false));
+            let sq_srv = saw_qualify.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let sq_srv = sq_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"50001"}"#).await;
+                        } else if req_line.starts_with("POST /projects/proj/queries ") {
+                            if body.contains("QUALIFY ROW_NUMBER()") {
+                                sq_srv.store(true, Ordering::SeqCst);
+                            }
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "",
+                                r#"{"jobComplete":true,"jobReference":{"jobId":"j_fb","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"orders"},{"v":"src1"},{"v":"777"}]}]}"#,
+                            )
+                            .await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let m = conn.read_source_rels().await.unwrap().unwrap();
+            assert!(saw_qualify.load(Ordering::SeqCst));
+            assert_eq!(m.get(&("orders".into(), "src1".into())), Some(&777));
+            srv.abort();
+        }
+
+        // Case C: exact microsecond tie with different relids -> falls back to SQL.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let queries = Arc::new(AtomicUsize::new(0));
+            let q_srv = queries.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let q_srv = q_srv.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, _)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                            let b = rows_json_from_source_rel(&[
+                                ("orders".into(), "src1".into(), Some(10), 500),
+                                ("orders".into(), "src1".into(), Some(20), 500),
+                            ]);
+                            write_http_response(&mut sock, "200 OK", "", &b.to_string()).await;
+                        } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"2"}"#).await;
+                        } else if req_line.starts_with("POST /projects/proj/queries ") {
+                            q_srv.fetch_add(1, Ordering::SeqCst);
+                            write_http_response(
+                                &mut sock,
+                                "200 OK",
+                                "",
+                                r#"{"jobComplete":true,"jobReference":{"jobId":"j_tie","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"orders"},{"v":"src1"},{"v":"20"}]}]}"#,
+                            )
+                            .await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+            let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+            let m = conn.read_source_rels().await.unwrap().unwrap();
+            assert_eq!(queries.load(Ordering::SeqCst), 1);
+            assert_eq!(m.get(&("orders".into(), "src1".into())), Some(&20));
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dest_bq_source_rel_tolerates_409_create_race_and_never_uses_insert_all() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let log_srv = log.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let log_srv = log_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, _)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    log_srv.lock().unwrap().push(req_line.clone());
+                    if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    } else if req_line.starts_with("POST /projects/proj/datasets/ds/tables ") {
+                        write_http_response(
+                            &mut sock,
+                            "409 Conflict",
+                            "",
+                            r#"{"error":{"code":409,"message":"Already Exists"}}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_ts","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-29T02:00:00.000000Z"}]}]}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("POST /projects/proj/jobs?uploadType=multipart ") {
+                        write_http_response(
+                            &mut sock,
+                            "200 OK",
+                            "",
+                            r#"{"jobReference":{"jobId":"j_sr","location":"US"}}"#,
+                        )
+                        .await;
+                    } else if req_line.starts_with("GET /projects/proj/jobs/j_sr?location=US ") {
+                        write_http_response(&mut sock, "200 OK", "", r#"{"status":{"state":"DONE"}}"#).await;
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
+            }
+        });
+
+        let conn = BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        conn.ensure_source_rel_table().await.unwrap();
+        conn.write_source_rels(&[("orders".into(), "src1".into(), Some(100))], false)
+            .await
+            .unwrap();
+        srv.abort();
+        let seen = log.lock().unwrap();
+        assert!(!seen.iter().any(|l| l.contains("insertAll")), "never use insertAll: {seen:?}");
+    }
+
 }
 
 #[cfg(test)]
@@ -7238,4 +8649,5 @@ mod col_rejection_tests {
             assert_eq!(sink.validate_prepare_cols(&plan, &lane).unwrap(), expected_types, "{label}");
         }
     }
+
 }

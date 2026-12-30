@@ -289,6 +289,9 @@ pub(crate) struct DrainSession {
     /// view): no applying window beside the buffer, so the transaction cap
     /// plans one window, not two (round P, p13).
     pub(crate) apply_after: bool,
+    /// B339: true when draining into a BigQuery changelog destination so
+    /// in-stream recreate refusals emit the history-safe recovery message.
+    pub(crate) is_bq_changelog: bool,
 }
 
 impl DrainSession {
@@ -1110,8 +1113,12 @@ pub(crate) async fn drain(
                         }
                         if let Some((want, dest)) = sess.expected.get(&table) {
                             if tracked && *want != r.rel_id {
-                                return Err(crate::logbased::run::recreated(
-                                    &table, dest, r.rel_id, *want,
+                                return Err(crate::logbased::run::recreated_for_dest(
+                                    &table,
+                                    dest,
+                                    r.rel_id,
+                                    *want,
+                                    sess.is_bq_changelog,
                                 ));
                             }
                         }

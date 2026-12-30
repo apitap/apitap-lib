@@ -125,6 +125,15 @@ fn bare(dest_table: &str) -> &str {
 }
 
 impl BqDest {
+    #[cfg(test)]
+    pub(crate) fn mock_for_test(conn: crate::sink::bigquery::BqConn) -> Self {
+        Self {
+            store: BqStore::mock_for_test(conn),
+            memo: Memo::default(),
+            staged: Default::default(),
+        }
+    }
+
     pub(crate) async fn connect(url: &str) -> Result<Self> {
         Ok(Self {
             store: BqStore::connect(url).await?,
@@ -1893,6 +1902,9 @@ mod store {
         /// follow-mode drain cycles its staging over four names so no single
         /// table approaches BigQuery's per-table daily operation cap.
         staging_rot: std::sync::atomic::AtomicUsize,
+        /// B339: cached snapshot of `_apitap_source_rel` (populated once on
+        /// first read per `BqStore`, updated on `set_source_rels`).
+        source_rel_cache: tokio::sync::Mutex<Option<HashMap<(String, String), u32>>>,
     }
 
     /// Rows past which a probe compacts `_apitap_cdc_pending`. One row per
@@ -2148,6 +2160,7 @@ mod store {
                 pending_compacted: AtomicBool::new(false),
                 hint: Default::default(),
                 staging_rot: std::sync::atomic::AtomicUsize::new(0),
+                source_rel_cache: tokio::sync::Mutex::new(None),
             }
         }
 
@@ -2159,6 +2172,7 @@ mod store {
                 pending_compacted: AtomicBool::new(false),
                 hint: Default::default(),
                 staging_rot: std::sync::atomic::AtomicUsize::new(0),
+                source_rel_cache: tokio::sync::Mutex::new(None),
             })
         }
 
@@ -2268,6 +2282,60 @@ mod store {
                 }
             }
             Ok(out)
+        }
+
+        /// B339: The source relation oid this table was bootstrapped from, if
+        /// recorded in `_apitap_source_rel` (populated once per `BqStore` via
+        /// free `tables.get` + `tabledata.list`).
+        ///
+        /// Accepted boundary: a source table recreated between Resync and the
+        /// next CDC run (or before upgrading to 0.75.24) is adopted as-is
+        /// because no oid is recorded yet.
+        pub(crate) async fn source_rel(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+        ) -> Result<Option<u32>> {
+            let mut cache = self.source_rel_cache.lock().await;
+            if cache.is_none() {
+                let loaded = self.conn.read_source_rels().await?.unwrap_or_default();
+                *cache = Some(loaded);
+            }
+            Ok(cache
+                .as_ref()
+                .and_then(|m| m.get(&(bare(dest_table).to_string(), source_id.to_string())).copied()))
+        }
+
+        /// Record one source relation oid in `_apitap_source_rel`.
+        pub(crate) async fn set_source_rel(
+            &self,
+            dest_table: &str,
+            source_id: &str,
+            relid: u32,
+        ) -> Result<()> {
+            self.set_source_rels(&[(dest_table, source_id, relid)]).await
+        }
+
+        /// Batch-append source relation oids in ONE `WRITE_APPEND` load job
+        /// using BigQuery's own `CURRENT_TIMESTAMP()` clock.
+        pub(crate) async fn set_source_rels(&self, entries: &[(&str, &str, u32)]) -> Result<()> {
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let owned: Vec<(String, String, Option<u32>)> = entries
+                .iter()
+                .map(|&(dt, sid, oid)| (bare(dt).to_string(), sid.to_string(), Some(oid)))
+                .collect();
+            self.conn.ensure_source_rel_table().await?;
+            self.conn.write_source_rels(&owned, false).await?;
+            if let Some(map) = self.source_rel_cache.lock().await.as_mut() {
+                for (dt, sid, oid) in owned {
+                    if let Some(relid) = oid {
+                        map.insert((dt, sid), relid);
+                    }
+                }
+            }
+            Ok(())
         }
 
         /// `_apitap_cdc_pending`, created on first use — outside any

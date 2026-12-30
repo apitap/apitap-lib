@@ -362,15 +362,14 @@ impl Dest {
     }
 
     /// The source relation oid this member was bootstrapped from, if the
-    /// destination recorded one (N7). BigQuery records none yet: there the
-    /// drain's in-stream check is the only one.
+    /// destination recorded one (N7, B339).
     async fn source_rel(&self, dest_table: &str, source_id: &str) -> Result<Option<u32>> {
         match self {
             Dest::Pg(d) => d.store().source_rel(dest_table, source_id).await,
             Dest::Ch(d) => d.store().source_rel(dest_table, source_id).await,
             Dest::My(d) => d.store().source_rel(dest_table, source_id).await,
             Dest::Ice(d) => d.store().source_rel(dest_table, source_id).await,
-            Dest::Bq(_) => Ok(None),
+            Dest::Bq(d) => d.store().source_rel(dest_table, source_id).await,
         }
     }
 
@@ -380,7 +379,22 @@ impl Dest {
             Dest::Ch(d) => d.store().set_source_rel(dest_table, source_id, relid).await,
             Dest::My(d) => d.store().set_source_rel(dest_table, source_id, relid).await,
             Dest::Ice(d) => d.store().set_source_rel(dest_table, source_id, relid).await,
-            Dest::Bq(_) => Ok(()),
+            Dest::Bq(d) => d.store().set_source_rel(dest_table, source_id, relid).await,
+        }
+    }
+
+    async fn set_source_rels(&self, entries: &[(&str, &str, u32)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Dest::Bq(d) => d.store().set_source_rels(entries).await,
+            _ => {
+                for &(dt, sid, relid) in entries {
+                    self.set_source_rel(dt, sid, relid).await?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1395,6 +1409,7 @@ async fn run_group(
                                     &qualified_all,
                                     &[],
                                     gencols,
+                                    false,
                                 )
                                 .await?;
                                 crate::logbased::pgpeek::ensure_shard_publications(
@@ -1503,6 +1518,7 @@ async fn run_group(
                                         &qualified_all,
                                         &drained,
                                         gencols,
+                                        false,
                                     )
                                     .await?;
                                     crate::logbased::pgpeek::ensure_shard_publications(
@@ -1597,6 +1613,7 @@ async fn run_group(
                                             &qualified_all,
                                             &[],
                                             gencols,
+                                            false,
                                         )
                                         .await?;
                                         crate::logbased::pgpeek::ensure_shard_publications(
@@ -1671,7 +1688,7 @@ async fn run_group(
                     ice.cleanup_stale_markers_on_resume_pending(&dest_tables, tenure.run())
                         .await;
                     let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
-                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, false)
                         .await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
                         &src,
@@ -1836,6 +1853,7 @@ async fn run_group(
                                         &qualified_all,
                                         &drained,
                                         gencols,
+                                        false,
                                     )
                                     .await?;
                                     crate::logbased::pgpeek::ensure_shard_publications(
@@ -1995,6 +2013,7 @@ async fn run_group(
                                     qualified_ref,
                                     &[],
                                     gencols,
+                                    false,
                                 )
                                 .await?;
                                 crate::logbased::pgpeek::ensure_shard_publications(
@@ -2054,7 +2073,7 @@ async fn run_group(
                     strip_stale_pending,
                 } => {
                     let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
-                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, false)
                         .await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
                         &src,
@@ -2067,7 +2086,7 @@ async fn run_group(
                     )
                     .await;
                     let _draining = DrainingGuard::enter();
-                    check_source_rels(&dest, &ctxs).await?;
+                    check_source_rels(&dest, &ctxs, opts.changelog).await?;
                     ice_recovery::strip_stale_bootstrap_pending(ice, &strip_stale_pending).await;
                     let floors: Vec<u64> =
                         wms.iter().map(|w| w.expect("all present").get()).collect();
@@ -2129,7 +2148,7 @@ async fn run_group(
                 }
                 ice_recovery::IceStartupPlan::TornGroupRefusal => {
                     let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
-                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols)
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, false)
                         .await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
                         &src,
@@ -2205,7 +2224,16 @@ async fn run_group(
         };
         let publication = format!("{slot_owned}_pub");
         let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
-        ensure_publication(&src, &publication, &qualified_all, &drained, gencols).await?;
+        let is_bq_changelog = opts.changelog && matches!(dest, Dest::Bq(_));
+        ensure_publication(
+            &src,
+            &publication,
+            &qualified_all,
+            &drained,
+            gencols,
+            is_bq_changelog,
+        )
+        .await?;
         crate::logbased::pgpeek::ensure_shard_publications(
             &src,
             &publication,
@@ -2261,17 +2289,18 @@ async fn run_group(
                 None,
             )
             .await?;
-            for c in &ctxs {
-                dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
-                    .await?;
-            }
+            let rels: Vec<(&str, &str, u32)> = ctxs
+                .iter()
+                .map(|c| (c.dest_table.as_str(), c.source_id.as_str(), c.relid))
+                .collect();
+            dest.set_source_rels(&rels).await?;
             Ok(r)
         } else {
             // Counted for the sibling that bootstraps beside us: the guard
             // spans the whole drain, every exit, so a retry's bootstrap can
             // divide its cage share by us (D18 finding 1).
             let _draining = DrainingGuard::enter();
-            check_source_rels(&dest, &ctxs).await?;
+            check_source_rels(&dest, &ctxs, opts.changelog).await?;
             let floors: Vec<u64> = wms.iter().map(|w| w.expect("all present").get()).collect();
             let wm = *floors.iter().min().expect("nonempty");
             let first = drain_group(
@@ -4973,6 +5002,7 @@ async fn drain_group(
         durable_tx,
         None,
     ));
+    let is_bq_changelog = changelog && matches!(tenure.dest(), Dest::Bq(_));
     let drained = run_overlapped(
         drain_loop(
             &mut ws,
@@ -4990,6 +5020,7 @@ async fn drain_group(
             keep_binary,
             window_depth(),
             batch_ice,
+            is_bq_changelog,
         ),
         apply,
     )
@@ -5182,10 +5213,12 @@ async fn drain_loop(
     keep_binary: bool,
     depth: usize,
     batch_ice: bool,
+    is_bq_changelog: bool,
 ) -> Result<()> {
     let mut stop_line = stop_line;
     let dbg = std::env::var("APITAP_DEBUG").is_ok();
     let mut sess = DrainSession::expecting(relids);
+    sess.is_bq_changelog = is_bq_changelog;
     let mut cur = wm;
     let mut cur_ver = wm;
     let mut windows = 0u32;
@@ -6039,29 +6072,86 @@ async fn wait_slot_inactive(src: &PgPool, slot: &str) {
 /// old table by name and went on, green, without the rows the new table was
 /// loaded with. A member with no record (bootstrapped before 0.63.0) is
 /// adopted as it is now.
-async fn check_source_rels(dest: &Dest, ctxs: &[TableCtx]) -> Result<()> {
+async fn check_source_rels(dest: &Dest, ctxs: &[TableCtx], changelog: bool) -> Result<()> {
+    let is_bq_changelog = changelog && matches!(dest, Dest::Bq(_));
+    let mut adopt: Vec<(&str, &str, u32)> = Vec::new();
     for c in ctxs {
         match dest.source_rel(&c.dest_table, &c.source_id).await? {
             Some(was) if was != c.relid => {
-                return Err(recreated(&c.qualified, &c.dest_table, was, c.relid))
+                return Err(recreated_for_dest(
+                    &c.qualified,
+                    &c.dest_table,
+                    was,
+                    c.relid,
+                    is_bq_changelog,
+                ))
             }
             Some(_) => {}
-            None => {
-                dest.set_source_rel(&c.dest_table, &c.source_id, c.relid)
-                    .await?
-            }
+            None => adopt.push((&c.dest_table, &c.source_id, c.relid)),
         }
     }
-    Ok(())
+    dest.set_source_rels(&adopt).await
 }
 
 /// The refusal for a source table recreated under its own name.
 pub(crate) fn recreated(qualified: &str, dest_table: &str, a: u32, b: u32) -> Error {
+    recreated_for_dest(qualified, dest_table, a, b, false)
+}
+
+/// Variant of [`recreated`] that gives BigQuery changelog users a safe
+/// history-preserving recovery message instead of telling them to clear
+/// `_apitap_state` and re-bootstrap.
+pub(crate) fn recreated_for_dest(
+    qualified: &str,
+    dest_table: &str,
+    a: u32,
+    b: u32,
+    is_bq_changelog: bool,
+) -> Error {
+    if is_bq_changelog {
+        return Error::InvalidInput(format!(
+            "log_based: {qualified} is not the table {dest_table} was bootstrapped from \
+             (relation oids {a} and {b}) — it was dropped and recreated, and the rows \
+             the new table was loaded with never reached the slot. Your existing changelog \
+             history in {dest_table} is safe and untouched. Create a new pipeline pointing \
+             to another BigQuery dataset to continue tracking {qualified}; other tables \
+             in this pipeline can resume once {qualified} is removed via Edit."
+        ));
+    }
     Error::InvalidInput(format!(
         "log_based: {qualified} is not the table {dest_table} was bootstrapped from \
          (relation oids {a} and {b}) — it was dropped and recreated, and the rows \
          the new table was loaded with never reached the slot. Re-bootstrap {dest_table}: \
          clear its _apitap_state row and run again"
+    ))
+}
+
+/// Error for a drained table missing from its Postgres publication.
+/// BigQuery changelog destinations get a history-safe message mentioning
+/// both possible causes without referencing `_apitap_state`.
+pub(crate) fn publication_missing_member_error(
+    publication: &str,
+    qualified: &str,
+    is_bq_changelog: bool,
+) -> Error {
+    if is_bq_changelog {
+        return Error::Transfer(format!(
+            "log_based: publication {publication} no longer carries {qualified}, \
+             which this pipeline drains — the source table was either dropped and \
+             recreated, or removed from the publication, and its changes since then \
+             were never published. Your existing changelog history in BigQuery is \
+             safe and untouched. Create a new pipeline pointing to another BigQuery \
+             dataset to continue tracking {qualified}; other tables in this pipeline \
+             can resume once {qualified} is removed via Edit."
+        ));
+    }
+    Error::Transfer(format!(
+        "log_based: publication {publication} no longer carries {qualified}, \
+         which this pipeline drains — the source table was dropped and \
+         recreated, or removed from the publication. Its changes since then \
+         were never published, and the old table's rows are still at the \
+         destination. Re-bootstrap it: clear its _apitap_state row (and, for \
+         a group, the group's rows and slot)"
     ))
 }
 
@@ -6078,6 +6168,7 @@ pub(crate) async fn ensure_publication(
     qualified_tables: &[&str],
     drained: &[&str],
     gencols: bool,
+    is_bq_changelog: bool,
 ) -> Result<()> {
     let exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM pg_publication WHERE pubname = $1")
         .bind(publication)
@@ -6187,14 +6278,11 @@ pub(crate) async fn ensure_publication(
         .await
         .map_err(db_err)?;
         if member.is_none() && drained.contains(qualified) {
-            return Err(Error::Transfer(format!(
-                "log_based: publication {publication} no longer carries {qualified}, \
-                 which this pipeline drains — the source table was dropped and \
-                 recreated, or removed from the publication. Its changes since then \
-                 were never published, and the old table's rows are still at the \
-                 destination. Re-bootstrap it: clear its _apitap_state row (and, for \
-                 a group, the group's rows and slot)"
-            )));
+            return Err(publication_missing_member_error(
+                publication,
+                qualified,
+                is_bq_changelog,
+            ));
         }
         if member.is_none() {
             sqlx::query(&format!(
@@ -7579,5 +7667,136 @@ mod tests {
             assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         });
+    }
+
+    async fn spawn_source_rel_mock_server(
+        rows: Vec<(&'static str, &'static str, u32, i64)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let rows_json = serde_json::json!({
+            "rows": rows.iter().map(|(dt, sid, oid, ts)| {
+                serde_json::json!({"f": [
+                    {"v": dt},
+                    {"v": sid},
+                    {"v": oid.to_string()},
+                    {"v": ts.to_string()},
+                ]})
+            }).collect::<Vec<_>>()
+        })
+        .to_string();
+        let num_rows = rows.len().to_string();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rows_json = rows_json.clone();
+                let num_rows = num_rows.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel/data?") {
+                        ("200 OK", rows_json.clone())
+                    } else if first.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_source_rel ") {
+                        ("200 OK", format!(r#"{{"numRows":"{num_rows}"}}"#))
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn dest_bq_check_source_rels_refuses_recreated_oid() {
+        let (base, srv) = spawn_source_rel_mock_server(vec![("orders", "src1", 16384, 1_000)]).await;
+        let conn = crate::sink::bigquery::BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        let dest = Dest::Bq(crate::logbased::dest_bq::BqDest::mock_for_test(conn));
+        let ctxs = vec![TableCtx {
+            table_arg: "public.orders".into(),
+            qualified: "public.orders".into(),
+            dest_table: "orders".into(),
+            pk_cols: vec!["id".into()],
+            source_id: "src1".into(),
+            relid: 16999,
+        }];
+        let err = check_source_rels(&dest, &ctxs, false)
+            .await
+            .expect_err("recreated oid must be refused");
+        srv.abort();
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("relation oids 16384 and 16999"), "got: {msg}");
+        assert!(msg.contains("clear its _apitap_state row and run again"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn dest_bq_changelog_recreated_table_uses_safe_history_message() {
+        // Direct helper check.
+        let direct = recreated_for_dest("public.orders", "orders", 16384, 16999, true);
+        assert!(matches!(direct, Error::InvalidInput(_)));
+        let dm = direct.to_string();
+        assert!(dm.contains("relation oids 16384 and 16999"), "{dm}");
+        assert!(dm.contains("safe"), "{dm}");
+        assert!(dm.contains("another BigQuery dataset"), "{dm}");
+        assert!(dm.contains("removed via Edit"), "{dm}");
+        assert!(!dm.contains("clear its _apitap_state row"), "{dm}");
+
+        // End-to-end check_source_rels(..., true) with Dest::Bq.
+        let (base, srv) = spawn_source_rel_mock_server(vec![("orders", "src1", 16384, 1_000)]).await;
+        let conn = crate::sink::bigquery::BqConn::mock_for_test(base, "proj", "ds", Some("US".into()));
+        let dest = Dest::Bq(crate::logbased::dest_bq::BqDest::mock_for_test(conn));
+        let ctxs = vec![TableCtx {
+            table_arg: "public.orders".into(),
+            qualified: "public.orders".into(),
+            dest_table: "orders".into(),
+            pk_cols: vec!["id".into()],
+            source_id: "src1".into(),
+            relid: 16999,
+        }];
+        let err = check_source_rels(&dest, &ctxs, true)
+            .await
+            .expect_err("recreated changelog oid must be refused");
+        srv.abort();
+        let msg = err.to_string();
+        assert!(msg.contains("safe"), "{msg}");
+        assert!(msg.contains("another BigQuery dataset"), "{msg}");
+        assert!(msg.contains("removed via Edit"), "{msg}");
+        assert!(!msg.contains("clear its _apitap_state row"), "{msg}");
+    }
+
+    #[test]
+    fn dest_bq_changelog_publication_missing_member_uses_safe_history_message() {
+        let bq = publication_missing_member_error("pub_1", "public.orders", true);
+        assert!(matches!(bq, Error::Transfer(_)), "got {bq:?}");
+        let bm = bq.to_string();
+        assert!(bm.contains("dropped and recreated"), "{bm}");
+        assert!(bm.contains("removed from the publication"), "{bm}");
+        assert!(bm.contains("safe"), "{bm}");
+        assert!(bm.contains("another BigQuery dataset"), "{bm}");
+        assert!(bm.contains("removed via Edit"), "{bm}");
+        assert!(!bm.contains("_apitap_state"), "{bm}");
+
+        let legacy = publication_missing_member_error("pub_1", "public.orders", false);
+        assert!(matches!(legacy, Error::Transfer(_)), "got {legacy:?}");
+        let lm = legacy.to_string();
+        assert!(
+            lm.contains(
+                "Re-bootstrap it: clear its _apitap_state row (and, for a group, the group's rows and slot)"
+            ),
+            "{lm}"
+        );
     }
 }

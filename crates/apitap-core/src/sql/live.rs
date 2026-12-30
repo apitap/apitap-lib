@@ -312,7 +312,7 @@ async fn pg_side(url: &str, table: &str, tag: &str, s: usize) -> Result<PgSide> 
     // hole in the stream (the table was dropped and recreated, or removed),
     // refused by name instead of draining "ok, 0 changes" for ever.
     let drained: Vec<&str> = if row.is_some() { vec![qualified.as_str()] } else { Vec::new() };
-    crate::logbased::run::ensure_publication(&pool, &name, &[qualified.as_str()], &drained, false)
+    crate::logbased::run::ensure_publication(&pool, &name, &[qualified.as_str()], &drained, false, false)
         .await
         .map_err(|e| Error::Transfer(format!("log_based view: {e}. For a view: drop its slot ({name}), remove its state file and run again")))?;
     if row.is_some_and(|r| r.0) {
