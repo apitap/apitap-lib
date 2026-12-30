@@ -152,6 +152,56 @@ fn effective_my_kinds(layout: &Layout) -> Vec<MyColKind> {
         .collect()
 }
 
+/// B341: Post-hex `LOAD DATA LOCAL INFILE` chunk ceiling (4 MiB, matching
+/// `dest_pg.rs`). Hex-encoding binary columns doubles wire size, so flushing
+/// `_ap_del` and `_ap_up` at row boundaries near 4 MiB keeps peak RAM bounded
+/// inside a 256 MiB container. Every chunk loads inside the SAME `MyTx`
+/// transaction, warnings are checked after EVERY chunk (catching warning 1301
+/// when `UNHEX` exceeds `max_allowed_packet`, while keeping `[1062]` allowed on
+/// `_ap_del` for collation-equivalent duplicates split across chunks), and
+/// `DELETE JOIN` / `INSERT INTO final` run once after the final chunk. A
+/// single row larger than 4 MiB is flushed whole as one chunk. Any mid-chunk
+/// failure rolls back the entire `MyTx`, leaving the final table and watermark
+/// untouched.
+const MY_LOAD_CHUNK_BYTES: usize = 4 << 20;
+
+/// Accumulates already-rendered `LOAD DATA` rows/keys and flushes strictly at
+/// row boundaries once adding the next line would exceed `max_bytes` (or once
+/// the buffer reaches `max_bytes`). A single line larger than `max_bytes` is
+/// flushed intact in its own chunk.
+struct LoadChunker {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl LoadChunker {
+    fn new(max_bytes: usize, init_cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(init_cap.min(max_bytes)),
+            max_bytes,
+        }
+    }
+
+    fn push_line(&mut self, line: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let first = if !self.buf.is_empty() && self.buf.len() + line.len() > self.max_bytes {
+            Some(std::mem::take(&mut self.buf))
+        } else {
+            None
+        };
+        self.buf.extend_from_slice(line);
+        let second = if self.buf.len() >= self.max_bytes {
+            Some(std::mem::take(&mut self.buf))
+        } else {
+            None
+        };
+        (first, second)
+    }
+
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.buf.is_empty()).then_some(self.buf)
+    }
+}
+
 /// Apply one collapsed window for one table through the unit, and name the
 /// watermark its close writes. A window with no traffic for this table writes
 /// nothing but that mark. Columns, types and keys are the window's own layout.
@@ -241,38 +291,65 @@ async fn apply_unit(
         // both sets, and the twin's primary key made LOAD DATA LOCAL skip the
         // second copy with Warning 1062, which `no_warnings` refuses: the
         // window was cut the same way on every rerun (deep review D2).
-        let mut body = Vec::with_capacity(1 << 20);
+        //
+        // B341: raise `max_error_count` once for the session, then flush
+        // `_ap_del` in 4 MiB post-hex row-boundary chunks inside this same
+        // `MyTx`, checking `no_warnings_but("key load", &[1062])` after EVERY
+        // chunk so collation-equivalent keys split across chunks still treat
+        // 1062 as allowed while warning 1301 (or any other warning) refuses
+        // and rolls back the transaction.
+        u.list_every_warning().await?;
+        let mut chunker = LoadChunker::new(MY_LOAD_CHUNK_BYTES, 1 << 20);
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let mut line = Vec::new();
-        let mut push = |refs: &[&[u8]], body: &mut Vec<u8>| -> Result<()> {
-            line.clear();
-            render_my_key(refs, &pk_kinds, &mut line)?;
-            if seen.insert(line.clone()) {
-                body.extend_from_slice(&line);
-            }
-            Ok(())
-        };
         for key in c.deletes.iter() {
             let refs: Vec<&[u8]> = key.iter().map(|k| k.as_slice()).collect();
-            push(&refs, &mut body)?;
+            line.clear();
+            render_my_key(&refs, &pk_kinds, &mut line)?;
+            if seen.insert(line.clone()) {
+                let (c1, c2) = chunker.push_line(&line);
+                for chunk in [c1, c2].into_iter().flatten() {
+                    u.load(
+                        chunk,
+                        |id| load_sql(id, "_ap_del", pk_cols, &pk_kinds),
+                        "load keys",
+                    )
+                    .await?;
+                    u.no_warnings_but("key load", &[1062]).await?;
+                }
+            }
         }
         for row in &c.upserts {
-            push(&row_key_refs(row, pk_idx), &mut body)?;
+            line.clear();
+            render_my_key(&row_key_refs(row, pk_idx), &pk_kinds, &mut line)?;
+            if seen.insert(line.clone()) {
+                let (c1, c2) = chunker.push_line(&line);
+                for chunk in [c1, c2].into_iter().flatten() {
+                    u.load(
+                        chunk,
+                        |id| load_sql(id, "_ap_del", pk_cols, &pk_kinds),
+                        "load keys",
+                    )
+                    .await?;
+                    u.no_warnings_but("key load", &[1062]).await?;
+                }
+            }
         }
-        u.list_every_warning().await?;
-        u.load(
-            body,
-            |id| load_sql(id, "_ap_del", pk_cols, &pk_kinds),
-            "load keys",
-        )
-        .await?;
-        // The twin is a key SET for the DELETE join. Two keys that are one
-        // under the destination's collation ('Alice@X.com' -> 'alice@x.com'
-        // in a _ci column, a trailing space under PAD SPACE) are one row
-        // there too, and the second is skipped with 1062. The byte dedupe
-        // above cannot see that; refusing 1062 stopped the lane on every
-        // rerun (deep review 2, N4). Any other warning still refuses.
-        u.no_warnings_but("key load", &[1062]).await?;
+        if let Some(chunk) = chunker.finish() {
+            u.load(
+                chunk,
+                |id| load_sql(id, "_ap_del", pk_cols, &pk_kinds),
+                "load keys",
+            )
+            .await?;
+            // The twin is a key SET for the DELETE join. Two keys that are one
+            // under the destination's collation ('Alice@X.com' -> 'alice@x.com'
+            // in a _ci column, a trailing space under PAD SPACE) are one row
+            // there too, and the second is skipped with 1062. The byte dedupe
+            // above cannot see that; refusing 1062 stopped the lane on every
+            // rerun (deep review 2, N4). Any other warning still refuses.
+            u.no_warnings_but("key load", &[1062]).await?;
+        }
         let join = pk_cols
             .iter()
             .map(|k| format!("t.{k} = d.{k}", k = my_ident(k)))
@@ -286,17 +363,35 @@ async fn apply_unit(
     }
 
     if !c.upserts.is_empty() {
-        let mut body = Vec::with_capacity(4 << 20);
+        // B341: render row-by-row into a 4 MiB post-hex chunker and flush
+        // `_ap_up` inside this same `MyTx`, verifying `no_warnings("row load")`
+        // after EVERY chunk to catch MySQL warning 1301 (`UNHEX` exceeding
+        // `max_allowed_packet`) instead of silently inserting NULL.
+        let mut chunker = LoadChunker::new(MY_LOAD_CHUNK_BYTES, 4 << 20);
+        let mut line = Vec::new();
         for row in &c.upserts {
-            render_my_row(row, kinds, &mut body)?;
+            line.clear();
+            render_my_row(row, kinds, &mut line)?;
+            let (c1, c2) = chunker.push_line(&line);
+            for chunk in [c1, c2].into_iter().flatten() {
+                u.load(
+                    chunk,
+                    |id| load_sql(id, "_ap_up", wal_cols, kinds),
+                    "load rows",
+                )
+                .await?;
+                u.no_warnings("row load").await?;
+            }
         }
-        u.load(
-            body,
-            |id| load_sql(id, "_ap_up", wal_cols, kinds),
-            "load rows",
-        )
-        .await?;
-        u.no_warnings("row load").await?;
+        if let Some(chunk) = chunker.finish() {
+            u.load(
+                chunk,
+                |id| load_sql(id, "_ap_up", wal_cols, kinds),
+                "load rows",
+            )
+            .await?;
+            u.no_warnings("row load").await?;
+        }
         let collist = wal_cols
             .iter()
             .map(|c| my_ident(c))
@@ -2509,6 +2604,142 @@ mod tests {
         assert!(!sql.contains("c_bin` = UNHEX"), "{sql}");
         assert!(!sql.contains("vc_bin` = UNHEX"), "{sql}");
         assert!(!sql.contains("t_bin` = UNHEX"), "{sql}");
+    }
+
+    #[test]
+    fn b341_load_chunker_splits_many_small_rows_across_4mib_chunks_for_insert_update_delete() {
+        use crate::wire::pgoutput::{CellR, Tuple};
+        use bytes::Bytes;
+
+        // Build ~18 MiB post-hex payload across small binary rows (> 4x MY_LOAD_CHUNK_BYTES,
+        // > typical 16 MiB max_allowed_packet).
+        let row_kinds = [MyColKind::Plain, MyColKind::RawBytes];
+        let pk_kinds = [MyColKind::RawBytes];
+        let raw_val = vec![0xA5u8; 4096]; // 8192 ASCII hex bytes per row
+        let n_rows = 2200usize; // ~18.0 MiB for _ap_up rows
+        let raw_key = vec![0x5Au8; 4096]; // 8192 ASCII hex bytes per key (oversized key test)
+
+        // Insert path (_ap_up rows)
+        let mut up_chunker = LoadChunker::new(MY_LOAD_CHUNK_BYTES, 4 << 20);
+        let mut up_chunks = Vec::new();
+        let mut up_expected = Vec::new();
+        let mut line = Vec::new();
+        for i in 0..n_rows {
+            let id_s = format!("{i:08}");
+            let mut buf = Vec::with_capacity(id_s.len() + raw_val.len());
+            buf.extend_from_slice(id_s.as_bytes());
+            buf.extend_from_slice(&raw_val);
+            let row = Tuple::from_shared(
+                Bytes::from(buf),
+                vec![
+                    CellR::Text(0, id_s.len() as u32),
+                    CellR::Text(id_s.len() as u32, raw_val.len() as u32),
+                ],
+            );
+            line.clear();
+            render_my_row(&row, &row_kinds, &mut line).unwrap();
+            up_expected.extend_from_slice(&line);
+            let (c1, c2) = up_chunker.push_line(&line);
+            for ch in [c1, c2].into_iter().flatten() {
+                up_chunks.push(ch);
+            }
+        }
+        if let Some(ch) = up_chunker.finish() {
+            up_chunks.push(ch);
+        }
+        assert!(up_expected.len() > 16 << 20, "expected >16 MiB, got {}", up_expected.len());
+        assert!(up_chunks.len() >= 5, "expected >=5 chunks, got {}", up_chunks.len());
+        let mut up_joined = Vec::new();
+        for ch in &up_chunks {
+            assert!(!ch.is_empty() && ch.len() <= MY_LOAD_CHUNK_BYTES);
+            assert_eq!(ch.last(), Some(&b'\n'), "chunk must end on a row boundary");
+            up_joined.extend_from_slice(ch);
+        }
+        assert_eq!(up_joined, up_expected);
+
+        // Delete & Update key path (_ap_del keys with dedupe)
+        let mut del_chunker = LoadChunker::new(MY_LOAD_CHUNK_BYTES, 1 << 20);
+        let mut del_chunks = Vec::new();
+        let mut del_expected = Vec::new();
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut push_key = |k: &[u8]| {
+            line.clear();
+            render_my_key(&[k], &pk_kinds, &mut line).unwrap();
+            if seen.insert(line.clone()) {
+                del_expected.extend_from_slice(&line);
+                let (c1, c2) = del_chunker.push_line(&line);
+                for ch in [c1, c2].into_iter().flatten() {
+                    del_chunks.push(ch);
+                }
+            }
+        };
+        for i in 0..n_rows {
+            let mut k = raw_key.clone();
+            let b = (i as u32).to_be_bytes();
+            k[..4].copy_from_slice(&b);
+            push_key(&k);
+            // Update duplicate (same key appearing in both delete & upsert sets)
+            if i % 3 == 0 {
+                push_key(&k);
+            }
+        }
+        if let Some(ch) = del_chunker.finish() {
+            del_chunks.push(ch);
+        }
+        assert!(del_expected.len() > 16 << 20);
+        assert!(del_chunks.len() >= 5);
+        let mut del_joined = Vec::new();
+        for ch in &del_chunks {
+            assert!(!ch.is_empty() && ch.len() <= MY_LOAD_CHUNK_BYTES);
+            assert_eq!(ch.last(), Some(&b'\n'));
+            del_joined.extend_from_slice(ch);
+        }
+        assert_eq!(del_joined, del_expected);
+    }
+
+    #[test]
+    fn b341_load_chunker_flushes_single_oversized_row_whole_at_row_boundary() {
+        use crate::wire::pgoutput::{CellR, Tuple};
+        use bytes::Bytes;
+
+        let kinds = [MyColKind::Plain, MyColKind::RawBytes];
+        let mk_line = |id: &str, blob: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(id.len() + blob.len());
+            buf.extend_from_slice(id.as_bytes());
+            buf.extend_from_slice(blob);
+            let row = Tuple::from_shared(
+                Bytes::from(buf),
+                vec![
+                    CellR::Text(0, id.len() as u32),
+                    CellR::Text(id.len() as u32, blob.len() as u32),
+                ],
+            );
+            let mut out = Vec::new();
+            render_my_row(&row, &kinds, &mut out).unwrap();
+            out
+        };
+
+        let small_1 = mk_line("1", &[0x01, 0x02]);
+        // 2.5 MiB raw bytes -> 5 MiB hex (> MY_LOAD_CHUNK_BYTES)
+        let big = mk_line("2", &vec![0xFE; (5 << 19)]);
+        assert!(big.len() > MY_LOAD_CHUNK_BYTES);
+        let small_2 = mk_line("3", &[0x03, 0x04]);
+
+        let mut chunker = LoadChunker::new(MY_LOAD_CHUNK_BYTES, 4 << 20);
+        let mut chunks = Vec::new();
+        for l in [&small_1, &big, &small_2] {
+            let (c1, c2) = chunker.push_line(l);
+            for ch in [c1, c2].into_iter().flatten() {
+                chunks.push(ch);
+            }
+        }
+        if let Some(ch) = chunker.finish() {
+            chunks.push(ch);
+        }
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0], small_1);
+        assert_eq!(chunks[1], big);
+        assert_eq!(chunks[2], small_2);
     }
 
     #[test]

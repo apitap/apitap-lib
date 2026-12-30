@@ -671,6 +671,35 @@ impl crate::guard::GuardStore for MyGuard {
     }
 }
 
+/// B341: Maximum bytes per `LOCAL INFILE` wire frame (1 MiB), strictly
+/// below default MySQL/MariaDB `max_allowed_packet` so `mysql_async`'s
+/// `PlainPacketCodec::encode` never trips `PacketTooLarge` on hex-encoded
+/// rows up to or past 4 MiB.
+pub(crate) const INFILE_WIRE_SLICE: usize = 1 << 20;
+
+/// Zero-copy, lazy stream that slices a complete `Bytes` buffer into at
+/// most `slice_len`-byte `LOCAL INFILE` frames on demand (no bounded
+/// channel, no `try_send` panic, no extra copy).
+struct SlicedInfileStream {
+    rem: Bytes,
+    slice_len: usize,
+}
+
+impl futures::Stream for SlicedInfileStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.rem.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        let n = self.rem.len().min(self.slice_len);
+        std::task::Poll::Ready(Some(Ok(self.rem.split_to(n))))
+    }
+}
+
 impl MySqlShared {
     pub(crate) fn db(&self) -> &str {
         &self.db
@@ -707,19 +736,20 @@ impl MySqlShared {
     }
 
     /// Register one fully-rendered LOAD DATA body and return the stream id to
-    /// name in `LOAD DATA LOCAL INFILE 'apitap:{id}'`. The whole buffer sits
-    /// in the channel until the server pulls it — callers keep bodies
-    /// window-bounded (the log_based apply path).
+    /// name in `LOAD DATA LOCAL INFILE 'apitap:{id}'`.
+    ///
+    /// B341: streams `Bytes::from(body)` lazily in at most `INFILE_WIRE_SLICE`
+    /// (1 MiB) frames via `SlicedInfileStream` — never pushing multiple slices
+    /// into a capacity-2 channel with `try_send`, which would panic above
+    /// 2 MiB, and never handing a >1 MiB buffer to `PlainPacketCodec`.
     pub(crate) fn register_infile(&self, body: Vec<u8>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(2);
-        // Capacity 2: the one data chunk fits, and dropping tx closes the file.
-        tx.clone()
-            .try_send(Ok(Bytes::from(body)))
-            .expect("fresh infile channel has capacity");
         // The body is COMPLETE at registration, so a clean end of this plain
         // stream is a genuine end-of-file: LOAD DATA commits what it read.
-        let data: InfileData = Box::pin(rx);
+        let data: InfileData = Box::pin(SlicedInfileStream {
+            rem: Bytes::from(body),
+            slice_len: INFILE_WIRE_SLICE,
+        });
         self.registry
             .lock()
             .expect("infile registry")
@@ -2161,10 +2191,15 @@ impl MySqlLoader {
 
 impl Loader for MySqlLoader {
     async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
-        if self.tx.send(Msg::Buf(Bytes::from(buf))).await.is_ok() {
-            return Ok(());
+        let mut rem = Bytes::from(buf);
+        while !rem.is_empty() {
+            let n = rem.len().min(INFILE_WIRE_SLICE);
+            let chunk = rem.split_to(n);
+            if self.tx.send(Msg::Buf(chunk)).await.is_err() {
+                return Err(self.ended().await);
+            }
         }
-        Err(self.ended().await)
+        Ok(())
     }
 
     async fn finish(mut self) -> Result<u64> {
@@ -2259,6 +2294,97 @@ mod finish_tests {
         };
         let e = tokio::time::timeout(std::time::Duration::from_secs(5), l.finish()).await.expect("no hang").unwrap_err();
         assert!(e.to_string().contains("refused for its own reason"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn b341_register_infile_streams_large_body_in_1mib_slices_without_panic() {
+        use futures::StreamExt;
+
+        let shared = MySqlSink::shared_pool("mysql://u:p@127.0.0.1:1/x").unwrap();
+
+        // 5.5 MiB body -> 6 frames, each <= 1 MiB, zero panic, byte-exact.
+        let total = 5 * INFILE_WIRE_SLICE + (INFILE_WIRE_SLICE / 2);
+        let orig: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+        let id = shared.register_infile(orig.clone());
+        let mut stream = shared
+            .registry
+            .lock()
+            .expect("infile registry")
+            .remove(&id)
+            .expect("registered stream");
+        let mut frames = Vec::new();
+        let mut rebuilt = Vec::with_capacity(total);
+        while let Some(item) = stream.next().await {
+            let chunk = item.expect("slice ok");
+            assert!(!chunk.is_empty() && chunk.len() <= INFILE_WIRE_SLICE);
+            rebuilt.extend_from_slice(&chunk);
+            frames.push(chunk.len());
+        }
+        assert_eq!(frames.len(), 6, "expected 6 slices for 5.5 MiB, got {frames:?}");
+        assert_eq!(rebuilt, orig);
+
+        // Empty body -> 0 frames.
+        let id_empty = shared.register_infile(Vec::new());
+        let mut empty_stream = shared
+            .registry
+            .lock()
+            .expect("infile registry")
+            .remove(&id_empty)
+            .expect("empty stream");
+        assert!(empty_stream.next().await.is_none());
+
+        // Exact 1 MiB body -> 1 frame.
+        let exact = vec![0x42u8; INFILE_WIRE_SLICE];
+        let id_exact = shared.register_infile(exact.clone());
+        let mut exact_stream = shared
+            .registry
+            .lock()
+            .expect("infile registry")
+            .remove(&id_exact)
+            .expect("exact stream");
+        let first = exact_stream.next().await.expect("one frame").expect("ok");
+        assert_eq!(first.as_ref(), exact.as_slice());
+        assert!(exact_stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn b341_mysql_loader_send_splits_oversized_chunk_into_1mib_frames() {
+        use futures::StreamExt;
+
+        let (tx, mut rx) = mpsc::channel::<Msg<Bytes>>(2);
+        let (release, _released) = tokio::sync::oneshot::channel::<bool>();
+        let join = pipe::JoinOnce::new(tokio::spawn(async move { Ok(0u64) }));
+        let mut loader = MySqlLoader {
+            tx,
+            join,
+            id: 0,
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            conn_id: 0,
+            pool: Pool::new("mysql://u:p@127.0.0.1:1/x"),
+            release: Some(release),
+        };
+        let reader = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(msg) = rx.next().await {
+                if let Msg::Buf(b) = msg {
+                    frames.push(b);
+                }
+            }
+            frames
+        });
+
+        let payload = vec![0xABu8; 3 * INFILE_WIRE_SLICE + 123];
+        loader.send(payload.clone()).await.unwrap();
+        drop(loader);
+
+        let frames = reader.await.unwrap();
+        assert_eq!(frames.len(), 4);
+        let mut rebuilt = Vec::with_capacity(payload.len());
+        for f in &frames {
+            assert!(!f.is_empty() && f.len() <= INFILE_WIRE_SLICE);
+            rebuilt.extend_from_slice(f);
+        }
+        assert_eq!(rebuilt, payload);
     }
 }
 
