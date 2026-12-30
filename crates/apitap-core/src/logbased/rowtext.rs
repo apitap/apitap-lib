@@ -439,28 +439,53 @@ pub(crate) fn bytea_hex(v: &[u8]) -> Result<&[u8]> {
         .ok_or_else(|| Error::Transfer("log_based: bytea value without \\x prefix".into()))
 }
 
+/// MySQL `LOAD DATA` / SQL literal column rendering mode. Kept strictly local
+/// to `rowtext.rs` and `dest_my.rs` so `Layout::oids()` stays all-zero for
+/// MySQL binlog streams (other destinations key off `oid == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MyColKind {
+    Plain,
+    PgBytea,
+    RawBytes,
+    Bool,
+    UtcOffset,
+}
+
+/// Encode raw bytes directly as uppercase ASCII hex (`0-9A-F`) without any
+/// `\x` prefix check or UTF-8 decoding. Empty input writes zero bytes.
+pub(crate) fn raw_bytes_hex(v: &[u8], out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(v.len() * 2);
+    for &b in v {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0F) as usize]);
+    }
+}
+
 /// Render one raw text value for a MySQL LOAD DATA body (mytsv dialect),
-/// translating Postgres-dialect forms by type OID. Binary (bytea) columns
-/// ride as bare hex — the LOAD DATA statement UNHEXes them via a user var.
-pub(crate) fn render_my_value(v: &[u8], oid: u32, out: &mut Vec<u8>) -> Result<()> {
-    match oid {
-        BYTEA_OID => out.extend_from_slice(bytea_hex(v)?),
-        BOOL_OID => out.push(if v == b"t" { b'1' } else { b'0' }),
-        TIMESTAMPTZ_OID | TIMETZ_OID => crate::wire::mytsv::tsv_escape(strip_utc_offset(v)?, out),
-        _ => crate::wire::mytsv::tsv_escape(v, out),
+/// translating Postgres-dialect forms and raw MySQL binary bytes by column
+/// kind. Binary columns ride as bare hex — the LOAD DATA statement UNHEXes
+/// them via a user var.
+pub(crate) fn render_my_value(v: &[u8], kind: MyColKind, out: &mut Vec<u8>) -> Result<()> {
+    match kind {
+        MyColKind::PgBytea => out.extend_from_slice(bytea_hex(v)?),
+        MyColKind::RawBytes => raw_bytes_hex(v, out),
+        MyColKind::Bool => out.push(if v == b"t" { b'1' } else { b'0' }),
+        MyColKind::UtcOffset => crate::wire::mytsv::tsv_escape(strip_utc_offset(v)?, out),
+        MyColKind::Plain => crate::wire::mytsv::tsv_escape(v, out),
     }
     Ok(())
 }
 
 /// One full row for a MySQL LOAD DATA body, type-aware.
-pub(crate) fn render_my_row(row: &Tuple, oids: &[u32], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn render_my_row(row: &Tuple, kinds: &[MyColKind], out: &mut Vec<u8>) -> Result<()> {
     for (i, cell) in row.views().enumerate() {
         if i > 0 {
             out.push(b'\t');
         }
         match cell {
             Cellv::Null => out.extend_from_slice(b"\\N"),
-            Cellv::Text(t) => render_my_value(t, oids[i], out)?,
+            Cellv::Text(t) => render_my_value(t, kinds[i], out)?,
             Cellv::UnchangedToast => {
                 return Err(Error::Transfer(
                     "log_based: unchanged-TOAST cell reached the bulk path — \
@@ -475,12 +500,12 @@ pub(crate) fn render_my_row(row: &Tuple, oids: &[u32], out: &mut Vec<u8>) -> Res
 }
 
 /// One key row for a MySQL LOAD DATA body.
-pub(crate) fn render_my_key(key: &[&[u8]], oids: &[u32], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn render_my_key(key: &[&[u8]], kinds: &[MyColKind], out: &mut Vec<u8>) -> Result<()> {
     for (i, k) in key.iter().enumerate() {
         if i > 0 {
             out.push(b'\t');
         }
-        render_my_value(k, oids[i], out)?;
+        render_my_value(k, kinds[i], out)?;
     }
     out.push(b'\n');
     Ok(())
@@ -683,5 +708,46 @@ mod tests {
         let mut kout = Vec::new();
         render_ch_key_rb(&key, &[(RbType::Swap(4), false)], &mut kout).unwrap();
         assert_eq!(kout, vec![42, 0, 0, 0]);
+    }
+
+    #[test]
+    fn raw_bytes_hex_and_render_my_value_cover_all_kinds() {
+        let mut out = Vec::new();
+        raw_bytes_hex(b"", &mut out);
+        assert!(out.is_empty());
+        raw_bytes_hex(&[0x00, 0xE9, 0xFF, 0x01], &mut out);
+        assert_eq!(out, b"00E9FF01");
+
+        out.clear();
+        raw_bytes_hex(b"\\x4142", &mut out);
+        assert_eq!(out, b"5C7834313432");
+
+        out.clear();
+        raw_bytes_hex(b"\\N", &mut out);
+        assert_eq!(out, b"5C4E");
+
+        // All five MyColKind variants.
+        out.clear();
+        render_my_value(b"a\tb\\c", MyColKind::Plain, &mut out).unwrap();
+        assert_eq!(out, b"a\\tb\\\\c");
+
+        out.clear();
+        render_my_value(b"\\x0aFF", MyColKind::PgBytea, &mut out).unwrap();
+        assert_eq!(out, b"0aFF");
+        assert!(render_my_value(b"0aFF", MyColKind::PgBytea, &mut out).is_err());
+
+        out.clear();
+        render_my_value(&[0x00, 0xE9, 0xFF, 0x01], MyColKind::RawBytes, &mut out).unwrap();
+        assert_eq!(out, b"00E9FF01");
+
+        out.clear();
+        render_my_value(b"t", MyColKind::Bool, &mut out).unwrap();
+        out.push(b'|');
+        render_my_value(b"f", MyColKind::Bool, &mut out).unwrap();
+        assert_eq!(out, b"1|0");
+
+        out.clear();
+        render_my_value(b"2026-12-28 12:30:45+00", MyColKind::UtcOffset, &mut out).unwrap();
+        assert_eq!(out, b"2026-12-28 12:30:45");
     }
 }

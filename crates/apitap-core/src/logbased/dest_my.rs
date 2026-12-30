@@ -18,8 +18,8 @@ use crate::lease::Watermark;
 use crate::logbased::collapse::{Collapsed, ResidueOp};
 use crate::logbased::replay::WindowId;
 use crate::logbased::rowtext::{
-    bytea_hex, render_my_key, render_my_row, row_key_refs, strip_utc_offset, BOOL_OID, BYTEA_OID,
-    TIMESTAMPTZ_OID, TIMETZ_OID,
+    bytea_hex, raw_bytes_hex, render_my_key, render_my_row, row_key_refs, strip_utc_offset,
+    MyColKind, BOOL_OID, BYTEA_OID, TIMESTAMPTZ_OID, TIMETZ_OID,
 };
 use crate::logbased::window::{Layout, TableWindow};
 use crate::sink::mysql::sql_lit;
@@ -122,33 +122,32 @@ fn twin_col_ddl(name: &str, ty: &str, cs: Option<&str>, coll: Option<&str>) -> S
     d
 }
 
-/// B315: Effective type OIDs for MySQL CDC apply.
+/// B315 / B336: Effective column rendering kinds for MySQL CDC apply.
 ///
 /// On the MySQL binlog lane, `Layout::oids()` are all 0 (Postgres-only, kept
 /// zero because other destinations such as `dest_pg` use all-zero OIDs to
 /// detect raw-byte MySQL streams). `wire/mybinlog.rs` renders `TIMESTAMP` /
-/// `TIMESTAMP2` cells with a trailing `+00` UTC offset, and `Layout::from_mysql`
-/// records those columns as `Delivered::DateTime { utc: true }` (while
-/// `DATETIME` is `utc: false` and `VARCHAR`/`TEXT` is `Text`). Map those
-/// columns to `TIMESTAMPTZ_OID` here so `LOAD DATA` rows, delete keys, and
-/// residue `WHERE`/literal clauses strip `+00` strictly by column type — never
-/// from text columns that happen to end with `+00`.
-fn effective_my_oids(layout: &Layout) -> Vec<u32> {
+/// `TIMESTAMP2` cells with a trailing `+00` UTC offset and binary / `BIT`
+/// cells as raw bytes; `Layout::from_mysql` records those columns via
+/// `Delivered::DateTime { utc: true }` and `Delivered::Bytes`. Map them to
+/// `MyColKind` strictly local to `rowtext.rs`/`dest_my.rs` so `LOAD DATA`
+/// rows, delete keys, and residue `WHERE`/literal clauses handle UTC offsets
+/// and raw binary bytes strictly by column type — never guessing from text.
+fn effective_my_kinds(layout: &Layout) -> Vec<MyColKind> {
     layout
         .oids()
         .iter()
         .enumerate()
-        .map(|(i, &oid)| {
-            if oid == 0
-                && matches!(
-                    layout.delivered().get(i),
-                    Some(Some(crate::plan::Delivered::DateTime { utc: true }))
-                )
-            {
-                TIMESTAMPTZ_OID
-            } else {
-                oid
-            }
+        .map(|(i, &oid)| match oid {
+            BYTEA_OID => MyColKind::PgBytea,
+            BOOL_OID => MyColKind::Bool,
+            TIMESTAMPTZ_OID | TIMETZ_OID => MyColKind::UtcOffset,
+            0 => match layout.delivered().get(i) {
+                Some(Some(crate::plan::Delivered::DateTime { utc: true })) => MyColKind::UtcOffset,
+                Some(Some(crate::plan::Delivered::Bytes)) => MyColKind::RawBytes,
+                _ => MyColKind::Plain,
+            },
+            _ => MyColKind::Plain,
         })
         .collect()
 }
@@ -175,11 +174,11 @@ async fn apply_unit(
     };
     let (c, l) = (w.body(), w.layout());
     let (wal_cols, pk_cols, pk_idx) = (l.cols(), l.key_cols(), l.key_idx());
-    let eff_oids = effective_my_oids(l);
-    let oids: &[u32] = &eff_oids;
+    let eff_kinds = effective_my_kinds(l);
+    let kinds: &[MyColKind] = &eff_kinds;
     let table = bare(dest_table);
     let ft = u.fq(table);
-    let pk_oids: Vec<u32> = pk_idx.iter().map(|&i| oids[i]).collect();
+    let pk_kinds: Vec<MyColKind> = pk_idx.iter().map(|&i| kinds[i]).collect();
 
     // O(1) under the fence — see the module doc and `MyTx::owned_ddl`.
     if c.truncate {
@@ -247,7 +246,7 @@ async fn apply_unit(
         let mut line = Vec::new();
         let mut push = |refs: &[&[u8]], body: &mut Vec<u8>| -> Result<()> {
             line.clear();
-            render_my_key(refs, &pk_oids, &mut line)?;
+            render_my_key(refs, &pk_kinds, &mut line)?;
             if seen.insert(line.clone()) {
                 body.extend_from_slice(&line);
             }
@@ -263,7 +262,7 @@ async fn apply_unit(
         u.list_every_warning().await?;
         u.load(
             body,
-            |id| load_sql(id, "_ap_del", pk_cols, &pk_oids),
+            |id| load_sql(id, "_ap_del", pk_cols, &pk_kinds),
             "load keys",
         )
         .await?;
@@ -289,11 +288,11 @@ async fn apply_unit(
     if !c.upserts.is_empty() {
         let mut body = Vec::with_capacity(4 << 20);
         for row in &c.upserts {
-            render_my_row(row, oids, &mut body)?;
+            render_my_row(row, kinds, &mut body)?;
         }
         u.load(
             body,
-            |id| load_sql(id, "_ap_up", wal_cols, oids),
+            |id| load_sql(id, "_ap_up", wal_cols, kinds),
             "load rows",
         )
         .await?;
@@ -321,12 +320,12 @@ async fn apply_unit(
             ResidueOp::MaskedUpdate { key, row } => {
                 let sets = wal_cols
                     .iter()
-                    .zip(row.iter().zip(oids.iter()))
+                    .zip(row.iter().zip(kinds.iter()))
                     .filter(|(cname, (cell, _))| {
                         !matches!(cell, Cell::UnchangedToast) && !pk_cols.contains(cname)
                     })
-                    .map(|(cname, (cell, &oid))| {
-                        Ok(format!("{} = {}", my_ident(cname), my_literal(cell, oid)?))
+                    .map(|(cname, (cell, &kind))| {
+                        Ok(format!("{} = {}", my_ident(cname), my_literal(cell, kind)?))
                     })
                     .collect::<Result<Vec<_>>>()?
                     .join(", ");
@@ -336,7 +335,7 @@ async fn apply_unit(
                 must_find = Some(("masked", key));
                 format!(
                     "UPDATE {ft} SET {sets} WHERE {}",
-                    key_pred(pk_cols, key, &pk_oids)?
+                    key_pred(pk_cols, key, &pk_kinds)?
                 )
             }
             ResidueOp::Upsert { row } => {
@@ -347,8 +346,8 @@ async fn apply_unit(
                     .join(", ");
                 let vals = row
                     .iter()
-                    .zip(oids.iter())
-                    .map(|(cell, &oid)| my_literal(cell, oid))
+                    .zip(kinds.iter())
+                    .map(|(cell, &kind)| my_literal(cell, kind))
                     .collect::<Result<Vec<_>>>()?
                     .join(", ");
                 let updates = wal_cols
@@ -369,7 +368,7 @@ async fn apply_unit(
             ResidueOp::Delete { key } => {
                 format!(
                     "DELETE FROM {ft} WHERE {}",
-                    key_pred(pk_cols, key, &pk_oids)?
+                    key_pred(pk_cols, key, &pk_kinds)?
                 )
             }
             ResidueOp::Rekey {
@@ -385,10 +384,10 @@ async fn apply_unit(
                 // the key is the point.
                 let sets = wal_cols
                     .iter()
-                    .zip(row.iter().zip(oids.iter()))
+                    .zip(row.iter().zip(kinds.iter()))
                     .filter(|(_, (cell, _))| !matches!(cell, Cell::UnchangedToast))
-                    .map(|(cname, (cell, &oid))| {
-                        Ok(format!("{} = {}", my_ident(cname), my_literal(cell, oid)?))
+                    .map(|(cname, (cell, &kind))| {
+                        Ok(format!("{} = {}", my_ident(cname), my_literal(cell, kind)?))
                     })
                     .collect::<Result<Vec<_>>>()?
                     .join(", ");
@@ -401,7 +400,7 @@ async fn apply_unit(
                 // so a re-applied window matches nothing.
                 format!(
                     "UPDATE {ft} SET {sets} WHERE {}",
-                    key_pred(pk_cols, old_key, &pk_oids)?
+                    key_pred(pk_cols, old_key, &pk_kinds)?
                 )
             }
         };
@@ -409,7 +408,7 @@ async fn apply_unit(
         if let (Some((kind, key)), false) = (must_find, moot) {
             let probe = format!(
                 "SELECT 1 FROM {ft} WHERE {} LIMIT 1",
-                key_pred(pk_cols, key, &pk_oids)?
+                key_pred(pk_cols, key, &pk_kinds)?
             );
             if !u.exists(&probe, "residue probe").await? {
                 return Err(crate::logbased::dest_pg::missing_row(dest_table, kind, key));
@@ -1219,14 +1218,14 @@ mod store {
 const CDC_APPLY_SESSION_SQL: &str = "SET time_zone='+00:00', foreign_key_checks=0, \
      sql_mode='STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO', innodb_lock_wait_timeout = 50";
 
-/// The LOAD DATA statement for one staging twin: binary (bytea) columns ride
-/// as hex through a synthetic positional user var and UNHEX back (same move
-/// as the bulk loader).
-fn load_sql(id: u64, table: &str, cols: &[String], oids: &[u32]) -> String {
+/// The LOAD DATA statement for one staging twin: binary columns (Postgres
+/// `bytea` and raw MySQL binary/`BIT`) ride as hex through a synthetic
+/// positional user var and UNHEX back (same move as the bulk loader).
+fn load_sql(id: u64, table: &str, cols: &[String], kinds: &[MyColKind]) -> String {
     let mut names = Vec::new();
     let mut sets = Vec::new();
-    for (i, (name, &oid)) in cols.iter().zip(oids.iter()).enumerate() {
-        if oid == BYTEA_OID {
+    for (i, (name, &kind)) in cols.iter().zip(kinds.iter()).enumerate() {
+        if matches!(kind, MyColKind::PgBytea | MyColKind::RawBytes) {
             let var = format!("@apitap_{i}");
             names.push(var.clone());
             sets.push(format!("{} = UNHEX({var})", my_ident(name)));
@@ -1268,35 +1267,44 @@ fn state_upsert_sql(
     )
 }
 
-/// MySQL SQL literal for a residue value, typed by OID.
-fn my_literal(cell: &Cell, oid: u32) -> Result<String> {
+/// MySQL SQL literal for a residue value, typed by `MyColKind`.
+fn my_literal(cell: &Cell, kind: MyColKind) -> Result<String> {
     let Cell::Text(t) = cell else {
         return Ok("NULL".into());
     };
-    Ok(match oid {
-        BYTEA_OID => format!(
+    Ok(match kind {
+        MyColKind::PgBytea => format!(
             "UNHEX('{}')",
             std::str::from_utf8(bytea_hex(t)?)
                 .map_err(|_| Error::Transfer("log_based: non-UTF8 bytea hex".into()))?
         ),
-        BOOL_OID => (if &t[..] == b"t" { "1" } else { "0" }).into(),
-        TIMESTAMPTZ_OID | TIMETZ_OID => {
+        MyColKind::RawBytes => {
+            // Hex literal `X'...'` works in both binary string context and
+            // BIT(n) numeric WHERE context without lossy UTF-8 decoding.
+            let mut buf = Vec::with_capacity(t.len() * 2 + 3);
+            buf.extend_from_slice(b"X'");
+            raw_bytes_hex(t, &mut buf);
+            buf.push(b'\'');
+            String::from_utf8(buf).expect("uppercase hex literal is ASCII")
+        }
+        MyColKind::Bool => (if &t[..] == b"t" { "1" } else { "0" }).into(),
+        MyColKind::UtcOffset => {
             let s = strip_utc_offset(t)?;
             format!("'{}'", sql_lit(&String::from_utf8_lossy(s)))
         }
-        _ => format!("'{}'", sql_lit(&String::from_utf8_lossy(t))),
+        MyColKind::Plain => format!("'{}'", sql_lit(&String::from_utf8_lossy(t))),
     })
 }
 
-fn key_pred(pk_cols: &[String], key: &[Vec<u8>], pk_oids: &[u32]) -> Result<String> {
+fn key_pred(pk_cols: &[String], key: &[Vec<u8>], pk_kinds: &[MyColKind]) -> Result<String> {
     Ok(pk_cols
         .iter()
-        .zip(key.iter().zip(pk_oids.iter()))
-        .map(|(c, (v, &oid))| {
+        .zip(key.iter().zip(pk_kinds.iter()))
+        .map(|(c, (v, &kind))| {
             Ok(format!(
                 "{} = {}",
                 my_ident(c),
-                my_literal(&Cell::Text(bytes::Bytes::from(v.clone())), oid)?
+                my_literal(&Cell::Text(bytes::Bytes::from(v.clone())), kind)?
             ))
         })
         .collect::<Result<Vec<_>>>()?
@@ -1850,7 +1858,7 @@ mod tests {
     }
 
     /// B315: MySQL binlog TIMESTAMP / TIMESTAMP(6) cells carry a trailing `+00`
-    /// UTC offset. `effective_my_oids` + `render_my_row` / `render_my_key` /
+    /// UTC offset. `effective_my_kinds` + `render_my_row` / `render_my_key` /
     /// `my_literal` / `key_pred` must strip `+00` strictly by column type
     /// (covering normal values, fractional fsp=6, NULL, zero `0000-00-00 00:00:00`,
     /// primary keys, and non-UTC source instants encoded as UTC epoch in binlog),
@@ -1906,10 +1914,19 @@ mod tests {
         let layout = Layout::from_mysql("app.events", &sc, &["id".into(), "ts".into()]).unwrap();
         // Raw OIDs remain all-zero (so dest_pg keeps recognizing raw-byte MySQL streams).
         assert_eq!(layout.oids(), &[0, 0, 0, 0, 0]);
-        let eff = effective_my_oids(&layout);
-        assert_eq!(eff, vec![0, TIMESTAMPTZ_OID, TIMESTAMPTZ_OID, 0, 0]);
-        let pk_oids: Vec<u32> = layout.key_idx().iter().map(|&i| eff[i]).collect();
-        assert_eq!(pk_oids, vec![0, TIMESTAMPTZ_OID]);
+        let eff = effective_my_kinds(&layout);
+        assert_eq!(
+            eff,
+            vec![
+                MyColKind::Plain,
+                MyColKind::UtcOffset,
+                MyColKind::UtcOffset,
+                MyColKind::Plain,
+                MyColKind::Plain
+            ]
+        );
+        let pk_kinds: Vec<MyColKind> = layout.key_idx().iter().map(|&i| eff[i]).collect();
+        assert_eq!(pk_kinds, vec![MyColKind::Plain, MyColKind::UtcOffset]);
 
         // Also verify kinds-only fallback when `sc.cols` is empty.
         let mut sc_kinds_only = sc.clone();
@@ -1917,8 +1934,14 @@ mod tests {
         let layout_k =
             Layout::from_mysql("app.events", &sc_kinds_only, &["id".into(), "ts".into()]).unwrap();
         assert_eq!(
-            effective_my_oids(&layout_k),
-            vec![0, TIMESTAMPTZ_OID, TIMESTAMPTZ_OID, 0, 0]
+            effective_my_kinds(&layout_k),
+            vec![
+                MyColKind::Plain,
+                MyColKind::UtcOffset,
+                MyColKind::UtcOffset,
+                MyColKind::Plain,
+                MyColKind::Plain
+            ]
         );
 
         // Decode real binlog WRITE_ROWS_V2 (event kind 30) with:
@@ -2026,8 +2049,8 @@ mod tests {
 
         // Render DELETE / UPDATE key load (`render_my_key`) for composite PK (id, ts).
         let mut key_tsv = Vec::new();
-        render_my_key(&[b"1", b"2026-12-28 12:30:45+00"], &pk_oids, &mut key_tsv).unwrap();
-        render_my_key(&[b"2", b"0000-00-00 00:00:00+00"], &pk_oids, &mut key_tsv).unwrap();
+        render_my_key(&[b"1", b"2026-12-28 12:30:45+00"], &pk_kinds, &mut key_tsv).unwrap();
+        render_my_key(&[b"2", b"0000-00-00 00:00:00+00"], &pk_kinds, &mut key_tsv).unwrap();
         assert_eq!(
             String::from_utf8(key_tsv).unwrap(),
             "1\t2026-12-28 12:30:45\n2\t0000-00-00 00:00:00\n"
@@ -2035,32 +2058,32 @@ mod tests {
 
         // Residue SQL literals & WHERE predicates (`my_literal` / `key_pred`):
         assert_eq!(
-            my_literal(&Cell::Text(Bytes::from_static(b"2026-12-28 12:30:45.123456+00")), TIMESTAMPTZ_OID).unwrap(),
+            my_literal(&Cell::Text(Bytes::from_static(b"2026-12-28 12:30:45.123456+00")), MyColKind::UtcOffset).unwrap(),
             "'2026-12-28 12:30:45.123456'"
         );
         assert_eq!(
-            my_literal(&Cell::Text(Bytes::from_static(b"0000-00-00 00:00:00+00")), TIMESTAMPTZ_OID).unwrap(),
+            my_literal(&Cell::Text(Bytes::from_static(b"0000-00-00 00:00:00+00")), MyColKind::UtcOffset).unwrap(),
             "'0000-00-00 00:00:00'"
         );
         assert_eq!(
-            my_literal(&Cell::Null, TIMESTAMPTZ_OID).unwrap(),
+            my_literal(&Cell::Null, MyColKind::UtcOffset).unwrap(),
             "NULL"
         );
         // Text column ending in `+00` must keep `+00` verbatim in literals AND keys!
         assert_eq!(
-            my_literal(&Cell::Text(Bytes::from_static(b"2026-12-28 12:30:45+00")), 0).unwrap(),
+            my_literal(&Cell::Text(Bytes::from_static(b"2026-12-28 12:30:45+00")), MyColKind::Plain).unwrap(),
             "'2026-12-28 12:30:45+00'"
         );
         let pred = key_pred(
             &["id".into(), "ts".into()],
             &[b"1".to_vec(), b"2026-12-28 12:30:45+00".to_vec()],
-            &pk_oids,
+            &pk_kinds,
         )
         .unwrap();
         assert_eq!(pred, "`id` = '1' AND `ts` = '2026-12-28 12:30:45'");
 
         // Also test composite PK with (id, ts6, note) where note ends in "+00".
-        let pk_mixed_oids = vec![0, TIMESTAMPTZ_OID, 0];
+        let pk_mixed_kinds = vec![MyColKind::Plain, MyColKind::UtcOffset, MyColKind::Plain];
         let pred_mixed = key_pred(
             &["id".into(), "ts6".into(), "note".into()],
             &[
@@ -2068,13 +2091,424 @@ mod tests {
                 b"2026-12-28 12:30:45.123456+00".to_vec(),
                 b"tag+00".to_vec(),
             ],
-            &pk_mixed_oids,
+            &pk_mixed_kinds,
         )
         .unwrap();
         assert_eq!(
             pred_mixed,
             "`id` = '1' AND `ts6` = '2026-12-28 12:30:45.123456' AND `note` = 'tag+00'"
         );
+    }
+
+    #[test]
+    fn b336_mysql_binlog_binary_columns_render_as_hex_and_unhex_load_sql() {
+        use crate::plan::ColumnPlan;
+        use crate::wire::mybinlog::{
+            parse_rows, ColCharset, ColDef, TableMap, TableSchema, MT_BIT, MT_BLOB, MT_LONG_BLOB,
+            MT_MEDIUM_BLOB, MT_STRING, MT_TINY_BLOB, MT_VARCHAR,
+        };
+
+        let mk_col = |name: &str, udt: &str, native_ddl: &str| ColumnPlan {
+            name: name.into(),
+            nullable: name != "pk",
+            int_pk: name == "pk",
+            native_ddl: Some(native_ddl.into()),
+            udt: udt.into(),
+            precision: None,
+            scale: None,
+            base: None,
+        };
+        let sc = TableSchema {
+            names: vec![
+                "pk".into(),
+                "vb".into(),
+                "bl".into(),
+                "tb".into(),
+                "mb".into(),
+                "lb".into(),
+                "b8".into(),
+                "b12".into(),
+                "txt".into(),
+            ],
+            kinds: vec![
+                Some((MT_STRING, Some(MT_STRING))),
+                Some((MT_VARCHAR, None)),
+                Some((MT_BLOB, None)),
+                Some((MT_TINY_BLOB, None)),
+                Some((MT_MEDIUM_BLOB, None)),
+                Some((MT_LONG_BLOB, None)),
+                Some((MT_BIT, None)),
+                Some((MT_BIT, None)),
+                Some((MT_VARCHAR, None)),
+            ],
+            binaries: vec![true, false, false, false, false, false, false, false, false],
+            key: vec![true, false, false, false, false, false, false, false, false],
+            unsigned: vec![false; 9],
+            labels: vec![None; 9],
+            charsets: vec![
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::RawBytes,
+                ColCharset::Utf8,
+            ],
+            cols: vec![
+                mk_col("pk", "binary", "binary(16)"),
+                mk_col("vb", "varbinary", "varbinary(64)"),
+                mk_col("bl", "blob", "blob"),
+                mk_col("tb", "tinyblob", "tinyblob"),
+                mk_col("mb", "mediumblob", "mediumblob"),
+                mk_col("lb", "longblob", "longblob"),
+                mk_col("b8", "bit", "bit(8)"),
+                mk_col("b12", "bit", "bit(12)"),
+                mk_col("txt", "varchar", "varchar(64)"),
+            ],
+        };
+        let layout = Layout::from_mysql("app.bins", &sc, &["pk".into()]).unwrap();
+        assert_eq!(layout.oids(), &[0; 9]);
+
+        let eff = effective_my_kinds(&layout);
+        assert_eq!(
+            eff,
+            vec![
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::RawBytes,
+                MyColKind::Plain,
+            ]
+        );
+        let pk_kinds: Vec<MyColKind> = layout.key_idx().iter().map(|&i| eff[i]).collect();
+        assert_eq!(pk_kinds, vec![MyColKind::RawBytes]);
+
+        let map = TableMap {
+            table_id: 7,
+            db: "app".into(),
+            table: "bins".into(),
+            col_names: None,
+            raw_charset_tlv: None,
+            cols: vec![
+                ColDef {
+                    kind: MT_STRING,
+                    meta: (0xFEu16 << 8) | 16,
+                    nullable: false,
+                    unsigned: false,
+                    binary: true,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_VARCHAR,
+                    meta: 64,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_BLOB,
+                    meta: 2,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_TINY_BLOB,
+                    meta: 1,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_MEDIUM_BLOB,
+                    meta: 3,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_LONG_BLOB,
+                    meta: 4,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_BIT,
+                    meta: 0x0001,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_BIT,
+                    meta: 0x0401,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::RawBytes,
+                },
+                ColDef {
+                    kind: MT_VARCHAR,
+                    meta: 64,
+                    nullable: true,
+                    unsigned: false,
+                    binary: false,
+                    labels: None,
+                    charset: ColCharset::Utf8,
+                },
+            ],
+        };
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[7, 0, 0, 0, 0, 0]); // table_id = 7
+        body.extend_from_slice(&[0, 0]); // flags
+        body.extend_from_slice(&[2, 0]); // extra_data_len = 2
+        body.push(9); // ncols
+        body.extend_from_slice(&[0xFF, 0x01]); // columns-present bitmap (9 bits)
+        body.extend_from_slice(&[0x20, 0x00]); // NULL bitmap: col 5 (lb) is NULL
+        // pk: 13 wire bytes (trailing 3 x 0x00 stripped by MySQL, re-padded to 16)
+        let pk_wire: [u8; 13] = [
+            0x00, 0xE9, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+        ];
+        body.push(pk_wire.len() as u8);
+        body.extend_from_slice(&pk_wire);
+        // vb: varbinary x'00E9FF01'
+        let vb = [0x00u8, 0xE9, 0xFF, 0x01];
+        body.push(vb.len() as u8);
+        body.extend_from_slice(&vb);
+        // bl: blob b"\x4142"
+        let bl = b"\\x4142";
+        body.extend_from_slice(&(bl.len() as u16).to_le_bytes());
+        body.extend_from_slice(bl);
+        // tb: tinyblob b"\N"
+        let tb = b"\\N";
+        body.push(tb.len() as u8);
+        body.extend_from_slice(tb);
+        // mb: mediumblob b""
+        body.extend_from_slice(&[0, 0, 0]);
+        // lb: NULL (no payload)
+        // b8: BIT(8) = 0x05
+        body.push(0x05);
+        // b12: BIT(12) = 0x0AAA
+        body.extend_from_slice(&[0x0A, 0xAA]);
+        // txt: VARCHAR "\x4142+00"
+        let txt = b"\\x4142+00";
+        body.push(txt.len() as u8);
+        body.extend_from_slice(txt);
+
+        let ev = parse_rows(&body, 30, &map).expect("decode binary WRITE_ROWS_V2");
+        assert_eq!(ev.rows.len(), 1);
+        let row = ev.rows[0].1.as_ref().unwrap();
+
+        let mut row_tsv = Vec::new();
+        render_my_row(row, &eff, &mut row_tsv).unwrap();
+        let row_str = std::str::from_utf8(&row_tsv).expect("row TSV must be valid ASCII UTF-8");
+        assert_eq!(
+            row_str,
+            "00E9FF0102030405060708090A000000\t00E9FF01\t5C7834313432\t5C4E\t\t\\N\t05\t0AAA\t\\\\x4142+00\n"
+        );
+
+        let mut key_tsv = Vec::new();
+        render_my_key(&row_key_refs(row, layout.key_idx()), &pk_kinds, &mut key_tsv).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&key_tsv).unwrap(),
+            "00E9FF0102030405060708090A000000\n"
+        );
+
+        let sql = load_sql(42, "_ap_up", layout.cols(), &eff);
+        assert_eq!(
+            sql,
+            "LOAD DATA LOCAL INFILE 'apitap:42' INTO TABLE _ap_up \
+             CHARACTER SET utf8mb4 \
+             FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' \
+             LINES TERMINATED BY '\\n' \
+             (@apitap_0, @apitap_1, @apitap_2, @apitap_3, @apitap_4, @apitap_5, @apitap_6, @apitap_7, `txt`) \
+             SET `pk` = UNHEX(@apitap_0), `vb` = UNHEX(@apitap_1), `bl` = UNHEX(@apitap_2), \
+             `tb` = UNHEX(@apitap_3), `mb` = UNHEX(@apitap_4), `lb` = UNHEX(@apitap_5), \
+             `b8` = UNHEX(@apitap_6), `b12` = UNHEX(@apitap_7)"
+        );
+    }
+
+    #[test]
+    fn b336_mysql_binary_residue_literals_and_key_pred_preserve_bytes_without_lossy_utf8() {
+        use bytes::Bytes;
+        let pk16 = vec![
+            0x00u8, 0xE9, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(&[0x00, 0xE9, 0xFF, 0x01])), MyColKind::RawBytes).unwrap(),
+            "X'00E9FF01'"
+        );
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(b"\\x4142")), MyColKind::RawBytes).unwrap(),
+            "X'5C7834313432'"
+        );
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(b"")), MyColKind::RawBytes).unwrap(),
+            "X''"
+        );
+        assert_eq!(my_literal(&Cell::Null, MyColKind::RawBytes).unwrap(), "NULL");
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(&[0x05])), MyColKind::RawBytes).unwrap(),
+            "X'05'"
+        );
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(&[0x0A, 0xAA])), MyColKind::RawBytes).unwrap(),
+            "X'0AAA'"
+        );
+
+        let pred = key_pred(
+            &["pk".into(), "b12".into()],
+            &[pk16, vec![0x0A, 0xAA]],
+            &[MyColKind::RawBytes, MyColKind::RawBytes],
+        )
+        .unwrap();
+        assert_eq!(
+            pred,
+            "`pk` = X'00E9FF0102030405060708090A000000' AND `b12` = X'0AAA'"
+        );
+    }
+
+    #[test]
+    fn b336_postgres_bytea_cdc_to_mysql_regression_guard() {
+        use crate::wire::pgoutput::{CellR, Relation, RelationCol, Tuple};
+        use bytes::Bytes;
+
+        let rel = Relation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "pg_bin".into(),
+            replica_identity: b'd',
+            cols: vec![
+                RelationCol { key: true, name: "id".into(), type_oid: 23, type_mod: -1 },
+                RelationCol { key: false, name: "raw".into(), type_oid: BYTEA_OID, type_mod: -1 },
+                RelationCol { key: false, name: "flag".into(), type_oid: BOOL_OID, type_mod: -1 },
+                RelationCol { key: false, name: "ts".into(), type_oid: TIMESTAMPTZ_OID, type_mod: -1 },
+                RelationCol { key: false, name: "note".into(), type_oid: 25, type_mod: -1 },
+            ],
+        };
+        let keys = HashMap::from([("public.pg_bin".into(), vec!["id".into()])]);
+        let layout = Layout::from_relation(&rel, &keys).unwrap().unwrap();
+        let eff = effective_my_kinds(&layout);
+        assert_eq!(
+            eff,
+            vec![
+                MyColKind::Plain,
+                MyColKind::PgBytea,
+                MyColKind::Bool,
+                MyColKind::UtcOffset,
+                MyColKind::Plain,
+            ]
+        );
+
+        let parts: [&[u8]; 5] = [b"7", b"\\x00ff", b"t", b"2026-12-28 12:00:00+00", b"hi"];
+        let mut buf = Vec::new();
+        let mut cells = Vec::new();
+        for p in parts {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(p);
+            cells.push(CellR::Text(off, p.len() as u32));
+        }
+        let row = Tuple::from_shared(Bytes::from(buf), cells);
+        let mut out = Vec::new();
+        render_my_row(&row, &eff, &mut out).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            "7\t00ff\t1\t2026-12-28 12:00:00\thi\n"
+        );
+        assert_eq!(
+            load_sql(9, "_ap_up", layout.cols(), &eff),
+            "LOAD DATA LOCAL INFILE 'apitap:9' INTO TABLE _ap_up \
+             CHARACTER SET utf8mb4 \
+             FIELDS TERMINATED BY '\\t' ESCAPED BY '\\\\' \
+             LINES TERMINATED BY '\\n' \
+             (`id`, @apitap_1, `flag`, `ts`, `note`) SET `raw` = UNHEX(@apitap_1)"
+        );
+        assert_eq!(
+            my_literal(&Cell::Text(Bytes::from_static(b"\\x00ff")), MyColKind::PgBytea).unwrap(),
+            "UNHEX('00ff')"
+        );
+        assert!(my_literal(&Cell::Text(Bytes::from_static(b"00ff")), MyColKind::PgBytea).is_err());
+    }
+
+    #[test]
+    fn b336_char_varchar_binary_collation_stays_text() {
+        use crate::plan::ColumnPlan;
+        use crate::wire::mybinlog::{ColCharset, TableSchema, MT_BLOB, MT_STRING, MT_VARCHAR};
+
+        let mk_col = |name: &str, udt: &str, ddl: &str| ColumnPlan {
+            name: name.into(),
+            nullable: name != "pk",
+            int_pk: name == "pk",
+            native_ddl: Some(ddl.into()),
+            udt: udt.into(),
+            precision: None,
+            scale: None,
+            base: None,
+        };
+        let sc = TableSchema {
+            names: vec!["pk".into(), "c_bin".into(), "vc_bin".into(), "t_bin".into()],
+            kinds: vec![
+                Some((MT_STRING, Some(MT_STRING))),
+                Some((MT_STRING, Some(MT_STRING))),
+                Some((MT_VARCHAR, None)),
+                Some((MT_BLOB, None)),
+            ],
+            binaries: vec![true, false, false, false],
+            key: vec![true, false, false, false],
+            unsigned: vec![false; 4],
+            labels: vec![None; 4],
+            charsets: vec![
+                ColCharset::RawBytes,
+                ColCharset::Utf8,
+                ColCharset::Latin1,
+                ColCharset::Utf8,
+            ],
+            cols: vec![
+                mk_col("pk", "binary", "binary(16)"),
+                mk_col("c_bin", "char", "char(10) collate utf8mb4_bin"),
+                mk_col("vc_bin", "varchar", "varchar(64) collate latin1_bin"),
+                mk_col("t_bin", "text", "text collate utf8mb4_bin"),
+            ],
+        };
+        let layout = Layout::from_mysql("app.coll", &sc, &["pk".into()]).unwrap();
+        let eff = effective_my_kinds(&layout);
+        assert_eq!(
+            eff,
+            vec![
+                MyColKind::RawBytes,
+                MyColKind::Plain,
+                MyColKind::Plain,
+                MyColKind::Plain,
+            ]
+        );
+        let sql = load_sql(1, "_ap_up", layout.cols(), &eff);
+        assert!(sql.contains("`pk` = UNHEX(@apitap_0)"), "{sql}");
+        assert!(!sql.contains("c_bin` = UNHEX"), "{sql}");
+        assert!(!sql.contains("vc_bin` = UNHEX"), "{sql}");
+        assert!(!sql.contains("t_bin` = UNHEX"), "{sql}");
     }
 
     #[test]
