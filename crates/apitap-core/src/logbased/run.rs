@@ -6321,9 +6321,89 @@ pub(crate) fn publication_missing_member_error(
     ))
 }
 
+fn create_publication_sql(
+    publication: &str,
+    qualified_tables: &[&str],
+    viaroot: bool,
+    gencols: bool,
+) -> String {
+    let list = qualified_tables
+        .iter()
+        .map(|q| format!("ONLY {}", quote_table(q)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let with = match (viaroot, gencols) {
+        (true, true) => {
+            " WITH (publish_via_partition_root = true, publish_generated_columns = stored)"
+        }
+        (true, false) => " WITH (publish_via_partition_root = true)",
+        (false, _) => "",
+    };
+    format!(
+        "CREATE PUBLICATION {} FOR TABLE {list}{with}",
+        quote_ident(publication)
+    )
+}
+
+/// Refuse silently recreating a missing Postgres publication when this pipeline
+/// already has saved CDC state (`drained` non-empty) (B128).
+///
+/// Returns `None` when `drained` is empty (fresh bootstrap or re-bootstrap),
+/// allowing `ensure_publication` to execute `CREATE PUBLICATION` normally.
+pub(crate) fn publication_missing_with_state_error(
+    publication: &str,
+    qualified_tables: &[&str],
+    drained: &[&str],
+    viaroot: bool,
+    gencols: bool,
+    is_bq_changelog: bool,
+) -> Option<Error> {
+    if drained.is_empty() {
+        return None;
+    }
+    let drained_tables = drained.join(", ");
+    if is_bq_changelog {
+        return Some(Error::Transfer(format!(
+            "log_based: Postgres publication {publication} is missing, but this pipeline \
+             already has saved CDC state for {drained_tables} — refusing to silently \
+             recreate it because changes made while the publication was gone (or in-flight \
+             transactions on Postgres 18) would be skipped. Your existing changelog history \
+             in BigQuery is safe and untouched. Do not run Resync or re-bootstrap, because \
+             re-bootstrapping replaces the existing change history. Remove the affected \
+             table(s) via Edit if other tables should continue, or create a new pipeline \
+             pointing to another BigQuery dataset to continue tracking {drained_tables}."
+        )));
+    }
+    // Keep the two slice lifetimes separate (no `&[&str]` unification across
+    // distinct anonymous lifetimes).
+    let create_sql = if qualified_tables.is_empty() {
+        create_publication_sql(publication, drained, viaroot, gencols)
+    } else {
+        create_publication_sql(publication, qualified_tables, viaroot, gencols)
+    };
+    let extra_opts_note = if !viaroot || gencols {
+        ""
+    } else {
+        " (also include publish_generated_columns = stored if used)"
+    };
+    Some(Error::Transfer(format!(
+        "log_based: Postgres publication {publication} is missing, but this pipeline already \
+         has saved CDC state for {drained_tables} — refusing to silently recreate it because \
+         changes made while the publication was gone (or in-flight transactions on Postgres 18) \
+         would be skipped. Recovery: \
+         Step 1: Pause the pipeline FIRST. \
+         Step 2: Recreate publication {publication} on the source: `{create_sql}`{extra_opts_note}. \
+         Step 3: Wait for any source transactions that were already open when the publication was recreated to finish. \
+         Step 4: Resync every table in this slot ({drained_tables}) — or use Resync all where available (ClickHouse/Iceberg). \
+         Step 5: Resume the pipeline."
+    )))
+}
+
 /// Create the publication carrying EVERY member, or — when it already
 /// exists — verify each member's MEMBERSHIP and re-add the missing (a
 /// dropped-and-recreated source table silently leaves its publication).
+/// A missing publication when any member has STATE (`drained`) is refused
+/// instead of silently recreated (B128).
 /// A missing member that has STATE (`drained`) is refused instead: its
 /// changes since it left were never published, and the DROP that removed it
 /// emitted nothing. Re-added and drained on, the destination kept the old
@@ -6356,21 +6436,21 @@ pub(crate) async fn ensure_publication(
             .map(|v| v >= 130_000)
             .unwrap_or(false);
     if exists.is_none() {
-        let list = qualified_tables
-            .iter()
-            .map(|q| format!("ONLY {}", quote_table(q)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let with = match (viaroot, gencols) {
-            (true, true) => {
-                " WITH (publish_via_partition_root = true, publish_generated_columns = stored)"
-            }
-            (true, false) => " WITH (publish_via_partition_root = true)",
-            (false, _) => "",
-        };
-        sqlx::query(&format!(
-            "CREATE PUBLICATION {} FOR TABLE {list}{with}",
-            quote_ident(publication)
+        if let Some(err) = publication_missing_with_state_error(
+            publication,
+            qualified_tables,
+            drained,
+            viaroot,
+            gencols,
+            is_bq_changelog,
+        ) {
+            return Err(err);
+        }
+        sqlx::query(&create_publication_sql(
+            publication,
+            qualified_tables,
+            viaroot,
+            gencols,
         ))
         .execute(src)
         .await
@@ -8179,5 +8259,104 @@ mod tests {
             let got = ev.lock().unwrap().clone();
             assert_eq!(got, vec!["finish_1", "clear_fail_2", "drop_slot"]);
         });
+    }
+
+    #[test]
+    fn publication_missing_with_state_refuses_non_changelog_with_ordered_steps() {
+        let err = publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders", "public.items"],
+            &["public.orders", "public.items"],
+            true,
+            false,
+            false,
+        )
+        .expect("missing publication with saved state must be refused");
+        assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("apitap_pub_1"), "{msg}");
+        assert!(msg.contains("public.orders, public.items"), "{msg}");
+        assert!(msg.contains("Postgres 18"), "{msg}");
+        assert!(
+            msg.contains(
+                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"orders\", ONLY \"public\".\"items\" WITH (publish_via_partition_root = true)"
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("publish_generated_columns = stored"), "{msg}");
+        assert!(
+            msg.contains("Resync all where available (ClickHouse/Iceberg)"),
+            "{msg}"
+        );
+        let p1 = msg.find("Step 1: Pause the pipeline FIRST.").expect("Step 1");
+        let p2 = msg.find("Step 2: Recreate publication apitap_pub_1").expect("Step 2");
+        let p3 = msg.find("Step 3: Wait for any source transactions").expect("Step 3");
+        let p4 = msg
+            .find("Step 4: Resync every table in this slot (public.orders, public.items)")
+            .expect("Step 4");
+        let p5 = msg.find("Step 5: Resume the pipeline.").expect("Step 5");
+        assert!(p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5, "{msg}");
+
+        let gen_err = publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &["public.orders"],
+            true,
+            true,
+            false,
+        )
+        .expect("missing publication with gencols and saved state must be refused");
+        let gm = gen_err.to_string();
+        assert!(
+            gm.contains(
+                "CREATE PUBLICATION \"apitap_pub_1\" FOR TABLE ONLY \"public\".\"orders\" WITH (publish_via_partition_root = true, publish_generated_columns = stored)"
+            ),
+            "{gm}"
+        );
+    }
+
+    #[test]
+    fn publication_missing_with_state_bq_changelog_uses_safe_history_message() {
+        let err = publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &["public.orders"],
+            true,
+            false,
+            true,
+        )
+        .expect("missing publication with saved state must be refused for BQ changelog");
+        assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("safe"), "{msg}");
+        assert!(msg.contains("BigQuery"), "{msg}");
+        assert!(msg.contains("replaces the existing change history"), "{msg}");
+        assert!(msg.contains("another BigQuery dataset"), "{msg}");
+        assert!(msg.contains("Edit"), "{msg}");
+        assert!(msg.contains("public.orders"), "{msg}");
+        assert!(!msg.contains("_apitap_state"), "{msg}");
+        assert!(!msg.contains("Step 4: Resync"), "{msg}");
+    }
+
+    #[test]
+    fn publication_missing_with_state_allows_fresh_bootstrap_when_drained_empty() {
+        assert!(publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &[],
+            true,
+            false,
+            false,
+        )
+        .is_none());
+        assert!(publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &[],
+            true,
+            true,
+            true,
+        )
+        .is_none());
     }
 }
