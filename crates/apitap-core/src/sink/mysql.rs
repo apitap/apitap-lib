@@ -1016,7 +1016,7 @@ impl MySqlSink {
     async fn release(&self) {
         let a = self.announced.lock().expect("announcement").take();
         if let Some(a) = a {
-            if let Err(a) = crate::guard::release(&self.guard(), a).await {
+            if let Err(a) = crate::guard::release_or_exit(&self.guard(), a).await {
                 a.abandon();
             }
         }
@@ -1940,7 +1940,7 @@ impl crate::sink::Sink for MySqlSink {
     }
 
     async fn discard(&self) -> Result<()> {
-        let r = self.drop_artifact(&self.staging).await;
+        let r = crate::shutdown::timeout_reserved(std::time::Duration::from_millis(2500), self.drop_artifact(&self.staging)).await.unwrap_or_else(|()| Err(Error::Transfer("discard staging: timed out during shutdown".into())));
         self.release().await;
         r
     }
@@ -2160,14 +2160,16 @@ impl MySqlLoader {
     /// the best effort is strictly better than none and a bounded wait is
     /// strictly better than an abort that hangs.
     async fn kill_statement(&self) -> std::result::Result<(), String> {
+        let limit = if crate::shutdown::process_exit_requested() { crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(1500), crate::shutdown::EXIT_MARKER_RESERVE) } else { KILL_TIMEOUT };
+        if limit.is_zero() { return Err("exit budget exhausted".into()); }
         let sql = format!("KILL QUERY {}", self.conn_id);
         let fut = async {
             let mut conn = self.pool.get_conn().await.map_err(|e| e.to_string())?;
             conn.query_drop(sql).await.map_err(|e| e.to_string())
         };
-        match tokio::time::timeout(KILL_TIMEOUT, fut).await {
+        match tokio::time::timeout(limit, fut).await {
             Ok(r) => r,
-            Err(_) => Err(format!("no answer in {}s", KILL_TIMEOUT.as_secs())),
+            Err(_) => Err(format!("no answer in {}ms", limit.as_millis())),
         }
     }
 }
@@ -2195,7 +2197,8 @@ impl Loader for MySqlLoader {
         while !rem.is_empty() {
             let n = rem.len().min(INFILE_WIRE_SLICE);
             let chunk = rem.split_to(n);
-            if self.tx.send(Msg::Buf(chunk)).await.is_err() {
+            let sent = crate::shutdown::race_exit(self.tx.send(Msg::Buf(chunk))).await.map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+            if sent.is_err() {
                 return Err(self.ended().await);
             }
         }
@@ -2261,7 +2264,11 @@ impl Loader for MySqlLoader {
             .lock()
             .expect("infile registry")
             .remove(&self.id);
-        let joined = self.join.join().await;
+        let joined = if crate::shutdown::process_exit_requested() {
+            self.join.join_or_abort(crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(1500), crate::shutdown::EXIT_MARKER_RESERVE)).await
+        } else {
+            self.join.join().await
+        };
         if std::env::var_os("APITAP_DEBUG").is_some() {
             eprintln!("[mysql loader {}] {killed}; join: {joined:?}", self.id);
         }

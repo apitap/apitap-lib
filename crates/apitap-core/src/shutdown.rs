@@ -88,6 +88,9 @@ static PROCESS_EXIT: AtomicBool = AtomicBool::new(false);
 /// grace period for the host/agent closing heartbeat).
 pub(crate) const PROCESS_EXIT_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(7500);
+/// Reserved inside [`PROCESS_EXIT_BUDGET`] (7.5s) for final marker/lock release.
+pub(crate) const EXIT_MARKER_RESERVE: std::time::Duration =
+    std::time::Duration::from_millis(500);
 /// Wall-clock instant when [`request_process_exit`] first fired. Stored under
 /// a `Mutex` (resettable in `#[cfg(test)]`) and populated strictly BEFORE
 /// `PROCESS_EXIT.store(true, Release)`.
@@ -189,13 +192,42 @@ pub fn process_exit_requested() -> bool {
 /// exit has not been requested yet, and `Duration::ZERO` once the shared 7.5s
 /// budget has elapsed.
 pub(crate) fn exit_remaining(cap: std::time::Duration) -> std::time::Duration {
-    let at = *PROCESS_EXIT_AT.lock().unwrap_or_else(|e| e.into_inner());
-    match at {
-        Some(start) => PROCESS_EXIT_BUDGET
-            .saturating_sub(start.elapsed())
-            .min(cap),
+    exit_remaining_reserved(cap, std::time::Duration::ZERO)
+}
+
+/// Remaining time within [`PROCESS_EXIT_BUDGET`] minus `reserve`, capped at `cap` (or `cap` off exit).
+pub(crate) fn exit_remaining_reserved(
+    cap: std::time::Duration,
+    reserve: std::time::Duration,
+) -> std::time::Duration {
+    match *PROCESS_EXIT_AT.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(start) => PROCESS_EXIT_BUDGET.saturating_sub(reserve).saturating_sub(start.elapsed()).min(cap),
         None => cap,
     }
+}
+
+/// Race `fut` against [`wait_process_exit`] (`biased;`).
+pub(crate) async fn race_exit<T>(fut: impl std::future::Future<Output = T>) -> std::result::Result<T, ()> {
+    tokio::select! { biased; _ = wait_process_exit() => Err(()), v = fut => Ok(v) }
+}
+
+/// Await `fut` normally when `!process_exit_requested()`, or within `exit_remaining_reserved(cap, reserve)` on exit.
+pub(crate) async fn timeout_on_exit<T>(
+    cap: std::time::Duration,
+    reserve: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, ()> {
+    if !process_exit_requested() { return Ok(fut.await); }
+    let rem = exit_remaining_reserved(cap, reserve);
+    if rem.is_zero() { return Err(()); }
+    tokio::time::timeout(rem, fut).await.map_err(|_| ())
+}
+
+pub(crate) async fn timeout_reserved<T>(
+    cap: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, ()> {
+    timeout_on_exit(cap, EXIT_MARKER_RESERVE, fut).await
 }
 
 #[cfg(test)]
@@ -762,5 +794,32 @@ pub(crate) mod tests {
             exit_remaining(std::time::Duration::from_secs(4)),
             std::time::Duration::ZERO
         );
+    }
+
+    #[test]
+    fn exit_remaining_reserved_preserves_non_exit_and_reserves_marker_window() {
+        let _guard = ProcessExitTestGuard::acquire();
+        let ten = std::time::Duration::from_secs(10);
+        let cap = std::time::Duration::from_millis(2500);
+        assert_eq!(exit_remaining(ten), ten);
+        assert_eq!(exit_remaining_reserved(ten, EXIT_MARKER_RESERVE), ten);
+
+        request_process_exit();
+        assert!(exit_remaining(ten) <= PROCESS_EXIT_BUDGET);
+        assert!(exit_remaining_reserved(ten, EXIT_MARKER_RESERVE) <= PROCESS_EXIT_BUDGET - EXIT_MARKER_RESERVE);
+
+        let now = std::time::Instant::now();
+        set_process_exit_at_for_test(now - std::time::Duration::from_millis(6800));
+        let reserved = exit_remaining_reserved(cap, EXIT_MARKER_RESERVE);
+        assert!(reserved <= std::time::Duration::from_millis(250), "got {reserved:?}");
+        assert!(exit_remaining(PROCESS_EXIT_BUDGET) >= std::time::Duration::from_millis(500));
+
+        set_process_exit_at_for_test(now - std::time::Duration::from_millis(7100));
+        assert_eq!(exit_remaining_reserved(cap, EXIT_MARKER_RESERVE), std::time::Duration::ZERO);
+        assert!(exit_remaining(PROCESS_EXIT_BUDGET) > std::time::Duration::ZERO);
+
+        set_process_exit_at_for_test(now - std::time::Duration::from_millis(7600));
+        assert_eq!(exit_remaining(cap), std::time::Duration::ZERO);
+        assert_eq!(exit_remaining_reserved(cap, EXIT_MARKER_RESERVE), std::time::Duration::ZERO);
     }
 }

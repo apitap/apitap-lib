@@ -292,6 +292,10 @@ impl ChGuard {
             .unwrap_or_default()
     }
 
+    fn drop_sql(&self, raw: &str) -> String {
+        if self.on_cluster.is_some() { format!("DROP TABLE IF EXISTS {}{} SYNC", ch_ident(raw), self.oc()) } else { format!("DROP TABLE IF EXISTS {}", ch_ident(raw)) }
+    }
+
     /// Kill every unfinished mutation of `table` that reads `scratch`.
     ///
     /// A replica window's DELETE joins against its run's key table, and a
@@ -414,15 +418,7 @@ impl crate::guard::GuardStore for ChGuard {
     }
 
     async fn drop_object(&self, raw: &str) -> Result<()> {
-        let sql = if self.on_cluster.is_some() {
-            format!("DROP TABLE IF EXISTS {}{} SYNC", ch_ident(raw), self.oc())
-        } else {
-            format!("DROP TABLE IF EXISTS {}", ch_ident(raw))
-        };
-        drop_own(&self.ch, &sql)
-            .await
-            .map(|_| ())
-            .map_err(|e| Error::Transfer(format!("drop {raw}: {e}")))
+        drop_own_maybe_exit(&self.ch, &self.drop_sql(raw), crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO).await.map(|_| ()).map_err(|e| Error::Transfer(format!("drop {raw}: {e}")))
     }
 
     async fn lease_get(&self, key: &str, token: &str) -> Result<Option<crate::lease::Lease>> {
@@ -659,12 +655,12 @@ impl ChConn {
     /// mode they never do, and a silently doubled change history is worse
     /// than a failed run that the next schedule repeats safely.
     pub(crate) async fn exec(&self, query: &str) -> Result<String> {
-        self.exec_inner(query, &[]).await.map(|(b, _)| b)
+        self.exec_inner(query, &[], None).await.map(|(b, _)| b)
     }
 
     /// `exec` with extra settings on the URL.
     pub(crate) async fn exec_with(&self, query: &str, settings: &[(&str, &str)]) -> Result<String> {
-        self.exec_inner(query, settings).await.map(|(b, _)| b)
+        self.exec_inner(query, settings, None).await.map(|(b, _)| b)
     }
 
     /// `exec_with`, answering how many rows the statement WROTE, from the
@@ -675,7 +671,7 @@ impl ChConn {
         query: &str,
         settings: &[(&str, &str)],
     ) -> Result<Option<u64>> {
-        self.exec_inner(query, settings).await.map(|(_, w)| w)
+        self.exec_inner(query, settings, None).await.map(|(_, w)| w)
     }
 
     /// A read the server itself refuses to let write (`readonly=2` still
@@ -779,27 +775,20 @@ impl ChConn {
         }
     }
 
-    async fn exec_inner(
-        &self,
-        query: &str,
-        settings: &[(&str, &str)],
-    ) -> Result<(String, Option<u64>)> {
+    pub(crate) async fn exec_timeout(&self, query: &str, timeout: std::time::Duration) -> Result<String> {
+        self.exec_inner(query, &[], Some(timeout)).await.map(|(b, _)| b)
+    }
+
+    async fn exec_inner(&self, query: &str, settings: &[(&str, &str)], timeout: Option<std::time::Duration>) -> Result<(String, Option<u64>)> {
         // Four attempts over ~7s of backoff: long enough for a rolling
         // restart or a failover to finish, short enough that a genuinely
         // down cluster still fails the run rather than hanging the schedule.
         const BACKOFF_MS: [u64; 3] = [500, 2000, 4500];
         let mut attempt = 0usize;
         loop {
-            let sent = self
-                .client
-                .post(&self.base)
-                .basic_auth(&self.user, Some(&self.password))
-                .query(&self.params("")[..4])
-                .query(&Self::PINNED)
-                .query(settings)
-                .body(query.to_string())
-                .send()
-                .await;
+            let mut req = self.client.post(&self.base).basic_auth(&self.user, Some(&self.password)).query(&self.params("")[..4]).query(&Self::PINNED).query(settings).body(query.to_string());
+            if let Some(t) = timeout { req = req.timeout(t); }
+            let sent = req.send().await;
             // A connect error is the only transport failure that PROVES the
             // statement did not run. A timeout does not: `exec` carries
             // mutations — EXCHANGE TABLES, ATTACH PARTITION, DELETE, the
@@ -808,8 +797,7 @@ impl ChConn {
             // identical from here. Repeating an EXCHANGE that actually
             // succeeded swaps the tables BACK; repeating an ATTACH duplicates
             // every row. Neither would raise anything.
-            if matches!(&sent, Err(e) if e.is_connect()) && attempt < BACKOFF_MS.len() {
-                tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt])).await;
+            if matches!(&sent, Err(e) if e.is_connect()) && attempt < BACKOFF_MS.len() && !crate::shutdown::process_exit_requested() && crate::shutdown::race_exit(tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]))).await.is_ok() {
                 attempt += 1;
                 continue;
             }
@@ -846,8 +834,7 @@ impl ChConn {
             // change nothing and still retry on all three.
             let is_read = settings.iter().any(|(k, _)| *k == "readonly");
             let outcome_unknown = from_proxy_5xx && !is_read && status.as_u16() != 503;
-            if from_proxy_5xx && !outcome_unknown && attempt < BACKOFF_MS.len() {
-                tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt])).await;
+            if from_proxy_5xx && !outcome_unknown && attempt < BACKOFF_MS.len() && !crate::shutdown::process_exit_requested() && crate::shutdown::race_exit(tokio::time::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]))).await.is_ok() {
                 attempt += 1;
                 continue;
             }
@@ -1406,7 +1393,7 @@ impl ChSink {
     async fn release(&self) {
         let a = self.announced.lock().expect("announcement").take();
         if let Some(a) = a {
-            if let Err(a) = crate::guard::release(&self.guard(), a).await {
+            if let Err(a) = crate::guard::release_or_exit(&self.guard(), a).await {
                 a.abandon();
             }
         }
@@ -1489,12 +1476,8 @@ impl ChSink {
     /// for the next run's scan to name rather than failing a run that
     /// landed (or, for an append, re-landing it).
     async fn drop_staging_after_publish(&self) {
-        if let Err(e) = drop_own(
-            &self.ch,
-            &format!("DROP TABLE IF EXISTS {}", self.staging_t),
-        )
-        .await
-        {
+        let sql = format!("DROP TABLE IF EXISTS {}", self.staging_t);
+        if let Err(e) = drop_own_maybe_exit(&self.ch, &sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await {
             crate::progress::warn(&format!(
                 "clickhouse: published, but dropping {} failed ({e}); the next run of \
                  this table will name it — drop it by hand (a table over \
@@ -2099,6 +2082,16 @@ fn replace_losses(
 /// setting is a query-level override on current servers (verified on 24.8:
 /// 1 refuses, 0 drops); a server or profile that refuses the SETTING gets the
 /// plain DROP, exactly as before.
+pub(crate) async fn drop_own_maybe_exit(ch: &ChConn, sql: &str, cap: std::time::Duration, reserve: std::time::Duration) -> Result<String> {
+    if !crate::shutdown::process_exit_requested() { return drop_own(ch, sql).await; }
+    let rem = crate::shutdown::exit_remaining_reserved(cap, reserve);
+    if rem.is_zero() { return Err(Error::Transfer("exit budget exhausted".into())); }
+    match ch.exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem).await {
+        Err(e) if setting_refused(&e.to_string()) => ch.exec_timeout(sql, rem).await,
+        r => r,
+    }
+}
+
 pub(crate) async fn drop_own(ch: &ChConn, sql: &str) -> Result<String> {
     match ch
         .exec(&format!("{sql} SETTINGS max_table_size_to_drop = 0"))
@@ -2756,6 +2749,7 @@ impl crate::sink::Sink for ChSink {
     async fn discard(&self) -> Result<()> {
         use crate::guard::GuardStore;
         let mut first_err = None;
+        let exit_dl = crate::shutdown::process_exit_requested().then(|| tokio::time::Instant::now() + crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2500), crate::shutdown::EXIT_MARKER_RESERVE));
         for a in [
             crate::naming::Artifact::Staging,
             crate::naming::Artifact::New,
@@ -2766,7 +2760,15 @@ impl crate::sink::Sink for ChSink {
                 crate::naming::ROOMY,
                 &self.run,
             );
-            if let Err(e) = self.guard().drop_object(&name).await {
+            let g = self.guard();
+            let res = if let Some(dl) = exit_dl {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() { first_err.get_or_insert_with(|| Error::Transfer("discard staging: timed out during shutdown".into())); break; }
+                drop_own_maybe_exit(&self.ch, &g.drop_sql(&name), rem, std::time::Duration::ZERO).await.map(|_| ())
+            } else {
+                g.drop_object(&name).await
+            };
+            if let Err(e) = res {
                 first_err.get_or_insert(e);
             }
         }
@@ -2943,11 +2945,8 @@ impl ChSink {
                                 self.staging_t, self.final_t
                             ))
                             .await?;
-                        let _ = drop_own(
-                            &self.ch,
-                            &format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t),
-                        )
-                        .await;
+                        let sql = format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t);
+                        let _ = drop_own_maybe_exit(&self.ch, &sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await;
                     }
                 } else if self.ddl.engine.is_some() {
                     // The final table needs the USER's engine, so a name swap with
@@ -3085,7 +3084,8 @@ impl ChSink {
                         // silent skips, which is worse than a leftover. If the
                         // drop does fail, the next run refuses and names the
                         // object rather than collecting it on a guess.
-                        let _ = drop_own(&self.ch, &format!("DROP TABLE {tmp}{oc}")).await;
+                        let sql = format!("DROP TABLE {tmp}{oc}");
+                        let _ = drop_own_maybe_exit(&self.ch, &sql, std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE).await;
                     }
                 } else if flipped || publish_empty_missing {
                     // Atomic claim (M-11): fails with TABLE_ALREADY_EXISTS when
@@ -3791,7 +3791,8 @@ impl ChHttpLoader {
             buf,
             back: self.back_tx.clone(),
         });
-        if self.tx.send(Msg::Buf(chunk)).await.is_err() {
+        let sent = crate::shutdown::race_exit(self.tx.send(Msg::Buf(chunk))).await.map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        if sent.is_err() {
             return Err(Self::real_error(&mut self.join).await);
         }
         Ok(())
@@ -3818,7 +3819,7 @@ impl ChHttpLoader {
     async fn abort(self, cause: Error) -> Error {
         let Self { tx, mut join, .. } = self;
         drop(tx);
-        let _ = join.join().await;
+        let _ = join.join_or_abort_on_exit(std::time::Duration::from_millis(1000)).await;
         cause
     }
 }

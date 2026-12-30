@@ -82,6 +82,9 @@ pub(crate) struct Walsender {
     /// The socket's descriptor (-1 off Unix): a read-lane connection sizes
     /// its receive buffer after the startup exchange ([`crate::rcvbuf`]).
     fd: i32,
+    host: String,
+    port: u16,
+    cancel_key: Option<(i32, i32)>,
 }
 
 /// The CopyBoth read half, scanned synchronously over one owned window
@@ -1001,6 +1004,47 @@ fn parse_pg_size(s: &str) -> Option<u64> {
     Some((n * mult) as u64)
 }
 
+pub(crate) fn parse_backend_key_data(msg: &[u8]) -> Option<(i32, i32)> {
+    Some((
+        i32::from_be_bytes(msg.get(0..4)?.try_into().ok()?),
+        i32::from_be_bytes(msg.get(4..8)?.try_into().ok()?),
+    ))
+}
+
+pub(crate) fn encode_cancel_request(pid: i32, secret: i32) -> [u8; 16] {
+    let mut pkt = [0u8; 16];
+    pkt[0..4].copy_from_slice(&16u32.to_be_bytes());
+    pkt[4..8].copy_from_slice(&80_877_102u32.to_be_bytes());
+    pkt[8..12].copy_from_slice(&pid.to_be_bytes());
+    pkt[12..16].copy_from_slice(&secret.to_be_bytes());
+    pkt
+}
+
+pub(crate) async fn send_cancel_request(host: &str, port: u16, pid: i32, secret: i32) {
+    use tokio::io::AsyncWriteExt as _;
+    let pkt = encode_cancel_request(pid, secret);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        let mut tcp = TcpStream::connect((host, port)).await.ok()?;
+        tcp.write_all(&pkt).await.ok()?;
+        tcp.flush().await.ok()
+    })
+    .await;
+}
+
+pub(crate) fn spawn_cancel_request(host: String, port: u16, pid: i32, secret: i32) {
+    tokio::spawn(async move { send_cancel_request(&host, port, pid, secret).await; });
+}
+
+pub(crate) fn spawn_pg_cancel_backend(pool: sqlx::PgPool, pid: i32) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sqlx::query("SELECT pg_cancel_backend($1)").bind(pid).execute(&pool),
+        )
+        .await;
+    });
+}
+
 impl Walsender {
     /// Open a `replication=database` session and authenticate.
     ///
@@ -1194,6 +1238,15 @@ impl Walsender {
         self.fd
     }
 
+    pub(crate) fn cancel_key(&self) -> Option<(i32, i32)> {
+        self.cancel_key
+    }
+
+    pub(crate) fn cancel_target(&self) -> Option<(String, u16, i32, i32)> {
+        let (pid, secret) = self.cancel_key()?;
+        Some((self.host.clone(), self.port, pid, secret))
+    }
+
     /// Connect, TLS and startup (auth included) under one deadline. None of
     /// them had one: a server that accepted the socket and then stalled (a
     /// pooler queue, an auth hook) parked the run forever — keepalive only
@@ -1327,6 +1380,9 @@ impl Walsender {
             stream_binary: false,
             reported: 0,
             fd,
+            host: ci.host.clone(),
+            port: ci.port,
+            cancel_key: None,
         };
         ws.startup(&ci, options, replication, bare).await?;
         Ok(ws)
@@ -1503,7 +1559,12 @@ impl Walsender {
                         }
                     }
                 }
-                b'S' | b'K' | b'N' => {} // ParameterStatus / BackendKeyData / Notice
+                b'K' => {
+                    if let Some(key) = parse_backend_key_data(&msg) {
+                        self.cancel_key = Some(key);
+                    }
+                }
+                b'S' | b'N' => {} // ParameterStatus / Notice
                 b'Z' => {
                     // ReadyForQuery — but when the exchange was SCRAM,
                     // reaching here is not authentication. AuthenticationOk
@@ -3048,6 +3109,38 @@ mod tests {
                 scan.short_read,
                 "a single 500 B TLS record followed by Pending must keep short_read=true"
             );
+        });
+    }
+
+    #[test]
+    fn encode_cancel_request_and_backend_key_data_wire_format() {
+        let pkt = super::encode_cancel_request(12345, 0x0102_0304);
+        assert_eq!(&pkt[0..4], &16u32.to_be_bytes());
+        assert_eq!(&pkt[4..8], &80_877_102u32.to_be_bytes());
+        assert_eq!(&pkt[8..12], &12345i32.to_be_bytes());
+        assert_eq!(&pkt[12..16], &0x0102_0304i32.to_be_bytes());
+
+        let neg = super::encode_cancel_request(-42, -999_999);
+        assert_eq!(&neg[8..12], &(-42i32).to_be_bytes());
+        assert_eq!(&neg[12..16], &(-999_999i32).to_be_bytes());
+
+        assert_eq!(super::parse_backend_key_data(&neg[8..16]), Some((-42, -999_999)));
+        assert_eq!(super::parse_backend_key_data(&neg[8..15]), None);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            use tokio::io::AsyncReadExt as _;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 16];
+                sock.read_exact(&mut buf).await.unwrap();
+                buf
+            });
+            super::send_cancel_request("127.0.0.1", port, 4242, -99).await;
+            let got = srv.await.unwrap();
+            assert_eq!(got, super::encode_cancel_request(4242, -99));
         });
     }
 }

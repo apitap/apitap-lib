@@ -726,6 +726,7 @@ type BeforeReleaseHook = Box<
 /// (c) release destination marker -> (d) best-effort run-id file cleanup.
 pub(crate) struct BootstrapCtrl {
     cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
     fenced_reason: std::sync::Mutex<Option<String>>,
     iceberg_epoch: std::sync::Mutex<Option<crate::ice_marker::EpochLease>>,
     group_markers: std::sync::Mutex<Option<std::sync::Arc<crate::sink::iceberg::GroupMarkerHandle>>>,
@@ -738,6 +739,7 @@ impl BootstrapCtrl {
     pub(crate) fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
             fenced_reason: std::sync::Mutex::new(None),
             iceberg_epoch: std::sync::Mutex::new(None),
             group_markers: std::sync::Mutex::new(None),
@@ -754,6 +756,7 @@ impl BootstrapCtrl {
     {
         std::sync::Arc::new(Self {
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
             fenced_reason: std::sync::Mutex::new(None),
             iceberg_epoch: std::sync::Mutex::new(None),
             group_markers: std::sync::Mutex::new(None),
@@ -837,6 +840,18 @@ impl BootstrapCtrl {
     pub(crate) fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() { return; }
+            tokio::select! { biased; _ = crate::shutdown::wait_process_exit() => return, _ = notified => {} }
+            if self.is_cancelled() { return; }
+        }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -924,6 +939,13 @@ where
     await_with_shutdown_grace_reserved(fut, grace, std::time::Duration::ZERO).await
 }
 
+async fn race_cancel<T>(bootstrap: &Option<std::sync::Arc<BootstrapCtrl>>, fut: impl Future<Output = Result<T>>) -> Result<T> {
+    match bootstrap {
+        Some(c) => { tokio::select! { biased; _ = c.wait_cancelled() => Err(c.cancel_error()), r = fut => r } }
+        None => crate::shutdown::race_exit(fut).await.unwrap_or_else(|()| Err(bootstrap_exit_error())),
+    }
+}
+
 /// The whole transfer, once: probe → negotiate → stage → fan out → count → swap.
 /// `started` is taken by the caller BEFORE connecting, so `elapsed_ms` includes
 /// connection time (as the report always has). Borrows the source so a multi-table
@@ -952,11 +974,13 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             if ctrl.is_cancelled() {
                 return Err(ctrl.cancel_error());
             }
+        } else if crate::shutdown::process_exit_requested() {
+            return Err(bootstrap_exit_error());
         }
         Ok(())
     };
     check_bootstrap_cancel()?;
-    let mut plan = src.probe(table).await?;
+    let mut plan = race_cancel(&bootstrap, src.probe(table)).await?;
     // An incremental run auto-picks only a single-column key (D6); a replace
     // still splits its read on any lone integer key column.
     // A source may name its own split column (ClickHouse: the leading
@@ -1132,9 +1156,11 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
         } else {
             1
         };
-        let stmts = src
-            .span_stmts(table, &plan, &lane, want, delta.as_ref())
-            .await?;
+        let stmts = race_cancel(
+            &bootstrap,
+            src.span_stmts(table, &plan, &lane, want, delta.as_ref()),
+        )
+        .await?;
         check_bootstrap_cancel()?;
         let used = resolve(stmts.len()).min(stmts.len()).max(1);
         // One crew per set: `Pipes::open` aborts the already-open loaders if
@@ -1336,6 +1362,10 @@ where
 {
     use futures::stream::{FuturesUnordered, StreamExt};
 
+    if crate::shutdown::process_exit_requested() {
+        return Err(bootstrap_exit_error());
+    }
+    let exited = |table: String| TableResult { table, rows: 0, elapsed_ms: 0, parallel: 0, error: Some(bootstrap_exit_error().to_string()) };
     // Largest first; unknown (-1) sorts largest of all.
     jobs.sort_by_key(|j| std::cmp::Reverse(if j.est_rows < 0 { i64::MAX } else { j.est_rows }));
     // The progress row counter spans the whole run, so its denominator must
@@ -1366,8 +1396,10 @@ where
             } else {
                 profile.table_pipe_cap
             };
+            if crate::shutdown::process_exit_requested() { return exited(job.table); }
             let desired = desired_pipes(job.est_rows, budget, per_table_cap);
-            let mut grant = Grant::acquire(sem, desired).await;
+            let Ok(mut grant) = crate::shutdown::race_exit(Grant::acquire(sem, desired)).await else { return exited(job.table); };
+            if crate::shutdown::process_exit_requested() { return exited(job.table); }
             let granted = grant.count;
 
             let started = std::time::Instant::now();
@@ -2157,6 +2189,85 @@ mod tests {
             )
             .await;
             assert_eq!(timed_out, Err(()));
+        });
+    }
+
+    struct ExitBulkLoader;
+
+    impl crate::sink::Loader for ExitBulkLoader {
+        async fn send(&mut self, _buf: Vec<u8>) -> crate::error::Result<()> { Ok(()) }
+        async fn finish(self) -> crate::error::Result<u64> { Ok(1) }
+        async fn abort(self, cause: crate::error::Error) -> crate::error::Error { cause }
+    }
+
+    struct ExitBulkSource;
+
+    impl crate::source::Source for ExitBulkSource {
+        async fn probe(&self, _table: &str) -> crate::error::Result<crate::plan::TablePlan> {
+            Ok(crate::plan::TablePlan { engine: "test", cols: Vec::new(), cursor: None, pk_cols: Vec::new(), cursor_col: None, pg_rel: None })
+        }
+        async fn catalog(&self, _s: Option<&str>, _t: Option<&[String]>) -> crate::error::Result<Vec<(String, i64)>> { Ok(Vec::new()) }
+        fn cursor_quoted(&self, _udt: &str) -> crate::error::Result<bool> { Ok(false) }
+        fn can_produce(&self, _plan: &crate::plan::TablePlan, format: super::WireFormat) -> bool { format == super::WireFormat::PgCopyBinary }
+        fn plan_lane(&self, _plan: &crate::plan::TablePlan, format: super::WireFormat) -> crate::plan::Lane {
+            crate::plan::Lane { format, cols: Vec::new(), raw_frames: false, push_where: None }
+        }
+        async fn span_stmts(&self, _t: &str, _p: &crate::plan::TablePlan, _l: &crate::plan::Lane, _w: usize, _d: Option<&super::Delta>) -> crate::error::Result<Vec<String>> {
+            Ok(vec!["SELECT 1".into()])
+        }
+        async fn run_workers<L: crate::sink::Loader>(&self, _p: &crate::plan::TablePlan, _l: &crate::plan::Lane, stmts: Vec<String>, pipes: crate::pipe::Pipes<L>, _c: usize) -> crate::error::Result<u64> {
+            struct Body;
+            impl<L: crate::sink::Loader> crate::pipe::PipeBody<L> for Body {
+                async fn run(self, pipe: &mut crate::pipe::Pipe<L>, spans: crate::pipe::Spans) -> crate::error::Result<crate::pipe::Rows> {
+                    let _ = spans.next()?;
+                    pipe.send(vec![1]).await?;
+                    crate::shutdown::request_process_exit();
+                    spans.wait_cancelled().await;
+                    Err(spans.cancel_error())
+                }
+            }
+            pipes.run_inline(stmts, Body).await
+        }
+    }
+
+    struct ExitBulkSink {
+        finalized: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        discarded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::sink::Sink for ExitBulkSink {
+        type Loader = ExitBulkLoader;
+        fn accepts(&self) -> &[super::WireFormat] { &[super::WireFormat::PgCopyBinary] }
+        fn pipe_residency(_mode: crate::Mode) -> crate::sink::PipeResidency { crate::sink::PipeResidency::STREAMING }
+        async fn prepare(&mut self, _p: &crate::plan::TablePlan, _l: &crate::plan::Lane, _d: bool, _m: crate::Mode) -> crate::error::Result<()> { Ok(()) }
+        async fn loader(&self) -> crate::error::Result<ExitBulkLoader> { Ok(ExitBulkLoader) }
+        async fn rows_staged(&self, loaded: u64) -> crate::error::Result<u64> { Ok(loaded) }
+        async fn finalize(&self, _rows: u64, _mode: crate::Mode) -> crate::error::Result<()> {
+            self.finalized.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn discard(&self) -> crate::error::Result<()> {
+            self.discarded.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bulk_run_process_exit_skips_finalize_and_calls_discard() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let finalized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let discarded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sink = ExitBulkSink { finalized: finalized.clone(), discarded: discarded.clone() };
+            let profile = super::Profile { auto_parallel: |_| 1, span_mult: 1, table_pipe_cap: 1 };
+            let opts = crate::TransferOptions::default();
+            let err = super::run(&ExitBulkSource, sink, "t", &opts, &profile, 64 << 10, 1, |n| n, std::time::Instant::now(), "src", None)
+                .await
+                .expect_err("process exit must abort bulk transfer");
+            assert_eq!(err.to_string(), format!("transfer: {}", super::BOOTSTRAP_EXIT_ERR));
+            assert!(!finalized.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(discarded.load(std::sync::atomic::Ordering::SeqCst));
         });
     }
 }

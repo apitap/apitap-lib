@@ -32,6 +32,7 @@ use crate::{
 /// One set's failure latch. `claim` is its ONLY writer.
 pub(crate) struct Latch {
     failed: AtomicBool,
+    notify: tokio::sync::Notify,
     bootstrap: Option<Arc<crate::pipeline::BootstrapCtrl>>,
 }
 
@@ -43,19 +44,21 @@ impl Latch {
     fn with_bootstrap(bootstrap: Option<Arc<crate::pipeline::BootstrapCtrl>>) -> Arc<Self> {
         Arc::new(Self {
             failed: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
             bootstrap,
         })
     }
 
     fn is_set(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+            || crate::shutdown::process_exit_requested()
             || self.bootstrap.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
     fn cancel_error(&self) -> Error {
         if let Some(reason) = self.bootstrap.as_ref().and_then(|c| c.fenced_reason()) {
             Error::Fenced(reason)
-        } else if self.bootstrap.is_some() && crate::shutdown::process_exit_requested() {
+        } else if crate::shutdown::process_exit_requested() {
             crate::pipeline::bootstrap_exit_error()
         } else {
             cancelled()
@@ -64,9 +67,27 @@ impl Latch {
 
     /// true for exactly ONE caller per set: the task whose error is THE error.
     fn claim(&self) -> bool {
-        self.failed
+        let won = self
+            .failed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+            .is_ok();
+        self.notify.notify_waiters();
+        won
+    }
+
+    /// Race `fut` against cancellation (`self` or `BootstrapCtrl` or process exit).
+    pub(crate) async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_set() { return; }
+            match self.bootstrap.as_ref() {
+                Some(c) => { tokio::select! { biased; _ = c.wait_cancelled() => return, _ = notified => {} } }
+                None => { tokio::select! { biased; _ = crate::shutdown::wait_process_exit() => return, _ = notified => {} } }
+            }
+            if self.is_set() { return; }
+        }
     }
 }
 
@@ -100,6 +121,18 @@ impl Spans {
             return Err(self.latch.cancel_error());
         }
         Ok(self.q.lock().unwrap().pop_front())
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.latch.is_set()
+    }
+
+    pub(crate) fn cancel_error(&self) -> Error {
+        self.latch.cancel_error()
+    }
+
+    pub(crate) async fn wait_cancelled(&self) {
+        self.latch.wait_cancelled().await;
     }
 
     #[cfg(test)]
@@ -333,6 +366,23 @@ impl<T> JoinOnce<T> {
             None => None,
         }
     }
+
+    pub(crate) async fn join_or_abort(&mut self, limit: std::time::Duration) -> Option<std::result::Result<T, tokio::task::JoinError>> {
+        let mut h = self.h.take()?;
+        if !limit.is_zero() {
+            if let Ok(r) = tokio::time::timeout(limit, &mut h).await { return Some(r); }
+        }
+        h.abort();
+        Some(h.await)
+    }
+
+    pub(crate) async fn join_or_abort_on_exit(&mut self, cap: std::time::Duration) -> Option<std::result::Result<T, tokio::task::JoinError>> {
+        if crate::shutdown::process_exit_requested() {
+            self.join_or_abort(crate::shutdown::exit_remaining_reserved(cap, crate::shutdown::EXIT_MARKER_RESERVE)).await
+        } else {
+            self.join().await
+        }
+    }
 }
 
 /// `PendingJob` derives `Debug` and holds one of these, so the handle stays
@@ -377,7 +427,8 @@ pub(crate) trait SpanBody: Send {
 
 async fn drive_span<T: SpanBody>(body: T, spans: Spans, latch: Arc<Latch>) -> Outcome {
     match AssertUnwindSafe(body.run(spans)).catch_unwind().await {
-        Ok(Ok(n)) => Outcome::Done(n),
+        Ok(Ok(n)) if !latch.is_set() => Outcome::Done(n),
+        Ok(Ok(_)) => Outcome::Cancelled,
         Ok(Err(e)) => {
             if latch.claim() {
                 Outcome::Cause(e)
@@ -446,6 +497,7 @@ async fn join_all(mut set: tokio::task::JoinSet<Outcome>, latch: &Latch) -> Resu
         (Some(e), _, _) => Err(e),
         (None, Some(e), _) => Err(e),
         (None, None, true) => Err(latch.cancel_error()),
+        (None, None, false) if latch.is_set() => Err(latch.cancel_error()),
         (None, None, false) => Ok(rows),
     }
 }
@@ -579,9 +631,9 @@ impl<L: Loader> Pipes<L> {
         let Pipes { pipes, latch } = self;
         let spans = Spans::new(stmts, latch.clone());
         match pipes.into_iter().next().unwrap().drive(body, spans).await {
-            Outcome::Done(n) => Ok(n),
+            Outcome::Done(n) if !latch.is_set() => Ok(n),
+            Outcome::Done(_) | Outcome::Cancelled => Err(latch.cancel_error()),
             Outcome::Cause(e) => Err(e),
-            Outcome::Cancelled => Err(latch.cancel_error()),
         }
     }
 }
@@ -1939,6 +1991,120 @@ fn production() { tokio::spawn(async {}); }
             let aborts = abort_events(&log);
             assert_eq!(aborts.len(), 2, "every loader must abort: {:?}", drain(&log));
             assert_eq!(finish_count(&log), 0, "no loader may finish on exit");
+        });
+    }
+
+    #[test]
+    fn latch_wait_cancelled_wakes_on_claim_bootstrap_and_process_exit() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let l_pre = Latch::new();
+            assert!(l_pre.claim());
+            tokio::time::timeout(Duration::from_secs(1), l_pre.wait_cancelled()).await.unwrap();
+
+            let l_conc = Latch::new();
+            let l_bg = l_conc.clone();
+            let t = tokio::spawn(async move { l_bg.wait_cancelled().await });
+            tokio::task::yield_now().await;
+            assert!(!t.is_finished());
+            assert!(l_conc.claim());
+            tokio::time::timeout(Duration::from_secs(1), t).await.unwrap().unwrap();
+
+            let ctrl = crate::pipeline::BootstrapCtrl::new();
+            let lb_pre = Latch::with_bootstrap(Some(ctrl.clone()));
+            ctrl.cancel();
+            tokio::time::timeout(Duration::from_secs(1), lb_pre.wait_cancelled()).await.unwrap();
+
+            let ctrl2 = crate::pipeline::BootstrapCtrl::new();
+            let lb_conc = Latch::with_bootstrap(Some(ctrl2.clone()));
+            let lb_bg = lb_conc.clone();
+            let t2 = tokio::spawn(async move { lb_bg.wait_cancelled().await });
+            tokio::task::yield_now().await;
+            assert!(!t2.is_finished());
+            ctrl2.cancel();
+            tokio::time::timeout(Duration::from_secs(1), t2).await.unwrap().unwrap();
+
+            let le = Latch::new();
+            let le_bg = le.clone();
+            let t3 = tokio::spawn(async move { le_bg.wait_cancelled().await });
+            tokio::task::yield_now().await;
+            assert!(!t3.is_finished());
+            crate::shutdown::request_process_exit();
+            tokio::time::timeout(Duration::from_secs(1), t3).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), le.wait_cancelled()).await.unwrap();
+        });
+    }
+
+    struct PostLastRowWaitBody {
+        sent: Arc<tokio::sync::Notify>,
+    }
+
+    impl PipeBody<FakeLoader> for PostLastRowWaitBody {
+        async fn run(self, pipe: &mut Pipe<FakeLoader>, spans: Spans) -> Result<Rows> {
+            pipe.send(vec![7]).await?;
+            self.sent.notify_one();
+            spans.wait_cancelled().await;
+            Err(spans.cancel_error())
+        }
+    }
+
+    #[test]
+    fn cancelled_reader_after_last_row_never_finishes_or_publishes() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // (a) sibling failure claim()
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let next_id = AtomicUsize::new(0);
+            let sent = Arc::new(tokio::sync::Notify::new());
+            let pipes = Pipes::open(2, || {
+                let id = next_id.fetch_add(1, SeqCst);
+                let log = log.clone();
+                async move { Ok(FakeLoader::new(id, log).finish_rows(1)) }
+            }).await.unwrap();
+            let latch = pipes.latch.clone();
+            let wait_sent = sent.clone();
+            let task = tokio::spawn(pipes.run(vec!["s0".into(), "s1".into()], move |_| PostLastRowWaitBody { sent: wait_sent.clone() }));
+            sent.notified().await;
+            assert!(latch.claim());
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(finish_count(&log), 0);
+            assert_eq!(abort_events(&log).len(), 2);
+        });
+        // (b) BootstrapCtrl::cancel()
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sent = Arc::new(tokio::sync::Notify::new());
+            let ctrl = crate::pipeline::BootstrapCtrl::new();
+            let pipes = Pipes::open_with_bootstrap(1, Some(ctrl.clone()), || {
+                let log = log.clone();
+                async move { Ok(FakeLoader::new(0, log).finish_rows(1)) }
+            }).await.unwrap();
+            let wait_sent = sent.clone();
+            let task = tokio::spawn(pipes.run_inline(vec!["s0".into()], PostLastRowWaitBody { sent: wait_sent }));
+            sent.notified().await;
+            ctrl.cancel();
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(finish_count(&log), 0);
+            assert_eq!(abort_events(&log).len(), 1);
+        });
+        // (c) request_process_exit() on bulk Pipes::open
+        rt.block_on(async {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sent = Arc::new(tokio::sync::Notify::new());
+            let pipes = Pipes::open(1, || {
+                let log = log.clone();
+                async move { Ok(FakeLoader::new(0, log).finish_rows(1)) }
+            }).await.unwrap();
+            let wait_sent = sent.clone();
+            let task = tokio::spawn(pipes.run_inline(vec!["s0".into()], PostLastRowWaitBody { sent: wait_sent }));
+            sent.notified().await;
+            crate::shutdown::request_process_exit();
+            let err = task.await.unwrap().unwrap_err();
+            assert_eq!(err.to_string(), format!("transfer: {}", crate::pipeline::BOOTSTRAP_EXIT_ERR));
+            assert_eq!(finish_count(&log), 0);
+            assert_eq!(abort_events(&log).len(), 1);
         });
     }
 }

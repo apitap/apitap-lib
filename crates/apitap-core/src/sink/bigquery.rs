@@ -3112,6 +3112,7 @@ pub(crate) struct BqLoader {
     /// is ever dropped while its job can still run.
     pending_jobs: std::collections::VecDeque<PendingJob>,
     mode: BqLoaderMode,
+    quiesce_incomplete: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// PUT one zero-copy [`bytes::Bytes`] chunk at `offset` against an already-opened
@@ -3214,6 +3215,7 @@ impl BqLoader {
         slot: Arc<SharedBqWriter>,
         ncols: usize,
         pg_budget: usize,
+        quiesce_incomplete: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             conn,
@@ -3227,6 +3229,7 @@ impl BqLoader {
                 released_slot: false,
                 claimed_slot: false,
             }),
+            quiesce_incomplete,
         }
     }
 
@@ -3240,6 +3243,7 @@ impl BqLoader {
         csv_null_marker: bool,
         cursor: Option<(usize, bool)>,
         shared_wm: Arc<std::sync::Mutex<Option<String>>>,
+        quiesce_incomplete: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let mut job_config = base_config.clone();
         job_config["configuration"]["load"]["destinationTable"]["tableId"] = json!(staging_table);
@@ -3248,6 +3252,7 @@ impl BqLoader {
         Ok(Self {
             conn,
             pending_jobs: std::collections::VecDeque::new(),
+            quiesce_incomplete,
             mode: BqLoaderMode::Csv(Box::new(CsvLoaderState {
                 job_config,
                 staging_table,
@@ -3666,15 +3671,20 @@ impl BqLoader {
                 }
             }
         }
+        let exit_dl = crate::shutdown::process_exit_requested().then(|| tokio::time::Instant::now() + crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2000), crate::shutdown::EXIT_MARKER_RESERVE));
         // Sealed files' jobs may already have committed into STAGING — harmless,
         // staging never reaches the final table on a failed run and the caller's
         // discard drops it. What must NOT happen is a job outliving `discard`
         // and re-creating a dropped table (CREATE_IF_NEEDED), so every job is
         // cancelled and then awaited to DONE before this returns.
+        if exit_dl.is_some() {
+            for p in &self.pending_jobs { p.stop.store(true, std::sync::atomic::Ordering::SeqCst); }
+        }
         for mut p in std::mem::take(&mut self.pending_jobs) {
             // No new job for the file from here on (a retry after a
             // transient failure would start one this cancel never saw).
             p.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut incomplete = false;
             let (id, location) = p.job.lock().expect("job lock").clone();
             if !id.is_empty() {
                 let loc = location
@@ -3682,42 +3692,41 @@ impl BqLoader {
                     .map(|l| format!("?location={}", crate::sink::s3::enc_seg(l)))
                     .unwrap_or_default();
                 // best effort: jobs.cancel is asynchronous and may not stop a load job
-                let _ = self
-                    .conn
-                    .api(
-                        reqwest::Method::POST,
-                        format!(
-                            "{}/projects/{}/jobs/{}/cancel{loc}",
-                            self.conn.api_base(),
-                            self.conn.project,
-                            id
-                        ),
-                        None,
-                    )
-                    .await;
+                if opt_deadline(exit_dl, self.conn.api(reqwest::Method::POST, format!("{}/projects/{}/jobs/{}/cancel{loc}", self.conn.api_base(), self.conn.project, id), None)).await.is_err() { incomplete = true; }
             }
             // MANDATORY: return only once the job is TERMINAL (DONE, succeeded
             // or failed), so discard deletes a table no job can re-create.
-            let _ = p.handle.join().await;
+            if let Some(dl) = exit_dl {
+                let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                if matches!(p.handle.join_or_abort(rem).await, Some(Err(je)) if je.is_cancelled()) { incomplete = true; }
+            } else {
+                let _ = p.handle.join().await;
+            }
             // One extra poll: a transient error in the background task, or a
             // task aborted with the runtime, must not leave the end unproven.
             // The file's job as it stands now (a retry or just-finished POST may
             // have installed an id between the cancel and the join).
             let (id, location) = p.job.lock().expect("job lock").clone();
             if !id.is_empty() {
-                let _ = self.conn.poll_job(&id, location.as_deref()).await;
+                if !matches!(opt_deadline(exit_dl, self.conn.poll_job(&id, location.as_deref())).await, Ok(Ok(_))) && exit_dl.is_some() { incomplete = true; }
             }
+            if incomplete { self.quiesce_incomplete.store(true, std::sync::atomic::Ordering::Release); }
         }
         // Cancel the resumable session (CSV lane) so BigQuery DISCARDS the partial
         // upload — never finalize it into a load job.
         if let BqLoaderMode::Csv(csv) = &mut self.mode {
             if let Some(uri) = csv.session_uri.take() {
-                if let Ok(token) = self.conn.bearer().await {
-                    let _ = self.conn.client.delete(uri).bearer_auth(token).send().await;
-                }
+                let _ = opt_deadline(exit_dl, async { if let Ok(token) = self.conn.bearer().await { let _ = self.conn.client.delete(uri).bearer_auth(token).send().await; } }).await;
             }
         }
     }
+}
+
+async fn opt_deadline<T>(dl: Option<tokio::time::Instant>, fut: impl std::future::Future<Output = T>) -> std::result::Result<T, ()> {
+    let Some(dl) = dl else { return Ok(fut.await); };
+    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() { return Err(()); }
+    tokio::time::timeout(rem, fut).await.map_err(|_| ())
 }
 
 impl Loader for BqLoader {
@@ -3971,9 +3980,17 @@ pub(crate) struct BqSink {
     /// error or shutdown grace expiry) so `discard()` leaves stagings and marker
     /// untouched.
     publish_uncertain: std::sync::atomic::AtomicBool,
+    /// Set when `BqLoader::quiesce()` hits its shutdown budget before all load
+    /// jobs are confirmed terminal so `discard()` keeps `__apitap_lock`.
+    quiesce_incomplete: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BqSink {
+    fn keep_if_quiesce_incomplete(&self) -> bool {
+        if !self.quiesce_incomplete.load(std::sync::atomic::Ordering::Acquire) { return false; }
+        self.keep_announcement_for_uncertain_publish();
+        true
+    }
     pub(crate) async fn connect(
         url: &str,
         dest_table: &str,
@@ -4072,6 +4089,7 @@ impl BqSink {
             is_cdc_bootstrap: false,
             copy_in_flight: std::sync::atomic::AtomicBool::new(false),
             publish_uncertain: std::sync::atomic::AtomicBool::new(false),
+            quiesce_incomplete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -5103,6 +5121,7 @@ impl crate::sink::Sink for BqSink {
                     slot,
                     self.names.len(),
                     pg_budget,
+                    self.quiesce_incomplete.clone(),
                 ))
             } else {
                 let slot = slots[i % max_writers].clone();
@@ -5113,6 +5132,7 @@ impl crate::sink::Sink for BqSink {
                     slot,
                     self.names.len(),
                     self.row_group.bytes(),
+                    self.quiesce_incomplete.clone(),
                 ))
             }
         } else {
@@ -5129,6 +5149,7 @@ impl crate::sink::Sink for BqSink {
                 self.names.len() == 1,
                 self.cursor_track,
                 self.staged_wm.clone(),
+                self.quiesce_incomplete.clone(),
             )
         }
     }
@@ -5286,7 +5307,8 @@ impl crate::sink::Sink for BqSink {
     /// fans out into `<base>_0 … _N` and only the registry knows which ones
     /// this run actually created. Every one of them carries this run's token.
     async fn release_lock(&self) {
-        if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
+        if self.keep_if_quiesce_incomplete() { return; }
+        if crate::shutdown::process_exit_requested() {
             self.release_bounded(crate::shutdown::exit_remaining(
                 crate::shutdown::PROCESS_EXIT_BUDGET,
             ))
@@ -5306,25 +5328,21 @@ impl crate::sink::Sink for BqSink {
         if let Some(hub) = &self.pq_hub {
             hub.clear_pool();
         }
+        if self.keep_if_quiesce_incomplete() { return Ok(()); }
         let stagings: Vec<String> = self.staging_registry.lock().expect("registry lock").clone();
-        if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
-            // BigQuery GUARDED includes both the lock table and staging tables,
-            // so drop them concurrently using the full remaining shared budget.
-            let budget = crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET);
+        if crate::shutdown::process_exit_requested() {
+            let drop_budget = crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2500), crate::shutdown::EXIT_MARKER_RESERVE);
+            let rel_budget = crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET);
             let a = self.announced.lock().expect("announcement").take();
             tokio::join!(
                 async {
                     if let Some(a) = a {
-                        if let Err(a) =
-                            crate::guard::release_with_timeout(&self.guard(), a, budget).await
-                        {
-                            a.abandon();
-                        }
+                        if let Err(a) = crate::guard::release_with_timeout(&self.guard(), a, rel_budget).await { a.abandon(); }
                     }
                 },
                 async {
-                    if !budget.is_zero() && !stagings.is_empty() {
-                        let _ = tokio::time::timeout(budget, self.delete_stagings(&stagings)).await;
+                    if !drop_budget.is_zero() && !stagings.is_empty() {
+                        let _ = tokio::time::timeout(drop_budget, self.delete_stagings(&stagings)).await;
                     }
                 },
             );
@@ -5339,7 +5357,7 @@ impl crate::sink::Sink for BqSink {
         if !self.is_cdc_bootstrap {
             let r = self.finalize_inner(rows, mode).await;
             // Either outcome ends the run, so the announcement goes either way.
-            self.release().await;
+            self.release_lock().await;
             return r;
         }
         match crate::pipeline::await_with_shutdown_grace(

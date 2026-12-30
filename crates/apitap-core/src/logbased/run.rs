@@ -2612,8 +2612,7 @@ async fn run_group_mysql(
                 ctxs.iter().map(|c| c.dest_table.as_str()),
             );
             let gm_fin = group_markers.as_deref();
-            let results: Vec<Result<()>> =
-                futures::stream::iter(ctxs.iter().zip(bootstrap_cols).zip(&out))
+            let fins_fut = futures::stream::iter(ctxs.iter().zip(bootstrap_cols).zip(&out))
                     .map(|((c, (bcols, bcharsets)), (rows, _))| {
                         let extra = mysnap_mark.clone();
                         let col_state_json = mysource::MyColState::from_cols_and_charsets(
@@ -2626,6 +2625,9 @@ async fn run_group_mysql(
                             value: col_state_json,
                         };
                         async move {
+                            if crate::shutdown::process_exit_requested() {
+                                return Err(crate::pipeline::bootstrap_exit_error());
+                            }
                             let _cat_guard = match gm_fin {
                                 Some(gm) => gm.lock_catalog_commit(&c.dest_table).await,
                                 None => None,
@@ -2675,8 +2677,14 @@ async fn run_group_mysql(
                         }
                     })
                     .buffer_unordered(conc)
-                    .collect()
-                    .await;
+                    .collect();
+            let results: Vec<Result<()>> = crate::pipeline::await_with_shutdown_grace_reserved(
+                fins_fut,
+                crate::shutdown::PROCESS_EXIT_BUDGET,
+                CLEAR_GROUP_EXIT_RESERVE,
+            )
+            .await
+            .unwrap_or_else(|()| vec![Err(crate::pipeline::bootstrap_exit_error())]);
             if let Some(e) = pick_bootstrap_finish_error(results, &ctrl) {
                 if !matches!(&e, Error::Fenced(_)) && !crate::shutdown::process_exit_requested() {
                     // Preserve written watermarks on Iceberg during process
@@ -4649,7 +4657,7 @@ async fn bootstrap_group(
                     .unwrap_or_else(|| "table lease superseded".into()),
             ));
         }
-        verify_pg_slot_lsn_with_retry(
+        if let Err(e) = verify_pg_slot_lsn_with_retry(
             slot,
             &consistent_point,
             VERIFY_SLOT_LSN_RETRY_DELAYS,
@@ -4662,7 +4670,13 @@ async fn bootstrap_group(
                 Ok(observed)
             },
         )
-        .await?;
+        .await
+        {
+            if !matches!(&e, Error::Fenced(_)) && !ctrl.is_fenced() {
+                ctrl.run_before_release().await;
+            }
+            return Err(e);
+        }
     }
 
     // Each finish is a unit of its own: its DDL and its watermark, fenced, and
@@ -4679,10 +4693,13 @@ async fn bootstrap_group(
     };
     let gm_fin = group_markers.as_deref();
     use futures::stream::StreamExt as _;
-    let fins: Vec<Result<()>> =
+    let fins_fut =
         futures::stream::iter(ctxs.iter().zip(&out).map(|(c, (rows, _))| {
             let extra = pgsnap_marks.get(&c.relid).cloned();
             async move {
+                if crate::shutdown::process_exit_requested() {
+                    return Err(crate::pipeline::bootstrap_exit_error());
+                }
                 let _cat_guard = match gm_fin {
                     Some(gm) => gm.lock_catalog_commit(&c.dest_table).await,
                     None => None,
@@ -4727,8 +4744,14 @@ async fn bootstrap_group(
             }
         }))
         .buffered(finish_concurrency)
-        .collect()
-        .await;
+        .collect();
+    let fins: Vec<Result<()>> = crate::pipeline::await_with_shutdown_grace_reserved(
+        fins_fut,
+        crate::shutdown::PROCESS_EXIT_BUDGET,
+        CLEAR_GROUP_EXIT_RESERVE,
+    )
+    .await
+    .unwrap_or_else(|()| vec![Err(crate::pipeline::bootstrap_exit_error())]);
     if let Some(e) = pick_bootstrap_finish_error(fins, &ctrl) {
         if matches!(&e, Error::Fenced(_)) {
             return Err(e);
@@ -7798,5 +7821,25 @@ mod tests {
             ),
             "{lm}"
         );
+    }
+
+    #[test]
+    fn bootstrap_exit_runs_before_release_strictly_before_group_marker_release_all() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let ev_hook = events.clone();
+            let ctrl = crate::pipeline::BootstrapCtrl::with_before_release(move || async move {
+                ev_hook.lock().unwrap().push("before_release");
+            });
+            ctrl.cancel();
+            ctrl.run_before_release().await;
+            events.lock().unwrap().push("marker_release");
+            ctrl.run_before_release().await;
+            assert_eq!(*events.lock().unwrap(), vec!["before_release", "marker_release"]);
+        });
     }
 }

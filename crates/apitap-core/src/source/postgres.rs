@@ -1154,7 +1154,9 @@ impl Source for PgSource {
         let (snapshot, mut holder) = match &self.snapshot {
             Some(s) => (Some(s.clone()), None),
             None if stmts.len() > 1 => {
-                let (snap, conn) = export_snapshot_for(&self.pool, Some(&self.url), self.report_wait).await?;
+                let (snap, conn) = crate::shutdown::race_exit(export_snapshot_for(&self.pool, Some(&self.url), self.report_wait))
+                    .await
+                    .map_err(|()| crate::pipeline::bootstrap_exit_error())??;
                 (Some(snap), Some(conn))
             }
             None => (None, None),
@@ -1169,21 +1171,16 @@ impl Source for PgSource {
         // REFRESH / TRUNCATE / DROP PARTITION).
         let rel_guard: Option<std::sync::Arc<PgCopyRelGuard>> =
             if let Some((ref nsp, ref rel)) = plan.pg_rel {
-                let res = if let Some(ref mut conn) = holder {
-                    fetch_pg_relfilenodes(&mut *conn, nsp, rel).await
-                } else if let Some(ref snap) = snapshot {
-                    fetch_pg_relfilenodes_in_snapshot(&self.pool, snap, nsp, rel).await
-                } else {
-                    fetch_pg_relfilenodes(&self.pool, nsp, rel).await
-                };
+                let res = match crate::shutdown::race_exit(async {
+                    if let Some(ref mut conn) = holder { fetch_pg_relfilenodes(&mut *conn, nsp, rel).await }
+                    else if let Some(ref snap) = snapshot { fetch_pg_relfilenodes_in_snapshot(&self.pool, snap, nsp, rel).await }
+                    else { fetch_pg_relfilenodes(&self.pool, nsp, rel).await }
+                }).await { Ok(r) => r, Err(()) => { drop(holder); return Err(crate::pipeline::bootstrap_exit_error()); } };
                 match res {
                     Ok(before) => {
                         let table_label = format!("{nsp}.{rel}");
                         if before.root.is_none() {
-                            if let Some(conn) = holder {
-                                use sqlx::Connection as _;
-                                let _ = conn.close().await;
-                            }
+                            if let Some(conn) = holder { close_holder(conn).await; }
                             return Err(Error::Transfer(format!(
                                 "postgres source table {table_label}: table did not exist when \
                                  the copy snapshot started. {B236_RETRY_TAIL}"
@@ -1199,10 +1196,7 @@ impl Source for PgSource {
                         }))
                     }
                     Err(e) => {
-                        if let Some(conn) = holder {
-                            use sqlx::Connection as _;
-                            let _ = conn.close().await;
-                        }
+                        if let Some(conn) = holder { close_holder(conn).await; }
                         return Err(e);
                     }
                 }
@@ -1234,10 +1228,7 @@ impl Source for PgSource {
                 report_wait,
             })
             .await;
-        if let Some(conn) = holder {
-            use sqlx::Connection as _;
-            let _ = conn.close().await;
-        }
+        if let Some(conn) = holder { close_holder(conn).await; }
         rows
     }
 }
@@ -2382,6 +2373,25 @@ async fn acquire_waiting(
     }
 }
 
+async fn close_holder(conn: sqlx::PgConnection) {
+    if !crate::shutdown::process_exit_requested() {
+        use sqlx::Connection as _;
+        let _ = conn.close().await;
+    }
+}
+
+async fn race_spans<T>(spans: &Spans, fut: impl std::future::Future<Output = T>) -> Result<T> {
+    tokio::select! { biased; _ = spans.wait_cancelled() => Err(spans.cancel_error()), v = fut => Ok(v) }
+}
+
+async fn race_ws<T>(spans: &Spans, cancel: Option<&(String, u16, i32, i32)>, fut: impl std::future::Future<Output = T>) -> Result<T> {
+    race_spans(spans, fut).await.inspect_err(|_| if let Some((h, p, pid, s)) = cancel { crate::wire::walsender::spawn_cancel_request(h.clone(), *p, *pid, *s); })
+}
+
+async fn race_pg_sqlx<T>(spans: &Spans, pool: &PgPool, pid: Option<i32>, fut: impl std::future::Future<Output = T>) -> Result<T> {
+    race_spans(spans, fut).await.inspect_err(|_| if let Some(pid) = pid { crate::wire::walsender::spawn_pg_cancel_backend(pool.clone(), pid); })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn copy_out_worker<L: Loader>(
     pool: PgPool,
@@ -2440,7 +2450,7 @@ async fn copy_out_worker<L: Loader>(
     let mut from_pool = false;
     let mut raw = if raw_wanted {
         let c = if read_lane {
-            match crate::wire::walsender::Walsender::connect_read_pooled(&url).await {
+            match race_spans(&spans, crate::wire::walsender::Walsender::connect_read_pooled(&url)).await? {
                 Ok((ws, fp)) => {
                     from_pool = fp;
                     Ok(ws)
@@ -2448,7 +2458,7 @@ async fn copy_out_worker<L: Loader>(
                 Err(e) => Err(e),
             }
         } else {
-            crate::wire::walsender::Walsender::connect_sql(&url).await
+            race_spans(&spans, crate::wire::walsender::Walsender::connect_sql(&url)).await?
         };
         c.ok().inspect(|ws| {
             if read_lane && ws.raw_fd() >= 0 {
@@ -2458,6 +2468,7 @@ async fn copy_out_worker<L: Loader>(
     } else {
         None
     };
+    let mut ws_cancel = raw.as_ref().and_then(|ws| ws.cancel_target());
     // The read lane on sqlx (no raw plane, or its connect failed): the pipe
     // is in the account all the same, at its unsized price.
     if read_lane && raw.as_ref().is_none_or(|ws| ws.raw_fd() < 0) {
@@ -2485,17 +2496,19 @@ async fn copy_out_worker<L: Loader>(
                     begin_sql.push_str("; ");
                     begin_sql.push_str(&pg_local_timeout_sql(ms));
                 }
-                if let Err(e) = ws.simple_query(&begin_sql).await {
+                if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.simple_query(&begin_sql)).await? {
                     if first_span && from_pool {
                         // Pooled idle socket went stale; redial once seamlessly.
-                        let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
-                        let _ = fresh.simple_query("SET jit = off").await;
+                        let mut fresh = race_spans(&spans, crate::wire::walsender::Walsender::connect_read(&url)).await??;
+                        let fresh_cancel = fresh.cancel_target();
+                        let _ = race_ws(&spans, fresh_cancel.as_ref(), fresh.simple_query("SET jit = off")).await?;
                         if fresh.raw_fd() >= 0 {
                             _rcv = crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url));
                         }
                         *ws = fresh;
+                        ws_cancel = fresh_cancel;
                         from_pool = false;
-                        if let Err(e2) = ws.simple_query(&begin_sql).await {
+                        if let Err(e2) = race_ws(&spans, ws_cancel.as_ref(), ws.simple_query(&begin_sql)).await? {
                             if snapshot.is_some() {
                                 return Err(Error::Transfer(format!(
                                     "SET TRANSACTION SNAPSHOT: {e2} — the session that exported it \
@@ -2522,17 +2535,19 @@ async fn copy_out_worker<L: Loader>(
                     }
                 }
             }
-            if let Err(e) = ws.copy_out_start(&sql).await {
+            if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.copy_out_start(&sql)).await? {
                 if first_span && from_pool && !need_tx {
-                    let mut fresh = crate::wire::walsender::Walsender::connect_read(&url).await?;
-                    let _ = fresh.simple_query("SET jit = off").await;
+                    let mut fresh = race_spans(&spans, crate::wire::walsender::Walsender::connect_read(&url)).await??;
+                    let fresh_cancel = fresh.cancel_target();
+                    let _ = race_ws(&spans, fresh_cancel.as_ref(), fresh.simple_query("SET jit = off")).await?;
                     if fresh.raw_fd() >= 0 {
                         _rcv = crate::rcvbuf::apply(fresh.raw_fd(), sockets.clone(), crate::rcvbuf::Plane::Pg, &crate::rcvbuf::endpoint_of(&url));
                     }
                     *ws = fresh;
+                    ws_cancel = fresh_cancel;
                     from_pool = false;
-                    ws.copy_out_start(&sql)
-                        .await
+                    race_ws(&spans, ws_cancel.as_ref(), ws.copy_out_start(&sql))
+                        .await?
                         .map_err(|e2| {
                             crate::read::map_source_timeout_err(
                                 Error::Transfer(format!("COPY OUT: {e2}")),
@@ -2557,7 +2572,7 @@ async fn copy_out_worker<L: Loader>(
                 use crate::wire::arrowcol::FramedPush;
                 'copy: loop {
                     if ws.co_window().is_empty() {
-                        if let Err(e) = ws.co_refill().await {
+                        if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.co_refill()).await? {
                             return Err(crate::read::map_source_timeout_err(
                                 Error::Transfer(format!("pg read: {e}")),
                                 source_deadline,
@@ -2568,14 +2583,14 @@ async fn copy_out_worker<L: Loader>(
                     ws.co_advance(step.0);
                     match step.1 {
                         FramedPush::NeedMore => {
-                            if let Err(e) = ws.co_refill().await {
+                            if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.co_refill()).await? {
                                 return Err(crate::read::map_source_timeout_err(
                                     Error::Transfer(format!("pg read: {e}")),
                                     source_deadline,
                                 ));
                             }
                         }
-                        FramedPush::Control => match ws.co_control().await {
+                        FramedPush::Control => match race_ws(&spans, ws_cancel.as_ref(), ws.co_control()).await? {
                             Ok(true) => break 'copy,
                             Ok(false) => {}
                             Err(e) => {
@@ -2605,7 +2620,7 @@ async fn copy_out_worker<L: Loader>(
                             loop {
                                 while left > 0 {
                                     if ws.co_window().is_empty() {
-                                        if let Err(e) = ws.co_refill().await {
+                                        if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.co_refill()).await? {
                                             return Err(Error::Transfer(format!("pg read: {e}")));
                                         }
                                     }
@@ -2632,13 +2647,13 @@ async fn copy_out_worker<L: Loader>(
                                     }
                                 }
                                 while ws.co_window().len() < 5 {
-                                    if let Err(e) = ws.co_refill().await {
+                                    if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.co_refill()).await? {
                                         return Err(Error::Transfer(format!("pg read: {e}")));
                                     }
                                 }
                                 let w = ws.co_window();
                                 if w[0] != b'd' {
-                                    match ws.co_control().await {
+                                    match race_ws(&spans, ws_cancel.as_ref(), ws.co_control()).await? {
                                         Ok(true) => break 'copy,
                                         Ok(false) => continue,
                                         Err(e) => {
@@ -2663,7 +2678,7 @@ async fn copy_out_worker<L: Loader>(
                 // builder walks the framing itself); truncation is caught by
                 // the builder's finish(). No strip, no `out` — zero recopy.
                 loop {
-                    match ws.copy_out_next(&mut piece, 256 << 10).await {
+                    match race_ws(&spans, ws_cancel.as_ref(), ws.copy_out_next(&mut piece, 256 << 10)).await? {
                         Ok(true) => {}
                         Ok(false) => break,
                         Err(e) => return Err(Error::Transfer(format!("pg read: {e}"))),
@@ -2684,7 +2699,7 @@ async fn copy_out_worker<L: Loader>(
                     _ => SpanState::Strip(SpanStrip::new()),
                 };
                 loop {
-                    match ws.copy_out_next(&mut piece, 256 << 10).await {
+                    match race_ws(&spans, ws_cancel.as_ref(), ws.copy_out_next(&mut piece, 256 << 10)).await? {
                         Ok(true) => {}
                         Ok(false) => break,
                         Err(e) => return Err(Error::Transfer(format!("pg read: {e}"))),
@@ -2703,13 +2718,13 @@ async fn copy_out_worker<L: Loader>(
                 }
             }
             if let Some(ref guard) = rel_guard {
-                if let Err(e) = verify_pg_copy_guard_ws(ws, guard).await {
+                if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), verify_pg_copy_guard_ws(ws, guard)).await? {
                     let _ = ws.simple_query("ROLLBACK").await;
                     return Err(e);
                 }
             }
             if need_tx {
-                if let Err(e) = ws.simple_query("COMMIT").await {
+                if let Err(e) = race_ws(&spans, ws_cancel.as_ref(), ws.simple_query("COMMIT")).await? {
                     return Err(crate::read::map_source_timeout_err(
                         Error::Transfer(format!("COMMIT: {e}")),
                         source_deadline,
@@ -2722,7 +2737,7 @@ async fn copy_out_worker<L: Loader>(
         // dedicated connection inside a read-only transaction (with optional
         // SET TRANSACTION SNAPSHOT and transaction-local statement_timeout).
         let mut pinned_conn = if need_tx {
-            let conn = acquire_waiting(&pool, &url, "pin acquire", report_wait).await?;
+            let conn = race_spans(&spans, acquire_waiting(&pool, &url, "pin acquire", report_wait)).await??;
             let mut tx = PgPooledTx::new(conn);
             let pin = async {
                 use sqlx::Executor as _;
@@ -2742,9 +2757,8 @@ async fn copy_out_worker<L: Loader>(
                     tx.conn_mut().execute(pg_local_timeout_sql(ms).as_str()).await?;
                 }
                 Ok::<_, sqlx::Error>(())
-            }
-            .await;
-            if let Err(e) = pin {
+            };
+            if let Err(e) = race_spans(&spans, pin).await? {
                 tx.rollback().await;
                 if snapshot.is_some() {
                     return Err(Error::Transfer(format!(
@@ -2764,16 +2778,22 @@ async fn copy_out_worker<L: Loader>(
         };
         let mut plain_conn = match &pinned_conn {
             Some(_) => None,
-            None => Some(acquire_waiting(&pool, &url, "read", report_wait).await?),
+            None => Some(race_spans(&spans, acquire_waiting(&pool, &url, "read", report_wait)).await??),
         };
-        let copy_res: Result<()> = 'copy_sqlx: {
-            let mut stream = match match (&mut pinned_conn, &mut plain_conn) {
-                (Some(tx), _) => tx.conn_mut().copy_out_raw(&sql).await,
-                (None, Some(conn)) => conn.copy_out_raw(&sql).await,
+        let copy_res: Result<Option<i32>> = 'copy_sqlx: {
+            let pg_conn: &mut sqlx::PgConnection = match (&mut pinned_conn, &mut plain_conn) {
+                (Some(tx), _) => tx.conn_mut(),
+                (None, Some(conn)) => &mut **conn,
                 (None, None) => unreachable!("one connection is held"),
-            } {
-                Ok(s) => s,
-                Err(e) => {
+            };
+            let backend_pid = match race_spans(&spans, sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *pg_conn)).await {
+                Ok(r) => r.ok(),
+                Err(e) => break 'copy_sqlx Err(e),
+            };
+            let mut stream = match race_pg_sqlx(&spans, &pool, backend_pid, pg_conn.copy_out_raw(&sql)).await {
+                Ok(Ok(s)) => s,
+                Err(e) => break 'copy_sqlx Err(e),
+                Ok(Err(e)) => {
                     break 'copy_sqlx Err(crate::read::map_source_timeout_err(
                         Error::Transfer(format!("COPY OUT: {e}")),
                         source_deadline,
@@ -2795,10 +2815,11 @@ async fn copy_out_worker<L: Loader>(
                 PgReadMode::Text => SpanState::Raw,
             };
             loop {
-                let piece = match stream.try_next().await {
-                    Ok(Some(b)) => b,
-                    Ok(None) => break,
-                    Err(e) => {
+                let piece = match race_pg_sqlx(&spans, &pool, backend_pid, stream.try_next()).await {
+                    Ok(Ok(Some(b))) => b,
+                    Ok(Ok(None)) => break,
+                    Err(e) => break 'copy_sqlx Err(e),
+                    Ok(Err(e)) => {
                         break 'copy_sqlx Err(crate::read::map_source_timeout_err(
                             Error::Transfer(format!("pg read: {e}")),
                             source_deadline,
@@ -2825,23 +2846,32 @@ async fn copy_out_worker<L: Loader>(
             if !state.finished() {
                 break 'copy_sqlx Err(Error::Transfer("pg binary COPY ended mid-stream".into()));
             }
-            Ok(())
+            Ok(backend_pid)
         };
-        if let Err(e) = copy_res {
-            if let Some(tx) = pinned_conn {
-                tx.rollback().await;
+        let backend_pid = match copy_res {
+            Ok(pid) => pid,
+            Err(e) => {
+                if spans.is_cancelled() {
+                    if let Some(mut c) = plain_conn { c.close_on_drop(); }
+                    drop(pinned_conn);
+                    return Err(e);
+                }
+                if let Some(tx) = pinned_conn { tx.rollback().await; }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
         if let Some(mut tx) = pinned_conn {
             if let Some(ref guard) = rel_guard {
-                if let Err(e) = verify_pg_copy_guard_sqlx(tx.conn_mut(), guard).await {
+                if let Err(e) = race_pg_sqlx(&spans, &pool, backend_pid, verify_pg_copy_guard_sqlx(tx.conn_mut(), guard)).await? {
                     tx.rollback().await;
                     return Err(e);
                 }
             }
-            let _ = tx.commit().await;
+            let _ = race_pg_sqlx(&spans, &pool, backend_pid, tx.commit()).await?;
         }
+    }
+    if spans.is_cancelled() {
+        return Err(spans.cancel_error());
     }
     if strip_started {
         crate::wire::pgcopy::trailer(&mut out);
@@ -4998,5 +5028,35 @@ mod tests {
             let _ = ch_post(format!("DROP DATABASE IF EXISTS `{cdb}`")).await;
         }
         admin_pool.close().await;
+    }
+
+    #[test]
+    fn race_spans_and_race_ws_return_err_on_cancel() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        struct Body {
+            pre_armed: bool,
+        }
+        impl crate::pipe::SpanBody for Body {
+            async fn run(self, spans: crate::pipe::Spans) -> crate::error::Result<u64> {
+                if self.pre_armed {
+                    crate::shutdown::request_process_exit();
+                } else {
+                    tokio::spawn(async {
+                        tokio::task::yield_now().await;
+                        crate::shutdown::request_process_exit();
+                    });
+                }
+                let r = super::race_ws(&spans, None, std::future::pending::<bool>()).await;
+                assert!(r.is_err(), "cancelled wait must return Err, never Ok(false)");
+                r.map(|b| u64::from(b))
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for pre_armed in [true, false] {
+            crate::shutdown::reset_process_exit_for_test();
+            let err = rt.block_on(crate::pipe::run_tasks(vec!["s".into()], vec![Body { pre_armed }]))
+                .expect_err("race_ws must propagate cancel error");
+            assert_eq!(err.to_string(), format!("transfer: {}", crate::pipeline::BOOTSTRAP_EXIT_ERR));
+        }
     }
 }

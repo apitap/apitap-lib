@@ -550,7 +550,7 @@ impl PgSink {
     async fn release(&self) {
         let a = self.announced.lock().expect("announcement").take();
         if let Some(a) = a {
-            if let Err(a) = crate::guard::release(&self.guard(), a).await {
+            if let Err(a) = crate::guard::release_or_exit(&self.guard(), a).await {
                 a.abandon();
             }
         }
@@ -1304,11 +1304,10 @@ impl crate::sink::Sink for PgSink {
     /// Drop this run's staging table. See [`crate::sink::Sink::discard`].
     /// `staging_t` is already schema-qualified and quoted.
     async fn discard(&self) -> Result<()> {
-        let r = sqlx::query(&format!("DROP TABLE IF EXISTS {}", self.staging_t))
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(|e| Error::Transfer(format!("discard staging: {e}")));
+        let r = match crate::shutdown::timeout_reserved(std::time::Duration::from_millis(2500), sqlx::query(&format!("DROP TABLE IF EXISTS {}", self.staging_t)).execute(&self.pool)).await {
+            Ok(res) => res.map(|_| ()).map_err(|e| Error::Transfer(format!("discard staging: {e}"))),
+            Err(()) => Err(Error::Transfer("discard staging: timed out during shutdown".into())),
+        };
         self.release().await;
         r
     }
@@ -1637,7 +1636,8 @@ impl Loader for PgCopyLoader {
                 .map_err(|e| Error::Transfer(format!("pg send: {e}"))),
             Self::Overlap { tx, join, .. } => {
                 use futures::SinkExt;
-                if tx.send(Msg::Buf(buf)).await.is_err() {
+                let sent = crate::shutdown::race_exit(tx.send(Msg::Buf(buf))).await.map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+                if sent.is_err() {
                     // Sender died — surface ITS error, not the closed channel.
                     // Taking the handle is what keeps the abort that follows
                     // from polling a task that has already ended.
@@ -1692,7 +1692,7 @@ impl Loader for PgCopyLoader {
         match self {
             // Dropping the copier aborts the COPY server-side; rows never persist.
             Self::Serial(copier) => {
-                let _ = copier.abort("apitap: source failed").await;
+                let _ = crate::shutdown::timeout_reserved(std::time::Duration::from_millis(1500), copier.abort("apitap: source failed")).await;
             }
             Self::Overlap { tx, mut join, .. } => {
                 // No `Finish`: dropping the sender makes the adapter hand the
@@ -1701,7 +1701,7 @@ impl Loader for PgCopyLoader {
                 // `None` = `send` already joined this task to report the
                 // server-side COPY failure; there is nothing left in flight to
                 // wait for, and polling the handle again is a panic.
-                let _ = join.join().await;
+                let _ = join.join_or_abort_on_exit(std::time::Duration::from_millis(1500)).await;
             }
         }
         cause

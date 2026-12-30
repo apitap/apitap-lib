@@ -6146,14 +6146,7 @@ impl crate::sink::Sink for IcebergSink {
     /// objects are swept on the same pass: no snapshot references them, so
     /// they are bytes nobody can reach and everybody pays for.
     async fn release_lock(&self) {
-        if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
-            self.release_bounded(crate::shutdown::exit_remaining(
-                std::time::Duration::from_millis(2500),
-            ))
-            .await;
-        } else {
-            self.release().await;
-        }
+        self.release_or_exit().await;
     }
 
     async fn discard(&self) -> Result<()> {
@@ -6164,14 +6157,7 @@ impl crate::sink::Sink for IcebergSink {
             // drop the table, but ALWAYS release the run marker (strictly after
             // `pipeline::run` ran `ctrl.run_before_release()` / conditional
             // `drop_slot`). Iceberg's `RefSnapshotIdMatch` protects the table.
-            if crate::shutdown::process_exit_requested() {
-                self.release_bounded(crate::shutdown::exit_remaining(
-                    std::time::Duration::from_millis(2500),
-                ))
-                .await;
-            } else {
-                self.release().await;
-            }
+            self.release_or_exit().await;
             return Ok(());
         }
         let Some(s3) = self.s3.clone() else {
@@ -6183,28 +6169,11 @@ impl crate::sink::Sink for IcebergSink {
         let prefix = format!("{}data/{}-", self.key_prefix, self.run_id);
         let files = std::mem::take(&mut *self.done.lock().expect("done list"));
         let is_fenced = self.is_fenced();
+        if crate::shutdown::process_exit_requested() {
+            self.release_then_sweep_exit(&s3, Some(&prefix), &files).await;
+            return Ok(());
+        }
         if self.is_cdc_bootstrap {
-            if crate::shutdown::process_exit_requested() {
-                // Skip `drop_table` on shutdown: an empty 0-snapshot table is
-                // harmless, and skipping guarantees we never drop a table out
-                // from under a new agent after releasing the marker. Prioritize
-                // marker release first from the shared shutdown budget, then
-                // sweep only if >= 250ms remains.
-                self.release_bounded(crate::shutdown::exit_remaining(
-                    std::time::Duration::from_millis(2500),
-                ))
-                .await;
-                let sweep_budget =
-                    crate::shutdown::exit_remaining(std::time::Duration::from_millis(2500));
-                if sweep_budget >= std::time::Duration::from_millis(250) {
-                    let _ = tokio::time::timeout(sweep_budget, async {
-                        s3.abort_stale_uploads(&prefix).await;
-                        sweep(&s3, &files).await;
-                    })
-                    .await;
-                }
-                return Ok(());
-            }
             if !is_fenced {
                 if let Some(uuid) = self.created {
                     if let Ok(Some(m)) = self.conn.load_table(&self.table).await {
@@ -6253,16 +6222,8 @@ impl crate::sink::Sink for IcebergSink {
             return Err(e);
         }
         if rows == 0 {
-            if self.is_cdc_bootstrap && crate::shutdown::process_exit_requested() {
-                self.release_bounded(crate::shutdown::exit_remaining(
-                    std::time::Duration::from_millis(2500),
-                ))
-                .await;
-                let sweep_budget =
-                    crate::shutdown::exit_remaining(std::time::Duration::from_millis(2500));
-                if sweep_budget >= std::time::Duration::from_millis(250) {
-                    let _ = tokio::time::timeout(sweep_budget, sweep(&s3, &files)).await;
-                }
+            if crate::shutdown::process_exit_requested() {
+                self.release_then_sweep_exit(&s3, None, &files).await;
                 return Ok(());
             }
             sweep(&s3, &files).await;
@@ -6272,25 +6233,19 @@ impl crate::sink::Sink for IcebergSink {
             self.release().await;
             return Ok(());
         }
+        let commit_res = crate::pipeline::await_with_shutdown_grace_reserved(
+            self.commit(&s3, &files, mode),
+            std::time::Duration::from_secs(4),
+            crate::shutdown::EXIT_MARKER_RESERVE,
+        )
+        .await
+        .unwrap_or_else(|()| {
+            Ok(CommitEnd::Unknown(crate::pipeline::bootstrap_exit_error()))
+        });
         if self.is_cdc_bootstrap {
-            let commit_res = crate::pipeline::await_with_shutdown_grace(
-                self.commit(&s3, &files, mode),
-                std::time::Duration::from_secs(4),
-            )
-            .await
-            .unwrap_or_else(|()| {
-                Ok(CommitEnd::Unknown(crate::pipeline::bootstrap_exit_error()))
-            });
             return match commit_res {
                 Ok(CommitEnd::Done) => {
-                    if crate::shutdown::process_exit_requested() {
-                        self.release_bounded(crate::shutdown::exit_remaining(
-                            std::time::Duration::from_millis(2500),
-                        ))
-                        .await;
-                    } else {
-                        self.release().await;
-                    }
+                    self.release_or_exit().await;
                     Ok(())
                 }
                 Ok(CommitEnd::Unknown(e)) => {
@@ -6313,7 +6268,7 @@ impl crate::sink::Sink for IcebergSink {
                 }
             };
         }
-        let out = match self.commit(&s3, &files, mode).await {
+        let out = match commit_res {
             Ok(CommitEnd::Done) => Ok(()),
             Ok(CommitEnd::Unknown(e)) => {
                 // The catalog might have landed the snapshot: sweeping its
@@ -6324,6 +6279,10 @@ impl crate::sink::Sink for IcebergSink {
             }
             Err(e) => {
                 if !matches!(&e, Error::Fenced(_)) || !self.commit_unknown.load(Ordering::Acquire) {
+                    if crate::shutdown::process_exit_requested() {
+                        self.release_then_sweep_exit(&s3, None, &files).await;
+                        return Err(e);
+                    }
                     // The commit never happened — no snapshot references these
                     // objects; sweep them so a failed run leaves no stray bytes.
                     // (0.56.0 never swept the one merge delete object here.)
@@ -6335,12 +6294,31 @@ impl crate::sink::Sink for IcebergSink {
         // Released on both arms: a run that failed at the commit is just as
         // finished as one that succeeded, and leaving its marker would make the
         // next run wait out the reap horizon for nothing.
-        self.release().await;
+        self.release_or_exit().await;
         out
     }
 }
 
 impl IcebergSink {
+    async fn release_or_exit(&self) {
+        if crate::shutdown::process_exit_requested() {
+            self.release_bounded(crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)).await;
+        } else {
+            self.release().await;
+        }
+    }
+
+    async fn release_then_sweep_exit(&self, s3: &IceStorage, prefix: Option<&str>, files: &[FileDone]) {
+        self.release_bounded(crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)).await;
+        let rem = crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2500), crate::shutdown::EXIT_MARKER_RESERVE);
+        if rem >= std::time::Duration::from_millis(250) {
+            let _ = tokio::time::timeout(rem, async {
+                if let Some(p) = prefix { s3.abort_stale_uploads(p).await; }
+                sweep(s3, files).await;
+            }).await;
+        }
+    }
+
     /// F2: a 0-row incremental run that bootstrapped its watermark from the
     /// footers stores it as a properties-only commit (no snapshot), guarded
     /// by the snapshot it read: if anything committed since, the stamp is
@@ -9576,11 +9554,11 @@ impl SharedIceWriter {
     }
 
     async fn abort_uploads(&self) {
-        let up = self.uploads.lock().await;
-        up.data.abort(&self.s3).await;
-        if let Some((d, _)) = &up.del {
-            d.abort(&self.s3).await;
-        }
+        let _ = crate::shutdown::timeout_reserved(std::time::Duration::from_millis(1000), async {
+            let up = self.uploads.lock().await;
+            up.data.abort(&self.s3).await;
+            if let Some((d, _)) = &up.del { d.abort(&self.s3).await; }
+        }).await;
     }
 
     async fn finish_last(&self) -> Result<()> {
@@ -13189,6 +13167,48 @@ mod tests {
 
         cat_task.abort();
         s3_task.abort();
+    }
+
+    #[test]
+    fn bulk_interrupted_commit_sets_commit_unknown_and_skips_s3_sweep() {
+        use crate::sink::{Loader, Sink};
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (url, s3_objs, events, saw_commit, cat_task, s3_task) =
+                spawn_simple_ice_mock(HashMap::new(), HashMap::new(), false).await;
+            let conn = IcebergConn::parse(&url).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+            let shape = crate::pipeline::PipeShape { chunk: 64 << 10, row_group: RowGroup::Mib8, pipes: 1 };
+            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+            sink.is_cdc_bootstrap = false;
+            let (plan, lane) = simple_ice_plan_and_lane();
+            sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
+
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                std::time::Instant::now() - std::time::Duration::from_millis(7100),
+            );
+            let err = sink.finalize(1, Mode::Replace).await.expect_err("interrupted bulk commit must fail");
+            assert_eq!(err.to_string(), format!("transfer: {}", crate::pipeline::BOOTSTRAP_EXIT_ERR));
+            assert!(sink.commit_unknown.load(Ordering::Acquire));
+            assert!(!saw_commit.load(Ordering::SeqCst));
+            sink.discard().await.unwrap();
+
+            let ev = events.lock().unwrap().clone();
+            assert!(!ev.iter().any(|e| e.starts_with("CAT DELETE")), "must not drop table: {ev:?}");
+            assert!(!ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("/data/")), "must not sweep data files: {ev:?}");
+            assert!(ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")), "marker must release: {ev:?}");
+            let objs = s3_objs.lock().unwrap();
+            assert!(!objs.keys().any(|k| k.contains("metadata/apitap-runs/")));
+            assert!(objs.keys().any(|k| k.ends_with(".parquet")));
+
+            cat_task.abort();
+            s3_task.abort();
+        });
     }
 
     #[tokio::test]

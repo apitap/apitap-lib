@@ -498,6 +498,9 @@ impl MarkerKeeper {
         let handle = tokio::spawn(async move {
             let mut seq = 0u64;
             loop {
+                if *stop_rx.borrow() || crate::shutdown::process_exit_requested() {
+                    break;
+                }
                 tokio::select! {
                     biased;
                     changed = stop_rx.changed() => {
@@ -505,9 +508,12 @@ impl MarkerKeeper {
                             break;
                         }
                     }
+                    _ = crate::shutdown::wait_process_exit() => {
+                        break;
+                    }
                     _ = tokio::time::sleep(every) => {}
                 }
-                if *stop_rx.borrow() {
+                if *stop_rx.borrow() || crate::shutdown::process_exit_requested() {
                     break;
                 }
                 seq = seq.saturating_add(1);
@@ -543,7 +549,7 @@ impl MarkerKeeper {
                         }
                     }
                 }
-                if *stop_rx.borrow() {
+                if *stop_rx.borrow() || crate::shutdown::process_exit_requested() {
                     break;
                 }
             }
@@ -1555,6 +1561,31 @@ mod tests {
             let snapped = seqs.lock().unwrap().len();
             tokio::time::sleep(Duration::from_millis(35)).await;
             assert_eq!(seqs.lock().unwrap().len(), snapped);
+        });
+    }
+
+    #[test]
+    fn keeper_exits_renewal_loop_promptly_on_process_exit_and_keeps_2s_cap() {
+        assert_eq!(MarkerKeeper::EXIT_STOP_CAP, Duration::from_secs(2));
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        rt().block_on(async {
+            let seqs = Arc::new(Mutex::new(Vec::new()));
+            let renewer = Arc::new(SeqRenewer {
+                seqs: Arc::clone(&seqs),
+                notify: tokio::sync::Notify::new(),
+            });
+            let mut keeper = MarkerKeeper::start(
+                Duration::from_secs(60),
+                Arc::clone(&renewer) as Arc<dyn MarkerRenewer>,
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let t0 = Instant::now();
+            crate::shutdown::request_process_exit();
+            let h = keeper.handle.take().expect("keeper handle");
+            tokio::time::timeout(Duration::from_millis(500), h).await.expect("keeper must exit loop promptly").unwrap();
+            assert!(t0.elapsed() < Duration::from_millis(500));
+            assert!(seqs.lock().unwrap().is_empty(), "must start no renewal after process exit");
+            keeper.stop().await;
         });
     }
 }

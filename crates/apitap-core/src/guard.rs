@@ -469,6 +469,15 @@ pub(crate) async fn release_with_timeout(
     })
 }
 
+/// Drop markers normally, or within the remaining [`crate::shutdown::PROCESS_EXIT_BUDGET`] on exit.
+pub(crate) async fn release_or_exit(s: &dyn GuardStore, a: Announced) -> std::result::Result<Released, Announced> {
+    if crate::shutdown::process_exit_requested() {
+        release_with_timeout(s, a, crate::shutdown::exit_remaining(crate::shutdown::PROCESS_EXIT_BUDGET)).await
+    } else {
+        release(s, a).await
+    }
+}
+
 /// The proof for a table this run never put a marker on — its announce
 /// failed before it (which drops its own partial markers) or never ran.
 /// There is nothing of ours to remove first, so its lease row may close.

@@ -155,6 +155,7 @@ pub(crate) struct MyWire {
     /// (e.g. `"8.4.3"` or `"11.4.2-MariaDB"`), used to distinguish MySQL
     /// (`max_execution_time`) from MariaDB (`max_statement_time`) with 0 RTT.
     server_version: String,
+    connection_id: u32,
     /// Zero-copy framing window for the binlog stream (empty/unallocated on
     /// bulk query connections; initialized at `binlog_dump`).
     binlog_buf: bytes::BytesMut,
@@ -382,6 +383,7 @@ fn scramble(plugin: &str, password: &str, nonce: &[u8]) -> Result<Vec<u8>> {
 /// The server's initial handshake, parsed.
 struct Handshake {
     server_version: String,
+    connection_id: u32,
     caps: u32,
     nonce: Vec<u8>,
     plugin: String,
@@ -399,10 +401,13 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
         .position(|&b| b == 0)
         .ok_or_else(|| desync("handshake server version"))?;
     let server_version = String::from_utf8_lossy(&p[1..1 + ver_end]).into_owned();
-    let mut pos = 1 + ver_end + 1 + 4;
+    let cid_off = 1 + ver_end + 1;
+    let mut pos = cid_off + 4;
     if p.len() < pos + 8 + 1 + 2 {
         return Err(desync("short handshake"));
     }
+    let connection_id =
+        u32::from_le_bytes([p[cid_off], p[cid_off + 1], p[cid_off + 2], p[cid_off + 3]]);
     let mut nonce = Vec::with_capacity(20);
     nonce.extend_from_slice(&p[pos..pos + 8]);
     pos += 8 + 1; // auth-data-1 + filler
@@ -443,6 +448,7 @@ fn parse_handshake(p: &[u8]) -> Result<Handshake> {
     }
     Ok(Handshake {
         server_version,
+        connection_id,
         caps,
         nonce,
         plugin,
@@ -640,10 +646,28 @@ fn set_keepalive(tcp: &TcpStream) {
     }
 }
 
+pub(crate) fn spawn_mysql_kill_query(pool: sqlx::MySqlPool, conn_id: u64) {
+    if conn_id == 0 {
+        return;
+    }
+    tokio::spawn(async move {
+        let sql = format!("KILL QUERY {conn_id}");
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sqlx::query(&sql).execute(&pool),
+        )
+        .await;
+    });
+}
+
 impl MyWire {
     /// The socket's descriptor (-1 where there is none to give).
     pub(crate) fn raw_fd(&self) -> i32 {
         self.fd
+    }
+
+    pub(crate) fn connection_id(&self) -> u32 {
+        self.connection_id
     }
 
     /// True when the server's handshake version string identifies MariaDB.
@@ -780,6 +804,7 @@ impl MyWire {
             deprecate_eof: use_caps & CLIENT_DEPRECATE_EOF != 0,
             fd,
             server_version: hs.server_version.clone(),
+            connection_id: hs.connection_id,
             binlog_buf: bytes::BytesMut::new(),
             binlog_cap: 0,
             binlog_short_read: false,
@@ -2328,6 +2353,7 @@ mod tests {
             deprecate_eof: true,
             fd: -1,
             server_version: String::new(),
+            connection_id: 0,
             binlog_buf: bytes::BytesMut::new(),
             binlog_cap: 0,
             binlog_short_read: false,
@@ -2657,5 +2683,17 @@ mod tests {
         assert_eq!(hs.plugin, "caching_sha2_password");
         assert!(hs.caps & CLIENT_SSL != 0);
         assert!(hs.caps & CLIENT_DEPRECATE_EOF != 0);
+    }
+
+    #[test]
+    fn parse_handshake_extracts_connection_id() {
+        let mut p = vec![10];
+        p.extend_from_slice(b"8.0.36\0");
+        p.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        p.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 0]);
+        p.extend_from_slice(&(CLIENT_PROTOCOL_41 as u16).to_le_bytes());
+        let hs = parse_handshake(&p).unwrap();
+        assert_eq!(hs.server_version, "8.0.36");
+        assert_eq!(hs.connection_id, 0x1234_5678);
     }
 }

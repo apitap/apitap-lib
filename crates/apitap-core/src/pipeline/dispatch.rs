@@ -577,6 +577,9 @@ async fn many<S: SrcScheme, D: DstScheme>(
     opts: &TransferOptions,
     ch_ddl: ChDdl,
 ) -> Result<(usize, Vec<crate::TableResult>)> {
+    if crate::shutdown::process_exit_requested() {
+        return Err(super::bootstrap_exit_error());
+    }
     let shape = super::knobs(
         opts,
         &profile,

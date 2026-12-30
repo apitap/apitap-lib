@@ -610,10 +610,12 @@ async fn give_back<F: Fence>(
     for (t, a) in held {
         let (g, bare) = dest.guard(&t);
         if !dest.own_scratch_clean(&t, token) {
-            if let Err(e) = g.sweep_run(&bare, token).await {
+            let sweep_res = crate::shutdown::timeout_on_exit(crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO, g.sweep_run(&bare, token)).await;
+            if !matches!(sweep_res, Ok(Ok(()))) {
+                let why = match sweep_res { Ok(Err(e)) => e.to_string(), _ => "timed out within exit budget".into() };
                 eprintln!(
-                    "apitap: {}: could not drop this run's scratch ({e}); its claim is kept so the \
-                     next run collects it after the TTL and retries the drop",
+                    "apitap: {}: could not drop this run's scratch ({why}); its claim is kept so \
+                     the next run collects it after the TTL and retries the drop",
                     g.dest_label(&bare)
                 );
                 a.abandon();
@@ -621,8 +623,10 @@ async fn give_back<F: Fence>(
                 continue;
             }
         }
-        match crate::guard::release(&*g, a).await {
-            Ok(proof) => g.lease_close(proof).await,
+        match crate::guard::release_or_exit(&*g, a).await {
+            Ok(proof) => {
+                let _ = crate::shutdown::timeout_on_exit(crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO, g.lease_close(proof)).await;
+            }
             Err(a) => {
                 a.abandon();
                 all = false;
@@ -646,9 +650,11 @@ async fn give_back_run<F: Fence>(
     held: Vec<(String, crate::guard::Announced)>,
     token: &str,
 ) {
-    if let Err(e) = dest.close_run(token).await {
+    let close_res = crate::shutdown::timeout_on_exit(crate::shutdown::PROCESS_EXIT_BUDGET, std::time::Duration::ZERO, dest.close_run(token)).await;
+    if !matches!(close_res, Ok(Ok(()))) {
+        let why = match close_res { Ok(Err(e)) => e.to_string(), _ => "timed out within exit budget".into() };
         eprintln!(
-            "apitap: could not drop run {token}'s own objects ({e}); every claim is kept so the \
+            "apitap: could not drop run {token}'s own objects ({why}); every claim is kept so the \
              next run collects them after the TTL"
         );
         for (_, a) in held {
@@ -669,9 +675,9 @@ mod tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
-    /// The guard side of the fake: no peers, and every call logged. The flag
-    /// makes `sweep_run` fail.
-    struct FakeGuard(Log, bool);
+    /// The guard side of the fake: no peers, and every call logged. Flags make
+    /// `sweep_run` fail or hang.
+    struct FakeGuard(Log, bool, bool);
 
     #[async_trait::async_trait]
     impl GuardStore for FakeGuard {
@@ -709,6 +715,9 @@ mod tests {
         }
         async fn sweep_run(&self, _b: &str, _t: &str) -> Result<()> {
             self.0.lock().unwrap().push("sweep_run".into());
+            if self.2 {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
             if self.1 {
                 return Err(Error::Transfer("sweep: injected".into()));
             }
@@ -729,6 +738,7 @@ mod tests {
         max_in_close: AtomicUsize,
         close_waits: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         sweep_fails: bool,
+        sweep_hangs: bool,
         close_run_fails: bool,
     }
 
@@ -777,7 +787,7 @@ mod tests {
         type Unit<'a> = ();
         fn guard(&self, t: &str) -> (Box<dyn GuardStore + '_>, String) {
             (
-                Box::new(FakeGuard(self.log.clone(), self.sweep_fails)),
+                Box::new(FakeGuard(self.log.clone(), self.sweep_fails, self.sweep_hangs)),
                 t.to_string(),
             )
         }
@@ -1316,6 +1326,27 @@ mod tests {
             };
             assert!(t.close(h, vec![bad]).await.is_err());
             t.release().await;
+        });
+    }
+
+    #[test]
+    fn tenure_release_bounds_cleanup_on_exit_and_abandons_without_lease_close() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        rt().block_on(async {
+            let f = Arc::new(FakeFence {
+                sweep_hangs: true,
+                ..Default::default()
+            });
+            let t = tenure(f.clone(), SLOW).await;
+            crate::shutdown::request_process_exit();
+            crate::shutdown::set_process_exit_at_for_test(
+                std::time::Instant::now() - Duration::from_millis(7480),
+            );
+            let t0 = std::time::Instant::now();
+            t.release().await;
+            assert!(t0.elapsed() < Duration::from_millis(500), "release hung: {:?}", t0.elapsed());
+            let ev = f.events();
+            assert!(!ev.iter().any(|e| e == "lease_close"), "timed-out sweep must abandon without lease_close: {ev:?}");
         });
     }
 }
