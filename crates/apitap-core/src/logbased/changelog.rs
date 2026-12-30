@@ -321,8 +321,13 @@ impl Changes {
                     let Some(v) = from_window.or_else(from_dest) else {
                         return Err(Error::Transfer(format!(
                             "log_based changelog: column '{}' arrived as unchanged-TOAST for a \
-                             row the destination has never seen — the window is torn. Clear \
-                             this table's _apitap_state row to re-bootstrap",
+                             row the destination has never seen — the window is torn. Your \
+                             existing changelog history is safe and intact; do not run Resync \
+                             or re-bootstrap, because re-bootstrapping replaces the existing \
+                             change history. Create a new pipeline pointing to another target \
+                             table or dataset (and enable REPLICA IDENTITY FULL on the source \
+                             table before starting a new changelog table so updates always \
+                             carry full images)",
                             names.get(i).map(String::as_str).unwrap_or("?")
                         )));
                     };
@@ -687,5 +692,23 @@ mod tests {
             ops,
             vec![ChangeOp::Insert, ChangeOp::Truncate, ChangeOp::Insert]
         );
+    }
+
+    #[test]
+    fn masked_cell_torn_error_preserves_changelog_history_guidance() {
+        let mut c = Changes::new(Layout::for_test(&["id", "body"], &[], &["id"]));
+        c.update(None, row(&[t("7"), Cell::UnchangedToast]));
+        let (_, cols) = c.mask_plan();
+        let err = c.resolve_masked(&cols, &HashMap::new()).unwrap_err();
+        assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("torn"), "{msg}");
+        assert!(msg.contains("safe"), "{msg}");
+        assert!(msg.contains("intact"), "{msg}");
+        assert!(msg.contains("replaces the existing change history"), "{msg}");
+        assert!(msg.contains("REPLICA IDENTITY FULL"), "{msg}");
+        assert!(msg.contains("another target table or dataset"), "{msg}");
+        assert!(!msg.contains("_apitap_state"), "{msg}");
+        assert!(!msg.contains("Clear this table's _apitap_state row"), "{msg}");
     }
 }

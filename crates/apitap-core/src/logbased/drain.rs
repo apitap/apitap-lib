@@ -289,9 +289,10 @@ pub(crate) struct DrainSession {
     /// view): no applying window beside the buffer, so the transaction cap
     /// plans one window, not two (round P, p13).
     pub(crate) apply_after: bool,
-    /// B339: true when draining into a BigQuery changelog destination so
-    /// in-stream recreate refusals emit the history-safe recovery message.
-    pub(crate) is_bq_changelog: bool,
+    /// B339 / B342: changelog destination kind (BigQuery / ClickHouse) so
+    /// in-stream recreate and rename refusals emit the history-safe recovery
+    /// message.
+    pub(crate) changelog_dest: crate::logbased::run::ChangelogDest,
 }
 
 impl DrainSession {
@@ -349,6 +350,39 @@ impl DrainSession {
         self.slots[usize::from(slot)].tracked = tracked;
         Ok(slot)
     }
+}
+
+/// Error when a tracked source table streams under a different `schema.name`
+/// (renamed or moved schema while changes were pending).
+/// BigQuery and ClickHouse changelog destinations get a history-safe message
+/// instead of instructing `_apitap_state` deletion.
+fn renamed_table_error(
+    was: &str,
+    table: &str,
+    dest: &str,
+    changelog_dest: crate::logbased::run::ChangelogDest,
+) -> Error {
+    if let Some((engine, new_target)) = changelog_dest.target_labels() {
+        let history_loc = if dest.is_empty() { engine } else { dest };
+        return Error::Transfer(format!(
+            "log_based: the tracked table {was} streams under the name \
+             {table} — it was renamed (or moved to another schema) \
+             while its changes were pending, and they cannot be told \
+             apart from another table's. Your existing changelog history \
+             in {history_loc} is safe and untouched. Do not run Resync or \
+             re-bootstrap, because re-bootstrapping replaces the existing \
+             change history. Create a new pipeline pointing to {new_target} \
+             to continue tracking {table}; other tables in this pipeline \
+             can resume once {was} is removed via Edit."
+        ));
+    }
+    Error::Transfer(format!(
+        "log_based: the tracked table {was} streams under the name \
+         {table} — it was renamed (or moved to another schema) \
+         while its changes were pending, and they cannot be told \
+         apart from another table's. Re-bootstrap {dest}: clear its \
+         _apitap_state row and run again"
+    ))
 }
 
 /// A committed transaction whose ops went to disk (A2), replayed in chunks:
@@ -1102,13 +1136,12 @@ pub(crate) async fn drain(
                         if let Some(was) = sess.expected_oid.get(&r.rel_id) {
                             if *was != table {
                                 let dest = sess.expected.get(was).map_or("", |(_, d)| d.as_str());
-                                return Err(Error::Transfer(format!(
-                                    "log_based: the tracked table {was} streams under the name \
-                                     {table} — it was renamed (or moved to another schema) \
-                                     while its changes were pending, and they cannot be told \
-                                     apart from another table's. Re-bootstrap {dest}: clear its \
-                                     _apitap_state row and run again"
-                                )));
+                                return Err(renamed_table_error(
+                                    was,
+                                    &table,
+                                    dest,
+                                    sess.changelog_dest,
+                                ));
                             }
                         }
                         if let Some((want, dest)) = sess.expected.get(&table) {
@@ -1118,7 +1151,7 @@ pub(crate) async fn drain(
                                     dest,
                                     r.rel_id,
                                     *want,
-                                    sess.is_bq_changelog,
+                                    sess.changelog_dest,
                                 ));
                             }
                         }
@@ -1608,5 +1641,52 @@ mod tests {
         assert!(s.contains("public.big"), "{s}");
         assert!(s.contains("300 MiB"), "{s}");
         assert!(s.contains("APITAP_TX_BUF_BYTES"), "{s}");
+    }
+
+    #[test]
+    fn renamed_table_error_uses_safe_history_message_for_changelog_dests() {
+        use crate::logbased::run::ChangelogDest;
+
+        let ch = renamed_table_error(
+            "public.orders",
+            "public.orders_v2",
+            "orders",
+            ChangelogDest::ClickHouse,
+        );
+        assert!(matches!(ch, Error::Transfer(_)), "got {ch:?}");
+        let cm = ch.to_string();
+        assert!(cm.contains("public.orders"), "{cm}");
+        assert!(cm.contains("public.orders_v2"), "{cm}");
+        assert!(cm.contains("safe"), "{cm}");
+        assert!(cm.contains("replaces the existing change history"), "{cm}");
+        assert!(cm.contains("another ClickHouse table or database"), "{cm}");
+        assert!(cm.contains("removed via Edit"), "{cm}");
+        assert!(!cm.contains("_apitap_state"), "{cm}");
+
+        let bq = renamed_table_error(
+            "public.orders",
+            "public.orders_v2",
+            "orders",
+            ChangelogDest::BigQuery,
+        );
+        assert!(matches!(bq, Error::Transfer(_)), "got {bq:?}");
+        let bm = bq.to_string();
+        assert!(bm.contains("safe"), "{bm}");
+        assert!(bm.contains("another BigQuery dataset"), "{bm}");
+        assert!(!bm.contains("_apitap_state"), "{bm}");
+
+        let replica = renamed_table_error(
+            "public.orders",
+            "public.orders_v2",
+            "orders",
+            ChangelogDest::None,
+        );
+        assert!(matches!(replica, Error::Transfer(_)), "got {replica:?}");
+        assert!(
+            replica
+                .to_string()
+                .contains("Re-bootstrap orders: clear its _apitap_state row and run again"),
+            "{replica}"
+        );
     }
 }

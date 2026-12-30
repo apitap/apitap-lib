@@ -1409,7 +1409,7 @@ async fn run_group(
                                     &qualified_all,
                                     &[],
                                     gencols,
-                                    false,
+                                    ChangelogDest::None,
                                 )
                                 .await?;
                                 crate::logbased::pgpeek::ensure_shard_publications(
@@ -1518,7 +1518,7 @@ async fn run_group(
                                         &qualified_all,
                                         &drained,
                                         gencols,
-                                        false,
+                                        ChangelogDest::None,
                                     )
                                     .await?;
                                     crate::logbased::pgpeek::ensure_shard_publications(
@@ -1613,7 +1613,7 @@ async fn run_group(
                                             &qualified_all,
                                             &[],
                                             gencols,
-                                            false,
+                                            ChangelogDest::None,
                                         )
                                         .await?;
                                         crate::logbased::pgpeek::ensure_shard_publications(
@@ -1688,7 +1688,7 @@ async fn run_group(
                     ice.cleanup_stale_markers_on_resume_pending(&dest_tables, tenure.run())
                         .await;
                     let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
-                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, false)
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, ChangelogDest::None)
                         .await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
                         &src,
@@ -1853,7 +1853,7 @@ async fn run_group(
                                         &qualified_all,
                                         &drained,
                                         gencols,
-                                        false,
+                                        ChangelogDest::None,
                                     )
                                     .await?;
                                     crate::logbased::pgpeek::ensure_shard_publications(
@@ -2013,7 +2013,7 @@ async fn run_group(
                                     qualified_ref,
                                     &[],
                                     gencols,
-                                    false,
+                                    ChangelogDest::None,
                                 )
                                 .await?;
                                 crate::logbased::pgpeek::ensure_shard_publications(
@@ -2073,7 +2073,7 @@ async fn run_group(
                     strip_stale_pending,
                 } => {
                     let drained: Vec<&str> = ctxs.iter().map(|c| c.qualified.as_str()).collect();
-                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, false)
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, ChangelogDest::None)
                         .await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
                         &src,
@@ -2148,7 +2148,7 @@ async fn run_group(
                 }
                 ice_recovery::IceStartupPlan::TornGroupRefusal => {
                     let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
-                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, false)
+                    ensure_publication(&src, &publication, &qualified_all, &drained, gencols, ChangelogDest::None)
                         .await?;
                     crate::logbased::pgpeek::ensure_shard_publications(
                         &src,
@@ -2224,14 +2224,14 @@ async fn run_group(
         };
         let publication = format!("{slot_owned}_pub");
         let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
-        let is_bq_changelog = opts.changelog && matches!(*dest, Dest::Bq(_));
+        let changelog_dest = ChangelogDest::from_dest(&dest, opts.changelog);
         ensure_publication(
             &src,
             &publication,
             &qualified_all,
             &drained,
             gencols,
-            is_bq_changelog,
+            changelog_dest,
         )
         .await?;
         crate::logbased::pgpeek::ensure_shard_publications(
@@ -5168,7 +5168,7 @@ async fn drain_group(
         durable_tx,
         None,
     ));
-    let is_bq_changelog = changelog && matches!(tenure.dest(), Dest::Bq(_));
+    let changelog_dest = ChangelogDest::from_dest(tenure.dest(), changelog);
     let drained = run_overlapped(
         drain_loop(
             &mut ws,
@@ -5186,7 +5186,7 @@ async fn drain_group(
             keep_binary,
             window_depth(),
             batch_ice,
-            is_bq_changelog,
+            changelog_dest,
         ),
         apply,
     )
@@ -5379,12 +5379,12 @@ async fn drain_loop(
     keep_binary: bool,
     depth: usize,
     batch_ice: bool,
-    is_bq_changelog: bool,
+    changelog_dest: ChangelogDest,
 ) -> Result<()> {
     let mut stop_line = stop_line;
     let dbg = std::env::var("APITAP_DEBUG").is_ok();
     let mut sess = DrainSession::expecting(relids);
-    sess.is_bq_changelog = is_bq_changelog;
+    sess.changelog_dest = changelog_dest;
     let mut cur = wm;
     let mut cur_ver = wm;
     let mut windows = 0u32;
@@ -6238,8 +6238,40 @@ async fn wait_slot_inactive(src: &PgPool, slot: &str) {
 /// old table by name and went on, green, without the rows the new table was
 /// loaded with. A member with no record (bootstrapped before 0.63.0) is
 /// adopted as it is now.
+/// Changelog destination kind for history-safe recovery wording (B339, B342).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ChangelogDest {
+    #[default]
+    None,
+    BigQuery,
+    ClickHouse,
+}
+
+impl ChangelogDest {
+    pub(crate) fn from_dest(dest: &Dest, changelog: bool) -> Self {
+        if !changelog {
+            return Self::None;
+        }
+        match dest {
+            Dest::Bq(_) => Self::BigQuery,
+            Dest::Ch(_) => Self::ClickHouse,
+            _ => Self::None,
+        }
+    }
+
+    /// `(engine_name, new_target_phrase)` for history-preserving changelog
+    /// recovery guidance, or `None` for non-changelog (replica) destinations.
+    pub(crate) fn target_labels(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::None => None,
+            Self::BigQuery => Some(("BigQuery", "another BigQuery dataset")),
+            Self::ClickHouse => Some(("ClickHouse", "another ClickHouse table or database")),
+        }
+    }
+}
+
 async fn check_source_rels(dest: &Dest, ctxs: &[TableCtx], changelog: bool) -> Result<()> {
-    let is_bq_changelog = changelog && matches!(dest, Dest::Bq(_));
+    let changelog_dest = ChangelogDest::from_dest(dest, changelog);
     let mut adopt: Vec<(&str, &str, u32)> = Vec::new();
     for c in ctxs {
         match dest.source_rel(&c.dest_table, &c.source_id).await? {
@@ -6249,7 +6281,7 @@ async fn check_source_rels(dest: &Dest, ctxs: &[TableCtx], changelog: bool) -> R
                     &c.dest_table,
                     was,
                     c.relid,
-                    is_bq_changelog,
+                    changelog_dest,
                 ))
             }
             Some(_) => {}
@@ -6261,27 +6293,29 @@ async fn check_source_rels(dest: &Dest, ctxs: &[TableCtx], changelog: bool) -> R
 
 /// The refusal for a source table recreated under its own name.
 pub(crate) fn recreated(qualified: &str, dest_table: &str, a: u32, b: u32) -> Error {
-    recreated_for_dest(qualified, dest_table, a, b, false)
+    recreated_for_dest(qualified, dest_table, a, b, ChangelogDest::None)
 }
 
-/// Variant of [`recreated`] that gives BigQuery changelog users a safe
-/// history-preserving recovery message instead of telling them to clear
+/// Variant of [`recreated`] that gives BigQuery and ClickHouse changelog users
+/// a safe history-preserving recovery message instead of telling them to clear
 /// `_apitap_state` and re-bootstrap.
 pub(crate) fn recreated_for_dest(
     qualified: &str,
     dest_table: &str,
     a: u32,
     b: u32,
-    is_bq_changelog: bool,
+    changelog_dest: ChangelogDest,
 ) -> Error {
-    if is_bq_changelog {
+    if let Some((_engine, new_target)) = changelog_dest.target_labels() {
         return Error::InvalidInput(format!(
             "log_based: {qualified} is not the table {dest_table} was bootstrapped from \
              (relation oids {a} and {b}) — it was dropped and recreated, and the rows \
              the new table was loaded with never reached the slot. Your existing changelog \
-             history in {dest_table} is safe and untouched. Create a new pipeline pointing \
-             to another BigQuery dataset to continue tracking {qualified}; other tables \
-             in this pipeline can resume once {qualified} is removed via Edit."
+             history in {dest_table} is safe and untouched. Do not run Resync or \
+             re-bootstrap, because re-bootstrapping replaces the existing change history. \
+             Create a new pipeline pointing to {new_target} to continue tracking \
+             {qualified}; other tables in this pipeline can resume once {qualified} is \
+             removed via Edit."
         ));
     }
     Error::InvalidInput(format!(
@@ -6293,22 +6327,24 @@ pub(crate) fn recreated_for_dest(
 }
 
 /// Error for a drained table missing from its Postgres publication.
-/// BigQuery changelog destinations get a history-safe message mentioning
-/// both possible causes without referencing `_apitap_state`.
+/// BigQuery and ClickHouse changelog destinations get a history-safe message
+/// mentioning both possible causes without referencing `_apitap_state`.
 pub(crate) fn publication_missing_member_error(
     publication: &str,
     qualified: &str,
-    is_bq_changelog: bool,
+    changelog_dest: ChangelogDest,
 ) -> Error {
-    if is_bq_changelog {
+    if let Some((engine, new_target)) = changelog_dest.target_labels() {
         return Error::Transfer(format!(
             "log_based: publication {publication} no longer carries {qualified}, \
              which this pipeline drains — the source table was either dropped and \
              recreated, or removed from the publication, and its changes since then \
-             were never published. Your existing changelog history in BigQuery is \
-             safe and untouched. Create a new pipeline pointing to another BigQuery \
-             dataset to continue tracking {qualified}; other tables in this pipeline \
-             can resume once {qualified} is removed via Edit."
+             were never published. Your existing changelog history in {engine} is \
+             safe and untouched. Do not run Resync or re-bootstrap, because \
+             re-bootstrapping replaces the existing change history. Create a new \
+             pipeline pointing to {new_target} to continue tracking {qualified}; \
+             other tables in this pipeline can resume once {qualified} is removed \
+             via Edit."
         ));
     }
     Error::Transfer(format!(
@@ -6356,22 +6392,22 @@ pub(crate) fn publication_missing_with_state_error(
     drained: &[&str],
     viaroot: bool,
     gencols: bool,
-    is_bq_changelog: bool,
+    changelog_dest: ChangelogDest,
 ) -> Option<Error> {
     if drained.is_empty() {
         return None;
     }
     let drained_tables = drained.join(", ");
-    if is_bq_changelog {
+    if let Some((engine, new_target)) = changelog_dest.target_labels() {
         return Some(Error::Transfer(format!(
             "log_based: Postgres publication {publication} is missing, but this pipeline \
              already has saved CDC state for {drained_tables} — refusing to silently \
              recreate it because changes made while the publication was gone (or in-flight \
              transactions on Postgres 18) would be skipped. Your existing changelog history \
-             in BigQuery is safe and untouched. Do not run Resync or re-bootstrap, because \
+             in {engine} is safe and untouched. Do not run Resync or re-bootstrap, because \
              re-bootstrapping replaces the existing change history. Remove the affected \
              table(s) via Edit if other tables should continue, or create a new pipeline \
-             pointing to another BigQuery dataset to continue tracking {drained_tables}."
+             pointing to {new_target} to continue tracking {drained_tables}."
         )));
     }
     // Keep the two slice lifetimes separate (no `&[&str]` unification across
@@ -6399,6 +6435,34 @@ pub(crate) fn publication_missing_with_state_error(
     )))
 }
 
+/// Error when an existing Postgres publication does not publish stored
+/// generated columns (`publish_generated_columns = stored`).
+/// BigQuery and ClickHouse changelog destinations get a history-safe message
+/// warning that re-bootstrapping replaces the existing change history.
+pub(crate) fn publication_missing_gencols_error(
+    publication: &str,
+    changelog_dest: ChangelogDest,
+) -> Error {
+    if let Some((engine, new_target)) = changelog_dest.target_labels() {
+        return Error::InvalidInput(format!(
+            "log_based: publication {publication} does not publish generated columns, \
+             so the changes it already carried left them stale at the destination. \
+             Your existing changelog history in {engine} is safe and untouched. \
+             Do not run Resync or re-bootstrap, because re-bootstrapping replaces the \
+             existing change history. To capture generated columns going forward without \
+             losing history, create a new pipeline pointing to {new_target} (which \
+             creates a fresh publication with publish_generated_columns = stored)."
+        ));
+    }
+    Error::InvalidInput(format!(
+        "log_based: publication {publication} does not publish generated columns, \
+         so the changes it already carried left them stale at the destination. \
+         Re-bootstrap: clear the pipeline's _apitap_state rows, drop the slot and \
+         DROP PUBLICATION {publication}; the next run creates it with \
+         publish_generated_columns = stored"
+    ))
+}
+
 /// Create the publication carrying EVERY member, or — when it already
 /// exists — verify each member's MEMBERSHIP and re-add the missing (a
 /// dropped-and-recreated source table silently leaves its publication).
@@ -6414,7 +6478,7 @@ pub(crate) async fn ensure_publication(
     qualified_tables: &[&str],
     drained: &[&str],
     gencols: bool,
-    is_bq_changelog: bool,
+    changelog_dest: ChangelogDest,
 ) -> Result<()> {
     let exists: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM pg_publication WHERE pubname = $1")
         .bind(publication)
@@ -6442,7 +6506,7 @@ pub(crate) async fn ensure_publication(
             drained,
             viaroot,
             gencols,
-            is_bq_changelog,
+            changelog_dest,
         ) {
             return Err(err);
         }
@@ -6502,13 +6566,10 @@ pub(crate) async fn ensure_publication(
                 .await
                 .map_err(db_err)?;
         if carried.as_deref() != Some("s") {
-            return Err(Error::InvalidInput(format!(
-                "log_based: publication {publication} does not publish generated columns, \
-                 so the changes it already carried left them stale at the destination. \
-                 Re-bootstrap: clear the pipeline's _apitap_state rows, drop the slot and \
-                 DROP PUBLICATION {publication}; the next run creates it with \
-                 publish_generated_columns = stored"
-            )));
+            return Err(publication_missing_gencols_error(
+                publication,
+                changelog_dest,
+            ));
         }
     }
     for qualified in qualified_tables {
@@ -6527,7 +6588,7 @@ pub(crate) async fn ensure_publication(
             return Err(publication_missing_member_error(
                 publication,
                 qualified,
-                is_bq_changelog,
+                changelog_dest,
             ));
         }
         if member.is_none() {
@@ -8002,11 +8063,18 @@ mod tests {
     #[tokio::test]
     async fn dest_bq_changelog_recreated_table_uses_safe_history_message() {
         // Direct helper check.
-        let direct = recreated_for_dest("public.orders", "orders", 16384, 16999, true);
+        let direct = recreated_for_dest(
+            "public.orders",
+            "orders",
+            16384,
+            16999,
+            ChangelogDest::BigQuery,
+        );
         assert!(matches!(direct, Error::InvalidInput(_)));
         let dm = direct.to_string();
         assert!(dm.contains("relation oids 16384 and 16999"), "{dm}");
         assert!(dm.contains("safe"), "{dm}");
+        assert!(dm.contains("replaces the existing change history"), "{dm}");
         assert!(dm.contains("another BigQuery dataset"), "{dm}");
         assert!(dm.contains("removed via Edit"), "{dm}");
         assert!(!dm.contains("clear its _apitap_state row"), "{dm}");
@@ -8029,6 +8097,7 @@ mod tests {
         srv.abort();
         let msg = err.to_string();
         assert!(msg.contains("safe"), "{msg}");
+        assert!(msg.contains("replaces the existing change history"), "{msg}");
         assert!(msg.contains("another BigQuery dataset"), "{msg}");
         assert!(msg.contains("removed via Edit"), "{msg}");
         assert!(!msg.contains("clear its _apitap_state row"), "{msg}");
@@ -8036,17 +8105,18 @@ mod tests {
 
     #[test]
     fn dest_bq_changelog_publication_missing_member_uses_safe_history_message() {
-        let bq = publication_missing_member_error("pub_1", "public.orders", true);
+        let bq = publication_missing_member_error("pub_1", "public.orders", ChangelogDest::BigQuery);
         assert!(matches!(bq, Error::Transfer(_)), "got {bq:?}");
         let bm = bq.to_string();
         assert!(bm.contains("dropped and recreated"), "{bm}");
         assert!(bm.contains("removed from the publication"), "{bm}");
         assert!(bm.contains("safe"), "{bm}");
+        assert!(bm.contains("replaces the existing change history"), "{bm}");
         assert!(bm.contains("another BigQuery dataset"), "{bm}");
         assert!(bm.contains("removed via Edit"), "{bm}");
         assert!(!bm.contains("_apitap_state"), "{bm}");
 
-        let legacy = publication_missing_member_error("pub_1", "public.orders", false);
+        let legacy = publication_missing_member_error("pub_1", "public.orders", ChangelogDest::None);
         assert!(matches!(legacy, Error::Transfer(_)), "got {legacy:?}");
         let lm = legacy.to_string();
         assert!(
@@ -8269,7 +8339,7 @@ mod tests {
             &["public.orders", "public.items"],
             true,
             false,
-            false,
+            ChangelogDest::None,
         )
         .expect("missing publication with saved state must be refused");
         assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
@@ -8303,7 +8373,7 @@ mod tests {
             &["public.orders"],
             true,
             true,
-            false,
+            ChangelogDest::None,
         )
         .expect("missing publication with gencols and saved state must be refused");
         let gm = gen_err.to_string();
@@ -8323,7 +8393,7 @@ mod tests {
             &["public.orders"],
             true,
             false,
-            true,
+            ChangelogDest::BigQuery,
         )
         .expect("missing publication with saved state must be refused for BQ changelog");
         assert!(matches!(err, Error::Transfer(_)), "got {err:?}");
@@ -8346,7 +8416,7 @@ mod tests {
             &[],
             true,
             false,
-            false,
+            ChangelogDest::None,
         )
         .is_none());
         assert!(publication_missing_with_state_error(
@@ -8355,8 +8425,247 @@ mod tests {
             &[],
             true,
             true,
-            true,
+            ChangelogDest::BigQuery,
         )
         .is_none());
+        assert!(publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &[],
+            true,
+            true,
+            ChangelogDest::ClickHouse,
+        )
+        .is_none());
+    }
+
+    async fn spawn_ch_source_rel_mock_server(relid: u32) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("clickhouse://127.0.0.1:{port}/testdb");
+        let resp_body = format!("{relid}\n");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp_body = resp_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn changelog_dest_classifies_clickhouse_and_bigquery_only_when_changelog_true() {
+        let ch = Dest::Ch(ChDest::connect("clickhouse://default:@127.0.0.1:8123/default").unwrap());
+        let conn = crate::sink::bigquery::BqConn::mock_for_test(
+            "http://127.0.0.1:1".into(),
+            "proj",
+            "ds",
+            Some("US".into()),
+        );
+        let bq = Dest::Bq(crate::logbased::dest_bq::BqDest::mock_for_test(conn));
+        assert_eq!(ChangelogDest::from_dest(&ch, true), ChangelogDest::ClickHouse);
+        assert_eq!(ChangelogDest::from_dest(&ch, false), ChangelogDest::None);
+        assert_eq!(ChangelogDest::from_dest(&bq, true), ChangelogDest::BigQuery);
+        assert_eq!(ChangelogDest::from_dest(&bq, false), ChangelogDest::None);
+    }
+
+    #[tokio::test]
+    async fn dest_ch_changelog_recreated_table_uses_safe_history_message() {
+        let direct = recreated_for_dest(
+            "public.orders",
+            "orders",
+            16384,
+            16999,
+            ChangelogDest::ClickHouse,
+        );
+        assert!(matches!(direct, Error::InvalidInput(_)), "got {direct:?}");
+        let dm = direct.to_string();
+        assert!(dm.contains("relation oids 16384 and 16999"), "{dm}");
+        assert!(dm.contains("safe"), "{dm}");
+        assert!(dm.contains("replaces the existing change history"), "{dm}");
+        assert!(dm.contains("another ClickHouse table or database"), "{dm}");
+        assert!(dm.contains("removed via Edit"), "{dm}");
+        assert!(!dm.contains("_apitap_state"), "{dm}");
+
+        let replica = recreated_for_dest(
+            "public.orders",
+            "orders",
+            16384,
+            16999,
+            ChangelogDest::None,
+        );
+        assert!(
+            replica
+                .to_string()
+                .contains("clear its _apitap_state row and run again"),
+            "{replica}"
+        );
+
+        let (url, srv) = spawn_ch_source_rel_mock_server(16384).await;
+        let dest = Dest::Ch(ChDest::connect(&url).unwrap());
+        let ctxs = vec![TableCtx {
+            table_arg: "public.orders".into(),
+            qualified: "public.orders".into(),
+            dest_table: "orders".into(),
+            pk_cols: vec!["id".into()],
+            source_id: "src1".into(),
+            relid: 16999,
+        }];
+        let err = check_source_rels(&dest, &ctxs, true)
+            .await
+            .expect_err("recreated CH changelog oid must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("safe"), "{msg}");
+        assert!(msg.contains("replaces the existing change history"), "{msg}");
+        assert!(msg.contains("another ClickHouse table or database"), "{msg}");
+        assert!(msg.contains("removed via Edit"), "{msg}");
+        assert!(!msg.contains("_apitap_state"), "{msg}");
+
+        let rep_err = check_source_rels(&dest, &ctxs, false)
+            .await
+            .expect_err("recreated CH replica oid must be refused");
+        srv.abort();
+        let rep_msg = rep_err.to_string();
+        assert!(
+            rep_msg.contains("clear its _apitap_state row and run again"),
+            "{rep_msg}"
+        );
+    }
+
+    #[test]
+    fn dest_ch_changelog_publication_errors_use_safe_history_message() {
+        let missing_state = publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &["public.orders"],
+            true,
+            false,
+            ChangelogDest::ClickHouse,
+        )
+        .expect("missing publication with state must be refused for CH changelog");
+        assert!(matches!(missing_state, Error::Transfer(_)));
+        let sm = missing_state.to_string();
+        assert!(sm.contains("safe"), "{sm}");
+        assert!(sm.contains("ClickHouse"), "{sm}");
+        assert!(sm.contains("replaces the existing change history"), "{sm}");
+        assert!(sm.contains("another ClickHouse table or database"), "{sm}");
+        assert!(sm.contains("Edit"), "{sm}");
+        assert!(!sm.contains("_apitap_state"), "{sm}");
+        assert!(!sm.contains("Step 4: Resync"), "{sm}");
+
+        let missing_state_rep = publication_missing_with_state_error(
+            "apitap_pub_1",
+            &["public.orders"],
+            &["public.orders"],
+            true,
+            false,
+            ChangelogDest::None,
+        )
+        .expect("missing publication with state must be refused for replica");
+        let srm = missing_state_rep.to_string();
+        assert!(srm.contains("Step 1: Pause the pipeline FIRST."), "{srm}");
+        assert!(srm.contains("Step 5: Resume the pipeline."), "{srm}");
+
+        let missing_member = publication_missing_member_error(
+            "pub_1",
+            "public.orders",
+            ChangelogDest::ClickHouse,
+        );
+        assert!(matches!(missing_member, Error::Transfer(_)));
+        let mm = missing_member.to_string();
+        assert!(mm.contains("safe"), "{mm}");
+        assert!(mm.contains("ClickHouse"), "{mm}");
+        assert!(mm.contains("replaces the existing change history"), "{mm}");
+        assert!(mm.contains("another ClickHouse table or database"), "{mm}");
+        assert!(mm.contains("removed via Edit"), "{mm}");
+        assert!(!mm.contains("_apitap_state"), "{mm}");
+
+        let missing_member_rep =
+            publication_missing_member_error("pub_1", "public.orders", ChangelogDest::None);
+        assert!(
+            missing_member_rep.to_string().contains(
+                "Re-bootstrap it: clear its _apitap_state row (and, for a group, the group's rows and slot)"
+            ),
+            "{missing_member_rep}"
+        );
+
+        let gencols_ch =
+            publication_missing_gencols_error("pub_1", ChangelogDest::ClickHouse);
+        assert!(matches!(gencols_ch, Error::InvalidInput(_)));
+        let gcm = gencols_ch.to_string();
+        assert!(gcm.contains("safe"), "{gcm}");
+        assert!(gcm.contains("ClickHouse"), "{gcm}");
+        assert!(gcm.contains("replaces the existing change history"), "{gcm}");
+        assert!(gcm.contains("another ClickHouse table or database"), "{gcm}");
+        assert!(gcm.contains("publish_generated_columns = stored"), "{gcm}");
+        assert!(!gcm.contains("_apitap_state"), "{gcm}");
+
+        let gencols_bq =
+            publication_missing_gencols_error("pub_1", ChangelogDest::BigQuery);
+        assert!(matches!(gencols_bq, Error::InvalidInput(_)));
+        let gbm = gencols_bq.to_string();
+        assert!(gbm.contains("safe"), "{gbm}");
+        assert!(gbm.contains("BigQuery"), "{gbm}");
+        assert!(gbm.contains("replaces the existing change history"), "{gbm}");
+        assert!(gbm.contains("another BigQuery dataset"), "{gbm}");
+        assert!(gbm.contains("publish_generated_columns = stored"), "{gbm}");
+        assert!(!gbm.contains("_apitap_state"), "{gbm}");
+
+        let gencols_rep = publication_missing_gencols_error("pub_1", ChangelogDest::None);
+        assert!(matches!(gencols_rep, Error::InvalidInput(_)));
+        assert_eq!(
+            gencols_rep.to_string(),
+            "log_based: publication pub_1 does not publish generated columns, \
+             so the changes it already carried left them stale at the destination. \
+             Re-bootstrap: clear the pipeline's _apitap_state rows, drop the slot and \
+             DROP PUBLICATION pub_1; the next run creates it with \
+             publish_generated_columns = stored"
+        );
     }
 }
