@@ -2224,7 +2224,7 @@ async fn run_group(
         };
         let publication = format!("{slot_owned}_pub");
         let drained: Vec<&str> = have.iter().map(|c| c.qualified.as_str()).collect();
-        let is_bq_changelog = opts.changelog && matches!(dest, Dest::Bq(_));
+        let is_bq_changelog = opts.changelog && matches!(*dest, Dest::Bq(_));
         ensure_publication(
             &src,
             &publication,
