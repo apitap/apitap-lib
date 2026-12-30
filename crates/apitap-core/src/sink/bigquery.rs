@@ -4745,6 +4745,18 @@ impl crate::guard::GuardStore for BqGuard {
         format!("{}.{bare}", self.conn.dataset)
     }
 
+    fn format_blocker_name(&self, raw: &str) -> String {
+        format!("{}.{}.{raw}", self.conn.project, self.conn.dataset)
+    }
+
+    fn locked_cleanup_warning(&self) -> Option<&'static str> {
+        Some(
+            "Before deleting any helper tables, verify that no old load or copy job \
+             for this table is still running in BigQuery (delete staging tables before \
+             lock tables).",
+        )
+    }
+
     async fn list(
         &self,
         bare: &str,
@@ -6429,7 +6441,7 @@ mod location_tests {
     use super::{
         compute_source_rel_barrier_ts_us, is_status, lease_get, parse_bq_timestamp_us, query_body,
         resolve_source_rels_rows, resumable_begin_once, upload_whole, with_job_reference, BqConn,
-        BqSink, ResolveSourceRels,
+        BqGuard, BqSink, ResolveSourceRels,
     };
     use crate::error::Error;
     use crate::naming::{BulkKind, RunId};
@@ -8354,6 +8366,87 @@ mod location_tests {
         srv.abort();
         let seen = log.lock().unwrap();
         assert!(!seen.iter().any(|l| l.contains("insertAll")), "never use insertAll: {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn bigquery_locked_error_qualifies_tables_orders_staging_first_and_warns() {
+        use crate::guard::{check_peers, Mine};
+        use crate::naming::{artifact_ident_run, Artifact, ROOMY};
+
+        let mine = RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders");
+        let peer = RunId::mint_bulk(BulkKind::Swap, "postgres://other/db::orders");
+        let lock = artifact_ident_run("orders", Artifact::Lock, ROOMY, &peer);
+        let staging = artifact_ident_run("orders", Artifact::Staging, ROOMY, &peer);
+        let staging_0 = format!("{staging}_0");
+        let staging_1 = format!("{staging}_1");
+
+        let spawn_tables = |ids: Vec<String>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let body = json!({
+                "tables": ids
+                    .into_iter()
+                    .map(|id| json!({ "tableReference": { "tableId": id } }))
+                    .collect::<Vec<_>>()
+            })
+            .to_string();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let Some((req_line, _)) = read_http_request(&mut sock).await else {
+                            return;
+                        };
+                        if req_line.starts_with("GET /projects/my-proj/datasets/my_ds/tables?") {
+                            write_http_response(&mut sock, "200 OK", "", &body).await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    });
+                }
+            });
+            (base, srv)
+        };
+
+        // 1. Live peer bulk run: lock listed first in API response; staging tables must appear first.
+        let (base, srv) = spawn_tables(vec![lock.clone(), staging_1.clone(), staging_0.clone()]).await;
+        let conn = BqConn::mock_for_test(base, "my-proj", "my_ds", Some("US".into()));
+        let err = check_peers(&BqGuard::new(conn), "orders", &mine, Mine::DeleteLeftovers)
+            .await
+            .expect_err("peer bulk artifacts must lock");
+        srv.abort();
+        assert!(matches!(err, Error::Locked(_)), "got {err:?}");
+        let msg = err.to_string();
+        let fq_s0 = format!("my-proj.my_ds.{staging_0}");
+        let fq_s1 = format!("my-proj.my_ds.{staging_1}");
+        let fq_lock = format!("my-proj.my_ds.{lock}");
+        let p_s0 = msg.find(&fq_s0).expect("staging_0 qualified");
+        let p_s1 = msg.find(&fq_s1).expect("staging_1 qualified");
+        let p_lock = msg.find(&fq_lock).expect("lock qualified");
+        assert!(p_s0 < p_lock && p_s1 < p_lock, "staging must precede lock: {msg}");
+        assert!(
+            msg.contains("verify that no old load or copy job for this table is still running in BigQuery"),
+            "missing BigQuery active-job warning: {msg}"
+        );
+
+        // 2. Legacy pre-0.55.0 staging table: qualified name + BigQuery active-job warning.
+        let (base2, srv2) = spawn_tables(vec!["orders__apitap_staging".into()]).await;
+        let conn2 = BqConn::mock_for_test(base2, "my-proj", "my_ds", Some("US".into()));
+        let err2 = check_peers(&BqGuard::new(conn2), "orders", &mine, Mine::DeleteLeftovers)
+            .await
+            .expect_err("legacy staging must lock");
+        srv2.abort();
+        assert!(matches!(err2, Error::Locked(_)), "got {err2:?}");
+        let msg2 = err2.to_string();
+        assert!(msg2.contains("my-proj.my_ds.orders__apitap_staging"), "{msg2}");
+        assert!(
+            msg2.contains("verify that no old load or copy job for this table is still running in BigQuery"),
+            "{msg2}"
+        );
     }
 
 }

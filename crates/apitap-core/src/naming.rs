@@ -777,6 +777,7 @@ pub(crate) fn collectable(b: &Blocker) -> Option<&str> {
 
 /// The refusal for one blocker. `lease` is what the caller learned about the
 /// peer's liveness, if it was able to ask.
+#[cfg(test)]
 pub(crate) fn blocker_error(
     dest: &str,
     b: &Blocker,
@@ -796,6 +797,7 @@ pub(crate) fn blocker_error(
 /// staging, and one name per refusal had the operator remove them one run
 /// at a time. Only objects under the SAME run token are listed, so another
 /// run's objects are never offered for removal; nothing is collected.
+#[cfg(test)]
 pub(crate) fn blocker_error_all(
     dest: &str,
     b: &Blocker,
@@ -822,6 +824,74 @@ pub(crate) fn blocker_error_all(
         None => String::new(),
     };
     locked_error(dest, &listed, mine, peer, now, lease)
+}
+
+fn blocker_display_rank(a: Artifact) -> u8 {
+    if a == Artifact::Lock {
+        1
+    } else {
+        0
+    }
+}
+
+/// [`blocker_error_all`] with destination-specific display formatting:
+/// `fmt_name` lets a store qualify each object (e.g. BigQuery
+/// `project.dataset.table`), staging/scratch objects are stable-sorted before
+/// `Artifact::Lock` markers so deleting top-to-bottom never orphans staging,
+/// and `cleanup_warning` is appended whenever the message asks the operator to
+/// remove leftover helper tables.
+pub(crate) fn blocker_error_all_formatted(
+    dest: &str,
+    b: &Blocker,
+    all: &[Blocker],
+    now: u64,
+    lease: Option<&crate::lease::Lease>,
+    fmt_name: &dyn Fn(&str) -> String,
+    cleanup_warning: Option<&str>,
+) -> crate::error::Error {
+    let append_warning = |err: crate::error::Error| match (err, cleanup_warning) {
+        (crate::error::Error::Locked(msg), Some(warn)) if msg.contains("remove ") => {
+            crate::error::Error::Locked(format!("{msg} {warn}"))
+        }
+        (other, _) => other,
+    };
+    let Blocker::Live { peer, mine, .. } = b else {
+        let Blocker::Legacy { name } = b else {
+            unreachable!()
+        };
+        return append_warning(legacy_error(dest, &fmt_name(name)));
+    };
+    let mut items: Vec<(u8, String)> = Vec::new();
+    for x in all {
+        if let Blocker::Live {
+            name,
+            artifact,
+            peer: p,
+            ..
+        } = x
+        {
+            if p.token == peer.token {
+                let formatted = fmt_name(name);
+                if !items.iter().any(|(_, existing)| existing == &formatted) {
+                    items.push((blocker_display_rank(*artifact), formatted));
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        return append_warning(locked_error(dest, &fmt_name(b.name()), mine, peer, now, lease));
+    }
+    items.sort_by_key(|(rank, _)| *rank);
+    let names: Vec<&str> = items.iter().map(|(_, s)| s.as_str()).collect();
+    let listed = if names.len() == 1 {
+        names[0].to_string()
+    } else {
+        match names.split_last() {
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    };
+    append_warning(locked_error(dest, &listed, mine, peer, now, lease))
 }
 
 /// May `mine` proceed while `peer` is running?

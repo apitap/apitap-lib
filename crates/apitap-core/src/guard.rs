@@ -89,6 +89,17 @@ pub(crate) trait GuardStore: Send + Sync {
     fn spelling(&self, a: Artifact) -> Artifact {
         a
     }
+    /// Display-only spelling of a leftover helper object in `Error::Locked`
+    /// messages (e.g. BigQuery qualifies `project.dataset.table`). Never used
+    /// for lease keys or catalog calls.
+    fn format_blocker_name(&self, raw: &str) -> String {
+        raw.to_string()
+    }
+    /// Optional destination-specific warning appended to `Error::Locked` when
+    /// it instructs an operator to delete leftover helper tables.
+    fn locked_cleanup_warning(&self) -> Option<&'static str> {
+        None
+    }
     async fn list(&self, bare: &str, kinds: &[Artifact]) -> Result<Vec<Listed>>;
     /// Idempotent CREATE of an empty object.
     async fn create_marker(&self, raw: &str) -> Result<()>;
@@ -187,6 +198,25 @@ pub(crate) async fn announce(s: &dyn GuardStore, bare: &str, run: &RunId) -> Res
     })
 }
 
+fn format_blocker_err(
+    s: &dyn GuardStore,
+    dest: &str,
+    b: &naming::Blocker,
+    all: &[naming::Blocker],
+    now: u64,
+    lease: Option<&crate::lease::Lease>,
+) -> Error {
+    naming::blocker_error_all_formatted(
+        dest,
+        b,
+        all,
+        now,
+        lease,
+        &|raw| s.format_blocker_name(raw),
+        s.locked_cleanup_warning(),
+    )
+}
+
 /// Scan `bare`'s neighbours and decide: proceed, collect the provably dead, or
 /// refuse. See the module doc for the order and why each step is where it is.
 pub(crate) async fn check_peers(
@@ -216,7 +246,7 @@ pub(crate) async fn check_peers(
         .iter()
         .find(|b| naming::collectable(b).is_none())
     {
-        return Err(naming::blocker_error_all(&dest, b, &scan.blockers, now, None));
+        return Err(format_blocker_err(s, &dest, b, &scan.blockers, now, None));
     }
     // 2. One decision per TOKEN: a dead drain has two markers, one claim.
     let mut by_tok: std::collections::BTreeMap<String, Vec<&naming::Blocker>> = Default::default();
@@ -227,12 +257,37 @@ pub(crate) async fn check_peers(
     for (tok, bs) in by_tok {
         let lease = s.lease_get(&dest, &tok).await?;
         let Some(l) = lease.as_ref().filter(|l| l.lapsed()) else {
-            return Err(naming::blocker_error_all(&dest, bs[0], &scan.blockers, now, lease.as_ref()));
+            return Err(format_blocker_err(
+                s,
+                &dest,
+                bs[0],
+                &scan.blockers,
+                now,
+                lease.as_ref(),
+            ));
         };
         match s.lease_claim(&dest, &tok).await? {
             Claim::Taken => {}
-            Claim::Refused => return Err(naming::blocker_error_all(&dest, bs[0], &scan.blockers, now, Some(l))),
-            Claim::Absent => return Err(naming::blocker_error_all(&dest, bs[0], &scan.blockers, now, None)),
+            Claim::Refused => {
+                return Err(format_blocker_err(
+                    s,
+                    &dest,
+                    bs[0],
+                    &scan.blockers,
+                    now,
+                    Some(l),
+                ))
+            }
+            Claim::Absent => {
+                return Err(format_blocker_err(
+                    s,
+                    &dest,
+                    bs[0],
+                    &scan.blockers,
+                    now,
+                    None,
+                ))
+            }
         }
         // Scratch before markers. If the sweep fails the markers still stand,
         // the lease stays collected (a claim reads `collected` as lapsed), and
@@ -309,7 +364,7 @@ pub(crate) async fn inspect_peers(
     let legacy_refusal = scan
         .blockers
         .first()
-        .map(|b| naming::blocker_error_all(&dest, b, &scan.blockers, now, None));
+        .map(|b| format_blocker_err(s, &dest, b, &scan.blockers, now, None));
     let blockers = scan
         .blockers
         .into_iter()
@@ -879,5 +934,44 @@ mod tests {
             assert!(s.has(&marker));
             assert_eq!(s.count("drop "), 0);
         });
+    }
+
+    #[test]
+    fn locked_message_orders_staging_before_lock_and_keeps_non_bq_warning_absent() {
+        rt().block_on(async {
+            let dead = RunId::mint_bulk(BulkKind::Swap, "postgres://other/db::orders");
+            let (lock, staging) = names_of(&dead);
+            // Lock appears first in listing order; staging must still precede lock in message.
+            let s = FakeStore::with(&[&lock, &staging]);
+            let run = RunId::mint_bulk(BulkKind::Swap, "postgres://h/db::orders");
+            let e = check_peers(&s, "orders", &run, Mine::DeleteLeftovers)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, Error::Locked(_)), "{e}");
+            let msg = e.to_string();
+            let p_staging = msg.find(&staging).expect("staging named");
+            let p_lock = msg.find(&lock).expect("lock named");
+            assert!(p_staging < p_lock, "staging must precede lock: {msg}");
+            assert!(
+                !msg.contains("verify that no old load or copy job"),
+                "non-BigQuery stores must not get BigQuery warning: {msg}"
+            );
+        });
+        // Legacy blocker keeps legacy text and applies optional formatter/warning.
+        let legacy = naming::Blocker::Legacy {
+            name: "orders__apitap_staging".into(),
+        };
+        let msg = naming::blocker_error_all_formatted(
+            "ds.orders",
+            &legacy,
+            std::slice::from_ref(&legacy),
+            0,
+            None,
+            &|raw| format!("proj.ds.{raw}"),
+            Some("Verify no BigQuery job is running."),
+        )
+        .to_string();
+        assert!(msg.contains("proj.ds.orders__apitap_staging"), "{msg}");
+        assert!(msg.contains("Verify no BigQuery job is running."), "{msg}");
     }
 }
