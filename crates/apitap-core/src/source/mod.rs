@@ -62,6 +62,18 @@ pub(crate) trait Source: Sized + Send + Sync {
     fn cursor_literal(&self, raw: &str) -> String {
         format!("'{}'", raw.replace('\'', "''"))
     }
+    /// B351: Probe `M = MAX(cursor)` on the source for `Mode::Append` at full
+    /// dialect precision (`lower_literal` is `Some(wm_lit)` for watermarked
+    /// runs, filtering `cursor > wm_lit`, or `None` for first/unwatermarked
+    /// runs). Defaults to `AppendMaxProbe::Unsupported` (fallback to unbounded).
+    fn probe_append_max_cursor(
+        &self,
+        _table: &str,
+        _cursor_col: &crate::plan::ColumnPlan,
+        _lower_literal: Option<&str>,
+    ) -> impl Future<Output = Result<crate::plan::AppendMaxProbe>> + Send {
+        async { Ok(crate::plan::AppendMaxProbe::Unsupported) }
+    }
     /// Can this source produce `format` for this plan? (e.g. Postgres → RowBinary only
     /// when every column has a binary transcoding.)
     fn can_produce(&self, plan: &TablePlan, format: WireFormat) -> bool;

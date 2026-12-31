@@ -517,6 +517,50 @@ impl crate::source::Source for ChSource {
         }
     }
 
+    async fn probe_append_max_cursor(
+        &self,
+        table: &str,
+        cursor_col: &ColumnPlan,
+        lower_literal: Option<&str>,
+    ) -> Result<crate::plan::AppendMaxProbe> {
+        let quoted = self.cursor_quoted(&cursor_col.udt)?;
+        let (_, _, src) = qualify(&self.database(), table);
+        let qcol = q(&cursor_col.name);
+        let (inner, _) = peel(&cursor_col.udt);
+        let head = inner.split('(').next().unwrap_or(&inner).trim();
+        let max_expr = match head {
+            "DateTime" | "DateTime64" => {
+                format!("toString(toDateTime64(max({qcol}), 6, 'UTC'), 'UTC')")
+            }
+            _ => format!("toString(max({qcol}))"),
+        };
+        let where_lo = match lower_literal {
+            Some(lo) => format!(" AND {qcol} > {}", delta_literal(&cursor_col.udt, lo)),
+            None => String::new(),
+        };
+        let raw_resp = self
+            .conn
+            .exec(&format!(
+                "SELECT if(count({qcol}) = 0, '0', concat('1\\t', {max_expr})) \
+                 FROM {src} WHERE true{where_lo} FORMAT TSVRaw"
+            ))
+            .await?;
+        let line = raw_resp.trim_end_matches(&['\r', '\n'][..]);
+        if line == "0" || line.is_empty() {
+            return Ok(crate::plan::AppendMaxProbe::Empty);
+        }
+        let Some(val) = line.strip_prefix("1\t") else {
+            return Ok(crate::plan::AppendMaxProbe::Unsupported);
+        };
+        Ok(crate::plan::format_append_upper_literal(
+            "clickhouse",
+            &cursor_col.udt,
+            quoted,
+            val,
+            |s| self.cursor_literal(s),
+        ))
+    }
+
     fn can_produce(&self, _plan: &TablePlan, format: WireFormat) -> bool {
         // RowBinary only for now: it is what ClickHouse emits natively and what
         // the ClickHouse sink consumes, so a ch→ch hop needs no encoder at all.
@@ -603,12 +647,7 @@ impl crate::source::Source for ChSource {
                     .find(|c| c.name == d.col)
                     .map(|c| c.udt.as_str())
                     .unwrap_or("");
-                format!(
-                    " AND {} {} {}",
-                    q(&d.col),
-                    d.op,
-                    delta_literal(udt, &d.literal)
-                )
+                d.sql_and_predicate(&q(&d.col), |lit| delta_literal(udt, lit))
             })
             .unwrap_or_default();
         let one =

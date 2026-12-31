@@ -950,6 +950,42 @@ async fn race_cancel<T>(bootstrap: &Option<std::sync::Arc<BootstrapCtrl>>, fut: 
     }
 }
 
+/// B351: Result of probing unfiltered `M = MAX(cursor)` on the source during
+/// `run_many`'s pre-phase, along with the exact instant the probe finished so
+/// `run_inner` sleeps only the remaining time until `probed_at + L` (and sleeps
+/// 0 when `M <= watermark` or `Empty`).
+struct PreprobedAppend {
+    probe: crate::plan::AppendMaxProbe,
+    probed_at: std::time::Instant,
+}
+
+/// B351: Wait `dur` so in-flight source transactions with cursor `<= M` can
+/// commit before opening the read snapshot, racing against process exit,
+/// `BootstrapCtrl` cancellation, and `shutdown::requested()`.
+async fn append_settle_wait(
+    dur: std::time::Duration,
+    bootstrap: &Option<std::sync::Arc<BootstrapCtrl>>,
+) -> Result<()> {
+    if dur.is_zero() {
+        return Ok(());
+    }
+    let sleep_fut = async {
+        let deadline = tokio::time::Instant::now() + dur;
+        loop {
+            if crate::shutdown::requested() {
+                return Err(bootstrap_exit_error());
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let step = (deadline - now).min(std::time::Duration::from_millis(25));
+            tokio::time::sleep(step).await;
+        }
+    };
+    race_cancel(bootstrap, sleep_fut).await
+}
+
 /// The whole transfer, once: probe → negotiate → stage → fan out → count → swap.
 /// `started` is taken by the caller BEFORE connecting, so `elapsed_ms` includes
 /// connection time (as the report always has). Borrows the source so a multi-table
@@ -962,6 +998,43 @@ async fn race_cancel<T>(bootstrap: &Option<std::sync::Arc<BootstrapCtrl>>, fut: 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     src: &S,
+    sink: K,
+    table: &str,
+    opts: &TransferOptions,
+    profile: &Profile,
+    chunk: usize,
+    parallel: usize,
+    resolve: R,
+    started: std::time::Instant,
+    source_id: &str,
+    bootstrap: Option<std::sync::Arc<BootstrapCtrl>>,
+) -> Result<TransferReport> {
+    let settle_dur = if opts.mode == Mode::Append {
+        std::time::Duration::from_secs(opts.append_settle_secs)
+    } else {
+        std::time::Duration::ZERO
+    };
+    run_inner(
+        src,
+        sink,
+        table,
+        opts,
+        profile,
+        chunk,
+        parallel,
+        resolve,
+        started,
+        source_id,
+        bootstrap,
+        settle_dur,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
+    src: &S,
     mut sink: K,
     table: &str,
     opts: &TransferOptions,
@@ -972,6 +1045,8 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     started: std::time::Instant,
     source_id: &str,
     bootstrap: Option<std::sync::Arc<BootstrapCtrl>>,
+    settle_dur: std::time::Duration,
+    preprobed: Option<PreprobedAppend>,
 ) -> Result<TransferReport> {
     let check_bootstrap_cancel = || -> Result<()> {
         if let Some(ctrl) = &bootstrap {
@@ -1017,24 +1092,31 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
                     .into(),
             )
         })?;
-        let col = plan.cols.iter().find(|c| c.name == cursor).ok_or_else(|| {
-            Error::InvalidInput(format!("cursor column '{cursor}' not in source table"))
-        })?;
-        let quoted = src.cursor_quoted(&col.udt)?;
-        let st = race_cancel(&bootstrap, sink.dest_state(&mut plan, mode, &cursor, source_id)).await?;
+        let cursor_col = plan
+            .cols
+            .iter()
+            .find(|c| c.name == cursor)
+            .cloned()
+            .ok_or_else(|| {
+                Error::InvalidInput(format!("cursor column '{cursor}' not in source table"))
+            })?;
+        let quoted = src.cursor_quoted(&cursor_col.udt)?;
+        let st =
+            race_cancel(&bootstrap, sink.dest_state(&mut plan, mode, &cursor, source_id)).await?;
         // This read happens BEFORE `prepare` announces the run, and a peer
         // can commit the table in between — its staging is then gone, the
         // peer check below sees nothing, and this run loads (W, W2] a second
         // time on a keyless table (review round 2 R2-3). The re-read after
         // the announcement compares against this.
         incremental = Some((cursor.clone(), st.watermark.clone()));
-        if !st.exists {
+        let lower_literal = if !st.exists {
             mode = Mode::Replace; // first run: bootstrap the table with a full load
-        } else if let Some(wm) = st.watermark {
+            None
+        } else if let Some(wm) = st.watermark.as_deref() {
             let literal = if quoted {
                 // Per-dialect: the source's own parser decides what has to be
                 // escaped, and it is the source this clause is sent to.
-                src.cursor_literal(&wm)
+                src.cursor_literal(wm)
             } else {
                 // The watermark comes from destination DATA — never embed it raw
                 // without proving it is the number it claims to be.
@@ -1044,12 +1126,96 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
                          column's types have drifted; run once with mode='replace'"
                     ))
                 })?;
-                wm
+                wm.to_string()
             };
+            Some(literal)
+        } else {
+            None
+        };
+
+        // B351: Append-only data-derived upper bound `M = MAX(cursor)` + settle
+        // delay `L` (`Mode::Merge` is explicitly excluded). Zero extra
+        // `dest_state` queries: `run_many` pre-phase probes only source
+        // `MAX(cursor)` + `probed_at`, and we compare `M` against `st.watermark`
+        // here after the single normal `dest_state`.
+        if opts.mode == Mode::Append && !settle_dur.is_zero() {
+            let (probe, probed_at) = match preprobed {
+                Some(pre) => (pre.probe, pre.probed_at),
+                None => {
+                    let p = race_cancel(
+                        &bootstrap,
+                        src.probe_append_max_cursor(table, &cursor_col, None),
+                    )
+                    .await?;
+                    (p, std::time::Instant::now())
+                }
+            };
+            match probe {
+                crate::plan::AppendMaxProbe::Empty if st.exists && st.watermark.is_some() => {
+                    // Watermarked Append with NULL MAX(cursor) (empty / all-NULL source):
+                    // skip settle wait (0 wait) and finish cleanly with 0 rows.
+                    return Ok(TransferReport {
+                        rows: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        parallel: 0,
+                    });
+                }
+                crate::plan::AppendMaxProbe::Bound(ref upper_lit)
+                    if st.exists
+                        && lower_literal.as_deref().is_some_and(|lo| {
+                            crate::plan::append_upper_le_watermark(upper_lit, lo, quoted)
+                                == Some(true)
+                        }) =>
+                {
+                    // No new rows above watermark (`M <= wm`, including unchanged
+                    // table or deleted-tail): skip settle wait (0 wait) and finish
+                    // cleanly with 0 rows.
+                    return Ok(TransferReport {
+                        rows: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        parallel: 0,
+                    });
+                }
+                crate::plan::AppendMaxProbe::Bound(upper_lit) => {
+                    let rem = (probed_at + settle_dur)
+                        .saturating_duration_since(std::time::Instant::now());
+                    append_settle_wait(rem, &bootstrap).await?;
+                    delta = match lower_literal {
+                        Some(lo) => Some(Delta {
+                            col: cursor,
+                            op: ">",
+                            literal: lo,
+                            upper_literal: Some(upper_lit),
+                        }),
+                        // First / unwatermarked copy keeps lower bound OPEN and
+                        // includes `OR cursor IS NULL`.
+                        None => Some(Delta {
+                            col: cursor,
+                            op: "",
+                            literal: String::new(),
+                            upper_literal: Some(upper_lit),
+                        }),
+                    };
+                }
+                crate::plan::AppendMaxProbe::Empty | crate::plan::AppendMaxProbe::Unsupported => {
+                    // First copy with empty/all-NULL table stays unfiltered (`delta = None`);
+                    // unsafe/unsupported cursor literal falls back cleanly to unbounded Append.
+                    if let Some(lo) = lower_literal {
+                        delta = Some(Delta {
+                            col: cursor,
+                            op: ">",
+                            literal: lo,
+                            upper_literal: None,
+                        });
+                    }
+                }
+            }
+        } else if let Some(lo) = lower_literal {
             delta = Some(Delta {
                 col: cursor,
                 op: if mode == Mode::Merge { ">=" } else { ">" },
-                literal,
+                literal: lo,
+                upper_literal: None,
             });
         } // exists but empty: full read, incremental landing
     }
@@ -1350,6 +1516,26 @@ impl<'a> Grant<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_many<S, K, F, Fut>(
     src: &S,
+    jobs: Vec<TableJob>,
+    opts: &TransferOptions,
+    profile: &Profile,
+    chunk: usize,
+    budget: usize,
+    src_url: &str,
+    make_sink: F,
+) -> Result<Vec<TableResult>>
+where
+    S: Source,
+    K: Sink,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<K>>,
+{
+    run_many_inner(src, jobs, opts, profile, chunk, budget, src_url, make_sink, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_many_inner<S, K, F, Fut>(
+    src: &S,
     mut jobs: Vec<TableJob>,
     opts: &TransferOptions,
     profile: &Profile,
@@ -1357,6 +1543,7 @@ pub(crate) async fn run_many<S, K, F, Fut>(
     budget: usize,
     src_url: &str,
     make_sink: F,
+    settle_override: Option<std::time::Duration>,
 ) -> Result<Vec<TableResult>>
 where
     S: Source,
@@ -1382,6 +1569,63 @@ where
         jobs.iter().map(|j| j.est_rows).sum()
     });
 
+    // B351: Pre-phase probes ONLY unfiltered source `MAX(cursor)` + completion
+    // timestamp `probed_at` across eligible Append tables — ZERO `dest_state`
+    // calls, ZERO sink creation, and ZERO wait here. Inside `run_inner` (after
+    // the normal `dest_state`), tables with `M <= wm` or `Empty` skip waiting
+    // completely (0 wait), while tables with new rows sleep only the remaining
+    // time until `probed_at + L` (so total settle wait is <= L per pipeline).
+    let settle_dur = if opts.mode == Mode::Append {
+        settle_override.unwrap_or_else(|| std::time::Duration::from_secs(opts.append_settle_secs))
+    } else {
+        std::time::Duration::ZERO
+    };
+    let mut preprobed: std::collections::HashMap<String, PreprobedAppend> =
+        if opts.mode == Mode::Append && !settle_dur.is_zero() && !jobs.is_empty() {
+            let conc = budget.clamp(1, 8);
+            let probe_results: Vec<Option<(String, PreprobedAppend)>> =
+                futures::stream::iter(jobs.iter().map(|j| j.table.clone()))
+                    .map(|table_name| async move {
+                        if crate::shutdown::process_exit_requested()
+                            || crate::shutdown::requested()
+                        {
+                            return None;
+                        }
+                        let mut plan = crate::shutdown::race_exit(src.probe(&table_name))
+                            .await
+                            .ok()?
+                            .ok()?;
+                        plan.cursor = opts.cursor.clone().or_else(|| plan.auto_cursor());
+                        if plan.cursor_col.is_none() {
+                            plan.cursor_col = plan.cursor_plan().cloned();
+                        }
+                        let cursor = plan.cursor.clone()?;
+                        let col = plan.cols.iter().find(|c| c.name == cursor)?.clone();
+                        let probe = crate::shutdown::race_exit(
+                            src.probe_append_max_cursor(&table_name, &col, None),
+                        )
+                        .await
+                        .ok()?
+                        .ok()?;
+                        Some((
+                            table_name,
+                            PreprobedAppend {
+                                probe,
+                                probed_at: std::time::Instant::now(),
+                            },
+                        ))
+                    })
+                    .buffer_unordered(conc)
+                    .collect()
+                    .await;
+            if crate::shutdown::process_exit_requested() || crate::shutdown::requested() {
+                return Err(bootstrap_exit_error());
+            }
+            probe_results.into_iter().flatten().collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+
     let n_jobs = jobs.len();
     crate::progress::set_tables_total_if_unset(n_jobs);
     let sem = tokio::sync::Semaphore::new(budget);
@@ -1389,6 +1633,7 @@ where
     for job in jobs {
         let sem = &sem;
         let make_sink = &make_sink;
+        let pre = preprobed.remove(&job.table);
         futs.push(async move {
             // Atomic ask (FIFO fair — a queued table wakes with ALL of it), refit
             // to the real span count inside run(). When >=4 medium tables (<= 2M
@@ -1415,7 +1660,7 @@ where
             // for every later run. It is now that table's error (P2).
             let out = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
                 let sink = make_sink(job.table.clone()).await?;
-                run(
+                run_inner(
                     src,
                     sink,
                     &job.table,
@@ -1427,6 +1672,8 @@ where
                     started,
                     &source_id,
                     None,
+                    settle_dur,
+                    pre,
                 )
                 .await
             }))
@@ -2349,6 +2596,617 @@ mod tests {
             assert_eq!(err.to_string(), format!("transfer: {}", super::BOOTSTRAP_EXIT_ERR));
             assert!(!finalized.load(std::sync::atomic::Ordering::SeqCst));
             assert!(discarded.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    struct B351FakeSource {
+        probe_reply: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, crate::plan::AppendMaxProbe>>,
+        >,
+        probe_calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, std::time::Instant)>>>,
+        seen_deltas: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<super::Delta>, std::time::Instant)>>>,
+    }
+
+    impl crate::source::Source for B351FakeSource {
+        async fn probe(&self, _table: &str) -> crate::error::Result<crate::plan::TablePlan> {
+            let col = crate::plan::ColumnPlan {
+                name: "id".into(),
+                nullable: true,
+                int_pk: true,
+                native_ddl: Some("bigint".into()),
+                udt: "int8".into(),
+                precision: None,
+                scale: None,
+                base: None,
+            };
+            Ok(crate::plan::TablePlan {
+                engine: "postgres",
+                cols: vec![col.clone()],
+                cursor: Some("id".into()),
+                pk_cols: vec!["id".into()],
+                cursor_col: Some(col),
+                pg_rel: None,
+            })
+        }
+        async fn catalog(&self, _s: Option<&str>, _t: Option<&[String]>) -> crate::error::Result<Vec<(String, i64)>> {
+            Ok(Vec::new())
+        }
+        fn cursor_quoted(&self, _udt: &str) -> crate::error::Result<bool> {
+            Ok(false)
+        }
+        async fn probe_append_max_cursor(
+            &self,
+            table: &str,
+            _cursor_col: &crate::plan::ColumnPlan,
+            lower_literal: Option<&str>,
+        ) -> crate::error::Result<crate::plan::AppendMaxProbe> {
+            self.probe_calls.lock().unwrap().push((
+                table.to_string(),
+                lower_literal.map(str::to_string),
+                std::time::Instant::now(),
+            ));
+            Ok(self
+                .probe_reply
+                .lock()
+                .unwrap()
+                .get(table)
+                .cloned()
+                .unwrap_or(crate::plan::AppendMaxProbe::Unsupported))
+        }
+        fn can_produce(&self, _plan: &crate::plan::TablePlan, format: super::WireFormat) -> bool {
+            format == super::WireFormat::PgCopyBinary
+        }
+        fn plan_lane(&self, _plan: &crate::plan::TablePlan, format: super::WireFormat) -> crate::plan::Lane {
+            crate::plan::Lane {
+                format,
+                cols: Vec::new(),
+                raw_frames: false,
+                push_where: None,
+            }
+        }
+        async fn span_stmts(
+            &self,
+            table: &str,
+            _p: &crate::plan::TablePlan,
+            _l: &crate::plan::Lane,
+            _w: usize,
+            delta: Option<&super::Delta>,
+        ) -> crate::error::Result<Vec<String>> {
+            self.seen_deltas.lock().unwrap().push((
+                table.to_string(),
+                delta.cloned(),
+                std::time::Instant::now(),
+            ));
+            Ok(vec!["SELECT 1".into()])
+        }
+        async fn run_workers<L: crate::sink::Loader>(
+            &self,
+            _p: &crate::plan::TablePlan,
+            _l: &crate::plan::Lane,
+            stmts: Vec<String>,
+            pipes: crate::pipe::Pipes<L>,
+            _c: usize,
+        ) -> crate::error::Result<u64> {
+            struct Body;
+            impl<L: crate::sink::Loader> crate::pipe::PipeBody<L> for Body {
+                async fn run(
+                    self,
+                    pipe: &mut crate::pipe::Pipe<L>,
+                    spans: crate::pipe::Spans,
+                ) -> crate::error::Result<crate::pipe::Rows> {
+                    while spans.next()?.is_some() {
+                        pipe.send(vec![1]).await?;
+                    }
+                    Ok(crate::pipe::Rows::FromLoader)
+                }
+            }
+            pipes.run_inline(stmts, Body).await
+        }
+    }
+
+    struct B351FakeSink {
+        dest_state: crate::plan::DestState,
+        dest_state_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        prepared: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        finalized: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::sink::Sink for B351FakeSink {
+        type Loader = ExitBulkLoader;
+        fn accepts(&self) -> &[super::WireFormat] {
+            &[super::WireFormat::PgCopyBinary]
+        }
+        fn pipe_residency(_mode: crate::Mode) -> crate::sink::PipeResidency {
+            crate::sink::PipeResidency::STREAMING
+        }
+        async fn dest_state(
+            &mut self,
+            _plan: &mut crate::plan::TablePlan,
+            _mode: crate::Mode,
+            _cursor: &str,
+            _source_id: &str,
+        ) -> crate::error::Result<crate::plan::DestState> {
+            self.dest_state_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.dest_state.clone())
+        }
+        async fn prepare(
+            &mut self,
+            _p: &crate::plan::TablePlan,
+            _l: &crate::plan::Lane,
+            _d: bool,
+            _m: crate::Mode,
+        ) -> crate::error::Result<()> {
+            self.prepared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn loader(&self) -> crate::error::Result<ExitBulkLoader> {
+            Ok(ExitBulkLoader)
+        }
+        async fn rows_staged(&self, loaded: u64) -> crate::error::Result<u64> {
+            Ok(loaded)
+        }
+        async fn finalize(&self, _rows: u64, _mode: crate::Mode) -> crate::error::Result<()> {
+            self.finalized.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn discard(&self) -> crate::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn b351_append_first_copy_watermarked_unsupported_and_merge_exclusion() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let profile = super::Profile {
+            auto_parallel: |_| 1,
+            span_mult: 1,
+            table_pipe_cap: 1,
+        };
+        let mk_src = |entries: Vec<(&str, crate::plan::AppendMaxProbe)>| B351FakeSource {
+            probe_reply: std::sync::Arc::new(std::sync::Mutex::new(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            )),
+            probe_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_deltas: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let mk_sink = |exists: bool, wm: Option<&str>| {
+            let ds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let prep = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fin = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let s = B351FakeSink {
+                dest_state: crate::plan::DestState {
+                    exists,
+                    watermark: wm.map(str::to_string),
+                },
+                dest_state_calls: ds.clone(),
+                prepared: prep.clone(),
+                finalized: fin.clone(),
+            };
+            (s, prep, fin)
+        };
+
+        rt.block_on(async {
+            let mut opts_append = crate::TransferOptions::default();
+            opts_append.mode = crate::Mode::Append;
+            opts_append.append_settle_secs = 1;
+
+            // 1. QA mandatory: First copy (!exists) with Bound("100") -> open lower + (id <= 100 OR id IS NULL).
+            let src1 = mk_src(vec![("t_first", crate::plan::AppendMaxProbe::Bound("100".into()))]);
+            let (sink1, prep1, fin1) = mk_sink(false, None);
+            let r1 = super::run_inner(
+                &src1,
+                sink1,
+                "t_first",
+                &opts_append,
+                &profile,
+                64 << 10,
+                1,
+                |n| n,
+                std::time::Instant::now(),
+                "src",
+                None,
+                std::time::Duration::from_millis(30),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r1.rows, 1);
+            assert_eq!(prep1.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(fin1.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let d1 = src1.seen_deltas.lock().unwrap()[0].1.clone().unwrap();
+            assert!(!d1.has_lower());
+            assert_eq!(d1.upper_literal.as_deref(), Some("100"));
+            assert_eq!(
+                d1.sql_and_predicate("\"id\"", |s| s.to_string()),
+                " AND (\"id\" <= 100 OR \"id\" IS NULL)"
+            );
+
+            // 2. QA mandatory: First copy with Empty (all-NULL / empty table) -> full unfiltered read (delta = None).
+            let src2 = mk_src(vec![("t_nulls", crate::plan::AppendMaxProbe::Empty)]);
+            let (sink2, prep2, fin2) = mk_sink(false, None);
+            super::run_inner(
+                &src2,
+                sink2,
+                "t_nulls",
+                &opts_append,
+                &profile,
+                64 << 10,
+                1,
+                |n| n,
+                std::time::Instant::now(),
+                "src",
+                None,
+                std::time::Duration::from_millis(30),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(prep2.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(fin2.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(src2.seen_deltas.lock().unwrap()[0].1.is_none());
+
+            // 3. Watermarked Append with Bound("100") -> unfiltered MAX() probe, id > 50 AND id <= 100.
+            let src3 = mk_src(vec![("t_wm", crate::plan::AppendMaxProbe::Bound("100".into()))]);
+            let (sink3, _, _) = mk_sink(true, Some("50"));
+            super::run_inner(
+                &src3,
+                sink3,
+                "t_wm",
+                &opts_append,
+                &profile,
+                64 << 10,
+                1,
+                |n| n,
+                std::time::Instant::now(),
+                "src",
+                None,
+                std::time::Duration::from_millis(30),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(src3.probe_calls.lock().unwrap()[0].1.as_deref(), None);
+            let d3 = src3.seen_deltas.lock().unwrap()[0].1.clone().unwrap();
+            assert_eq!(
+                d3.sql_and_predicate("\"id\"", |s| s.to_string()),
+                " AND \"id\" > 50 AND \"id\" <= 100"
+            );
+            // Snapshot opened strictly AFTER the settle wait.
+            let probe_at = src3.probe_calls.lock().unwrap()[0].2;
+            let span_at = src3.seen_deltas.lock().unwrap()[0].2;
+            assert!(
+                span_at.saturating_duration_since(probe_at) >= std::time::Duration::from_millis(25),
+                "span_stmts must open after settle wait"
+            );
+
+            // 3b. Watermarked Append with M == wm (and M < wm deleted-tail) -> 0 wait, 0 rows!
+            for (tbl, bound) in [("t_eq", "50"), ("t_lt", "40")] {
+                let src_noop = mk_src(vec![(tbl, crate::plan::AppendMaxProbe::Bound(bound.into()))]);
+                let (sink_noop, prep_noop, fin_noop) = mk_sink(true, Some("50"));
+                let t_noop = std::time::Instant::now();
+                let r_noop = super::run_inner(
+                    &src_noop,
+                    sink_noop,
+                    tbl,
+                    &opts_append,
+                    &profile,
+                    64 << 10,
+                    1,
+                    |n| n,
+                    std::time::Instant::now(),
+                    "src",
+                    None,
+                    std::time::Duration::from_secs(2),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(r_noop.rows, 0, "{tbl}");
+                assert_eq!(r_noop.parallel, 0, "{tbl}");
+                assert!(
+                    t_noop.elapsed() < std::time::Duration::from_millis(100),
+                    "{tbl}: must skip settle wait when M <= wm, took {:?}",
+                    t_noop.elapsed()
+                );
+                assert_eq!(prep_noop.load(std::sync::atomic::Ordering::SeqCst), 0);
+                assert_eq!(fin_noop.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
+
+            // 4. Watermarked Append with Empty (NULL MAX > wm) -> 0-row clean finish, no prepare/finalize.
+            let src4 = mk_src(vec![("t_empty", crate::plan::AppendMaxProbe::Empty)]);
+            let (sink4, prep4, fin4) = mk_sink(true, Some("50"));
+            let r4 = super::run_inner(
+                &src4,
+                sink4,
+                "t_empty",
+                &opts_append,
+                &profile,
+                64 << 10,
+                1,
+                |n| n,
+                std::time::Instant::now(),
+                "src",
+                None,
+                std::time::Duration::from_millis(30),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r4.rows, 0);
+            assert_eq!(r4.parallel, 0);
+            assert_eq!(prep4.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(fin4.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(src4.seen_deltas.lock().unwrap().is_empty());
+
+            // 5. Unsupported M -> clean fallback to unbounded Append (no upper bound, no sleep).
+            let src5 = mk_src(vec![("t_unsup", crate::plan::AppendMaxProbe::Unsupported)]);
+            let (sink5, _, _) = mk_sink(true, Some("50"));
+            super::run_inner(
+                &src5,
+                sink5,
+                "t_unsup",
+                &opts_append,
+                &profile,
+                64 << 10,
+                1,
+                |n| n,
+                std::time::Instant::now(),
+                "src",
+                None,
+                std::time::Duration::from_millis(500),
+                None,
+            )
+            .await
+            .unwrap();
+            let d5 = src5.seen_deltas.lock().unwrap()[0].1.clone().unwrap();
+            assert_eq!(d5.sql_and_predicate("\"id\"", |s| s.to_string()), " AND \"id\" > 50");
+
+            // 6. Mode::Merge COMPLETELY ignores append_settle_secs (0 probes, 0 sleep, op ">=", upper None).
+            let mut opts_merge = crate::TransferOptions::default();
+            opts_merge.mode = crate::Mode::Merge;
+            opts_merge.append_settle_secs = 5;
+            let src6 = mk_src(vec![("t_merge", crate::plan::AppendMaxProbe::Bound("999".into()))]);
+            let (sink6, _, _) = mk_sink(true, Some("50"));
+            let t0 = std::time::Instant::now();
+            super::run(
+                &src6,
+                sink6,
+                "t_merge",
+                &opts_merge,
+                &profile,
+                64 << 10,
+                1,
+                |n| n,
+                std::time::Instant::now(),
+                "src",
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+            assert!(src6.probe_calls.lock().unwrap().is_empty());
+            let d6 = src6.seen_deltas.lock().unwrap()[0].1.clone().unwrap();
+            assert_eq!(d6.op, ">=");
+            assert!(d6.upper_literal.is_none());
+        });
+    }
+
+    #[test]
+    fn b351_run_many_single_prephase_settle_and_shutdown_cancel() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let profile = super::Profile {
+            auto_parallel: |_| 1,
+            span_mult: 1,
+            table_pipe_cap: 1,
+        };
+
+        rt.block_on(async {
+            // A. 4 Append tables settle ONCE (~80ms total, NOT 4 * 80ms = 320ms),
+            //    with 1 unfiltered MAX() probe per table, ZERO extra dest_state
+            //    calls in pre-phase (exact 2 per table = 8 total: normal + R2-3),
+            //    and all snapshots opened after probed_at + 80ms.
+            let src = B351FakeSource {
+                probe_reply: std::sync::Arc::new(std::sync::Mutex::new(
+                    ["t1", "t2", "t3", "t4"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, t)| (t.to_string(), crate::plan::AppendMaxProbe::Bound(format!("{}", 100 + i))))
+                        .collect(),
+                )),
+                probe_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                seen_deltas: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            let jobs: Vec<super::TableJob> = ["t1", "t2", "t3", "t4"]
+                .into_iter()
+                .map(|t| super::TableJob { table: t.into(), est_rows: 10 })
+                .collect();
+            let mut opts = crate::TransferOptions::default();
+            opts.mode = crate::Mode::Append;
+            opts.append_settle_secs = 3;
+            let ds_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let t0 = std::time::Instant::now();
+            let res = super::run_many_inner(
+                &src,
+                jobs,
+                &opts,
+                &profile,
+                64 << 10,
+                2,
+                "postgres://h/db",
+                |_t| {
+                    let ds_calls = ds_calls.clone();
+                    async move {
+                        Ok(B351FakeSink {
+                            dest_state: crate::plan::DestState {
+                                exists: true,
+                                watermark: Some("50".into()),
+                            },
+                            dest_state_calls: ds_calls,
+                            prepared: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                            finalized: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        })
+                    }
+                },
+                Some(std::time::Duration::from_millis(80)),
+            )
+            .await
+            .unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(res.len(), 4);
+            assert!(res.iter().all(|r| r.error.is_none()), "{res:?}");
+            assert_eq!(
+                ds_calls.load(std::sync::atomic::Ordering::SeqCst),
+                8,
+                "zero extra dest_state calls in pre-phase (exactly 2 per table: normal + post-prepare R2-3)"
+            );
+            {
+                let pc = src.probe_calls.lock().unwrap();
+                assert_eq!(
+                    pc.len(),
+                    4,
+                    "each table must be probed exactly once in pre-phase (no duplicate probe)"
+                );
+                assert!(
+                    pc.iter().all(|(_, lo, _)| lo.is_none()),
+                    "pre-phase must probe unfiltered MAX(cursor): {pc:?}"
+                );
+            }
+            assert!(
+                elapsed >= std::time::Duration::from_millis(75)
+                    && elapsed < std::time::Duration::from_millis(240),
+                "expected single ~80ms settle window across all 4 tables, got {elapsed:?}"
+            );
+            let probe_by_table: std::collections::HashMap<String, std::time::Instant> = src
+                .probe_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(t, _, ts)| (t.clone(), *ts))
+                .collect();
+            for (tbl, delta, span_at) in src.seen_deltas.lock().unwrap().iter() {
+                assert!(delta.as_ref().and_then(|d| d.upper_literal.as_ref()).is_some(), "{tbl}");
+                let probed_at = probe_by_table[tbl];
+                assert!(
+                    span_at.saturating_duration_since(probed_at) >= std::time::Duration::from_millis(70),
+                    "{tbl}: span_stmts opened before probed_at + settle finished"
+                );
+            }
+
+            // A2. When M == wm (or M < wm) across all 4 tables: 0 settle wait,
+            //     0 rows, and exactly 1 dest_state call per table (4 total)!
+            let src_idle = B351FakeSource {
+                probe_reply: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::from([
+                        ("t1".into(), crate::plan::AppendMaxProbe::Bound("50".into())),
+                        ("t2".into(), crate::plan::AppendMaxProbe::Bound("50".into())),
+                        ("t3".into(), crate::plan::AppendMaxProbe::Bound("40".into())),
+                        ("t4".into(), crate::plan::AppendMaxProbe::Empty),
+                    ]),
+                )),
+                probe_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                seen_deltas: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            let idle_ds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let idle_prep = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let t_idle = std::time::Instant::now();
+            let res_idle = super::run_many_inner(
+                &src_idle,
+                ["t1", "t2", "t3", "t4"]
+                    .into_iter()
+                    .map(|t| super::TableJob { table: t.into(), est_rows: 10 })
+                    .collect(),
+                &opts,
+                &profile,
+                64 << 10,
+                2,
+                "postgres://h/db",
+                |_t| {
+                    let idle_ds = idle_ds.clone();
+                    let idle_prep = idle_prep.clone();
+                    async move {
+                        Ok(B351FakeSink {
+                            dest_state: crate::plan::DestState {
+                                exists: true,
+                                watermark: Some("50".into()),
+                            },
+                            dest_state_calls: idle_ds,
+                            prepared: idle_prep,
+                            finalized: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        })
+                    }
+                },
+                Some(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+            assert!(
+                t_idle.elapsed() < std::time::Duration::from_millis(120),
+                "0 wait when M <= wm / Empty across all tables, took {:?}",
+                t_idle.elapsed()
+            );
+            assert_eq!(idle_ds.load(std::sync::atomic::Ordering::SeqCst), 4);
+            assert_eq!(idle_prep.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(res_idle.iter().all(|r| r.error.is_none() && r.rows == 0));
+
+            // B. Shutdown cancels the settle wait promptly.
+            let src_cancel = B351FakeSource {
+                probe_reply: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::from([(
+                        "t1".to_string(),
+                        crate::plan::AppendMaxProbe::Bound("100".into()),
+                    )]),
+                )),
+                probe_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                seen_deltas: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                crate::shutdown::request_process_exit();
+            });
+            let t_cancel = std::time::Instant::now();
+            let res_cancel = super::run_many_inner(
+                &src_cancel,
+                vec![super::TableJob { table: "t1".into(), est_rows: 10 }],
+                &opts,
+                &profile,
+                64 << 10,
+                1,
+                "postgres://h/db",
+                |_t| async {
+                    Ok(B351FakeSink {
+                        dest_state: crate::plan::DestState {
+                            exists: true,
+                            watermark: Some("50".into()),
+                        },
+                        dest_state_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        prepared: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        finalized: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    })
+                },
+                Some(std::time::Duration::from_secs(3)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                res_cancel[0].error.as_deref(),
+                Some(format!("transfer: {}", super::BOOTSTRAP_EXIT_ERR).as_str())
+            );
+            assert!(
+                t_cancel.elapsed() < std::time::Duration::from_millis(400),
+                "settle wait cancellation took {:?}",
+                t_cancel.elapsed()
+            );
         });
     }
 }

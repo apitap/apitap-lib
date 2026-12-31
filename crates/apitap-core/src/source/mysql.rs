@@ -2108,6 +2108,37 @@ impl Source for MySqlSource {
         crate::dialect::mysql::cursor_quoted(udt)
     }
 
+    async fn probe_append_max_cursor(
+        &self,
+        table: &str,
+        cursor_col: &ColumnPlan,
+        lower_literal: Option<&str>,
+    ) -> Result<crate::plan::AppendMaxProbe> {
+        let quoted = self.cursor_quoted(&cursor_col.udt)?;
+        let src_t = my_ident_path(table);
+        let qcol = my_ident(&cursor_col.name);
+        let where_clause = match lower_literal {
+            Some(lo) => format!(" WHERE {qcol} > {lo}"),
+            None => String::new(),
+        };
+        let (max_val,): (Option<String>,) = sqlx::query_as(&format!(
+            "SELECT CAST(MAX({qcol}) AS CHAR) FROM {src_t}{where_clause}"
+        ))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| Error::InvalidInput(format!("probing max({}): {e}", cursor_col.name)))?;
+        match max_val {
+            None => Ok(crate::plan::AppendMaxProbe::Empty),
+            Some(raw) => Ok(crate::plan::format_append_upper_literal(
+                "mysql",
+                &cursor_col.udt,
+                quoted,
+                &raw,
+                |s| self.cursor_literal(s),
+            )),
+        }
+    }
+
     async fn probe(&self, table: &str) -> Result<TablePlan> {
         let (schema, bare) = match table.rsplit_once('.') {
             Some((s, t)) => (Some(s.to_string()), t.to_string()),
@@ -2301,7 +2332,7 @@ impl Source for MySqlSource {
             .collect::<Vec<_>>()
             .join(", ");
         let dprobe = delta
-            .map(|d| format!(" AND {} {} {}", my_ident(&d.col), d.op, d.literal))
+            .map(|d| d.sql_and_predicate(&my_ident(&d.col), |lit| lit.to_string()))
             .unwrap_or_default();
         let mut dpred = dprobe.clone();
         if let Some(w) = &lane.push_where {
@@ -2345,7 +2376,7 @@ impl Source for MySqlSource {
                     match (lo.as_deref(), hi.as_deref()) {
                         (Some(l), Some(h)) => cursor_bounds(Some(l), Some(h)),
                         _ => {
-                            if delta.is_some() || lane.push_where.is_some() {
+                            if delta.is_some_and(Delta::has_lower) || lane.push_where.is_some() {
                                 stmts.push(format!("SELECT {select_list} FROM {src_t} WHERE false"));
                             }
                             None

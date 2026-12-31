@@ -541,15 +541,346 @@ pub(crate) struct Lane {
 
 /// Incremental delta filter, pushed into every source read statement (the min/max
 /// probe, every range span, the PK-less fallbacks, and the single-stream statement).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Delta {
     /// Cursor column name (source-side).
     pub col: String,
     /// `>` for append (rows at the watermark are already loaded), `>=` for merge
     /// (the upsert dedupes, so re-reading the boundary is safe and loses nothing).
+    /// Empty (`""`) only on B351 first/unwatermarked Append when only
+    /// `upper_literal` is pinned with an open lower bound + `OR col IS NULL`.
     pub op: &'static str,
     /// Watermark as a ready-to-embed SQL literal (quoted if the type needs it).
+    /// Empty when `op.is_empty()` (first/unwatermarked Append with B351 upper bound).
     pub literal: String,
+    /// B351: Optional data-derived upper bound `M` (`cursor <= M`) for `Mode::Append`.
+    pub upper_literal: Option<String>,
+}
+
+impl Delta {
+    /// `true` when this delta carries a lower-bound watermark (`col > wm` or `col >= wm`).
+    pub(crate) fn has_lower(&self) -> bool {
+        !self.op.is_empty() && !self.literal.is_empty()
+    }
+
+    /// Render the SQL `AND ...` predicate fragment for this delta using a
+    /// dialect-quoted column identifier `qcol` and literal wrapper `wrap_lit`
+    /// (identity on Postgres/MySQL; `toDateTime64(lit, 6, 'UTC')` for ClickHouse
+    /// DateTime/DateTime64 columns).
+    ///
+    /// - Lower bound only: ` AND {qcol} {op} {lo}`
+    /// - Lower + upper bound (watermarked B351 Append): ` AND {qcol} {op} {lo} AND {qcol} <= {hi}`
+    /// - Open lower + upper bound (first/unwatermarked B351 Append): ` AND ({qcol} <= {hi} OR {qcol} IS NULL)`
+    pub(crate) fn sql_and_predicate(
+        &self,
+        qcol: &str,
+        mut wrap_lit: impl FnMut(&str) -> String,
+    ) -> String {
+        match (self.has_lower(), self.upper_literal.as_deref()) {
+            (true, None) => format!(" AND {qcol} {} {}", self.op, wrap_lit(&self.literal)),
+            (true, Some(hi)) => format!(
+                " AND {qcol} {} {} AND {qcol} <= {}",
+                self.op,
+                wrap_lit(&self.literal),
+                wrap_lit(hi),
+            ),
+            (false, Some(hi)) => format!(" AND ({qcol} <= {} OR {qcol} IS NULL)", wrap_lit(hi)),
+            (false, None) => String::new(),
+        }
+    }
+}
+
+/// B351: Outcome of probing `M = MAX(cursor)` on the source for `Mode::Append`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AppendMaxProbe {
+    /// Probed a valid, lossless SQL literal `M` ready to embed as `cursor <= M`.
+    Bound(String),
+    /// Probed successfully and `MAX(cursor)` is `NULL` (no matching non-NULL rows).
+    Empty,
+    /// This source or cursor value/type cannot be safely pinned as a lossless SQL
+    /// literal (e.g. Postgres `infinity`/`-infinity`, MySQL zero-date, non-SQL
+    /// source) — fall back cleanly to unbounded Append.
+    Unsupported,
+}
+
+fn is_plain_decimal_literal(s: &str) -> bool {
+    let body = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    let Some((int_part, frac_part)) = body.split_once('.') else {
+        return false;
+    };
+    !int_part.is_empty()
+        && !frac_part.is_empty()
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn looks_like_iso_temporal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 10 {
+        return false;
+    }
+    if !(b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    if b.len() < 19 || !matches!(b[10], b' ' | b'T') {
+        return false;
+    }
+    if !(b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let rest = &s[19..];
+    if rest.is_empty() {
+        return true;
+    }
+    let after_frac = if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        &frac[digits..]
+    } else {
+        rest
+    };
+    if after_frac.is_empty() || after_frac == "Z" {
+        return true;
+    }
+    let Some(tz) = after_frac
+        .strip_prefix('+')
+        .or_else(|| after_frac.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let tb = tz.as_bytes();
+    (tb.len() == 2 && tb.iter().all(u8::is_ascii_digit))
+        || (tb.len() == 5
+            && tb[0..2].iter().all(u8::is_ascii_digit)
+            && tb[2] == b':'
+            && tb[3..5].iter().all(u8::is_ascii_digit))
+        || (tb.len() == 8
+            && tb[0..2].iter().all(u8::is_ascii_digit)
+            && tb[2] == b':'
+            && tb[3..5].iter().all(u8::is_ascii_digit)
+            && tb[5] == b':'
+            && tb[6..8].iter().all(u8::is_ascii_digit))
+}
+
+/// B351: Format a probed `MAX(cursor)` text value into a lossless SQL literal
+/// for `cursor <= M`, or return `AppendMaxProbe::Unsupported` so the caller
+/// falls back cleanly to unbounded Append instead of truncating or corrupting.
+pub(crate) fn format_append_upper_literal(
+    engine: &str,
+    udt: &str,
+    quoted: bool,
+    raw: &str,
+    quote_literal: impl FnOnce(&str) -> String,
+) -> AppendMaxProbe {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "infinity" | "-infinity" | "+infinity" | "inf" | "-inf" | "nan"
+    ) {
+        return AppendMaxProbe::Unsupported;
+    }
+    if !quoted {
+        if trimmed.is_empty() {
+            return AppendMaxProbe::Unsupported;
+        }
+        if trimmed.parse::<i128>().is_ok() || is_plain_decimal_literal(trimmed) {
+            return AppendMaxProbe::Bound(trimmed.to_string());
+        }
+        return AppendMaxProbe::Unsupported;
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return AppendMaxProbe::Unsupported;
+    }
+    match engine {
+        "postgres" => {
+            if trimmed.is_empty() || lower.ends_with(" bc") || !looks_like_iso_temporal(trimmed) {
+                return AppendMaxProbe::Unsupported;
+            }
+            AppendMaxProbe::Bound(quote_literal(trimmed))
+        }
+        "mysql" => {
+            if trimmed.is_empty()
+                || trimmed.starts_with("0000-00-00")
+                || !looks_like_iso_temporal(trimmed)
+            {
+                return AppendMaxProbe::Unsupported;
+            }
+            AppendMaxProbe::Bound(quote_literal(trimmed))
+        }
+        "clickhouse" => {
+            let mut inner = udt.trim();
+            loop {
+                if let Some(s) = inner
+                    .strip_prefix("Nullable(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    inner = s.trim();
+                    continue;
+                }
+                if let Some(s) = inner
+                    .strip_prefix("LowCardinality(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    inner = s.trim();
+                    continue;
+                }
+                break;
+            }
+            let head = inner.split('(').next().unwrap_or(inner).trim();
+            if head == "String" {
+                AppendMaxProbe::Bound(quote_literal(raw))
+            } else if !trimmed.is_empty() && looks_like_iso_temporal(trimmed) {
+                AppendMaxProbe::Bound(quote_literal(trimmed))
+            } else {
+                AppendMaxProbe::Unsupported
+            }
+        }
+        _ => AppendMaxProbe::Unsupported,
+    }
+}
+
+fn parse_iso_utc_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let normalized = s.trim().replace(' ', "T");
+    if normalized.len() < 20 || !normalized.as_bytes().get(10).is_some_and(|&b| b == b'T') {
+        return None;
+    }
+    let tail = &normalized[19..];
+    if !(tail.ends_with('Z') || tail.contains('+') || tail.contains('-')) {
+        return None;
+    }
+    let rfc = if let Some(sign_pos) = normalized[19..].rfind(|c| c == '+' || c == '-') {
+        let abs_pos = 19 + sign_pos;
+        let off = &normalized[abs_pos + 1..];
+        if off.len() == 2 && off.bytes().all(|b| b.is_ascii_digit()) {
+            format!("{normalized}:00")
+        } else {
+            normalized
+        }
+    } else {
+        normalized
+    };
+    chrono::DateTime::parse_from_rfc3339(&rfc)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn parse_iso_naive_ts(s: &str) -> Option<chrono::NaiveDateTime> {
+    let trimmed = s.trim();
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let tail = &trimmed[19..];
+    if tail.ends_with('Z') || tail.contains('+') || tail.contains('-') {
+        return None;
+    }
+    let norm = trimmed.replace('T', " ");
+    chrono::NaiveDateTime::parse_from_str(&norm, "%Y-%m-%d %H:%M:%S%.f").ok()
+}
+
+fn parse_iso_date(s: &str) -> Option<chrono::NaiveDate> {
+    let trimmed = s.trim();
+    if trimmed.len() != 10 {
+        return None;
+    }
+    chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
+}
+
+fn compare_plain_decimal(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    fn split_dec(s: &str) -> Option<(bool, &str, &str)> {
+        let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+        let (int_p, frac_p) = match rest.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (rest, ""),
+        };
+        if int_p.is_empty()
+            || !int_p.bytes().all(|c| c.is_ascii_digit())
+            || !frac_p.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let int_norm = int_p.trim_start_matches('0');
+        let frac_norm = frac_p.trim_end_matches('0');
+        let is_zero = int_norm.is_empty() && frac_norm.is_empty();
+        Some((neg && !is_zero, int_norm, frac_norm))
+    }
+    let (aneg, ai, af) = split_dec(a.trim())?;
+    let (bneg, bi, bf) = split_dec(b.trim())?;
+    match (aneg, bneg) {
+        (true, false) => Some(std::cmp::Ordering::Less),
+        (false, true) => Some(std::cmp::Ordering::Greater),
+        (neg, _) => {
+            let mag = ai
+                .len()
+                .cmp(&bi.len())
+                .then_with(|| ai.cmp(bi))
+                .then_with(|| af.cmp(bf));
+            Some(if neg { mag.reverse() } else { mag })
+        }
+    }
+}
+
+/// B351: Returns `Some(true)` when probed upper bound `upper_lit` is proven
+/// `<= lower_lit` (no new rows above watermark), `Some(false)` when proven
+/// `> lower_lit`, and `None` when comparison is ambiguous (caller conservatively
+/// proceeds with settle + bounded query).
+pub(crate) fn append_upper_le_watermark(
+    upper_lit: &str,
+    lower_lit: &str,
+    quoted: bool,
+) -> Option<bool> {
+    if upper_lit == lower_lit {
+        return Some(true);
+    }
+    if !quoted {
+        if let (Ok(u), Ok(l)) = (
+            upper_lit.trim().parse::<i128>(),
+            lower_lit.trim().parse::<i128>(),
+        ) {
+            return Some(u <= l);
+        }
+        return compare_plain_decimal(upper_lit, lower_lit)
+            .map(|ord| ord != std::cmp::Ordering::Greater);
+    }
+    let u = upper_lit.strip_prefix('\'')?.strip_suffix('\'')?;
+    let l = lower_lit.strip_prefix('\'')?.strip_suffix('\'')?;
+    if u == l {
+        return Some(true);
+    }
+    if let (Some(ut), Some(lt)) = (parse_iso_utc_ts(u), parse_iso_utc_ts(l)) {
+        return Some(ut <= lt);
+    }
+    if let (Some(ut), Some(lt)) = (parse_iso_naive_ts(u), parse_iso_naive_ts(l)) {
+        return Some(ut <= lt);
+    }
+    if let (Some(ud), Some(ld)) = (parse_iso_date(u), parse_iso_date(l)) {
+        return Some(ud <= ld);
+    }
+    None
 }
 
 /// What the destination looks like before an incremental run.
@@ -1347,5 +1678,164 @@ mod auto_cursor_tests {
             assert!(msg.contains(expected_advice), "{label}: {msg}");
             assert!(msg.contains("Limits: "), "{label}: {msg}");
         }
+    }
+
+    #[test]
+    fn b351_delta_predicate_and_dialect_upper_literal_formatting() {
+        use super::{format_append_upper_literal, AppendMaxProbe, Delta};
+
+        let pg_q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let my_q = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"));
+
+        // First copy (open lower + upper): includes OR col IS NULL.
+        let first_d = Delta {
+            col: "created_at".into(),
+            op: "",
+            literal: String::new(),
+            upper_literal: Some("'2026-12-31 23:59:59.123456+00'".into()),
+        };
+        assert!(!first_d.has_lower());
+        assert_eq!(
+            first_d.sql_and_predicate("\"created_at\"", |s| s.to_string()),
+            " AND (\"created_at\" <= '2026-12-31 23:59:59.123456+00' OR \"created_at\" IS NULL)"
+        );
+
+        // Watermarked Append (lower + upper): col > wm AND col <= M.
+        let wm_d = Delta {
+            col: "id".into(),
+            op: ">",
+            literal: "50".into(),
+            upper_literal: Some("100".into()),
+        };
+        assert!(wm_d.has_lower());
+        assert_eq!(
+            wm_d.sql_and_predicate("\"id\"", |s| s.to_string()),
+            " AND \"id\" > 50 AND \"id\" <= 100"
+        );
+
+        // ClickHouse DateTime64 wraps both bounds in toDateTime64(..., 6, 'UTC').
+        let ch_d = Delta {
+            col: "ts".into(),
+            op: ">",
+            literal: "'2026-12-31 10:00:00.000001'".into(),
+            upper_literal: Some("'2026-12-31 10:05:00.987654'".into()),
+        };
+        assert_eq!(
+            ch_d.sql_and_predicate("`ts`", |lit| format!("toDateTime64({lit}, 6, 'UTC')")),
+            " AND `ts` > toDateTime64('2026-12-31 10:00:00.000001', 6, 'UTC') \
+             AND `ts` <= toDateTime64('2026-12-31 10:05:00.987654', 6, 'UTC')"
+        );
+
+        // Postgres full-precision formatting + infinity/BC fallback.
+        assert_eq!(
+            format_append_upper_literal("postgres", "timestamptz", true, "2026-12-31 23:59:59.123456+00", pg_q),
+            AppendMaxProbe::Bound("'2026-12-31 23:59:59.123456+00'".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "timestamp", true, "2026-12-31 23:59:59.654321", pg_q),
+            AppendMaxProbe::Bound("'2026-12-31 23:59:59.654321'".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "date", true, "2026-12-31", pg_q),
+            AppendMaxProbe::Bound("'2026-12-31'".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "int8", false, "9223372036854775807", pg_q),
+            AppendMaxProbe::Bound("9223372036854775807".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "numeric", false, "12345.678900", pg_q),
+            AppendMaxProbe::Bound("12345.678900".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "timestamptz", true, "infinity", pg_q),
+            AppendMaxProbe::Unsupported
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "timestamptz", true, "-infinity", pg_q),
+            AppendMaxProbe::Unsupported
+        );
+        assert_eq!(
+            format_append_upper_literal("postgres", "date", true, "4713-01-01 BC", pg_q),
+            AppendMaxProbe::Unsupported
+        );
+
+        // MySQL full-precision formatting + zero-date fallback.
+        assert_eq!(
+            format_append_upper_literal("mysql", "datetime", true, "2026-12-31 23:59:59.123456", my_q),
+            AppendMaxProbe::Bound("'2026-12-31 23:59:59.123456'".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("mysql", "bigint", false, "18446744073709551615", my_q),
+            AppendMaxProbe::Bound("18446744073709551615".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("mysql", "datetime", true, "0000-00-00 00:00:00", my_q),
+            AppendMaxProbe::Unsupported
+        );
+
+        // ClickHouse DateTime64 + Nullable wrapper + String + control-char fallback.
+        assert_eq!(
+            format_append_upper_literal("clickhouse", "Nullable(DateTime64(6, 'UTC'))", true, "2026-12-31 23:59:59.123456", my_q),
+            AppendMaxProbe::Bound("'2026-12-31 23:59:59.123456'".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("clickhouse", "UInt64", false, "18446744073709551615", my_q),
+            AppendMaxProbe::Bound("18446744073709551615".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("clickhouse", "String", true, "k\\1'a", my_q),
+            AppendMaxProbe::Bound("'k\\\\1''a'".into())
+        );
+        assert_eq!(
+            format_append_upper_literal("clickhouse", "String", true, "bad\nline", my_q),
+            AppendMaxProbe::Unsupported
+        );
+
+        // B351: Typed watermark <= comparison across ints, decimals, timestamps, dates, strings.
+        assert_eq!(append_upper_le_watermark("50", "50", false), Some(true));
+        assert_eq!(append_upper_le_watermark("40", "50", false), Some(true));
+        assert_eq!(append_upper_le_watermark("51", "50", false), Some(false));
+        assert_eq!(append_upper_le_watermark("12.500", "12.5", false), Some(true));
+        assert_eq!(append_upper_le_watermark("12.501", "12.5", false), Some(false));
+        assert_eq!(
+            append_upper_le_watermark(
+                "'2026-12-31 23:59:59+00'",
+                "'2026-12-31 23:59:59.000000+00'",
+                true,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            append_upper_le_watermark(
+                "'2026-12-31 23:59:59.000001+00'",
+                "'2026-12-31 23:59:59+00'",
+                true,
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            append_upper_le_watermark(
+                "'2026-12-31 23:59:59'",
+                "'2026-12-31 23:59:59.000000'",
+                true,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            append_upper_le_watermark("'2026-12-31'", "'2026-12-31'", true),
+            Some(true)
+        );
+        assert_eq!(
+            append_upper_le_watermark("'2026-12-30'", "'2026-12-31'", true),
+            Some(true)
+        );
+        assert_eq!(
+            append_upper_le_watermark("'2027-01-01'", "'2026-12-31'", true),
+            Some(false)
+        );
+        assert_eq!(append_upper_le_watermark("'abc'", "'abc'", true), Some(true));
+        // Arbitrary non-temporal strings stay conservative when not equal (DB collation).
+        assert_eq!(append_upper_le_watermark("'a'", "'b'", true), None);
     }
 }

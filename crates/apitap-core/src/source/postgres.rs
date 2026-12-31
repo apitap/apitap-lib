@@ -600,6 +600,37 @@ impl Source for PgSource {
         crate::dialect::postgres::cursor_quoted(udt)
     }
 
+    async fn probe_append_max_cursor(
+        &self,
+        table: &str,
+        cursor_col: &ColumnPlan,
+        lower_literal: Option<&str>,
+    ) -> Result<crate::plan::AppendMaxProbe> {
+        let quoted = self.cursor_quoted(&cursor_col.udt)?;
+        let src_t = quote_ident_path(table);
+        let qcol = quote_ident(&cursor_col.name);
+        let where_clause = match lower_literal {
+            Some(lo) => format!(" WHERE {qcol} > {lo}"),
+            None => String::new(),
+        };
+        let (max_val,): (Option<String>,) = sqlx::query_as(&format!(
+            "SELECT max({qcol})::text FROM {src_t}{where_clause}"
+        ))
+        .fetch_one_settled(&self.pool)
+        .await
+        .map_err(|e| Error::InvalidInput(format!("probing max({}): {e}", cursor_col.name)))?;
+        match max_val {
+            None => Ok(crate::plan::AppendMaxProbe::Empty),
+            Some(raw) => Ok(crate::plan::format_append_upper_literal(
+                "postgres",
+                &cursor_col.udt,
+                quoted,
+                &raw,
+                |s| self.cursor_literal(s),
+            )),
+        }
+    }
+
     async fn probe(&self, table: &str) -> Result<TablePlan> {
         // One catalog probe keyed on `$1::regclass`, so name resolution (search_path,
         // quoting) matches the COPY statements exactly — information_schema would
@@ -929,7 +960,7 @@ impl Source for PgSource {
         // 10M MySQL leg). The unfiltered range is a superset — the spans
         // themselves still filter, so correctness is untouched.
         let dprobe = delta
-            .map(|d| format!(" AND {} {} {}", quote_ident(&d.col), d.op, d.literal))
+            .map(|d| d.sql_and_predicate(&quote_ident(&d.col), |lit| lit.to_string()))
             .unwrap_or_default();
         let mut dpred = dprobe.clone();
         if let Some(w) = &lane.push_where {
@@ -998,7 +1029,7 @@ impl Source for PgSource {
                              TO STDOUT ({copy_opts})"
                         ));
                     }
-                } else if delta.is_some() || lane.push_where.is_some() {
+                } else if delta.is_some_and(Delta::has_lower) || lane.push_where.is_some() {
                     // Empty delta or a pushed predicate matching nothing: the
                     // min/max probe already proved zero surviving rows, so one
                     // statement that reads nothing keeps the pipeline uniform
@@ -1067,11 +1098,18 @@ impl Source for PgSource {
                                 }
                             }
                             // No delta row (min is NULL): one statement that
-                            // reads nothing, like the int-cursor path.
-                            _ => stmts.push(format!(
-                                "COPY (SELECT {select_list} FROM {src_t} WHERE false) \
-                                 TO STDOUT ({copy_opts})"
-                            )),
+                            // reads nothing when a lower bound or pushed filter
+                            // is active; first-copy open-lower `OR col IS NULL`
+                            // falls through so NULL-cursor rows still land.
+                            _ if delta.is_some_and(Delta::has_lower)
+                                || lane.push_where.is_some() =>
+                            {
+                                stmts.push(format!(
+                                    "COPY (SELECT {select_list} FROM {src_t} WHERE false) \
+                                     TO STDOUT ({copy_opts})"
+                                ));
+                            }
+                            _ => {}
                         }
                     }
                 }

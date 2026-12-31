@@ -462,6 +462,14 @@ pub struct TransferOptions {
     /// healthy scheduled sibling slots that appear `active = false` between
     /// drain cycles are not flagged as orphan drop candidates. Empty by default.
     pub known_pg_slots: Vec<String>,
+    /// `mode="append"` only (ignored by `Mode::Merge`, `Mode::Replace`, and
+    /// `Mode::LogBased`): when `> 0`, probes `M = MAX(cursor)` on the source,
+    /// waits `append_settle_secs` seconds (once per pipeline in `transfer_many` /
+    /// `transfer_schema`) so in-flight transactions with cursor `<= M` can commit,
+    /// and pins the read snapshot's upper bound to `cursor <= M` (or
+    /// `(cursor <= M OR cursor IS NULL)` on a first/unwatermarked load). Default
+    /// `0` (disabled — zero extra `MAX()` probe and zero delay).
+    pub append_settle_secs: u64,
 }
 
 impl Default for TransferOptions {
@@ -485,6 +493,7 @@ impl Default for TransferOptions {
             publish_empty: false,
             bq_cluster_by: None,
             known_pg_slots: Vec::new(),
+            append_settle_secs: 0,
         }
     }
 }
