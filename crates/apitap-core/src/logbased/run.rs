@@ -8819,7 +8819,7 @@ mod tests {
         assert!(matches!(gencols_rep, Error::InvalidInput(_)));
         assert_eq!(
             gencols_rep.to_string(),
-            "log_based: publication pub_1 does not publish generated columns, \
+            "invalid input: log_based: publication pub_1 does not publish generated columns, \
              so the changes it already carried left them stale at the destination. \
              Re-bootstrap: clear the pipeline's _apitap_state rows, drop the slot and \
              DROP PUBLICATION pub_1; the next run creates it with \

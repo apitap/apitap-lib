@@ -6376,15 +6376,19 @@ mod tests {
         }
         impl crate::pipe::SpanBody for Body {
             async fn run(self, spans: crate::pipe::Spans) -> crate::error::Result<u64> {
-                if self.pre_armed {
+                let r = if self.pre_armed {
                     crate::shutdown::request_process_exit();
+                    super::race_my(&spans, std::future::pending::<Option<()>>()).await
                 } else {
-                    tokio::spawn(async {
-                        tokio::task::yield_now().await;
-                        crate::shutdown::request_process_exit();
-                    });
-                }
-                let r = super::race_my(&spans, std::future::pending::<Option<()>>()).await;
+                    let (r, ()) = tokio::join!(
+                        super::race_my(&spans, std::future::pending::<Option<()>>()),
+                        async {
+                            tokio::task::yield_now().await;
+                            crate::shutdown::request_process_exit();
+                        }
+                    );
+                    r
+                };
                 assert!(r.is_err(), "cancelled wait must return Err, never Ok(None)");
                 r.map(|_| 0)
             }

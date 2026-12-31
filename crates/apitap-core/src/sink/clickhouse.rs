@@ -4204,6 +4204,7 @@ mod tests {
     #[test]
     fn a_forwarded_proxy_error_never_repeats_a_mutation() {
         use std::sync::atomic::Ordering::SeqCst;
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             for status in [502u16, 503, 504] {
                 let (url, hits) = proxy_status_mock(status, 1).await;
@@ -4240,6 +4241,7 @@ mod tests {
     fn sweep_attempts_every_drop() {
         use crate::guard::GuardStore;
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             let failed = std::sync::Arc::new(AtomicBool::new(false));
             let (g, seen) = mock(std::sync::Arc::new(move |sql: &str| {
@@ -4328,6 +4330,7 @@ mod tests {
     fn sweep_kills_what_reads_the_key_table_first() {
         use crate::guard::GuardStore;
         use crate::naming::{artifact_ident_tok, Artifact, ROOMY};
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         let kt = artifact_ident_tok("t", Artifact::CdcDelete, ROOMY, "_tok");
         let kinds = |log: &[String]| -> Vec<String> {
             log.iter()
@@ -4811,100 +4814,20 @@ mod state_mode_tests {
         s
     }
 
-    #[tokio::test]
-    async fn publish_empty_publishes_missing_plain_target_atomically() {
-        let (url, seen) = spawn_mock_ch(|sql| {
-            if sql.contains("FROM system.tables") {
-                (200, "0\n".into())
-            } else {
-                (200, String::new())
-            }
-        })
-        .await;
-        let s = make_test_sink(&url, ChDdl::default(), true);
-        s.finalize_inner(0, Mode::Replace).await.unwrap();
-        let sqls = seen.lock().unwrap().clone();
-        assert!(
-            sqls.iter().any(|q| q.starts_with("RENAME TABLE ") && q.contains(" TO `empty_tbl`")),
-            "expected atomic RENAME TABLE for absent empty target, got: {sqls:?}"
-        );
-        assert!(
-            !sqls.iter().any(|q| q.contains("EXCHANGE TABLES")),
-            "must use atomic RENAME instead of EXCHANGE, got: {sqls:?}"
-        );
+    fn state_mode_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
     }
 
-    #[tokio::test]
-    async fn publish_empty_publishes_missing_custom_engine_without_attach_and_drops_staging() {
-        let (url, seen) = spawn_mock_ch(|sql| {
-            if sql.contains("FROM system.tables") {
-                (200, "0\n".into())
-            } else {
-                (200, String::new())
-            }
-        })
-        .await;
-        let ddl = ChDdl {
-            engine: Some("ReplacingMergeTree(_apitap_ver, _apitap_deleted)".into()),
-            ..Default::default()
-        };
-        let s = make_test_sink(&url, ddl, true);
-        s.finalize_inner(0, Mode::Replace).await.unwrap();
-        let sqls = seen.lock().unwrap().clone();
-        assert!(
-            sqls.iter().any(|q| q.starts_with("CREATE TABLE `empty_tbl`")
-                && !q.contains("IF NOT EXISTS")
-                && q.contains("ReplacingMergeTree(_apitap_ver, _apitap_deleted)")),
-            "expected atomic CREATE TABLE with custom engine, got: {sqls:?}"
-        );
-        assert!(
-            !sqls.iter().any(|q| q.contains("ATTACH PARTITION")),
-            "0-row publish must not run ATTACH PARTITION, got: {sqls:?}"
-        );
-        assert!(
-            sqls.iter().any(|q| q.starts_with("DROP TABLE IF EXISTS `empty_tbl_")
-                && q.contains("__apitap_staging`")),
-            "expected staging cleanup after custom-engine create, got: {sqls:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn publish_empty_on_cluster_syncs_replicas_before_rename() {
-        let (url, seen) = spawn_mock_ch(|sql| {
-            if sql.contains("FROM system.tables") {
-                (200, "0\n".into())
-            } else {
-                (200, String::new())
-            }
-        })
-        .await;
-        let ddl = ChDdl {
-            on_cluster: Some("prod_cluster".into()),
-            engine: Some("ReplicatedMergeTree".into()),
-            ..Default::default()
-        };
-        let s = make_test_sink(&url, ddl, true);
-        s.finalize_inner(0, Mode::Replace).await.unwrap();
-        let sqls = seen.lock().unwrap().clone();
-        let sync_idx = sqls
-            .iter()
-            .position(|q| q.starts_with("SYSTEM SYNC REPLICA ON CLUSTER `prod_cluster`"));
-        let rename_idx = sqls
-            .iter()
-            .position(|q| q.starts_with("RENAME TABLE ") && q.contains("ON CLUSTER `prod_cluster`"));
-        assert!(
-            matches!((sync_idx, rename_idx), (Some(a), Some(b)) if a < b),
-            "expected cluster replica sync before ON CLUSTER RENAME, got: {sqls:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn publish_empty_keeps_zero_row_guard_when_target_exists_or_probe_fails() {
-        for (label, resp) in [("exists", (200, "1\n")), ("probe_err", (500, "boom"))] {
-            let resp_owned = (resp.0, resp.1.to_string());
-            let (url, seen) = spawn_mock_ch(move |sql| {
+    #[test]
+    fn publish_empty_publishes_missing_plain_target_atomically() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        state_mode_rt().block_on(async {
+            let (url, seen) = spawn_mock_ch(|sql| {
                 if sql.contains("FROM system.tables") {
-                    resp_owned.clone()
+                    (200, "0\n".into())
                 } else {
                     (200, String::new())
                 }
@@ -4914,34 +4837,139 @@ mod state_mode_tests {
             s.finalize_inner(0, Mode::Replace).await.unwrap();
             let sqls = seen.lock().unwrap().clone();
             assert!(
-                sqls.iter().any(|q| q.starts_with("DROP TABLE IF EXISTS `empty_tbl_")
-                    && q.contains("__apitap_staging`")),
-                "{label}: expected staging drop, got: {sqls:?}"
+                sqls.iter()
+                    .any(|q| q.starts_with("RENAME TABLE ") && q.contains(" TO `empty_tbl`")),
+                "expected atomic RENAME TABLE for absent empty target, got: {sqls:?}"
             );
             assert!(
-                !sqls.iter().any(|q| q.starts_with("RENAME TABLE")
-                    || q.starts_with("CREATE TABLE")
-                    || q.contains("EXCHANGE TABLES")
-                    || q.starts_with("DELETE FROM")),
-                "{label}: must not touch existing destination, got: {sqls:?}"
+                !sqls.iter().any(|q| q.contains("EXCHANGE TABLES")),
+                "must use atomic RENAME instead of EXCHANGE, got: {sqls:?}"
             );
-        }
+        });
     }
 
-    #[tokio::test]
-    async fn full_load_and_append_never_publish_empty() {
-        for (publish_empty, mode) in [(false, Mode::Replace), (true, Mode::Append)] {
-            let (url, seen) = spawn_mock_ch(|_| (200, String::new())).await;
-            let s = make_test_sink(&url, ChDdl::default(), publish_empty);
-            s.finalize_inner(0, mode).await.unwrap();
+    #[test]
+    fn publish_empty_publishes_missing_custom_engine_without_attach_and_drops_staging() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        state_mode_rt().block_on(async {
+            let (url, seen) = spawn_mock_ch(|sql| {
+                if sql.contains("FROM system.tables") {
+                    (200, "0\n".into())
+                } else {
+                    (200, String::new())
+                }
+            })
+            .await;
+            let ddl = ChDdl {
+                engine: Some("ReplacingMergeTree(_apitap_ver, _apitap_deleted)".into()),
+                ..Default::default()
+            };
+            let s = make_test_sink(&url, ddl, true);
+            s.finalize_inner(0, Mode::Replace).await.unwrap();
             let sqls = seen.lock().unwrap().clone();
-            assert_eq!(sqls.len(), 1, "expected only staging drop, got: {sqls:?}");
             assert!(
-                sqls[0].starts_with("DROP TABLE IF EXISTS `empty_tbl_")
-                    && sqls[0].contains("__apitap_staging`"),
-                "got: {sqls:?}"
+                sqls.iter().any(|q| q.starts_with("CREATE TABLE `empty_tbl`")
+                    && !q.contains("IF NOT EXISTS")
+                    && q.contains("ReplacingMergeTree(_apitap_ver, _apitap_deleted)")),
+                "expected atomic CREATE TABLE with custom engine, got: {sqls:?}"
             );
-        }
+            assert!(
+                !sqls.iter().any(|q| q.contains("ATTACH PARTITION")),
+                "0-row publish must not run ATTACH PARTITION, got: {sqls:?}"
+            );
+            assert!(
+                sqls.iter()
+                    .any(|q| q.starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                        && q.contains("__apitap_staging`")),
+                "expected staging cleanup after custom-engine create, got: {sqls:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn publish_empty_on_cluster_syncs_replicas_before_rename() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        state_mode_rt().block_on(async {
+            let (url, seen) = spawn_mock_ch(|sql| {
+                if sql.contains("FROM system.tables") {
+                    (200, "0\n".into())
+                } else {
+                    (200, String::new())
+                }
+            })
+            .await;
+            let ddl = ChDdl {
+                on_cluster: Some("prod_cluster".into()),
+                engine: Some("ReplicatedMergeTree".into()),
+                ..Default::default()
+            };
+            let s = make_test_sink(&url, ddl, true);
+            s.finalize_inner(0, Mode::Replace).await.unwrap();
+            let sqls = seen.lock().unwrap().clone();
+            let sync_idx = sqls
+                .iter()
+                .position(|q| q.starts_with("SYSTEM SYNC REPLICA ON CLUSTER `prod_cluster`"));
+            let rename_idx = sqls.iter().position(|q| {
+                q.starts_with("RENAME TABLE ") && q.contains("ON CLUSTER `prod_cluster`")
+            });
+            assert!(
+                matches!((sync_idx, rename_idx), (Some(a), Some(b)) if a < b),
+                "expected cluster replica sync before ON CLUSTER RENAME, got: {sqls:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn publish_empty_keeps_zero_row_guard_when_target_exists_or_probe_fails() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        state_mode_rt().block_on(async {
+            for (label, resp) in [("exists", (200, "1\n")), ("probe_err", (500, "boom"))] {
+                let resp_owned = (resp.0, resp.1.to_string());
+                let (url, seen) = spawn_mock_ch(move |sql| {
+                    if sql.contains("FROM system.tables") {
+                        resp_owned.clone()
+                    } else {
+                        (200, String::new())
+                    }
+                })
+                .await;
+                let s = make_test_sink(&url, ChDdl::default(), true);
+                s.finalize_inner(0, Mode::Replace).await.unwrap();
+                let sqls = seen.lock().unwrap().clone();
+                assert!(
+                    sqls.iter()
+                        .any(|q| q.starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                            && q.contains("__apitap_staging`")),
+                    "{label}: expected staging drop, got: {sqls:?}"
+                );
+                assert!(
+                    !sqls.iter().any(|q| q.starts_with("RENAME TABLE")
+                        || q.starts_with("CREATE TABLE")
+                        || q.contains("EXCHANGE TABLES")
+                        || q.starts_with("DELETE FROM")),
+                    "{label}: must not touch existing destination, got: {sqls:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn full_load_and_append_never_publish_empty() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        state_mode_rt().block_on(async {
+            for (publish_empty, mode) in [(false, Mode::Replace), (true, Mode::Append)] {
+                let (url, seen) = spawn_mock_ch(|_| (200, String::new())).await;
+                let s = make_test_sink(&url, ChDdl::default(), publish_empty);
+                s.finalize_inner(0, mode).await.unwrap();
+                let sqls = seen.lock().unwrap().clone();
+                assert_eq!(sqls.len(), 1, "expected only staging drop, got: {sqls:?}");
+                assert!(
+                    sqls[0].starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                        && sqls[0].contains("__apitap_staging`"),
+                    "got: {sqls:?}"
+                );
+            }
+        });
     }
 
     #[test]

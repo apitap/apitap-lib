@@ -13241,58 +13241,62 @@ mod tests {
         });
     }
 
-    #[tokio::test]
-    async fn cdc_bootstrap_commit_unknown_skips_sweep_and_drop_table_but_releases_marker() {
+    #[test]
+    fn cdc_bootstrap_commit_unknown_skips_sweep_and_drop_table_but_releases_marker() {
         use crate::sink::{Loader, Sink};
-        let (url, s3_objs, events, saw_commit, cat_task, s3_task) =
-            spawn_simple_ice_mock(HashMap::new(), HashMap::new(), true).await;
-        let conn = IcebergConn::parse(&url).await.unwrap();
-        let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
-        let shape = crate::pipeline::PipeShape {
-            chunk: 64 << 10,
-            row_group: RowGroup::Mib8,
-            pipes: 1,
-        };
-        let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
-        sink.is_cdc_bootstrap = true;
-        let (plan, lane) = simple_ice_plan_and_lane();
-        sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
-        let mut loader = sink.loader().await.unwrap();
-        loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
-        assert_eq!(loader.finish().await.unwrap(), 1);
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (url, s3_objs, events, saw_commit, cat_task, s3_task) =
+                spawn_simple_ice_mock(HashMap::new(), HashMap::new(), true).await;
+            let conn = IcebergConn::parse(&url).await.unwrap();
+            let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "src1");
+            let shape = crate::pipeline::PipeShape {
+                chunk: 64 << 10,
+                row_group: RowGroup::Mib8,
+                pipes: 1,
+            };
+            let mut sink = IcebergSink::bind(conn, "orders", shape, &run).unwrap();
+            sink.is_cdc_bootstrap = true;
+            let (plan, lane) = simple_ice_plan_and_lane();
+            sink.prepare(&plan, &lane, false, Mode::Replace).await.unwrap();
+            let mut loader = sink.loader().await.unwrap();
+            loader.send(pgcopy_int_text_rows(&[(1, "alpha")])).await.unwrap();
+            assert_eq!(loader.finish().await.unwrap(), 1);
 
-        let err = sink
-            .finalize(1, Mode::Replace)
-            .await
-            .expect_err("ambiguous 504 + failing reload must return Err");
-        assert!(!err.to_string().is_empty());
-        assert!(saw_commit.load(Ordering::SeqCst));
-        sink.discard().await.unwrap();
+            let err = sink
+                .finalize(1, Mode::Replace)
+                .await
+                .expect_err("ambiguous 504 + failing reload must return Err");
+            assert!(!err.to_string().is_empty());
+            assert!(saw_commit.load(Ordering::SeqCst));
+            sink.discard().await.unwrap();
 
-        let ev = events.lock().unwrap().clone();
-        assert!(
-            !ev.iter().any(|e| e.starts_with("CAT DELETE")),
-            "unknown commit must never drop table: {ev:?}"
-        );
-        assert!(
-            !ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("/data/")),
-            "unknown commit must never sweep data files: {ev:?}"
-        );
-        assert!(
-            ev.iter()
-                .any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")),
-            "unknown commit must always release marker: {ev:?}"
-        );
-        let objs = s3_objs.lock().unwrap();
-        assert!(
-            !objs.keys().any(|k| k.contains("metadata/apitap-runs/")),
-            "marker must be gone after discard: {:?}",
-            objs.keys().collect::<Vec<_>>()
-        );
-        assert!(objs.keys().any(|k| k.ends_with(".parquet")));
+            let ev = events.lock().unwrap().clone();
+            assert!(
+                !ev.iter().any(|e| e.starts_with("CAT DELETE")),
+                "unknown commit must never drop table: {ev:?}"
+            );
+            assert!(
+                !ev.iter().any(|e| e.starts_with("S3 DELETE ") && e.contains("/data/")),
+                "unknown commit must never sweep data files: {ev:?}"
+            );
+            assert!(
+                ev.iter()
+                    .any(|e| e.starts_with("S3 DELETE ") && e.contains("metadata/apitap-runs/")),
+                "unknown commit must always release marker: {ev:?}"
+            );
+            let objs = s3_objs.lock().unwrap();
+            assert!(
+                !objs.keys().any(|k| k.contains("metadata/apitap-runs/")),
+                "marker must be gone after discard: {:?}",
+                objs.keys().collect::<Vec<_>>()
+            );
+            assert!(objs.keys().any(|k| k.ends_with(".parquet")));
 
-        cat_task.abort();
-        s3_task.abort();
+            cat_task.abort();
+            s3_task.abort();
+        });
     }
 
     #[test]

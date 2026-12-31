@@ -1282,6 +1282,7 @@ mod tests {
 
     #[test]
     fn keeper_monotonic_seq_deterministic_stop_and_zero_post_stop_renewals() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             let seqs = Arc::new(Mutex::new(Vec::new()));
             let renewer = Arc::new(SeqRenewer {
@@ -1331,6 +1332,7 @@ mod tests {
 
     #[test]
     fn keeper_stop_waits_for_in_flight_renewal_before_returning() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             let renewer = Arc::new(BlockingRenewer {
                 started: tokio::sync::Notify::new(),
@@ -1379,6 +1381,7 @@ mod tests {
 
     #[test]
     fn keeper_distinguishes_fenced_vs_marker_removed() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             // Fenced trips FenceSignal and is_fenced().
             let calls = Arc::new(AtomicU64::new(0));
@@ -1470,6 +1473,7 @@ mod tests {
 
     #[test]
     fn keeper_timeout_resets_uncertain_and_stop_is_bounded() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             let calls = Arc::new(AtomicU64::new(0));
             let resets = Arc::new(AtomicU64::new(0));
@@ -1545,6 +1549,7 @@ mod tests {
 
     #[test]
     fn keeper_drop_aborts_without_stop() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
         rt().block_on(async {
             let seqs = Arc::new(Mutex::new(Vec::new()));
             let renewer = Arc::new(SeqRenewer {

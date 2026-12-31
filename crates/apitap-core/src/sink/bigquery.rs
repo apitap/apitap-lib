@@ -8856,94 +8856,105 @@ mod location_tests {
         })
     }
 
-    #[tokio::test]
-    async fn append_to_clustered_table_adopts_clustering_fields_for_parquet_and_csv_and_copies() {
-        let meta = json!({
-            "schema": append_test_schema(),
-            "clustering": {"fields": ["tenant_id", "id"]},
+    #[test]
+    fn append_to_clustered_table_adopts_clustering_fields_for_parquet_and_csv_and_copies() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let meta = json!({
+                "schema": append_test_schema(),
+                "clustering": {"fields": ["tenant_id", "id"]},
+            });
+            let (base, log, srv) = spawn_append_layout_mock_bq(meta, None).await;
+            let (mut plan, pq_lane) = append_test_plan_and_lane(WireFormat::PgCopyBinary);
+            let (_, csv_lane) = append_test_plan_and_lane(WireFormat::TabSeparated);
+
+            let mut sink = append_test_sink(base.clone());
+            let ds = sink
+                .dest_state(&mut plan, Mode::Append, "id", "src1")
+                .await
+                .unwrap();
+            assert!(ds.exists);
+            assert_eq!(ds.watermark.as_deref(), Some("100"));
+
+            sink.prepare(&plan, &pq_lane, false, Mode::Append)
+                .await
+                .unwrap();
+            assert_eq!(
+                sink.job_config["configuration"]["load"]["sourceFormat"],
+                "PARQUET"
+            );
+            assert_eq!(
+                sink.job_config["configuration"]["load"]["clustering"]["fields"],
+                json!(["tenant_id", "id"])
+            );
+            let table_gets = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(l, _)| l.starts_with("GET /projects/proj/datasets/ds/tables/orders "))
+                .count();
+            assert_eq!(table_gets, 1, "prepare must reuse table_get cached by dest_state");
+
+            sink.staging_registry
+                .lock()
+                .unwrap()
+                .push("orders_tok__apitap_staging_0".into());
+            *sink.staged_wm.lock().unwrap() = Some("105".into());
+            sink.finalize(5, Mode::Append).await.unwrap();
+            let copy_body = log
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(l, _)| {
+                    l.starts_with("POST /projects/proj/jobs ") && !l.contains("uploadType=")
+                })
+                .map(|(_, b)| b.clone())
+                .expect("copy job POST missing");
+            let copy_json: Value = serde_json::from_str(&copy_body).unwrap();
+            assert_eq!(
+                copy_json["configuration"]["copy"]["writeDisposition"],
+                "WRITE_APPEND"
+            );
+
+            // Standalone prepare() fallback on CSV lane without prior dest_state.
+            let mut csv_sink = append_test_sink(base.clone());
+            csv_sink
+                .prepare(&plan, &csv_lane, false, Mode::Append)
+                .await
+                .unwrap();
+            assert_eq!(
+                csv_sink.job_config["configuration"]["load"]["sourceFormat"],
+                "CSV"
+            );
+            assert_eq!(
+                csv_sink.job_config["configuration"]["load"]["clustering"]["fields"],
+                json!(["tenant_id", "id"])
+            );
+            csv_sink.discard().await.unwrap();
+
+            // Matching explicit bq_cluster_by (case-insensitive) adopts exact target casing.
+            let mut explicit_sink = append_test_sink(base);
+            explicit_sink.apply_cluster_by(Some("TENANT_ID, ID"));
+            explicit_sink
+                .dest_state(&mut plan, Mode::Append, "id", "src1")
+                .await
+                .unwrap();
+            explicit_sink
+                .prepare(&plan, &pq_lane, false, Mode::Append)
+                .await
+                .unwrap();
+            assert_eq!(
+                explicit_sink.job_config["configuration"]["load"]["clustering"]["fields"],
+                json!(["tenant_id", "id"])
+            );
+            explicit_sink.discard().await.unwrap();
+
+            srv.abort();
         });
-        let (base, log, srv) = spawn_append_layout_mock_bq(meta, None).await;
-        let (mut plan, pq_lane) = append_test_plan_and_lane(WireFormat::PgCopyBinary);
-        let (_, csv_lane) = append_test_plan_and_lane(WireFormat::TabSeparated);
-
-        let mut sink = append_test_sink(base.clone());
-        let ds = sink
-            .dest_state(&mut plan, Mode::Append, "id", "src1")
-            .await
-            .unwrap();
-        assert!(ds.exists);
-        assert_eq!(ds.watermark.as_deref(), Some("100"));
-
-        sink.prepare(&plan, &pq_lane, false, Mode::Append)
-            .await
-            .unwrap();
-        assert_eq!(
-            sink.job_config["configuration"]["load"]["sourceFormat"],
-            "PARQUET"
-        );
-        assert_eq!(
-            sink.job_config["configuration"]["load"]["clustering"]["fields"],
-            json!(["tenant_id", "id"])
-        );
-        let table_gets = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(l, _)| l.starts_with("GET /projects/proj/datasets/ds/tables/orders "))
-            .count();
-        assert_eq!(table_gets, 1, "prepare must reuse table_get cached by dest_state");
-
-        sink.staging_registry
-            .lock()
-            .unwrap()
-            .push("orders_tok__apitap_staging_0".into());
-        *sink.staged_wm.lock().unwrap() = Some("105".into());
-        sink.finalize_inner(5, Mode::Append).await.unwrap();
-        let copy_body = log
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(l, _)| l.starts_with("POST /projects/proj/jobs ") && !l.contains("uploadType="))
-            .map(|(_, b)| b.clone())
-            .expect("copy job POST missing");
-        let copy_json: Value = serde_json::from_str(&copy_body).unwrap();
-        assert_eq!(
-            copy_json["configuration"]["copy"]["writeDisposition"],
-            "WRITE_APPEND"
-        );
-
-        // Standalone prepare() fallback on CSV lane without prior dest_state.
-        let mut csv_sink = append_test_sink(base.clone());
-        csv_sink
-            .prepare(&plan, &csv_lane, false, Mode::Append)
-            .await
-            .unwrap();
-        assert_eq!(
-            csv_sink.job_config["configuration"]["load"]["sourceFormat"],
-            "CSV"
-        );
-        assert_eq!(
-            csv_sink.job_config["configuration"]["load"]["clustering"]["fields"],
-            json!(["tenant_id", "id"])
-        );
-
-        // Matching explicit bq_cluster_by (case-insensitive) adopts exact target casing.
-        let mut explicit_sink = append_test_sink(base);
-        explicit_sink.apply_cluster_by(Some("TENANT_ID, ID"));
-        explicit_sink
-            .dest_state(&mut plan, Mode::Append, "id", "src1")
-            .await
-            .unwrap();
-        explicit_sink
-            .prepare(&plan, &pq_lane, false, Mode::Append)
-            .await
-            .unwrap();
-        assert_eq!(
-            explicit_sink.job_config["configuration"]["load"]["clustering"]["fields"],
-            json!(["tenant_id", "id"])
-        );
-
-        srv.abort();
     }
 
     #[tokio::test]
@@ -8965,7 +8976,7 @@ mod location_tests {
         let msg = err.to_string();
         assert_eq!(
             msg,
-            "BigQuery destination table 'orders' uses column time partitioning on 'created_at'; Append copies from an unpartitioned staging table, which BigQuery rejects for column- or range-partitioned destination tables. Sync into a destination table without column or range partitioning."
+            "invalid input: BigQuery destination table 'orders' uses column time partitioning on 'created_at'; Append copies from an unpartitioned staging table, which BigQuery rejects for column- or range-partitioned destination tables. Sync into a destination table without column or range partitioning."
         );
         assert!(!msg.to_ascii_lowercase().contains("cdc"), "{msg}");
         assert!(!msg.contains("log_based"), "{msg}");
@@ -9001,7 +9012,7 @@ mod location_tests {
         let msg = err.to_string();
         assert_eq!(
             msg,
-            "BigQuery destination table 'orders' uses integer range partitioning on 'bucket'; Append copies from an unpartitioned staging table, which BigQuery rejects for column- or range-partitioned destination tables. Sync into a destination table without column or range partitioning."
+            "invalid input: BigQuery destination table 'orders' uses integer range partitioning on 'bucket'; Append copies from an unpartitioned staging table, which BigQuery rejects for column- or range-partitioned destination tables. Sync into a destination table without column or range partitioning."
         );
         assert!(!msg.to_ascii_lowercase().contains("cdc"), "{msg}");
         assert!(!msg.to_ascii_lowercase().contains("recreate"), "{msg}");
@@ -9014,43 +9025,51 @@ mod location_tests {
         );
     }
 
-    #[tokio::test]
-    async fn append_allows_ingestion_time_partitioned_table_without_partition_filter() {
-        for time_part in [
-            json!({"type": "DAY"}),
-            json!({"type": "DAY", "field": ""}),
-        ] {
-            let meta = json!({
-                "schema": append_test_schema(),
-                "timePartitioning": time_part,
-                "requirePartitionFilter": false,
-                "clustering": {"fields": ["tenant_id", "id"]},
-            });
-            let (base, _log, srv) = spawn_append_layout_mock_bq(meta, None).await;
-            let (mut plan, pq_lane) = append_test_plan_and_lane(WireFormat::PgCopyBinary);
-            let mut sink = append_test_sink(base);
+    #[test]
+    fn append_allows_ingestion_time_partitioned_table_without_partition_filter() {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for time_part in [
+                json!({"type": "DAY"}),
+                json!({"type": "DAY", "field": ""}),
+            ] {
+                let meta = json!({
+                    "schema": append_test_schema(),
+                    "timePartitioning": time_part,
+                    "requirePartitionFilter": false,
+                    "clustering": {"fields": ["tenant_id", "id"]},
+                });
+                let (base, _log, srv) = spawn_append_layout_mock_bq(meta, None).await;
+                let (mut plan, pq_lane) = append_test_plan_and_lane(WireFormat::PgCopyBinary);
+                let mut sink = append_test_sink(base);
 
-            let ds = sink
-                .dest_state(&mut plan, Mode::Append, "id", "src1")
-                .await
-                .unwrap();
-            assert!(ds.exists);
-            assert_eq!(ds.watermark.as_deref(), Some("100"));
+                let ds = sink
+                    .dest_state(&mut plan, Mode::Append, "id", "src1")
+                    .await
+                    .unwrap();
+                assert!(ds.exists);
+                assert_eq!(ds.watermark.as_deref(), Some("100"));
 
-            sink.prepare(&plan, &pq_lane, false, Mode::Append)
-                .await
-                .unwrap();
-            assert_eq!(
-                sink.job_config["configuration"]["load"]["clustering"]["fields"],
-                json!(["tenant_id", "id"])
-            );
-            srv.abort();
-        }
+                sink.prepare(&plan, &pq_lane, false, Mode::Append)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    sink.job_config["configuration"]["load"]["clustering"]["fields"],
+                    json!(["tenant_id", "id"])
+                );
+                sink.discard().await.unwrap();
+                srv.abort();
+            }
+        });
     }
 
     #[tokio::test]
     async fn append_rejects_ingestion_time_partitioned_table_with_require_partition_filter() {
-        let expected = "BigQuery destination table 'proj.ds.orders' has requirePartitionFilter enabled, so Append cannot query MAX(id) without a partition filter. Disable require_partition_filter on `proj.ds.orders` (ALTER TABLE `proj.ds.orders` SET OPTIONS (require_partition_filter = false)) or sync into an unpartitioned destination table.";
+        let expected = "invalid input: BigQuery destination table 'proj.ds.orders' has requirePartitionFilter enabled, so Append cannot query MAX(id) without a partition filter. Disable require_partition_filter on `proj.ds.orders` (ALTER TABLE `proj.ds.orders` SET OPTIONS (require_partition_filter = false)) or sync into an unpartitioned destination table.";
 
         // (a) Proactive check from table_get requirePartitionFilter=true.
         let meta_a = json!({
