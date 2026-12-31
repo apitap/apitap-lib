@@ -125,15 +125,6 @@ fn bare(dest_table: &str) -> &str {
 }
 
 impl BqDest {
-    #[cfg(test)]
-    pub(crate) fn mock_for_test(conn: crate::sink::bigquery::BqConn) -> Self {
-        Self {
-            store: BqStore::mock_for_test(conn),
-            memo: Memo::default(),
-            staged: Default::default(),
-        }
-    }
-
     pub(crate) async fn connect(url: &str) -> Result<Self> {
         Ok(Self {
             store: BqStore::connect(url).await?,
@@ -2148,6 +2139,17 @@ mod store {
         v.sort();
         v.dedup();
         v
+    }
+
+    #[cfg(test)]
+    impl super::BqDest {
+        pub(crate) fn mock_for_test(conn: BqConn) -> Self {
+            Self {
+                store: BqStore::mock_for_test(conn),
+                memo: super::Memo::default(),
+                staged: Default::default(),
+            }
+        }
     }
 
     impl BqStore {
