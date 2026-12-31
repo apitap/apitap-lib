@@ -1021,7 +1021,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
             Error::InvalidInput(format!("cursor column '{cursor}' not in source table"))
         })?;
         let quoted = src.cursor_quoted(&col.udt)?;
-        let st = sink.dest_state(&mut plan, mode, &cursor, source_id).await?;
+        let st = race_cancel(&bootstrap, sink.dest_state(&mut plan, mode, &cursor, source_id)).await?;
         // This read happens BEFORE `prepare` announces the run, and a peer
         // can commit the table in between — its staging is then gone, the
         // peer check below sees nothing, and this run loads (W, W2] a second
@@ -1067,7 +1067,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     // from overwriting it). One catalog query buys the percent readout, and
     // only when someone is watching.
     if crate::progress::is_on() {
-        if let Ok(cat) = src.catalog(None, Some(&[table.to_string()])).await {
+        if let Ok(cat) = race_cancel(&bootstrap, src.catalog(None, Some(&[table.to_string()]))).await {
             crate::progress::set_total_estimate(cat.first().map(|(_, est)| *est).unwrap_or(-1));
         }
     }
@@ -1105,7 +1105,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
     // leftover reads as a live peer and every later run of the table refuses
     // (MASTER review M-33 — the refusal itself used to leave it).
     if let Some((cursor, wm_read)) = &incremental {
-        let st2 = match sink.dest_state(&mut plan, mode, cursor, source_id).await {
+        let st2 = match race_cancel(&bootstrap, sink.dest_state(&mut plan, mode, cursor, source_id)).await {
             Ok(st) => st,
             Err(e) => {
                 if let Some(ctrl) = &bootstrap {
@@ -1178,7 +1178,7 @@ pub(crate) async fn run<S: Source, K: Sink, R: FnOnce(usize) -> usize>(
 
         check_bootstrap_cancel()?;
         let loaded = src.run_workers(&plan, &lane, stmts, pipes, chunk).await?;
-        let rows = sink.rows_staged(loaded).await?;
+        let rows = race_cancel(&bootstrap, sink.rows_staged(loaded)).await?;
         check_bootstrap_cancel()?;
         sink.finalize(rows, mode).await?;
         Ok((rows, used))
@@ -2269,6 +2269,83 @@ mod tests {
             let err = super::run(&ExitBulkSource, sink, "t", &opts, &profile, 64 << 10, 1, |n| n, std::time::Instant::now(), "src", None)
                 .await
                 .expect_err("process exit must abort bulk transfer");
+            assert_eq!(err.to_string(), format!("transfer: {}", super::BOOTSTRAP_EXIT_ERR));
+            assert!(!finalized.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(discarded.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    struct StalledRowsStagedSink {
+        finalized: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        discarded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::sink::Sink for StalledRowsStagedSink {
+        type Loader = ExitBulkLoader;
+        fn accepts(&self) -> &[super::WireFormat] { &[super::WireFormat::PgCopyBinary] }
+        fn pipe_residency(_mode: crate::Mode) -> crate::sink::PipeResidency { crate::sink::PipeResidency::STREAMING }
+        async fn prepare(&mut self, _p: &crate::plan::TablePlan, _l: &crate::plan::Lane, _d: bool, _m: crate::Mode) -> crate::error::Result<()> { Ok(()) }
+        async fn loader(&self) -> crate::error::Result<ExitBulkLoader> { Ok(ExitBulkLoader) }
+        async fn rows_staged(&self, _loaded: u64) -> crate::error::Result<u64> {
+            crate::shutdown::request_process_exit();
+            std::future::pending::<crate::error::Result<u64>>().await
+        }
+        async fn finalize(&self, _rows: u64, _mode: crate::Mode) -> crate::error::Result<()> {
+            self.finalized.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn discard(&self) -> crate::error::Result<()> {
+            self.discarded.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FastExitSource;
+
+    impl crate::source::Source for FastExitSource {
+        async fn probe(&self, _table: &str) -> crate::error::Result<crate::plan::TablePlan> {
+            Ok(crate::plan::TablePlan { engine: "test", cols: Vec::new(), cursor: None, pk_cols: Vec::new(), cursor_col: None, pg_rel: None })
+        }
+        async fn catalog(&self, _s: Option<&str>, _t: Option<&[String]>) -> crate::error::Result<Vec<(String, i64)>> { Ok(Vec::new()) }
+        fn cursor_quoted(&self, _udt: &str) -> crate::error::Result<bool> { Ok(false) }
+        fn can_produce(&self, _plan: &crate::plan::TablePlan, format: super::WireFormat) -> bool { format == super::WireFormat::PgCopyBinary }
+        fn plan_lane(&self, _plan: &crate::plan::TablePlan, format: super::WireFormat) -> crate::plan::Lane {
+            crate::plan::Lane { format, cols: Vec::new(), raw_frames: false, push_where: None }
+        }
+        async fn span_stmts(&self, _t: &str, _p: &crate::plan::TablePlan, _l: &crate::plan::Lane, _w: usize, _d: Option<&super::Delta>) -> crate::error::Result<Vec<String>> {
+            Ok(vec!["SELECT 1".into()])
+        }
+        async fn run_workers<L: crate::sink::Loader>(&self, _p: &crate::plan::TablePlan, _l: &crate::plan::Lane, stmts: Vec<String>, pipes: crate::pipe::Pipes<L>, _c: usize) -> crate::error::Result<u64> {
+            struct Body;
+            impl<L: crate::sink::Loader> crate::pipe::PipeBody<L> for Body {
+                async fn run(self, pipe: &mut crate::pipe::Pipe<L>, spans: crate::pipe::Spans) -> crate::error::Result<crate::pipe::Rows> {
+                    while let Some(_) = spans.next()? {
+                        pipe.send(vec![1]).await?;
+                    }
+                    Ok(crate::pipe::Rows::FromLoader)
+                }
+            }
+            pipes.run_inline(stmts, Body).await
+        }
+    }
+
+    #[test]
+    fn process_exit_during_rows_staged_cancels_and_discards_without_finalize() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let finalized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let discarded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sink = StalledRowsStagedSink { finalized: finalized.clone(), discarded: discarded.clone() };
+            let profile = super::Profile { auto_parallel: |_| 1, span_mult: 1, table_pipe_cap: 1 };
+            let opts = crate::TransferOptions::default();
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                super::run(&FastExitSource, sink, "t", &opts, &profile, 64 << 10, 1, |n| n, std::time::Instant::now(), "src", None),
+            )
+            .await
+            .expect("rows_staged must cancel promptly on process exit")
+            .expect_err("process exit during rows_staged must fail");
             assert_eq!(err.to_string(), format!("transfer: {}", super::BOOTSTRAP_EXIT_ERR));
             assert!(!finalized.load(std::sync::atomic::Ordering::SeqCst));
             assert!(discarded.load(std::sync::atomic::Ordering::SeqCst));

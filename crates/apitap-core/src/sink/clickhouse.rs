@@ -933,7 +933,7 @@ impl ChConn {
         if let Some(target) = self.raw_http_target() {
             let head =
                 self.build_raw_insert_head(&target.host_header, query, settings, Some(body.len()))?;
-            let mut stream = ChRawConn::connect(&target).await?;
+            let mut stream = ChRawConn::connect(&target, false).await?;
             if let Err(e) = write_vectored_all(&mut stream.tcp, [&head, &body, &[], &[]]).await {
                 return Err(stream.finish_after_write_err(e, false).await);
             }
@@ -2090,13 +2090,52 @@ fn replace_losses(
 /// setting is a query-level override on current servers (verified on 24.8:
 /// 1 refuses, 0 drops); a server or profile that refuses the SETTING gets the
 /// plain DROP, exactly as before.
-pub(crate) async fn drop_own_maybe_exit(ch: &ChConn, sql: &str, cap: std::time::Duration, reserve: std::time::Duration) -> Result<String> {
-    if !crate::shutdown::process_exit_requested() { return drop_own(ch, sql).await; }
-    let rem = crate::shutdown::exit_remaining_reserved(cap, reserve);
-    if rem.is_zero() { return Err(Error::Transfer("exit budget exhausted".into())); }
-    match ch.exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem).await {
-        Err(e) if setting_refused(&e.to_string()) => ch.exec_timeout(sql, rem).await,
+async fn drop_own_bounded(ch: &ChConn, sql: &str, dl: tokio::time::Instant) -> Result<String> {
+    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err(Error::Transfer("exit budget exhausted".into()));
+    }
+    match ch
+        .exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem)
+        .await
+    {
+        Err(e) if setting_refused(&e.to_string()) => {
+            let rem2 = dl.saturating_duration_since(tokio::time::Instant::now());
+            if rem2.is_zero() {
+                return Err(Error::Transfer("exit budget exhausted".into()));
+            }
+            ch.exec_timeout(sql, rem2).await
+        }
         r => r,
+    }
+}
+
+pub(crate) async fn drop_own_maybe_exit(
+    ch: &ChConn,
+    sql: &str,
+    cap: std::time::Duration,
+    reserve: std::time::Duration,
+) -> Result<String> {
+    if crate::shutdown::process_exit_requested() {
+        let rem = crate::shutdown::exit_remaining_reserved(cap, reserve)
+            .max(cap.min(crate::shutdown::EXIT_FALLBACK_CLEANUP));
+        return drop_own_bounded(ch, sql, tokio::time::Instant::now() + rem).await;
+    }
+    let fut = drop_own(ch, sql);
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        r = &mut fut => r,
+        _ = crate::shutdown::wait_process_exit() => {
+            let rem = crate::shutdown::exit_remaining_reserved(cap, reserve)
+                .max(cap.min(crate::shutdown::EXIT_FALLBACK_CLEANUP));
+            if rem.is_zero() {
+                return Err(Error::Transfer("exit budget exhausted".into()));
+            }
+            tokio::time::timeout(rem, &mut fut)
+                .await
+                .unwrap_or_else(|_| Err(Error::Transfer("exit budget exhausted".into())))
+        }
     }
 }
 
@@ -2115,10 +2154,7 @@ async fn drop_own_deadline(ch: &ChConn, sql: &str, dl: &mut Option<tokio::time::
     if rem.is_zero() {
         return Err(Error::Transfer("exit budget exhausted".into()));
     }
-    match ch.exec_timeout(&format!("{sql} SETTINGS max_table_size_to_drop = 0"), rem).await {
-        Err(e) if setting_refused(&e.to_string()) => ch.exec_timeout(sql, rem).await,
-        r => r,
-    }
+    drop_own_bounded(ch, sql, tokio::time::Instant::now() + rem).await
 }
 
 pub(crate) async fn drop_own(ch: &ChConn, sql: &str) -> Result<String> {
@@ -2778,11 +2814,28 @@ impl crate::sink::Sink for ChSink {
     async fn discard(&self) -> Result<()> {
         use crate::guard::GuardStore;
         let mut first_err = None;
-        let exit_dl = crate::shutdown::process_exit_requested().then(|| tokio::time::Instant::now() + crate::shutdown::exit_remaining_reserved(std::time::Duration::from_millis(2500), crate::shutdown::EXIT_MARKER_RESERVE));
+        let has_announcement = self.announced.lock().expect("announcement").is_some();
+        let reserve = if has_announcement {
+            crate::shutdown::EXIT_MARKER_RESERVE
+        } else {
+            std::time::Duration::ZERO
+        };
+        let exit_dl = crate::shutdown::process_exit_requested().then(|| {
+            let cap = std::time::Duration::from_millis(2500);
+            let rem = crate::shutdown::exit_remaining_reserved(cap, reserve)
+                .max(cap.min(crate::shutdown::EXIT_FALLBACK_CLEANUP));
+            tokio::time::Instant::now() + rem
+        });
         for a in [
             crate::naming::Artifact::Staging,
             crate::naming::Artifact::New,
         ] {
+            if a == crate::naming::Artifact::New
+                && self.ddl.engine.is_none()
+                && crate::shutdown::process_exit_requested()
+            {
+                continue;
+            }
             let name = crate::naming::artifact_ident_run(
                 &self.final_bare,
                 a,
@@ -2792,8 +2845,15 @@ impl crate::sink::Sink for ChSink {
             let g = self.guard();
             let res = if let Some(dl) = exit_dl {
                 let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() { first_err.get_or_insert_with(|| Error::Transfer("discard staging: timed out during shutdown".into())); break; }
-                drop_own_maybe_exit(&self.ch, &g.drop_sql(&name), rem, std::time::Duration::ZERO).await.map(|_| ())
+                if rem.is_zero() {
+                    first_err.get_or_insert_with(|| {
+                        Error::Transfer("discard staging: timed out during shutdown".into())
+                    });
+                    break;
+                }
+                drop_own_bounded(&self.ch, &g.drop_sql(&name), dl)
+                    .await
+                    .map(|_| ())
             } else {
                 g.drop_object(&name).await
             };
@@ -2849,9 +2909,10 @@ impl ChSink {
         };
         if rows == 0 && !publish_empty_missing {
             let oc = self.ddl.on_cluster_clause();
-            let _ = drop_own(
+            let _ = drop_own_deadline(
                 &self.ch,
                 &format!("DROP TABLE IF EXISTS {}{oc}", self.staging_t),
+                cleanup_dl,
             )
             .await;
             return Ok(());
@@ -2865,7 +2926,9 @@ impl ChSink {
         // rows, silently. Waiting for every replica to be current first is
         // what makes the swap safe; ON CLUSTER makes it every replica, not
         // just whichever one this request reached.
-        self.sync_cluster_replicas().await?;
+        crate::shutdown::race_exit(self.sync_cluster_replicas())
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())??;
         // Watermark of what THIS run staged (session is UTC-pinned). On a
         // cluster this read MUST be sequentially consistent — a max() from a
         // lagging replica writes a watermark behind the data, and the next
@@ -2875,15 +2938,15 @@ impl ChSink {
         } else {
             match &self.cursor_col {
                 Some(c) => Some(
-                    self.ch
-                        .exec(&format!(
-                            "SELECT toString(max({})) FROM {}{} FORMAT TabSeparatedRaw",
-                            ch_ident(c),
-                            self.staging_t,
-                            self.consistent_read()
-                        ))
-                        .await
-                        .map(|b| raw_scalar(&b))?,
+                    crate::shutdown::race_exit(self.ch.exec(&format!(
+                        "SELECT toString(max({})) FROM {}{} FORMAT TabSeparatedRaw",
+                        ch_ident(c),
+                        self.staging_t,
+                        self.consistent_read()
+                    )))
+                    .await
+                    .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+                    .map(|b| raw_scalar(&b))?,
                 ),
                 None => None,
             }
@@ -3236,7 +3299,7 @@ struct ChRawConn {
 }
 
 impl ChRawConn {
-    async fn connect(target: &RawHttpTarget) -> Result<Self> {
+    async fn connect(target: &RawHttpTarget, abort_on_exit: bool) -> Result<Self> {
         let dur = std::time::Duration::from_secs(
             std::env::var("APITAP_HTTP_CONNECT_TIMEOUT")
                 .ok()
@@ -3244,11 +3307,17 @@ impl ChRawConn {
                 .filter(|&v| v > 0)
                 .unwrap_or(15),
         );
-        let tcp = tokio::time::timeout(
+        let already_exited = crate::shutdown::process_exit_requested();
+        let connect_fut = tokio::time::timeout(
             dur,
             tokio::net::TcpStream::connect((target.connect_host.as_str(), target.port)),
-        )
-        .await
+        );
+        let tcp = tokio::select! {
+            res = connect_fut => res,
+            _ = crate::shutdown::wait_process_exit(), if abort_on_exit && !already_exited => {
+                return Err(crate::pipeline::bootstrap_exit_error());
+            }
+        }
         .map_err(|_| {
             Error::Transfer(format!(
                 "clickhouse insert: connect timed out (no connection within APITAP_HTTP_CONNECT_TIMEOUT={}s)",
@@ -3579,7 +3648,7 @@ impl ChRawLoader {
     ) -> Result<Self> {
         let pending_head =
             ch.build_raw_insert_head(&target.host_header, insert_sql, settings, None)?;
-        let conn = ChRawConn::connect(target).await?;
+        let conn = ChRawConn::connect(target, abort_on_exit).await?;
         Ok(Self {
             conn,
             pending_head,
@@ -4988,6 +5057,80 @@ mod state_mode_tests {
 
             srv_ok.abort();
             srv_stall.abort();
+        });
+    }
+
+    #[test]
+    fn ch_discard_drops_staging_near_exit_budget_and_skips_unused_new() {
+        use crate::sink::Sink as _;
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (url, seen) = spawn_mock_ch(|_| (200, String::new())).await;
+            let s = make_test_sink(&url, ChDdl::default(), false);
+            crate::shutdown::request_process_exit();
+            // Even when 7.1s of the 7.5s budget has elapsed, discard() must still
+            // attempt DROP TABLE IF EXISTS <staging> via the 2s fallback floor
+            // instead of skipping with a 0ms cliff.
+            crate::shutdown::set_process_exit_at_for_test(
+                std::time::Instant::now() - std::time::Duration::from_millis(7100),
+            );
+            s.discard().await.unwrap();
+            let sqls = seen.lock().unwrap().clone();
+            assert_eq!(sqls.len(), 1, "plain sink should only drop staging on exit: {sqls:?}");
+            assert!(
+                sqls[0].starts_with("DROP TABLE IF EXISTS `empty_tbl_")
+                    && sqls[0].contains("__apitap_staging`"),
+                "expected staging DROP, got: {sqls:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn ch_http_loader_aborts_stalled_finish_within_budget_on_exit() {
+        let _guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                if let Ok((_sock, _)) = listener.accept().await {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let ch = ChConn::parse(&format!("clickhouse://127.0.0.1:{port}/testdb")).unwrap();
+            let mut loader = ChHttpLoader::open_with_cap(
+                ch,
+                "INSERT INTO t FORMAT RowBinary".into(),
+                0,
+            );
+            loader.send(vec![1, 2, 3, 4]).await.unwrap();
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                crate::shutdown::request_process_exit();
+            });
+            let t0 = std::time::Instant::now();
+            let err = loader
+                .finish()
+                .await
+                .expect_err("stalled ChHttpLoader::finish must abort on process exit");
+            assert_eq!(
+                err.to_string(),
+                crate::pipeline::bootstrap_exit_error().to_string(),
+                "expected bootstrap exit error, got: {err}"
+            );
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(3),
+                "ChHttpLoader::finish abort took {:?}",
+                t0.elapsed()
+            );
+            srv.abort();
         });
     }
 }

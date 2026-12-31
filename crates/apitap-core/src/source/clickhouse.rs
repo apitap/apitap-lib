@@ -731,6 +731,17 @@ impl<L: Loader> PipeBody<L> for ChBody {
     }
 }
 
+async fn race_ch_spans<T>(spans: &Spans, fut: impl std::future::Future<Output = T>) -> Result<T> {
+    if spans.is_cancelled() {
+        return Err(spans.cancel_error());
+    }
+    tokio::select! {
+        biased;
+        v = fut => Ok(v),
+        _ = spans.wait_cancelled() => Err(spans.cancel_error()),
+    }
+}
+
 /// One worker: pull a span, stream its RowBinary body, count rows as they pass,
 /// coalesce to ~`chunk` bytes on ROW boundaries (the loader framing contract),
 /// and verify the span's row count before letting the transfer proceed. The
@@ -752,12 +763,12 @@ async fn worker<L: Loader>(
         // expected` fire on correct reads (review round 2 P1-12). The
         // in-band checks below (mid-row trailing bytes; the exception
         // signature a streamed 200 glues onto its body) are the detection.
-        let mut resp = conn.query_stream(&sql).await?;
+        let mut resp = race_ch_spans(&spans, conn.query_stream(&sql)).await??;
         let mut raw_tail: Vec<u8> = Vec::with_capacity(512);
         let mut got = 0u64;
         carry.clear();
         loop {
-            let piece = match resp.chunk().await {
+            let piece = match race_ch_spans(&spans, resp.chunk()).await? {
                 Ok(Some(b)) => b,
                 Ok(None) => break,
                 Err(e) => return Err(Error::Transfer(format!("clickhouse read: {e}"))),
@@ -803,6 +814,9 @@ async fn worker<L: Loader>(
             )));
         }
         total += got;
+    }
+    if spans.is_cancelled() {
+        return Err(spans.cancel_error());
     }
     if !out.is_empty() {
         pipe.send(out).await?;

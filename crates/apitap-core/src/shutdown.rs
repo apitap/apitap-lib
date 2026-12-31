@@ -900,4 +900,220 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Strip comments and `mod tests { … }` blocks (matching braces in code
+    /// only, same lexing approach as `lease::tests::outside_store`), returning
+    /// `(non_test_code, non_test_string_literals)`.
+    fn non_test_code_and_strings(src: &str) -> std::result::Result<(String, Vec<String>), String> {
+        #[derive(PartialEq)]
+        enum K {
+            Code,
+            Str,
+        }
+        let b = src.as_bytes();
+        let mut runs: Vec<(K, String)> = vec![(K::Code, String::new())];
+        let push = |runs: &mut Vec<(K, String)>, k: K, t: &str| match runs.last_mut() {
+            Some((lk, lt)) if *lk == k && k == K::Code => lt.push_str(t),
+            _ => runs.push((k, t.to_string())),
+        };
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &src[i..];
+            if rest.starts_with("//") {
+                let end = rest.find('\n').map_or(src.len(), |n| i + n);
+                push(&mut runs, K::Code, " ");
+                i = end;
+            } else if rest.starts_with("/*") {
+                let (mut depth, mut j) = (0usize, i);
+                while j < b.len() {
+                    if src[j..].starts_with("/*") {
+                        depth += 1;
+                        j += 2;
+                    } else if src[j..].starts_with("*/") {
+                        depth -= 1;
+                        j += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                push(&mut runs, K::Code, " ");
+                i = j;
+            } else if rest.starts_with("r\"")
+                || rest.starts_with("r#")
+                || rest.starts_with("br\"")
+                || rest.starts_with("br#")
+            {
+                let start = if rest.starts_with('b') { i + 2 } else { i + 1 };
+                let hashes = src[start..].bytes().take_while(|&c| c == b'#').count();
+                if b.get(start + hashes) != Some(&b'"') {
+                    push(&mut runs, K::Code, &src[i..i + 1]);
+                    i += 1;
+                    continue;
+                }
+                let close = format!("\"{}", "#".repeat(hashes));
+                let body = start + hashes + 1;
+                let end = src[body..].find(&close).ok_or("unterminated raw string")? + body;
+                push(&mut runs, K::Str, &src[body..end]);
+                push(&mut runs, K::Code, " \"\" ");
+                i = end + close.len();
+            } else if b[i] == b'"' || rest.starts_with("b\"") {
+                let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
+                let body = j;
+                while j < b.len() && b[j] != b'"' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                push(&mut runs, K::Str, &src[body..j.min(b.len())]);
+                push(&mut runs, K::Code, " \"\" ");
+                i = (j + 1).min(b.len());
+            } else if b[i] == b'\'' {
+                let lit = if b.get(i + 1) == Some(&b'\\') {
+                    src.get(i + 3..).and_then(|s| s.find('\'').map(|n| i + 3 + n + 1))
+                } else {
+                    let c = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    (b.get(i + 1 + c) == Some(&b'\'')).then_some(i + 2 + c)
+                };
+                match lit {
+                    Some(end) => {
+                        push(&mut runs, K::Code, " ' ' ");
+                        i = end;
+                    }
+                    None => {
+                        push(&mut runs, K::Code, "'");
+                        i += 1;
+                    }
+                }
+            } else {
+                let c = rest.chars().next().unwrap();
+                push(&mut runs, K::Code, &rest[..c.len_utf8()]);
+                i += c.len_utf8();
+            }
+        }
+        let mut out = String::new();
+        let mut strings = Vec::new();
+        let (mut cutting, mut depth) = (false, 0i64);
+        for (k, t) in runs {
+            if k == K::Str {
+                if !cutting {
+                    strings.push(t);
+                }
+                continue;
+            }
+            let mut code = t.as_str();
+            loop {
+                if !cutting {
+                    match code.find("mod tests {") {
+                        Some(at) => {
+                            out.push_str(&code[..at]);
+                            cutting = true;
+                            depth = 1;
+                            code = &code[at + "mod tests {".len()..];
+                        }
+                        None => {
+                            out.push_str(code);
+                            break;
+                        }
+                    }
+                } else {
+                    let mut end = None;
+                    for (n, ch) in code.char_indices() {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = Some(n + 1);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match end {
+                        Some(e) => {
+                            cutting = false;
+                            code = &code[e..];
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if cutting {
+            return Err("unclosed `mod tests { … }` block".into());
+        }
+        Ok((out, strings))
+    }
+
+    fn contains_forbidden_sql_cancel(src: &str) -> std::result::Result<Option<&'static str>, String> {
+        let (code, strings) = non_test_code_and_strings(src)?;
+        let norm = |s: &str| {
+            s.replace("\\\n", " ")
+                .replace("\\n", " ")
+                .replace("\\t", " ")
+                .replace("\\r", " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        };
+        for hay in std::iter::once(code.as_str()).chain(strings.iter().map(String::as_str)) {
+            let n = norm(hay);
+            if n.contains("kill query") {
+                return Ok(Some("KILL QUERY"));
+            }
+            if n.contains("pg_cancel_backend") {
+                return Ok(Some("pg_cancel_backend"));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Wajib 5 (reader-endpoint / load-balancer safety): never issue pooled SQL
+    /// `KILL QUERY` or `pg_cancel_backend` from source readers. Behind a reader
+    /// endpoint or LB (Aurora Reader Endpoint, ProxySQL, PgBouncer/HAProxy), a
+    /// second pooled connection can land on a different backend replica and
+    /// terminate an unrelated user's query. Postgres raw transfers use the
+    /// wire-level `CancelRequest` packet on the backend's secret key; MySQL and
+    /// fallback paths cancel via immediate TCP drop. Any future SQL Studio
+    /// Cancel button (item 89) must add an explicit documented exception rather
+    /// than weakening this guard.
+    #[test]
+    fn no_sql_kill_query_or_pg_cancel_backend_in_sources() {
+        // Red controls: non-test SQL hits must trip the guard; comments and
+        // `mod tests` must be ignored.
+        assert_eq!(
+            contains_forbidden_sql_cancel("fn f() { let _ = \"KILL QUERY 42\"; }").unwrap(),
+            Some("KILL QUERY")
+        );
+        assert_eq!(
+            contains_forbidden_sql_cancel("fn f() { let _ = \"SELECT pg_cancel_backend(1)\"; }").unwrap(),
+            Some("pg_cancel_backend")
+        );
+        assert_eq!(
+            contains_forbidden_sql_cancel(
+                "// KILL QUERY and pg_cancel_backend in comments are allowed\n\
+                 fn ok() {}\n\
+                 mod tests { fn t() { let _ = \"KILL QUERY 1\"; let _ = \"pg_cancel_backend\"; } }"
+            )
+            .unwrap(),
+            None
+        );
+
+        const FILES: &[(&str, &str)] = &[
+            ("source/mysql.rs", include_str!("source/mysql.rs")),
+            ("source/postgres.rs", include_str!("source/postgres.rs")),
+        ];
+        for (name, src) in FILES {
+            let hit = contains_forbidden_sql_cancel(src)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                hit, None,
+                "{name}: forbidden SQL cancel statement {hit:?} in non-test code \
+                 (Wajib 5: unsafe behind reader endpoints / load balancers)"
+            );
+        }
+    }
 }

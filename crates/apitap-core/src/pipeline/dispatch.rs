@@ -506,6 +506,13 @@ async fn one<S: SrcScheme, D: DstScheme>(
     denom: usize,
     bootstrap: Option<std::sync::Arc<super::BootstrapCtrl>>,
 ) -> Result<TransferReport> {
+    if let Some(c) = &bootstrap {
+        if c.is_cancelled() {
+            return Err(c.cancel_error());
+        }
+    } else if crate::shutdown::process_exit_requested() {
+        return Err(super::bootstrap_exit_error());
+    }
     let dest_table = opts.dest_table.as_deref().unwrap_or(table);
     let source_id = super::source_identity(src_url, table);
     let shape = super::knobs_denom(
@@ -545,10 +552,13 @@ async fn one<S: SrcScheme, D: DstScheme>(
         iceberg_epoch: bootstrap.as_ref().and_then(|c| c.iceberg_epoch()),
         bootstrap_ctrl: bootstrap.clone(),
     };
-    let (src, sink) = tokio::try_join!(
-        S::connect(src_url, reader_pipes + 1),
-        D::connect(dst_url, dest_table, &cfg),
-    )?;
+    let (src, sink) = super::race_cancel(&bootstrap, async {
+        tokio::try_join!(
+            S::connect(src_url, reader_pipes + 1),
+            D::connect(dst_url, dest_table, &cfg),
+        )
+    })
+    .await?;
     super::run(
         &src,
         sink,
@@ -604,14 +614,20 @@ async fn many<S: SrcScheme, D: DstScheme>(
         iceberg_epoch: None,
         bootstrap_ctrl: None,
     };
-    let src = S::connect(src_url, budget.max(fan_in_budget) + 8).await?;
-    let jobs = jobs_for(&src, &sel, D::BARE_DEST).await?;
+    let src = crate::shutdown::race_exit(S::connect(src_url, budget.max(fan_in_budget) + 8))
+        .await
+        .map_err(|()| super::bootstrap_exit_error())??;
+    let jobs = crate::shutdown::race_exit(jobs_for(&src, &sel, D::BARE_DEST))
+        .await
+        .map_err(|()| super::bootstrap_exit_error())??;
     let effective_budget = if jobs.len() == 1 {
         fan_in_budget
     } else {
         budget
     };
-    let shared = D::shared(dst_url, &cfg).await?;
+    let shared = crate::shutdown::race_exit(D::shared(dst_url, &cfg))
+        .await
+        .map_err(|()| super::bootstrap_exit_error())??;
     let mk = |t: String| {
         let (shared, cfg) = (shared.clone(), cfg.clone());
         async move { D::bind(shared, &t, &cfg) }
