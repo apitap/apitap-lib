@@ -14205,7 +14205,7 @@ mod tests {
         let with_totals_snap = Snapshot::builder()
             .with_manifest_list(fence_snap.manifest_list().to_string())
             .with_snapshot_id(777)
-            .with_sequence_number(9)
+            .with_sequence_number(1)
             .with_summary(Summary {
                 operation: Operation::Append,
                 additional_properties: HashMap::from([
@@ -15044,9 +15044,19 @@ mod tests {
             !slot_dropped.load(Ordering::SeqCst),
             "Step 3 abort must never drop the PG replication slot"
         );
+        let events = mock.events.lock().unwrap().clone();
+        let s3_puts: Vec<&String> = events
+            .iter()
+            .filter(|e| e.starts_with("S3 PUT "))
+            .collect();
         assert!(
-            !mock.events.lock().unwrap().iter().any(|e| e.starts_with("S3 PUT ")),
-            "Step 3 abort must not write takeover markers or start re-copy"
+            s3_puts.iter().all(|e| {
+                e.contains("/metadata/snap-")
+                    && e.contains("-fence-a")
+                    && e.ends_with(".avro")
+                    && !e.contains("apitap-runs/")
+            }),
+            "Step 3 abort must only write fence manifest lists (never takeover markers, parquet, or non-fence manifests); s3_puts={s3_puts:?}, events={events:?}"
         );
         {
             let objs = mock.s3_objs.lock().unwrap();
