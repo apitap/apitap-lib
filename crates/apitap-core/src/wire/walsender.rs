@@ -1088,9 +1088,9 @@ impl Walsender {
         }
     }
 
-    fn read_idle_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<(std::time::Instant, Self)>>> {
+    fn read_idle_pool() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, String), Vec<(std::time::Instant, Self)>>> {
         static POOL: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, Vec<(std::time::Instant, Walsender)>>>,
+            std::sync::Mutex<std::collections::HashMap<(u64, String), Vec<(std::time::Instant, Walsender)>>>,
         > = std::sync::OnceLock::new();
         POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
     }
@@ -1115,8 +1115,9 @@ impl Walsender {
     /// LLVM JIT compilation on large `COPY (SELECT ...)` scans).
     pub(crate) async fn connect_read_pooled(url: &str) -> Result<(Self, bool)> {
         let clean = Self::clean_read_pool_key(url);
+        let key = (crate::pool_scope::current_runtime_pool_scope(), clean.clone());
         if let Ok(mut guard) = Self::read_idle_pool().lock() {
-            if let Some(list) = guard.get_mut(&clean) {
+            if let Some(list) = guard.get_mut(&key) {
                 let now = std::time::Instant::now();
                 while let Some((ts, ws)) = list.pop() {
                     if now.duration_since(ts).as_secs() < 30 {
@@ -1142,9 +1143,10 @@ impl Walsender {
             return;
         }
         crate::source::postgres::ensure_pg_idle_reaper();
+        let key = (crate::pool_scope::current_runtime_pool_scope(), clean);
         let mut expired: Vec<Walsender> = Vec::new();
         if let Ok(mut guard) = Self::read_idle_pool().lock() {
-            let list = guard.entry(clean).or_default();
+            let list = guard.entry(key).or_default();
             let now = std::time::Instant::now();
             let mut i = 0;
             while i < list.len() {
@@ -1190,20 +1192,60 @@ impl Walsender {
         Self::read_idle_pool()
             .lock()
             .ok()
-            .is_some_and(|g| g.get(&clean).is_some_and(|l| !l.is_empty()))
+            .is_some_and(|g| g.iter().any(|((_, u), l)| u == &clean && !l.is_empty()))
     }
 
     /// Drop any warm idle read-plane sockets for `url` outside the mutex and
     /// return how many sockets were evicted.
     pub(crate) fn evict_read_pooled(url: &str) -> usize {
         let clean = Self::clean_read_pool_key(url);
-        let removed = Self::read_idle_pool()
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(&clean));
-        let n = removed.as_ref().map_or(0, Vec::len);
+        let mut removed: Vec<Walsender> = Vec::new();
+        if let Ok(mut guard) = Self::read_idle_pool().lock() {
+            guard.retain(|(_, u), list| {
+                if u == &clean {
+                    removed.extend(list.drain(..).map(|(_, ws)| ws));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let n = removed.len();
         drop(removed);
         n
+    }
+
+    /// Drop all warm idle read-plane sockets owned by runtime pool `scope_id`
+    /// outside the mutex (B393 pre-shutdown teardown).
+    pub(crate) fn evict_read_pooled_scope(scope_id: u64) -> usize {
+        let mut removed: Vec<Walsender> = Vec::new();
+        if let Ok(mut guard) = Self::read_idle_pool().lock() {
+            guard.retain(|(s, _), list| {
+                if *s == scope_id {
+                    removed.extend(list.drain(..).map(|(_, ws)| ws));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let n = removed.len();
+        drop(removed);
+        n
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_pooled_count_for_scope_for_test(scope_id: u64) -> usize {
+        Self::read_idle_pool()
+            .lock()
+            .ok()
+            .map(|g| {
+                g.iter()
+                    .filter(|((s, _), _)| *s == scope_id)
+                    .map(|(_, l)| l.len())
+                    .sum()
+            })
+            .unwrap_or(0)
     }
 
     /// The time zone a session of this URL's role and database starts in

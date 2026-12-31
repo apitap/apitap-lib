@@ -1039,7 +1039,20 @@ async fn run_sloted(
                 .enable_all()
                 .build()
                 .expect("tokio current_thread runtime");
-            let _ = tx.send(rt.block_on(run_group(&su, &du, &g, &o2, n)));
+            // B393: Scope all runtime-bound connection pools to this slot
+            // group's runtime and tear them down inside `rt.block_on` BEFORE
+            // `drop(rt)` so shutting down one group never kills sibling groups'
+            // HTTP/PG/S3 pools or leaks idle Postgres connections.
+            let scope_id = crate::pool_scope::next_runtime_pool_scope();
+            let _scope_guard = crate::pool_scope::RuntimePoolScopeGuard::enter(scope_id);
+            let res = rt.block_on(async {
+                let out = run_group(&su, &du, &g, &o2, n).await;
+                crate::pool_scope::close_runtime_pool_scope(scope_id).await;
+                out
+            });
+            drop(_scope_guard);
+            drop(rt);
+            let _ = tx.send(res);
         }));
         rxs.push(rx);
     }

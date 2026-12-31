@@ -42,6 +42,7 @@ mod naming;
 pub(crate) mod pipe;
 mod pipeline;
 mod plan;
+mod pool_scope;
 mod progress;
 mod read;
 mod rcvbuf;

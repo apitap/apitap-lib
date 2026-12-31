@@ -2541,9 +2541,9 @@ fn s3_fast_tls_config() -> &'static Arc<tokio_rustls::rustls::ClientConfig> {
     })
 }
 
-fn s3_fast_pool() -> &'static std::sync::Mutex<std::collections::HashMap<FastS3Target, std::collections::VecDeque<FastS3Conn>>> {
+fn s3_fast_pool() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, FastS3Target), std::collections::VecDeque<FastS3Conn>>> {
     static POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<FastS3Target, std::collections::VecDeque<FastS3Conn>>>,
+        std::sync::Mutex<std::collections::HashMap<(u64, FastS3Target), std::collections::VecDeque<FastS3Conn>>>,
     > = std::sync::OnceLock::new();
     POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -2597,8 +2597,9 @@ fn parse_fast_s3_target(endpoint: &str) -> Option<FastS3Target> {
 }
 
 fn checkout_fast_s3_conn(target: &FastS3Target) -> Option<FastS3Conn> {
+    let key = (crate::pool_scope::current_runtime_pool_scope(), target.clone());
     let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let list = pool.get_mut(target)?;
+    let list = pool.get_mut(&key)?;
     while let Some(c) = list.pop_front() {
         if c.reqs_served < FAST_S3_MAX_REQS_PER_CONN
             && c.last_used.elapsed() <= FAST_S3_MAX_IDLE_AGE
@@ -2618,8 +2619,9 @@ fn checkin_fast_s3_conn(target: &FastS3Target, mut conn: FastS3Conn) {
     conn.last_used = std::time::Instant::now();
     let low_mem = crate::pipeline::mem_limit_bytes().is_some_and(|m| m <= (384 << 20));
     let max_idle = if low_mem { 16 } else { 32 };
+    let key = (crate::pool_scope::current_runtime_pool_scope(), target.clone());
     let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let list = pool.entry(target.clone()).or_default();
+    let list = pool.entry(key).or_default();
     while list.len() >= max_idle {
         list.pop_front();
     }
@@ -2627,12 +2629,63 @@ fn checkin_fast_s3_conn(target: &FastS3Target, mut conn: FastS3Conn) {
 }
 
 pub(crate) fn trim_s3_fast_pool(keep_per_host: usize) {
-    let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
-    for list in pool.values_mut() {
-        while list.len() > keep_per_host {
-            list.pop_front();
+    let scope = crate::pool_scope::current_runtime_pool_scope();
+    let mut evicted: Vec<FastS3Conn> = Vec::new();
+    {
+        let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
+        for ((s, _), list) in pool.iter_mut() {
+            if *s == scope {
+                while list.len() > keep_per_host {
+                    if let Some(c) = list.pop_front() {
+                        evicted.push(c);
+                    }
+                }
+            }
         }
     }
+    drop(evicted);
+}
+
+/// Remove and drop all fast-S3 pooled sockets belonging to `scope_id`
+/// outside the mutex (B393 pre-shutdown teardown).
+pub(crate) fn evict_s3_fast_pool_scope(scope_id: u64) -> usize {
+    let mut evicted: Vec<FastS3Conn> = Vec::new();
+    {
+        let mut pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|(s, _), list| {
+            if *s == scope_id {
+                evicted.extend(list.drain(..));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let n = evicted.len();
+    drop(evicted);
+    n
+}
+
+#[cfg(test)]
+pub(crate) async fn checkin_loopback_fast_s3_for_test(addr: std::net::SocketAddr) {
+    let target = FastS3Target {
+        is_tls: false,
+        connect_addr: addr.to_string(),
+        tls_name: "127.0.0.1".into(),
+    };
+    let conn = connect_fast_s3_conn(&target)
+        .await
+        .expect("connect loopback fast s3");
+    checkin_fast_s3_conn(&target, conn);
+}
+
+#[cfg(test)]
+pub(crate) fn s3_fast_pool_len_for_scope_for_test(scope_id: u64) -> usize {
+    let pool = s3_fast_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.iter()
+        .filter(|((s, _), _)| *s == scope_id)
+        .map(|(_, q)| q.len())
+        .sum()
 }
 
 fn s3_dns_cache() -> &'static std::sync::Mutex<

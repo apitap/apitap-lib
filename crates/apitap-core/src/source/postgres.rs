@@ -300,22 +300,22 @@ impl PgSource {
         })
     }
 
-    fn shared_pools() -> &'static std::sync::Mutex<std::collections::HashMap<String, PgPool>> {
-        static POOLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PgPool>>> =
+    fn shared_pools() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, String), PgPool>> {
+        static POOLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u64, String), PgPool>>> =
             std::sync::OnceLock::new();
         POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
     }
 
-    fn shared_pools_last_used() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    fn shared_pools_last_used() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, String), std::time::Instant>> {
         static LAST: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+            std::sync::Mutex<std::collections::HashMap<(u64, String), std::time::Instant>>,
         > = std::sync::OnceLock::new();
         LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
     }
 
-    fn touch_shared_pool_used(clean: &str) {
+    fn touch_shared_pool_used(scope: u64, clean: &str) {
         if let Ok(mut g) = Self::shared_pools_last_used().lock() {
-            g.insert(clean.to_string(), std::time::Instant::now());
+            g.insert((scope, clean.to_string()), std::time::Instant::now());
         }
         ensure_pg_idle_reaper();
     }
@@ -326,7 +326,7 @@ impl PgSource {
     /// every `idle_timeout` period (up to 60 s worst case).
     fn reap_shared_pools_expired() -> usize {
         let now = std::time::Instant::now();
-        let stale_keys: Vec<String> = Self::shared_pools_last_used()
+        let stale_keys: Vec<(u64, String)> = Self::shared_pools_last_used()
             .lock()
             .ok()
             .map(|g| {
@@ -361,17 +361,20 @@ impl PgSource {
         reaped
     }
 
-    /// Reuse a process-wide lazy `PgPool` (`max_connections = 8`, opening 1
+    /// Reuse a scope-local lazy `PgPool` (`max_connections = 8`, opening 1
     /// connection on demand for planning/metadata and supporting fallback
-    /// readers) keyed by the snapshot-stripped URL. Eliminates repeated
-    /// SCRAM-SHA-256 handshakes across planning, key-range probes, and reads.
+    /// readers) keyed by `(runtime_pool_scope, snapshot-stripped URL)`.
+    /// Eliminates repeated SCRAM-SHA-256 handshakes across planning, key-range
+    /// probes, and reads while isolating per-slot-group runtimes (B393).
     pub(crate) async fn connect_shared(url: &str) -> Result<Self> {
         let (clean, snapshot, cdc_bootstrap_pubtruncate) = split_pg_internal_params(url);
-        Self::touch_shared_pool_used(&clean);
+        let scope = crate::pool_scope::current_runtime_pool_scope();
+        let key = (scope, clean.clone());
+        Self::touch_shared_pool_used(scope, &clean);
         if let Some(pool) = Self::shared_pools()
             .lock()
             .ok()
-            .and_then(|g| g.get(&clean).filter(|p| !p.is_closed()).cloned())
+            .and_then(|g| g.get(&key).filter(|p| !p.is_closed()).cloned())
         {
             return Ok(Self {
                 pool,
@@ -384,9 +387,9 @@ impl PgSource {
         }
         let pool = connect_pool(&clean, 8).await?;
         if let Ok(mut g) = Self::shared_pools().lock() {
-            g.insert(clean.clone(), pool.clone());
+            g.insert(key, pool.clone());
         }
-        Self::touch_shared_pool_used(&clean);
+        Self::touch_shared_pool_used(scope, &clean);
         Ok(Self {
             pool,
             url: std::sync::Arc::from(clean.as_str()),
@@ -438,30 +441,44 @@ impl PgSource {
         let has_shared_idle = Self::shared_pools()
             .lock()
             .ok()
-            .and_then(|g| g.get(&clean).filter(|p| !p.is_closed()).cloned())
-            .is_some_and(|p| p.num_idle() > 0);
+            .is_some_and(|g| {
+                g.iter()
+                    .any(|((_, u), p)| u == &clean && !p.is_closed() && p.num_idle() > 0)
+            });
         has_shared_idle
             || crate::wire::walsender::Walsender::has_read_pooled(&clean)
             || has_warm_snapshot(&clean)
     }
 
     /// Evict ONLY idle connections for `url` across `shared_pools` (via
-    /// `try_acquire()` + close, leaving the `PgPool` open so concurrent Studio
-    /// queries never hit `PoolClosed`), `read_idle_pool`, and `warm_snap_pool`.
-    /// Returns the number of idle connections closed/dropped.
+    /// `try_acquire()` + close/detach, leaving the `PgPool` open so concurrent
+    /// Studio queries never hit `PoolClosed`), `read_idle_pool`, and
+    /// `warm_snap_pool`. Returns the number of idle connections closed/dropped.
     pub(crate) fn evict_idle_for_url<'a>(
         url: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
         Box::pin(async move {
             let (clean, _, _) = split_pg_internal_params(url);
+            let cur_scope = crate::pool_scope::current_runtime_pool_scope();
             let mut evicted = 0usize;
-            let pool_opt = Self::shared_pools()
+            let pools: Vec<(u64, PgPool)> = Self::shared_pools()
                 .lock()
                 .ok()
-                .and_then(|g| g.get(&clean).filter(|p| !p.is_closed()).cloned());
-            if let Some(pool) = pool_opt {
+                .map(|g| {
+                    g.iter()
+                        .filter(|((_, u), p)| u == &clean && !p.is_closed())
+                        .map(|((s, _), p)| (*s, p.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (scope, pool) in pools {
                 while let Some(conn) = pool.try_acquire() {
-                    let _ = conn.close().await;
+                    if scope == cur_scope {
+                        let _ = conn.close().await;
+                    } else {
+                        // Avoid polling a socket owned by a different runtime.
+                        drop(conn.detach());
+                    }
                     evicted += 1;
                 }
             }
@@ -1864,9 +1881,9 @@ pub(crate) struct HeldSnapshot {
     allow_cache: bool,
 }
 
-fn warm_snap_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, sqlx::PgConnection)>> {
+fn warm_snap_pool() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, String), (std::time::Instant, sqlx::PgConnection)>> {
     static POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, sqlx::PgConnection)>>,
+        std::sync::Mutex<std::collections::HashMap<(u64, String), (std::time::Instant, sqlx::PgConnection)>>,
     > = std::sync::OnceLock::new();
     POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -1889,7 +1906,7 @@ fn reap_warm_snapshots_expired() -> usize {
     let mut expired: Vec<sqlx::PgConnection> = Vec::new();
     if let Ok(mut guard) = warm_snap_pool().lock() {
         let now = std::time::Instant::now();
-        let keys: Vec<String> = guard
+        let keys: Vec<(u64, String)> = guard
             .iter()
             .filter(|(_, (ts, _))| now.duration_since(*ts).as_secs() >= 30)
             .map(|(k, _)| k.clone())
@@ -1910,18 +1927,145 @@ fn has_warm_snapshot(url: &str) -> bool {
     warm_snap_pool()
         .lock()
         .ok()
-        .is_some_and(|g| g.contains_key(&clean))
+        .is_some_and(|g| g.keys().any(|(_, u)| u == &clean))
 }
 
 pub(crate) fn evict_warm_snapshot(url: &str) -> usize {
     let (clean, _, _) = split_pg_internal_params(url);
-    let removed = warm_snap_pool()
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.remove(&clean));
-    let n = usize::from(removed.is_some());
+    let mut removed: Vec<sqlx::PgConnection> = Vec::new();
+    if let Ok(mut guard) = warm_snap_pool().lock() {
+        let keys: Vec<(u64, String)> = guard
+            .keys()
+            .filter(|(_, u)| u == &clean)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some((_, c)) = guard.remove(&k) {
+                removed.push(c);
+            }
+        }
+    }
+    let n = removed.len();
     drop(removed);
     n
+}
+
+/// Remove and cleanly close all `shared_pools` (`PgPool::close().await`) and
+/// `warm_snap_pool` (`PgConnection::close().await`) entries owned by `scope_id`
+/// inside that scope's live runtime (B393 pre-shutdown teardown).
+pub(crate) async fn close_scope(scope_id: u64) {
+    use sqlx::Connection as _;
+    let mut pools: Vec<PgPool> = Vec::new();
+    if let Ok(mut g) = PgSource::shared_pools().lock() {
+        let keys: Vec<(u64, String)> = g
+            .keys()
+            .filter(|(s, _)| *s == scope_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(p) = g.remove(&k) {
+                pools.push(p);
+            }
+        }
+    }
+    if let Ok(mut g) = PgSource::shared_pools_last_used().lock() {
+        g.retain(|(s, _), _| *s != scope_id);
+    }
+    let mut snaps: Vec<sqlx::PgConnection> = Vec::new();
+    if let Ok(mut g) = warm_snap_pool().lock() {
+        let keys: Vec<(u64, String)> = g
+            .keys()
+            .filter(|(s, _)| *s == scope_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some((_, c)) = g.remove(&k) {
+                snaps.push(c);
+            }
+        }
+    }
+    for pool in pools {
+        pool.close().await;
+    }
+    for conn in snaps {
+        let _ = conn.close().await;
+    }
+}
+
+/// Synchronous fallback eviction for `scope_id` (used only if a group panicked
+/// before awaiting `close_scope`).
+pub(crate) fn evict_scope_sync(scope_id: u64) {
+    let mut pools: Vec<PgPool> = Vec::new();
+    if let Ok(mut g) = PgSource::shared_pools().lock() {
+        let keys: Vec<(u64, String)> = g
+            .keys()
+            .filter(|(s, _)| *s == scope_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(p) = g.remove(&k) {
+                pools.push(p);
+            }
+        }
+    }
+    if let Ok(mut g) = PgSource::shared_pools_last_used().lock() {
+        g.retain(|(s, _), _| *s != scope_id);
+    }
+    let mut snaps: Vec<sqlx::PgConnection> = Vec::new();
+    if let Ok(mut g) = warm_snap_pool().lock() {
+        let keys: Vec<(u64, String)> = g
+            .keys()
+            .filter(|(s, _)| *s == scope_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some((_, c)) = g.remove(&k) {
+                snaps.push(c);
+            }
+        }
+    }
+    for pool in &pools {
+        while let Some(conn) = pool.try_acquire() {
+            drop(conn.detach());
+        }
+    }
+    drop(pools);
+    drop(snaps);
+}
+
+#[cfg(test)]
+pub(crate) fn insert_shared_pool_for_test(url: &str, pool: PgPool) {
+    let (clean, _, _) = split_pg_internal_params(url);
+    let scope = crate::pool_scope::current_runtime_pool_scope();
+    if let Ok(mut g) = PgSource::shared_pools().lock() {
+        g.insert((scope, clean.clone()), pool);
+    }
+    if let Ok(mut g) = PgSource::shared_pools_last_used().lock() {
+        g.insert((scope, clean), std::time::Instant::now());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn remove_shared_pool_for_test(url: &str) -> Option<PgPool> {
+    let (clean, _, _) = split_pg_internal_params(url);
+    let scope = crate::pool_scope::current_runtime_pool_scope();
+    let key = (scope, clean);
+    if let Ok(mut g) = PgSource::shared_pools_last_used().lock() {
+        g.remove(&key);
+    }
+    PgSource::shared_pools()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&key))
+}
+
+#[cfg(test)]
+pub(crate) fn shared_pool_count_for_scope_for_test(scope_id: u64) -> usize {
+    PgSource::shared_pools()
+        .lock()
+        .ok()
+        .map(|g| g.keys().filter(|(s, _)| *s == scope_id).count())
+        .unwrap_or(0)
 }
 
 impl HeldSnapshot {
@@ -1932,10 +2076,11 @@ impl HeldSnapshot {
     pub(crate) async fn open_with_cache(url: &str, allow_cache: bool) -> Result<Self> {
         use sqlx::Executor as _;
         let (clean, _, _) = split_pg_internal_params(url);
+        let scope = crate::pool_scope::current_runtime_pool_scope();
         let eff_cache = allow_cache && !PgSource::is_tight_pg_url(&clean);
         if eff_cache {
             let cached = warm_snap_pool().lock().ok().and_then(|mut g| {
-                g.remove(&clean)
+                g.remove(&(scope, clean.clone()))
                     .filter(|(ts, _)| ts.elapsed().as_secs() < 30)
                     .map(|(_, c)| c)
             });
@@ -1977,11 +2122,15 @@ impl HeldSnapshot {
         if self.allow_cache && !PgSource::is_tight_pg_url(&self.url) {
             if self.conn.execute("ROLLBACK").await.is_ok() {
                 ensure_pg_idle_reaper();
+                let scope = crate::pool_scope::current_runtime_pool_scope();
                 let prev = warm_snap_pool()
                     .lock()
                     .ok()
                     .and_then(|mut guard| {
-                        guard.insert(self.url.clone(), (std::time::Instant::now(), self.conn))
+                        guard.insert(
+                            (scope, self.url.clone()),
+                            (std::time::Instant::now(), self.conn),
+                        )
                     });
                 drop(prev);
                 return;

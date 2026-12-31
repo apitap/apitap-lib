@@ -46,6 +46,84 @@ fn env_secs(key: &str, default: u64) -> Duration {
     )
 }
 
+fn shared_tls_config() -> &'static tokio_rustls::rustls::ClientConfig {
+    use tokio_rustls::rustls;
+    static TLS: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        // Match reqwest's default ALPN when http2 is disabled.
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg
+    })
+}
+
+fn shared_clients() -> &'static std::sync::Mutex<std::collections::HashMap<u64, reqwest::Client>> {
+    static SHARED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, reqwest::Client>>,
+    > = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn shared_client_for_scope(scope_id: u64) -> reqwest::Client {
+    if let Some(existing) = shared_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&scope_id)
+        .cloned()
+    {
+        return existing;
+    }
+    let built = client_idle(Duration::from_secs(25));
+    shared_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(scope_id)
+        .or_insert(built)
+        .clone()
+}
+
+/// Remove and drop the cached `reqwest::Client` (and its hyper keep-alive pool)
+/// for `scope_id` outside the mutex (B393 pre-shutdown teardown).
+pub(crate) fn close_scope(scope_id: u64) {
+    let removed = shared_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&scope_id);
+    drop(removed);
+}
+
+#[cfg(test)]
+pub(crate) fn client_cached_for_test() -> reqwest::Client {
+    client_inner(true)
+}
+
+#[cfg(test)]
+pub(crate) fn has_cached_scope_for_test(scope_id: u64) -> bool {
+    shared_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&scope_id)
+}
+
+fn client_inner(use_cache: bool) -> reqwest::Client {
+    if use_cache
+        && std::env::var("APITAP_HTTP_CONNECT_TIMEOUT").is_err()
+        && std::env::var("APITAP_HTTP_READ_TIMEOUT").is_err()
+    {
+        let scope_id = crate::pool_scope::current_runtime_pool_scope();
+        return shared_client_for_scope(scope_id);
+    }
+    client_idle(Duration::from_secs(25))
+}
+
 /// The client every HTTP-speaking source and sink should use.
 ///
 /// Falls back to a default client if the builder somehow fails, so a timeout
@@ -54,20 +132,13 @@ pub(crate) fn client() -> reqwest::Client {
     // AWS S3 Tables, ALB, API Gateway, and cloud load balancers close idle
     // keep-alive connections at 60 s; evicting idle pooled sockets at 25 s
     // prevents reusing a server-closed socket after >60 s of Parquet uploads.
-    // Share one warm TLS 1.3 connection pool across all tables/passes in
-    // production when timeout env overrides are unset. Skip the process-global
-    // pool under `#[cfg(test)]` so each `#[tokio::test]` runtime owns its own
-    // hyper pool and cannot hang waiting on a pool tied to a dropped runtime.
-    #[cfg(not(test))]
-    if std::env::var("APITAP_HTTP_CONNECT_TIMEOUT").is_err()
-        && std::env::var("APITAP_HTTP_READ_TIMEOUT").is_err()
-    {
-        static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        return SHARED
-            .get_or_init(|| client_idle(Duration::from_secs(25)))
-            .clone();
-    }
-    client_idle(Duration::from_secs(25))
+    // Share one warm TLS 1.3 connection pool per runtime pool scope (scope 0 =
+    // process-global outside `run_sloted`; scope >= 1 = per slot group so
+    // shutting down Group A's `current_thread` runtime never kills Group B's
+    // hyper pool — B393). Skip the cache under `#[cfg(test)]` so each
+    // `#[tokio::test]` runtime owns its own hyper pool; tests of the real
+    // scoped cache call `client_cached_for_test()`.
+    client_inner(!cfg!(test))
 }
 
 /// `client()` for a server whose own keep-alive is SHORTER than 90 s, with
@@ -123,6 +194,9 @@ pub(crate) fn client_follow() -> reqwest::Client {
 
 fn builder(idle: Duration) -> reqwest::ClientBuilder {
     let mut b = reqwest::Client::builder()
+        // Share the parsed WebPKI root store, ring provider, and TLS 1.3
+        // session ticket cache across per-slot-group clients (B393).
+        .use_preconfigured_tls(shared_tls_config().clone())
         .connect_timeout(env_secs("APITAP_HTTP_CONNECT_TIMEOUT", CONNECT_SECS))
         .pool_idle_timeout(idle)
         .pool_max_idle_per_host(if crate::pipeline::mem_limit_bytes().is_some_and(|m| m <= (384 << 20)) { 32 } else { 64 })
@@ -378,6 +452,12 @@ mod tests {
     #[test]
     fn the_shared_client_builds() {
         let _ = client();
+        // Verify `use_preconfigured_tls(shared_tls_config().clone())` is
+        // accepted by reqwest (does not fall into `UnknownPreconfigured` and
+        // rely on `.unwrap_or_default()`).
+        builder(Duration::from_secs(25))
+            .build()
+            .expect("preconfigured rustls ClientConfig must build cleanly");
     }
 }
 
