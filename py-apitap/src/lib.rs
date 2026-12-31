@@ -261,6 +261,7 @@ fn transfer(
         slots_auto,
         publish_empty: false,
         bq_cluster_by: None,
+        known_pg_slots: Vec::new(),
     };
     let cdc = matches!(opts.mode, apitap_core::Mode::LogBased);
     let out = py.detach(|| {
@@ -342,6 +343,7 @@ fn transfer_many(
         slots_auto,
         publish_empty: false,
         bq_cluster_by: None,
+        known_pg_slots: Vec::new(),
     };
     let cdc = matches!(opts.mode, apitap_core::Mode::LogBased);
     let out = py.detach(|| {

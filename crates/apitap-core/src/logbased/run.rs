@@ -1566,6 +1566,7 @@ async fn run_group(
                                         opts.changelog,
                                         budget_denom,
                                         false,
+                                        &opts.known_pg_slots,
                                     )
                                     .await;
                                     return match first {
@@ -1606,6 +1607,7 @@ async fn run_group(
                                                 opts.changelog,
                                                 budget_denom,
                                                 true,
+                                                &opts.known_pg_slots,
                                             )
                                             .await
                                         }
@@ -1731,6 +1733,7 @@ async fn run_group(
                         opts.changelog,
                         budget_denom,
                         false,
+                        &opts.known_pg_slots,
                     )
                     .await;
                     return match first {
@@ -1768,6 +1771,7 @@ async fn run_group(
                                 opts.changelog,
                                 budget_denom,
                                 true,
+                                &opts.known_pg_slots,
                             )
                             .await
                         }
@@ -1901,6 +1905,7 @@ async fn run_group(
                                         opts.changelog,
                                         budget_denom,
                                         false,
+                                        &opts.known_pg_slots,
                                     )
                                     .await;
                                     return match first {
@@ -1941,6 +1946,7 @@ async fn run_group(
                                                 opts.changelog,
                                                 budget_denom,
                                                 true,
+                                                &opts.known_pg_slots,
                                             )
                                             .await
                                         }
@@ -2116,6 +2122,7 @@ async fn run_group(
                         opts.changelog,
                         budget_denom,
                         false,
+                        &opts.known_pg_slots,
                     )
                     .await;
                     return match first {
@@ -2153,6 +2160,7 @@ async fn run_group(
                                 opts.changelog,
                                 budget_denom,
                                 true,
+                                &opts.known_pg_slots,
                             )
                             .await
                         }
@@ -2328,6 +2336,7 @@ async fn run_group(
                 opts.changelog,
                 budget_denom,
                 false,
+                &opts.known_pg_slots,
             )
             .await;
             match first {
@@ -2368,6 +2377,7 @@ async fn run_group(
                         opts.changelog,
                         budget_denom,
                         true,
+                        &opts.known_pg_slots,
                     )
                     .await
                 }
@@ -4550,7 +4560,7 @@ async fn bootstrap_group(
     // destination, group or slots= change — so this is where the one it
     // replaces is most likely to be left behind (MASTER M-23).
     let tracked: Vec<String> = ctxs.iter().map(|c| c.qualified.clone()).collect();
-    other_slots_report(src, slot, &tracked).await;
+    other_slots_report(src, slot, &tracked, &opts.known_pg_slots).await;
 
     let mut ws = connect_cdc_walsender(src_url).await?;
     // The startup pinned idle_in_transaction_session_timeout = 0 (N8); PG 17
@@ -4953,6 +4963,7 @@ async fn drain_group(
     changelog: bool,
     budget_denom: usize,
     text_only: bool,
+    known_pg_slots: &[String],
 ) -> Result<Vec<(u64, usize)>> {
     // A SIGTERM from here on lands the window in flight instead of throwing it
     // away — see `crate::shutdown`. It is armed HERE and not at the entry point
@@ -4976,7 +4987,7 @@ async fn drain_group(
     // run. Silence would also be wrong, which is what this used to be.
     slot_wal_report(src, slot).await;
     let tracked: Vec<String> = ctxs.iter().map(|c| c.qualified.clone()).collect();
-    other_slots_report(src, slot, &tracked).await;
+    other_slots_report(src, slot, &tracked, known_pg_slots).await;
 
     // PG 13+ reports a slot's WAL retention state through `wal_status`; `lost`
     // means Postgres already removed the WAL the drain needed
@@ -6867,6 +6878,34 @@ fn window_max_secs() -> u64 {
         .unwrap_or(3600)
 }
 
+/// Filter out known sibling pipeline / group slots (case-exact match) from
+/// `other_slots_report` candidates and normalize retained bytes to `u64`.
+fn filter_unknown_other_slots(
+    rows: Vec<(String, Option<i64>)>,
+    known_pg_slots: &[String],
+) -> Vec<(String, u64)> {
+    rows.into_iter()
+        .filter(|(name, _)| !known_pg_slots.iter().any(|k| k == name))
+        .map(|(name, bytes)| (name, bytes.unwrap_or(0).max(0) as u64))
+        .collect()
+}
+
+/// Format the `other_slots_report` operator note for an unknown inactive slot.
+/// Warns BEFORE the drop SQL that `inactive` does NOT mean unused (scheduled
+/// sibling pipelines or agents also appear inactive between drain cycles).
+fn format_other_slot_note(name: &str, retained_bytes: u64) -> String {
+    format!(
+        "slot {name} also publishes this run's tables and is currently inactive, retaining {} of \
+         WAL. Caution: inactive does NOT mean unused — another pipeline or agent syncing these \
+         tables on a schedule also appears inactive between drain cycles. Before dropping it, \
+         verify that no other pipeline, agent, or destination uses slot {name} (it may be a \
+         leftover from a destination, group, or slots= change). Only after confirming it is \
+         truly unused, drop it: \
+         SELECT pg_drop_replication_slot('{name}'); DROP PUBLICATION {name}_pub;",
+        human_bytes(retained_bytes)
+    )
+}
+
 /// Inactive apitap slots OTHER than this run's that publish one of its tables.
 ///
 /// A slot's name follows its identity — the destination, the group's
@@ -6874,9 +6913,16 @@ fn window_max_secs() -> u64 {
 /// a change of any of those starts a new slot and leaves the old one holding
 /// WAL until the source's disk fills, with nothing pointing at it (MASTER
 /// M-23). Such a slot is NOT dropped here: another destination of the same
-/// table owns a slot that looks exactly the same from the source. It is
-/// named, with what it retains and the statement that drops it, every run.
-async fn other_slots_report(src: &sqlx::PgPool, slot: &str, tracked: &[String]) {
+/// table owns a slot that looks exactly the same from the source. Known
+/// sibling pipeline/group slots supplied in `known_pg_slots` are excluded;
+/// any remaining unknown inactive slot is named with a caution before the
+/// drop statement.
+async fn other_slots_report(
+    src: &sqlx::PgPool,
+    slot: &str,
+    tracked: &[String],
+    known_pg_slots: &[String],
+) {
     let rows: Vec<(String, Option<i64>)> = sqlx::query_as(&format!(
         "SELECT s.slot_name, pg_wal_lsn_diff({WAL_END}, s.restart_lsn)::bigint \
          FROM pg_replication_slots s \
@@ -6891,8 +6937,7 @@ async fn other_slots_report(src: &sqlx::PgPool, slot: &str, tracked: &[String]) 
     .fetch_all(src)
     .await
     .unwrap_or_default();
-    for (name, bytes) in rows {
-        let bytes = bytes.unwrap_or(0).max(0) as u64;
+    for (name, bytes) in filter_unknown_other_slots(rows, known_pg_slots) {
         crate::progress::gauge(
             "slot.other",
             &[
@@ -6901,13 +6946,7 @@ async fn other_slots_report(src: &sqlx::PgPool, slot: &str, tracked: &[String]) 
                 ("ours", slot.to_string()),
             ],
         );
-        crate::progress::note(&format!(
-            "slot {name} also publishes this run's tables and is inactive, retaining {} of \
-             WAL. If no other apitap destination of these tables uses it — it may be the \
-             one this run used before a destination, group or slots= change — drop it: \
-             SELECT pg_drop_replication_slot('{name}'); DROP PUBLICATION {name}_pub;",
-            human_bytes(bytes)
-        ));
+        crate::progress::note(&format_other_slot_note(&name, bytes));
     }
 }
 
@@ -9047,5 +9086,58 @@ mod tests {
                 assert!(clog.contains(t), "changelog log missing {t}");
             }
         }
+    }
+
+    #[test]
+    fn b354_other_slots_report_filters_known_slots_and_warns_before_drop_sql() {
+        // Default TransferOptions stays empty (100% backwards compatible).
+        assert!(TransferOptions::default().known_pg_slots.is_empty());
+
+        let rows = vec![
+            ("apitap_sibling_a".to_string(), Some(1024)),
+            ("apitap_sibling_b".to_string(), Some(2048)),
+            ("apitap_SIBLING_A".to_string(), Some(4096)),
+            ("apitap_orphan_1".to_string(), Some(8192)),
+            ("apitap_orphan_neg".to_string(), Some(-5)),
+            ("apitap_orphan_none".to_string(), None),
+        ];
+        let known = vec![
+            "apitap_sibling_a".to_string(),
+            "apitap_sibling_b".to_string(),
+        ];
+
+        // Sibling slots are filtered out with case-exact match; unknown slots remain.
+        let filtered = filter_unknown_other_slots(rows.clone(), &known);
+        assert_eq!(
+            filtered,
+            vec![
+                ("apitap_SIBLING_A".to_string(), 4096),
+                ("apitap_orphan_1".to_string(), 8192),
+                ("apitap_orphan_neg".to_string(), 0),
+                ("apitap_orphan_none".to_string(), 0),
+            ]
+        );
+
+        // Empty known_pg_slots keeps all rows (backwards compatible).
+        let unfiltered = filter_unknown_other_slots(rows, &[]);
+        assert_eq!(unfiltered.len(), 6);
+        assert_eq!(unfiltered[0], ("apitap_sibling_a".to_string(), 1024));
+
+        // Note for an unknown inactive slot warns BEFORE the drop SQL that inactive != unused.
+        let note = format_other_slot_note("apitap_orphan_1", 10 * 1024 * 1024);
+        assert!(note.contains("apitap_orphan_1"), "{note}");
+        assert!(note.contains("inactive does NOT mean unused"), "{note}");
+        assert!(note.contains("schedule"), "{note}");
+        assert!(note.contains("verify that no other pipeline, agent, or destination uses"), "{note}");
+        let warn_pos = note
+            .find("inactive does NOT mean unused")
+            .expect("must warn that inactive != unused");
+        let drop_pos = note
+            .find("SELECT pg_drop_replication_slot('apitap_orphan_1'); DROP PUBLICATION apitap_orphan_1_pub;")
+            .expect("must include drop SQL");
+        assert!(
+            warn_pos < drop_pos,
+            "caution must precede drop SQL: {note}"
+        );
     }
 }

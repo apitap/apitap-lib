@@ -455,6 +455,13 @@ pub struct TransferOptions {
     /// creates clustered tables directly and skips the post-bootstrap CTAS.
     #[doc(hidden)]
     pub bq_cluster_by: Option<String>,
+    /// `mode="log_based"`, Postgres sources only: replication slot names already
+    /// owned by sibling pipelines or sibling slot groups (for example, passed by
+    /// an agent orchestrating multiple pipelines against the same Postgres
+    /// source). `other_slots_report` excludes exact matches in this list so
+    /// healthy scheduled sibling slots that appear `active = false` between
+    /// drain cycles are not flagged as orphan drop candidates. Empty by default.
+    pub known_pg_slots: Vec<String>,
 }
 
 impl Default for TransferOptions {
@@ -477,6 +484,7 @@ impl Default for TransferOptions {
             changelog: false,
             publish_empty: false,
             bq_cluster_by: None,
+            known_pg_slots: Vec::new(),
         }
     }
 }
