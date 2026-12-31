@@ -96,8 +96,8 @@ pub(crate) trait GuardStore: Send + Sync {
         raw.to_string()
     }
     /// Optional destination-specific warning appended to `Error::Locked` when
-    /// it instructs an operator to delete leftover helper tables.
-    fn locked_cleanup_warning(&self) -> Option<&'static str> {
+    /// it instructs an operator to delete leftover helper artifacts.
+    fn locked_cleanup_warning(&self) -> Option<std::borrow::Cow<'static, str>> {
         None
     }
     async fn list(&self, bare: &str, kinds: &[Artifact]) -> Result<Vec<Listed>>;
@@ -211,6 +211,7 @@ fn format_blocker_err(
     now: u64,
     lease: Option<&crate::lease::Lease>,
 ) -> Error {
+    let cleanup_warning = s.locked_cleanup_warning();
     naming::blocker_error_all_formatted(
         dest,
         b,
@@ -218,7 +219,7 @@ fn format_blocker_err(
         now,
         lease,
         &|raw| s.format_blocker_name(raw),
-        s.locked_cleanup_warning(),
+        cleanup_warning.as_deref(),
     )
 }
 

@@ -3072,6 +3072,38 @@ impl crate::guard::GuardStore for IceGuard {
         }
     }
 
+    /// B350: S3 Tables (`CatalogProperties`) stores run claims as table
+    /// properties prefixed with `apitap.run.`. Restore the full property key
+    /// for `Error::Locked` display (avoiding double-prefixing) while keeping
+    /// `ObjectStore` key paths unchanged.
+    fn format_blocker_name(&self, raw: &str) -> String {
+        match &self.backend {
+            IceGuardBackend::ObjectStore { .. } => raw.to_string(),
+            IceGuardBackend::CatalogProperties { .. } => {
+                if raw.starts_with(RUN_CLAIM_PROP_PREFIX) {
+                    raw.to_string()
+                } else {
+                    format!("{RUN_CLAIM_PROP_PREFIX}{raw}")
+                }
+            }
+        }
+    }
+
+    /// B350: Clarify for S3 Tables (`CatalogProperties`) that `apitap.run.*`
+    /// is an Iceberg table property on `self.label`, not a table or S3 object.
+    fn locked_cleanup_warning(&self) -> Option<std::borrow::Cow<'static, str>> {
+        match &self.backend {
+            IceGuardBackend::ObjectStore { .. } => None,
+            IceGuardBackend::CatalogProperties { .. } => Some(std::borrow::Cow::Owned(format!(
+                "Note: each `{RUN_CLAIM_PROP_PREFIX}*` entry named above is an Iceberg table \
+                 property on Iceberg table `{}` (not a table or S3 object). After confirming no \
+                 other run is active, remove that table property from `{}` (e.g. via Iceberg \
+                 table properties remove-properties / UNSET TBLPROPERTIES).",
+                self.label, self.label
+            ))),
+        }
+    }
+
     async fn list(
         &self,
         _bare: &str,
@@ -16716,5 +16748,140 @@ mod tests {
             "expected flipped bootstrap InvalidInput, got {race_err:?}"
         );
         sink_race.release().await;
+    }
+
+    #[tokio::test]
+    async fn b350_s3_tables_locked_error_names_table_property_and_preserves_object_store() {
+        use crate::guard::GuardStore as _;
+
+        let other = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "other-src");
+        let blocker = crate::naming::artifact_ident_run(
+            "orders",
+            crate::naming::Artifact::Staging,
+            crate::naming::ROOMY,
+            &other,
+        );
+        let full_prop = format!("{RUN_CLAIM_PROP_PREFIX}{blocker}");
+        let run = crate::naming::RunId::mint_bulk(crate::naming::BulkKind::Swap, "this-src");
+
+        // Part A: S3 Tables (CatalogProperties) — live tokenized blocker + legacy blocker.
+        let mock_cat = spawn_commit2_mock("mock--table-s3").await;
+        mock_cat.tables.lock().unwrap().insert(
+            "orders".into(),
+            (
+                Vec::new(),
+                None,
+                HashMap::from([(full_prop.clone(), "held".into())]),
+            ),
+        );
+        let conn_cat = IcebergConn::parse(&mock_cat.cat_url).await.unwrap();
+        let loaded_cat = conn_cat.load_table("orders").await.unwrap().unwrap();
+        let (guard_cat, is_s3_tables) =
+            build_ice_guard_for_loaded(&conn_cat, "orders", &loaded_cat, run.token(), 0, false, None)
+                .unwrap();
+        assert!(is_s3_tables, "mock--table-s3 must select CatalogProperties");
+        assert_eq!(guard_cat.format_blocker_name(&blocker), full_prop);
+        assert_eq!(
+            guard_cat.format_blocker_name(&full_prop),
+            full_prop,
+            "format_blocker_name must not double-prefix apitap.run."
+        );
+
+        let err_cat = crate::guard::check_peers(
+            &guard_cat,
+            "orders",
+            &run,
+            crate::guard::Mine::DeleteLeftovers,
+        )
+        .await
+        .expect_err("S3 Tables claim property must refuse with Error::Locked");
+        assert!(matches!(err_cat, Error::Locked(_)), "got {err_cat:?}");
+        let msg_cat = err_cat.to_string();
+        assert!(
+            msg_cat.contains(&format!("remove {full_prop}")),
+            "must instruct removing full apitap.run.* property key: {msg_cat}"
+        );
+        assert!(
+            !msg_cat.contains(&format!("{RUN_CLAIM_PROP_PREFIX}{RUN_CLAIM_PROP_PREFIX}")),
+            "must never double-prefix apitap.run.: {msg_cat}"
+        );
+        assert!(
+            msg_cat.contains("analytics.orders"),
+            "must name Iceberg table label: {msg_cat}"
+        );
+        assert!(
+            msg_cat.contains("table property") && msg_cat.contains("not a table or S3 object"),
+            "must clarify Iceberg table property (not table/S3 object): {msg_cat}"
+        );
+
+        // Legacy un-tokenized claim property on S3 Tables also carries full key + table property note.
+        let legacy_prop = format!("{RUN_CLAIM_PROP_PREFIX}orders__apitap_staging");
+        mock_cat.tables.lock().unwrap().insert(
+            "orders".into(),
+            (
+                Vec::new(),
+                None,
+                HashMap::from([(legacy_prop.clone(), "held".into())]),
+            ),
+        );
+        let err_legacy = crate::guard::check_peers(
+            &guard_cat,
+            "orders",
+            &run,
+            crate::guard::Mine::DeleteLeftovers,
+        )
+        .await
+        .expect_err("legacy S3 Tables claim property must refuse with Error::Locked");
+        assert!(matches!(err_legacy, Error::Locked(_)), "got {err_legacy:?}");
+        let msg_legacy = err_legacy.to_string();
+        assert!(
+            msg_legacy.contains(&legacy_prop),
+            "legacy refusal must include full property key: {msg_legacy}"
+        );
+        assert!(
+            msg_legacy.contains("analytics.orders") && msg_legacy.contains("table property"),
+            "legacy refusal must name table and table property: {msg_legacy}"
+        );
+
+        // Part B: Standard REST/S3 catalog (ObjectStore) keeps existing object-path wording intact.
+        let mock_obj = spawn_commit2_mock("my-bkt").await;
+        mock_obj
+            .tables
+            .lock()
+            .unwrap()
+            .insert("orders".into(), (Vec::new(), None, HashMap::new()));
+        let obj_rel = format!("wh/orders/metadata/apitap-runs/{blocker}");
+        mock_obj
+            .s3_objs
+            .lock()
+            .unwrap()
+            .insert(format!("my-bkt/{obj_rel}"), b"held".to_vec());
+        let conn_obj = IcebergConn::parse(&mock_obj.cat_url).await.unwrap();
+        let loaded_obj = conn_obj.load_table("orders").await.unwrap().unwrap();
+        let (guard_obj, is_s3_tables_obj) =
+            build_ice_guard_for_loaded(&conn_obj, "orders", &loaded_obj, run.token(), 0, false, None)
+                .unwrap();
+        assert!(!is_s3_tables_obj, "my-bkt must select ObjectStore");
+        assert_eq!(guard_obj.format_blocker_name(&obj_rel), obj_rel);
+        assert!(guard_obj.locked_cleanup_warning().is_none());
+
+        let err_obj = crate::guard::check_peers(
+            &guard_obj,
+            "orders",
+            &run,
+            crate::guard::Mine::DeleteLeftovers,
+        )
+        .await
+        .expect_err("ObjectStore claim marker must refuse with Error::Locked");
+        assert!(matches!(err_obj, Error::Locked(_)), "got {err_obj:?}");
+        let msg_obj = err_obj.to_string();
+        assert!(
+            msg_obj.contains(&format!("remove {obj_rel}")),
+            "ObjectStore refusal must keep object key path: {msg_obj}"
+        );
+        assert!(
+            !msg_obj.contains(RUN_CLAIM_PROP_PREFIX) && !msg_obj.contains("table property"),
+            "ObjectStore refusal must not emit S3 Tables property note: {msg_obj}"
+        );
     }
 }

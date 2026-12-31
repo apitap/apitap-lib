@@ -4822,12 +4822,12 @@ impl crate::guard::GuardStore for BqGuard {
         format!("{}.{}.{raw}", self.conn.project, self.conn.dataset)
     }
 
-    fn locked_cleanup_warning(&self) -> Option<&'static str> {
-        Some(
+    fn locked_cleanup_warning(&self) -> Option<std::borrow::Cow<'static, str>> {
+        Some(std::borrow::Cow::Borrowed(
             "Before deleting any helper tables, verify that no old load or copy job \
              for this table is still running in BigQuery (delete staging tables before \
              lock tables).",
-        )
+        ))
     }
 
     async fn list(
