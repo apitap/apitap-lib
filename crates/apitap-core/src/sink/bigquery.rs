@@ -387,6 +387,29 @@ impl BqConn {
         }
     }
 
+    /// Test-only constructor identical to [`Self::mock_for_test`] except it
+    /// binds the real per-scope `http::SHARED` `reqwest::Client` (via
+    /// [`crate::http::client_cached_for_test`]) so B393 tests exercise real
+    /// `BqDest` CDC HTTP traffic over the production scoped connection cache.
+    #[cfg(test)]
+    pub(crate) fn mock_for_test_with_cached_http(
+        base: String,
+        project: &str,
+        dataset: &str,
+        location: Option<String>,
+    ) -> Self {
+        Self {
+            client: crate::http::client_cached_for_test(),
+            gcp_auth: GcpAuth::for_test("test-token"),
+            project: project.to_string(),
+            dataset: dataset.to_string(),
+            location,
+            job_loc: Arc::new(tokio::sync::OnceCell::new()),
+            dml_refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            test_base: Some(base),
+        }
+    }
+
     /// The current bearer token, auto-refreshed ahead of expiry so a long
     /// transfer never hits a mid-flight 401.
     async fn bearer(&self) -> Result<String> {

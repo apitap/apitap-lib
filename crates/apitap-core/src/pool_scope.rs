@@ -1061,4 +1061,375 @@ mod tests {
         let _ = stop_pg.send(());
         let _ = pg_handle.join();
     }
+
+    /// Spawn a local HTTP/1.1 keep-alive mock BigQuery server on a dedicated
+    /// background runtime thread for real `BqDest` CDC round-trips:
+    /// - `GET /tables/orders` -> table schema
+    /// - `GET /tables/_apitap_state` / `_apitap_source_rel` -> `{"numRows":"1"}`
+    /// - `POST /queries` -> holds once when body contains `"hold_b_round"` (signaling
+    ///   `hold_arrived_tx` and waiting on `release_hold_rx`), answers `CURRENT_TIMESTAMP`
+    ///   queries with RFC3339 timestamp, and state queries with valid CDC LSN `"1000"`
+    /// - `POST /jobs?uploadType=multipart` -> load job `j_bq_cdc`
+    /// - `GET /jobs/...` -> `{"status":{"state":"DONE"}}`
+    fn spawn_mock_bq_keepalive_server(
+        hold_arrived_tx: mpsc::SyncSender<()>,
+        release_hold_rx: tokio::sync::oneshot::Receiver<()>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::sync::oneshot::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (addr_tx, addr_rx) = mpsc::sync_channel(1);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+        let release_shared = Arc::new(tokio::sync::Mutex::new(Some(release_hold_rx)));
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mock bq http server runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock bq http server");
+                let addr = listener.local_addr().expect("mock bq http addr");
+                let _ = addr_tx.send(addr);
+                let mut stop_rx = stop_rx;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => break,
+                        res = listener.accept() => {
+                            let Ok((mut sock, _)) = res else { break };
+                            accepted_srv.fetch_add(1, Ordering::SeqCst);
+                            let hold_tx = hold_arrived_tx.clone();
+                            let rel = Arc::clone(&release_shared);
+                            tokio::spawn(async move {
+                                let mut buf = Vec::new();
+                                let mut tmp = [0u8; 4096];
+                                loop {
+                                    let hdr_end = loop {
+                                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            break p + 4;
+                                        }
+                                        match sock.read(&mut tmp).await {
+                                            Ok(0) | Err(_) => return,
+                                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                        }
+                                    };
+                                    let header_str =
+                                        String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                                    let content_len: usize = header_str
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    while buf.len() < hdr_end + content_len {
+                                        match sock.read(&mut tmp).await {
+                                            Ok(0) | Err(_) => return,
+                                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                        }
+                                    }
+                                    let req_body = String::from_utf8_lossy(
+                                        &buf[hdr_end..hdr_end + content_len],
+                                    )
+                                    .to_string();
+                                    buf.drain(..hdr_end + content_len);
+                                    let req_line = header_str.lines().next().unwrap_or("");
+                                    let json_body: &'static str = if req_line
+                                        .starts_with("GET /projects/proj/datasets/ds/tables/orders ")
+                                    {
+                                        r#"{"schema":{"fields":[{"name":"id","type":"INT64"},{"name":"val","type":"STRING"}]}}"#
+                                    } else if req_line.starts_with(
+                                        "GET /projects/proj/datasets/ds/tables/_apitap_state ",
+                                    ) || req_line.starts_with(
+                                        "GET /projects/proj/datasets/ds/tables/_apitap_source_rel ",
+                                    ) {
+                                        r#"{"numRows":"1"}"#
+                                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                                        if req_body.contains("hold_b_round") {
+                                            let _ = hold_tx.send(());
+                                            let rx_opt = rel.lock().await.take();
+                                            if let Some(rx) = rx_opt {
+                                                let _ = rx.await;
+                                            }
+                                        }
+                                        if req_body.contains("CURRENT_TIMESTAMP") {
+                                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_now","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-31T10:00:00.000000Z"}]}]}"#
+                                        } else {
+                                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_state","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"1000"},{"v":null},{"v":"log_based"},{"v":"2026-12-31 10:00:00.000000+00"}]}]}"#
+                                        }
+                                    } else if req_line.starts_with("POST /projects/proj/jobs") {
+                                        r#"{"jobReference":{"jobId":"j_bq_cdc","location":"US"},"status":{"state":"DONE"}}"#
+                                    } else if req_line.starts_with("GET /projects/proj/jobs/") {
+                                        r#"{"status":{"state":"DONE"}}"#
+                                    } else {
+                                        "{}"
+                                    };
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{json_body}",
+                                        json_body.len()
+                                    );
+                                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                    if sock.flush().await.is_err() {
+                                        return;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+        let addr = addr_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("mock bq http server addr");
+        (addr, accepted, stop_tx, handle)
+    }
+
+    /// B393 BigQuery CDC Test A (Scoped — PASS): Two `current_thread` Tokio
+    /// runtimes on separate OS threads (`run_sloted` shape), each entering a
+    /// distinct `RuntimePoolScopeGuard` and running real `BqDest` CDC calls
+    /// (`read_state`, `user_columns`, `set_source_rels` multipart load + poll)
+    /// over the REAL `http::SHARED` cache (`mock_for_test_with_cached_http`).
+    /// Short Group A completes 3 rounds, closes `scope_a`, and drops `rt_a`
+    /// while Long Group B is mid-flight on round 5 of 30 -> Group B finishes
+    /// all 30 rounds with 0 connection errors.
+    #[test]
+    fn b393_bq_dest_scoped_groups_survive_sibling_runtime_shutdown() {
+        let (hold_arrived_tx, hold_arrived_rx) = mpsc::sync_channel(1);
+        let (release_hold_tx, release_hold_rx) = tokio::sync::oneshot::channel();
+        let (addr, accepted, stop_srv, srv_handle) =
+            spawn_mock_bq_keepalive_server(hold_arrived_tx, release_hold_rx);
+        let base = format!("http://{addr}");
+
+        let scope_a = next_runtime_pool_scope();
+        let scope_b = next_runtime_pool_scope();
+        let (a_warmed_tx, a_warmed_rx) = mpsc::sync_channel(1);
+        let (a_finish_tx, a_finish_rx) = tokio::sync::oneshot::channel();
+
+        let base_a = base.clone();
+        let handle_a = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _guard = RuntimePoolScopeGuard::enter(scope_a);
+            rt.block_on(async {
+                let conn = crate::sink::bigquery::BqConn::mock_for_test_with_cached_http(
+                    base_a,
+                    "proj",
+                    "ds",
+                    Some("US".into()),
+                );
+                let dest = crate::logbased::dest_bq::BqDest::mock_for_test(conn);
+                for round in 0..3u32 {
+                    let wm = dest
+                        .read_state("orders", "src_a")
+                        .await
+                        .unwrap_or_else(|e| panic!("group A read_state round {round}: {e}"));
+                    assert_eq!(wm.map(|w| w.0), Some(1000));
+                    let cols = dest
+                        .user_columns("orders")
+                        .await
+                        .unwrap_or_else(|e| panic!("group A user_columns round {round}: {e}"));
+                    assert_eq!(cols, Some(vec!["id".into(), "val".into()]));
+                    dest.store()
+                        .set_source_rels(&[("orders", "src_a", 100 + round)])
+                        .await
+                        .unwrap_or_else(|e| panic!("group A set_source_rels round {round}: {e}"));
+                }
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(crate::http::has_cached_scope_for_test(scope_a));
+                let _ = a_warmed_tx.send(());
+                let _ = a_finish_rx.await;
+                close_runtime_pool_scope(scope_a).await;
+                assert!(
+                    !crate::http::has_cached_scope_for_test(scope_a),
+                    "scope_a must be evicted before rt_a drops"
+                );
+            });
+            drop(_guard);
+            drop(rt);
+        });
+
+        a_warmed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("group A warmed BqDest");
+
+        let handle_b = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _guard = RuntimePoolScopeGuard::enter(scope_b);
+            rt.block_on(async {
+                let conn = crate::sink::bigquery::BqConn::mock_for_test_with_cached_http(
+                    base,
+                    "proj",
+                    "ds",
+                    Some("US".into()),
+                );
+                let dest = crate::logbased::dest_bq::BqDest::mock_for_test(conn);
+                assert!(crate::http::has_cached_scope_for_test(scope_b));
+                for round in 0..30u32 {
+                    let sid = if round == 5 { "hold_b_round" } else { "src_b" };
+                    let wm = dest
+                        .read_state("orders", sid)
+                        .await
+                        .unwrap_or_else(|e| panic!("group B read_state round {round}: {e}"));
+                    assert_eq!(wm.map(|w| w.0), Some(1000));
+                    let cols = dest
+                        .user_columns("orders")
+                        .await
+                        .unwrap_or_else(|e| panic!("group B user_columns round {round}: {e}"));
+                    assert_eq!(cols, Some(vec!["id".into(), "val".into()]));
+                    dest.store()
+                        .set_source_rels(&[("orders", "src_b", 200 + round)])
+                        .await
+                        .unwrap_or_else(|e| panic!("group B set_source_rels round {round}: {e}"));
+                }
+                close_runtime_pool_scope(scope_b).await;
+                assert!(!crate::http::has_cached_scope_for_test(scope_b));
+            });
+            drop(_guard);
+            drop(rt);
+        });
+
+        // Wait until Group B is mid-flight on round 5, then close & drop rt_a
+        // completely BEFORE releasing Group B's round 5 response!
+        hold_arrived_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("group B round 5 arrived");
+        let _ = a_finish_tx.send(());
+        handle_a.join().expect("group A thread joined cleanly");
+        assert!(!crate::http::has_cached_scope_for_test(scope_a));
+        assert!(crate::http::has_cached_scope_for_test(scope_b));
+
+        let _ = release_hold_tx.send(());
+        handle_b.join().expect("group B completed all 30 BqDest rounds cleanly");
+
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 2,
+            "scoped BqDest groups must use independent TCP connections"
+        );
+        let _ = stop_srv.send(());
+        let _ = srv_handle.join();
+    }
+
+    /// B393 BigQuery CDC Test B (Unscoped — FAIL reproduction): Same two-group
+    /// `BqDest` setup WITHOUT per-group scoping (both groups sharing one
+    /// `http::SHARED` client created on Group A's runtime, no teardown) ->
+    /// once Group A finishes and drops `rt_a` while Group B's `BqDest` call is
+    /// in flight on the shared keep-alive socket, Group B deterministically
+    /// fails with a connection / runtime-shutdown error.
+    #[test]
+    fn b393_bq_dest_unscoped_shared_http_fails_after_sibling_runtime_shutdown() {
+        let (hold_arrived_tx, hold_arrived_rx) = mpsc::sync_channel(1);
+        let (release_hold_tx, release_hold_rx) = tokio::sync::oneshot::channel();
+        let (addr, accepted, stop_srv, srv_handle) =
+            spawn_mock_bq_keepalive_server(hold_arrived_tx, release_hold_rx);
+        let base = format!("http://{addr}");
+
+        let shared_key = next_runtime_pool_scope();
+        let (a_warmed_tx, a_warmed_rx) = mpsc::sync_channel(1);
+        let (a_finish_tx, a_finish_rx) = tokio::sync::oneshot::channel();
+
+        let base_a = base.clone();
+        let handle_a = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _raw = RawScopeGuard::enter(shared_key);
+            rt.block_on(async {
+                let conn = crate::sink::bigquery::BqConn::mock_for_test_with_cached_http(
+                    base_a,
+                    "proj",
+                    "ds",
+                    Some("US".into()),
+                );
+                let dest = crate::logbased::dest_bq::BqDest::mock_for_test(conn);
+                for round in 0..3u32 {
+                    dest.read_state("orders", "src_a")
+                        .await
+                        .expect("unscoped group A warm read_state");
+                    dest.store()
+                        .set_source_rels(&[("orders", "src_a", 100 + round)])
+                        .await
+                        .expect("unscoped group A warm set_source_rels");
+                }
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                let _ = a_warmed_tx.send(());
+                let _ = a_finish_rx.await;
+            });
+            drop(rt);
+        });
+
+        a_warmed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("unscoped group A warmed BqDest");
+
+        let handle_b = std::thread::spawn(move || -> std::result::Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _raw = RawScopeGuard::enter(shared_key);
+            rt.block_on(async {
+                let conn = crate::sink::bigquery::BqConn::mock_for_test_with_cached_http(
+                    base,
+                    "proj",
+                    "ds",
+                    Some("US".into()),
+                );
+                let dest = crate::logbased::dest_bq::BqDest::mock_for_test(conn);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    dest.read_state("orders", "hold_b_round"),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => Err("timed out waiting on dead runtime".into()),
+                }
+            })
+        });
+
+        hold_arrived_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("unscoped group B BqDest read_state arrived");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "unscoped Group B BqDest must have checked out Group A's pooled connection"
+        );
+        let _ = a_finish_tx.send(());
+        handle_a.join().expect("unscoped group A joined");
+        let _ = release_hold_tx.send(());
+
+        let b_res = handle_b.join().expect("unscoped group B joined");
+        crate::http::close_scope(shared_key);
+        let _ = stop_srv.send(());
+        let _ = srv_handle.join();
+
+        assert!(
+            b_res.is_err(),
+            "unscoped BqDest sharing http::SHARED must fail after Group A drops its runtime, got {b_res:?}"
+        );
+    }
 }
