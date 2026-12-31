@@ -10590,8 +10590,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn mock_aws_s3tables_and_glue_sigv4_vended_creds_e2e() {
+    fn run_iceberg_test_under_pe_guard<F: std::future::Future<Output = ()>>(fut: F) {
+        let _pe_guard = crate::shutdown::tests::ProcessExitTestGuard::acquire();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+    }
+
+    #[test]
+    fn mock_aws_s3tables_and_glue_sigv4_vended_creds_e2e() {
+        run_iceberg_test_under_pe_guard(mock_aws_s3tables_and_glue_sigv4_vended_creds_e2e_inner());
+    }
+    async fn mock_aws_s3tables_and_glue_sigv4_vended_creds_e2e_inner() {
         use crate::plan::{ColumnPlan, LaneCol, TablePlan};
         use crate::sink::{Loader, Sink};
 
@@ -11039,8 +11051,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn mock_gcp_biglake_gcs_vended_token_and_resumable_e2e() {
+    #[test]
+    fn mock_gcp_biglake_gcs_vended_token_and_resumable_e2e() {
+        run_iceberg_test_under_pe_guard(mock_gcp_biglake_gcs_vended_token_and_resumable_e2e_inner());
+    }
+    async fn mock_gcp_biglake_gcs_vended_token_and_resumable_e2e_inner() {
         use crate::plan::{ColumnPlan, LaneCol, TablePlan};
         use crate::sink::{Loader, Sink};
 
@@ -11739,8 +11754,11 @@ mod tests {
         s3_task.abort();
     }
 
-    #[tokio::test]
-    async fn aws_glue_create_table_propagates_url_or_namespace_location_and_refuses_null_location() {
+    #[test]
+    fn aws_glue_create_table_propagates_url_or_namespace_location_and_refuses_null_location() {
+        run_iceberg_test_under_pe_guard(aws_glue_create_table_propagates_url_or_namespace_location_and_refuses_null_location_inner());
+    }
+    async fn aws_glue_create_table_propagates_url_or_namespace_location_and_refuses_null_location_inner() {
         use crate::plan::{ColumnPlan, LaneCol, TablePlan};
         use crate::sink::Sink;
 
@@ -14697,8 +14715,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn epoch_fence_commit_on_empty_and_populated_table_and_409_semantics() {
+    #[test]
+    fn epoch_fence_commit_on_empty_and_populated_table_and_409_semantics() {
+        run_iceberg_test_under_pe_guard(epoch_fence_commit_on_empty_and_populated_table_and_409_semantics_inner());
+    }
+    async fn epoch_fence_commit_on_empty_and_populated_table_and_409_semantics_inner() {
         use crate::ice_marker::{EpochLease, RunMarkerV2, EPOCH_PROP_KEY, OBJECT_STORE_RENEW_SECS};
         use crate::sink::{Loader, Sink};
 
@@ -14928,8 +14949,11 @@ mod tests {
         assert_eq!(next, 8);
     }
 
-    #[tokio::test]
-    async fn create_table_409_own_holder_fenced_and_won_paths() {
+    #[test]
+    fn create_table_409_own_holder_fenced_and_won_paths() {
+        run_iceberg_test_under_pe_guard(create_table_409_own_holder_fenced_and_won_paths_inner());
+    }
+    async fn create_table_409_own_holder_fenced_and_won_paths_inner() {
         use crate::ice_marker::{EpochLease, EPOCH_PROP_KEY};
         use crate::sink::{Loader, Sink};
 
@@ -15008,8 +15032,11 @@ mod tests {
         assert_eq!(st.2.get(EPOCH_PROP_KEY).map(String::as_str), Some("5:winner"));
     }
 
-    #[tokio::test]
-    async fn keeper_fenced_aborts_inflight_loader_early_while_marker_removed_does_not() {
+    #[test]
+    fn keeper_fenced_aborts_inflight_loader_early_while_marker_removed_does_not() {
+        run_iceberg_test_under_pe_guard(keeper_fenced_aborts_inflight_loader_early_while_marker_removed_does_not_inner());
+    }
+    async fn keeper_fenced_aborts_inflight_loader_early_while_marker_removed_does_not_inner() {
         use crate::ice_marker::EPOCH_PROP_KEY;
         use crate::sink::{Loader, Sink};
 
@@ -15090,8 +15117,11 @@ mod tests {
         assert_eq!(mock.tables.lock().unwrap()["t_rm"].0.len(), 1);
     }
 
-    #[tokio::test]
-    async fn catalog_properties_renewals_succeed_across_replace_append_and_merge() {
+    #[test]
+    fn catalog_properties_renewals_succeed_across_replace_append_and_merge() {
+        run_iceberg_test_under_pe_guard(catalog_properties_renewals_succeed_across_replace_append_and_merge_inner());
+    }
+    async fn catalog_properties_renewals_succeed_across_replace_append_and_merge_inner() {
         use crate::ice_marker::{parse_run_marker, EPOCH_PROP_KEY};
         use crate::sink::{Loader, Sink};
 
@@ -15224,8 +15254,11 @@ mod tests {
         assert!(matches!(err, Error::Fenced(_)), "expected Fenced, got {err:?}");
     }
 
-    #[tokio::test]
-    async fn catalog_props_mutex_serializes_without_409_and_object_store_unblocked_during_slow_commit() {
+    #[test]
+    fn catalog_props_mutex_serializes_without_409_and_object_store_unblocked_during_slow_commit() {
+        run_iceberg_test_under_pe_guard(catalog_props_mutex_serializes_without_409_and_object_store_unblocked_during_slow_commit_inner());
+    }
+    async fn catalog_props_mutex_serializes_without_409_and_object_store_unblocked_during_slow_commit_inner() {
         use crate::sink::{Loader, Sink};
 
         let shape = crate::pipeline::PipeShape {
@@ -15764,8 +15797,11 @@ mod tests {
         assert!(!msg.to_ascii_lowercase().contains("remove"), "{msg}");
     }
 
-    #[tokio::test]
-    async fn takeover_fenced_agent_cleanup_skips_drop_table_across_group_and_preserves_winner_marker() {
+    #[test]
+    fn takeover_fenced_agent_cleanup_skips_drop_table_across_group_and_preserves_winner_marker() {
+        run_iceberg_test_under_pe_guard(takeover_fenced_agent_cleanup_skips_drop_table_across_group_and_preserves_winner_marker_inner());
+    }
+    async fn takeover_fenced_agent_cleanup_skips_drop_table_across_group_and_preserves_winner_marker_inner() {
         use crate::ice_marker::{
             parse_run_marker_bytes, EpochLease, FenceSignal, ParsedRunMarker, RunMarkerV2,
             OBJECT_STORE_RENEW_SECS,
@@ -15853,8 +15889,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn normal_non_takeover_prepare_skips_fence_while_takeover_prepare_fences_newly_appeared_table() {
+    #[test]
+    fn normal_non_takeover_prepare_skips_fence_while_takeover_prepare_fences_newly_appeared_table() {
+        run_iceberg_test_under_pe_guard(normal_non_takeover_prepare_skips_fence_while_takeover_prepare_fences_newly_appeared_table_inner());
+    }
+    async fn normal_non_takeover_prepare_skips_fence_while_takeover_prepare_fences_newly_appeared_table_inner() {
         use crate::ice_marker::{EpochLease, EPOCH_PROP_KEY};
         use crate::sink::{Loader, Sink};
 
@@ -15966,8 +16005,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn append_and_merge_takeover_dead_epoch_one_keeps_own_marker_epoch_zero_and_refuses_epoch_zero() {
+    #[test]
+    fn append_and_merge_takeover_dead_epoch_one_keeps_own_marker_epoch_zero_and_refuses_epoch_zero() {
+        run_iceberg_test_under_pe_guard(append_and_merge_takeover_dead_epoch_one_keeps_own_marker_epoch_zero_and_refuses_epoch_zero_inner());
+    }
+    async fn append_and_merge_takeover_dead_epoch_one_keeps_own_marker_epoch_zero_and_refuses_epoch_zero_inner() {
         use crate::ice_marker::{
             parse_run_marker_bytes, ParsedRunMarker, ProofOfDeath, RunMarkerV2, EPOCH_PROP_KEY,
             OBJECT_STORE_RENEW_SECS,
@@ -16348,8 +16390,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn standalone_compact_and_append_fast_cleanup_and_active_resync_guard() {
+    #[test]
+    fn standalone_compact_and_append_fast_cleanup_and_active_resync_guard() {
+        run_iceberg_test_under_pe_guard(standalone_compact_and_append_fast_cleanup_and_active_resync_guard_inner());
+    }
+    async fn standalone_compact_and_append_fast_cleanup_and_active_resync_guard_inner() {
         use crate::ice_marker::{RunMarkerV2, EPOCH_PROP_KEY, OBJECT_STORE_RENEW_SECS};
         use crate::sink::Sink;
 
@@ -16520,8 +16565,11 @@ mod tests {
         sink_cl.release().await;
     }
 
-    #[tokio::test]
-    async fn fenced_zero_snapshot_table_504_and_409_retry_commits_actual_data() {
+    #[test]
+    fn fenced_zero_snapshot_table_504_and_409_retry_commits_actual_data() {
+        run_iceberg_test_under_pe_guard(fenced_zero_snapshot_table_504_and_409_retry_commits_actual_data_inner());
+    }
+    async fn fenced_zero_snapshot_table_504_and_409_retry_commits_actual_data_inner() {
         use crate::ice_marker::{EpochLease, EPOCH_PROP_KEY};
         use crate::sink::{Loader, Sink};
 
