@@ -959,24 +959,15 @@ impl ChConn {
                 ));
             }
         }
-        let (tx, rx) = futures::channel::mpsc::channel::<Msg<bytes::Bytes>>(2);
-        let ch = self.clone();
-        let q = query.to_string();
         let st_owned: Vec<(String, String)> = settings
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        let join = tokio::spawn(async move {
-            let st_ref: Vec<(&str, &str)> = st_owned
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let body = reqwest::Body::wrap_stream(FinishMarked::new(rx));
-            ch.insert_stream_with(&q, body, &st_ref).await
-        });
         Ok(ChOwnedRbStream::Http {
-            tx,
-            join: pipe::JoinOnce::new(join),
+            ch: self.clone(),
+            query: query.to_string(),
+            settings: st_owned,
+            active: None,
         })
     }
 
@@ -3623,20 +3614,195 @@ impl Drop for ReclaimBuf {
     }
 }
 
+/// B355: ClickHouse 24.8/25.8 enforces a server-context 30s `http_receive_timeout`
+/// before reading HTTP headers (query/profile settings cannot raise it). Bulk
+/// INSERT loaders defer opening their HTTP connection until the first non-empty
+/// row chunk arrives and proactively finish & close an idle open INSERT into
+/// `staging_t` after 20s of silence, opening a fresh INSERT only when the next
+/// non-empty chunk arrives.
+const CH_INSERT_IDLE_SPLIT_SECS: u64 = 20;
+
+enum ChLoaderMsg {
+    Buf(Vec<u8>),
+    Finish,
+}
+
+async fn finish_raw_conn(
+    mut conn: ChRawConn,
+    mut pending_head: Vec<u8>,
+    abort_on_exit: bool,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let head = std::mem::take(&mut pending_head);
+    let written = if abort_on_exit {
+        crate::shutdown::race_exit(write_vectored_all(
+            &mut conn.tcp,
+            [&head, b"0\r\n\r\n", &[], &[]],
+        ))
+        .await
+        .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+    } else {
+        write_vectored_all(&mut conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]).await
+    };
+    if let Err(e) = written {
+        return Err(conn.finish_after_write_err(e, abort_on_exit).await);
+    }
+    let flushed = if abort_on_exit {
+        crate::shutdown::race_exit(conn.tcp.flush())
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+    } else {
+        conn.tcp.flush().await
+    };
+    if let Err(e) = flushed {
+        return Err(conn.finish_after_write_err(e, abort_on_exit).await);
+    }
+    if abort_on_exit {
+        crate::shutdown::race_exit(conn.read_insert_response())
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+            .map(|_| ())
+    } else {
+        conn.read_insert_response().await.map(|_| ())
+    }
+}
+
+async fn write_raw_chunk(
+    conn: &mut ChRawConn,
+    pending_head: &mut Vec<u8>,
+    buf: &[u8],
+    abort_on_exit: bool,
+) -> Result<()> {
+    let mut hex_buf = [0u8; 20];
+    let hex = format_chunk_hex(buf.len(), &mut hex_buf);
+    let head = std::mem::take(pending_head);
+    let written = if abort_on_exit {
+        crate::shutdown::race_exit(write_vectored_all(
+            &mut conn.tcp,
+            [&head, hex, buf, b"\r\n"],
+        ))
+        .await
+        .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+    } else {
+        write_vectored_all(&mut conn.tcp, [&head, hex, buf, b"\r\n"]).await
+    };
+    if let Err(e) = written {
+        return Err(conn.finish_after_write_err(e, abort_on_exit).await);
+    }
+    Ok(())
+}
+
+enum ChRawMode {
+    /// Live CDC / snapshot streaming (`open_with_settings(..., abort_on_exit = false)`):
+    /// deferred TCP connect on first non-empty chunk, inline `writev`, no mid-stream
+    /// split so mid-batch fallback aborts uncommitted rows atomically.
+    Inline {
+        target: RawHttpTarget,
+        head_template: Vec<u8>,
+        conn: Option<ChRawConn>,
+        pending_head: Vec<u8>,
+        reclaimed: Option<Vec<u8>>,
+    },
+    /// Bulk staging loader (`ChRawLoader::open` / `open_with_idle_split`):
+    /// deferred TCP connect on first non-empty chunk + proactive `idle_split` (20s)
+    /// mid-stream split into `staging_t` via a dedicated writer task.
+    Buffered {
+        tx: tokio::sync::mpsc::Sender<ChLoaderMsg>,
+        join: pipe::JoinOnce<Result<()>>,
+        back_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    },
+}
+
 /// Direct-socket HTTP/1.1 chunked bulk writer: writes `[hex_len\r\n, &buf, \r\n]`
 /// straight to the socket via `writev`, bypassing hyper's 8 KiB WriteBuf copy
-/// (~620K syscalls on 4.86 GB -> ~1,200 syscalls), eliminating the extra
-/// spawned request task per pipe, and recycling the single buffer inline.
+/// (~620K syscalls on 4.86 GB -> ~1,200 syscalls), deferring TCP connect until
+/// the first non-empty chunk arrives, and proactively splitting idle bulk INSERTs
+/// into `staging_t` before ClickHouse's 30s `http_receive_timeout`.
 pub(crate) struct ChRawLoader {
-    conn: ChRawConn,
-    pending_head: Vec<u8>,
-    reclaimed: Option<Vec<u8>>,
+    mode: ChRawMode,
     abort_on_exit: bool,
 }
 
 impl ChRawLoader {
     async fn open(ch: &ChConn, target: &RawHttpTarget, insert_sql: &str) -> Result<Self> {
-        Self::open_with_settings(ch, target, insert_sql, &[], true).await
+        Self::open_with_idle_split(
+            ch,
+            target,
+            insert_sql,
+            std::time::Duration::from_secs(CH_INSERT_IDLE_SPLIT_SECS),
+        )
+    }
+
+    fn open_with_idle_split(
+        ch: &ChConn,
+        target: &RawHttpTarget,
+        insert_sql: &str,
+        idle_split: std::time::Duration,
+    ) -> Result<Self> {
+        let head_template =
+            ch.build_raw_insert_head(&target.host_header, insert_sql, &[], None)?;
+        let target_owned = target.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChLoaderMsg>(1);
+        let (back_tx, back_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let abort_on_exit = true;
+        let join = tokio::spawn(async move {
+            let mut active: Option<(ChRawConn, Vec<u8>)> = None;
+            loop {
+                let msg = match active.as_ref() {
+                    Some(_) => match tokio::time::timeout(idle_split, rx.recv()).await {
+                        Ok(m) => m,
+                        Err(_) => {
+                            if let Some((conn, pending_head)) = active.take() {
+                                finish_raw_conn(conn, pending_head, abort_on_exit).await?;
+                            }
+                            continue;
+                        }
+                    },
+                    None => rx.recv().await,
+                };
+                match msg {
+                    Some(ChLoaderMsg::Buf(mut buf)) => {
+                        if buf.is_empty() {
+                            let _ = back_tx.try_send(buf);
+                            continue;
+                        }
+                        if active.is_none() {
+                            let conn = ChRawConn::connect(&target_owned, abort_on_exit).await?;
+                            active = Some((conn, head_template.clone()));
+                        }
+                        let (conn, pending_head) = active.as_mut().unwrap();
+                        if let Err(e) =
+                            write_raw_chunk(conn, pending_head, &buf, abort_on_exit).await
+                        {
+                            active.take();
+                            return Err(e);
+                        }
+                        buf.clear();
+                        let _ = back_tx.try_send(buf);
+                    }
+                    Some(ChLoaderMsg::Finish) => {
+                        if let Some((conn, pending_head)) = active.take() {
+                            finish_raw_conn(conn, pending_head, abort_on_exit).await?;
+                        }
+                        return Ok(());
+                    }
+                    None => {
+                        // Sender dropped without Finish -> abort by dropping the socket
+                        // without `0\r\n\r\n` so ClickHouse discards uncommitted data.
+                        drop(active);
+                        return Ok(());
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            mode: ChRawMode::Buffered {
+                tx,
+                join: pipe::JoinOnce::new(join),
+                back_rx,
+            },
+            abort_on_exit,
+        })
     }
 
     async fn open_with_settings(
@@ -3646,13 +3812,16 @@ impl ChRawLoader {
         settings: &[(&str, &str)],
         abort_on_exit: bool,
     ) -> Result<Self> {
-        let pending_head =
+        let head_template =
             ch.build_raw_insert_head(&target.host_header, insert_sql, settings, None)?;
-        let conn = ChRawConn::connect(target, abort_on_exit).await?;
         Ok(Self {
-            conn,
-            pending_head,
-            reclaimed: None,
+            mode: ChRawMode::Inline {
+                target: target.clone(),
+                head_template,
+                conn: None,
+                pending_head: Vec::new(),
+                reclaimed: None,
+            },
             abort_on_exit,
         })
     }
@@ -3661,88 +3830,181 @@ impl ChRawLoader {
         if buf.is_empty() {
             return Ok(());
         }
-        let mut hex_buf = [0u8; 20];
-        let hex = format_chunk_hex(buf.len(), &mut hex_buf);
-        let head = std::mem::take(&mut self.pending_head);
-        let written = if self.abort_on_exit {
-            crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]))
-                .await
-                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
-        } else {
-            write_vectored_all(&mut self.conn.tcp, [&head, hex, buf, b"\r\n"]).await
-        };
-        if let Err(e) = written {
-            return Err(self.conn.finish_after_write_err(e, self.abort_on_exit).await);
+        let abort_on_exit = self.abort_on_exit;
+        match &mut self.mode {
+            ChRawMode::Inline {
+                target,
+                head_template,
+                conn,
+                pending_head,
+                ..
+            } => {
+                if conn.is_none() {
+                    *conn = Some(ChRawConn::connect(target, abort_on_exit).await?);
+                    *pending_head = head_template.clone();
+                }
+                let c = conn.as_mut().unwrap();
+                write_raw_chunk(c, pending_head, buf, abort_on_exit).await
+            }
+            ChRawMode::Buffered {
+                tx,
+                join,
+                back_rx,
+            } => {
+                let mut v = back_rx.try_recv().unwrap_or_default();
+                v.clear();
+                v.extend_from_slice(buf);
+                let sent = if abort_on_exit {
+                    crate::shutdown::race_exit(tx.send(ChLoaderMsg::Buf(v)))
+                        .await
+                        .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+                } else {
+                    tx.send(ChLoaderMsg::Buf(v)).await
+                };
+                if sent.is_err() {
+                    return Err(ChHttpLoader::real_error(join).await);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     async fn send(&mut self, mut buf: Vec<u8>) -> Result<()> {
-        if buf.is_empty() {
-            self.reclaimed = Some(buf);
-            return Ok(());
+        let abort_on_exit = self.abort_on_exit;
+        match &mut self.mode {
+            ChRawMode::Inline {
+                target,
+                head_template,
+                conn,
+                pending_head,
+                reclaimed,
+            } => {
+                if buf.is_empty() {
+                    *reclaimed = Some(buf);
+                    return Ok(());
+                }
+                if conn.is_none() {
+                    *conn = Some(ChRawConn::connect(target, abort_on_exit).await?);
+                    *pending_head = head_template.clone();
+                }
+                let c = conn.as_mut().unwrap();
+                write_raw_chunk(c, pending_head, &buf, abort_on_exit).await?;
+                buf.clear();
+                *reclaimed = Some(buf);
+                Ok(())
+            }
+            ChRawMode::Buffered { tx, join, .. } => {
+                if buf.is_empty() {
+                    return Ok(());
+                }
+                let sent = if abort_on_exit {
+                    crate::shutdown::race_exit(tx.send(ChLoaderMsg::Buf(buf)))
+                        .await
+                        .map_err(|()| crate::pipeline::bootstrap_exit_error())?
+                } else {
+                    tx.send(ChLoaderMsg::Buf(buf)).await
+                };
+                if sent.is_err() {
+                    return Err(ChHttpLoader::real_error(join).await);
+                }
+                Ok(())
+            }
         }
-        self.send_slice(&buf).await?;
-        buf.clear();
-        self.reclaimed = Some(buf);
-        Ok(())
     }
 
     fn reclaim(&mut self) -> Option<Vec<u8>> {
-        self.reclaimed.take()
+        match &mut self.mode {
+            ChRawMode::Inline { reclaimed, .. } => reclaimed.take(),
+            ChRawMode::Buffered { back_rx, .. } => back_rx.try_recv().ok(),
+        }
     }
 
-    async fn finish(mut self) -> Result<u64> {
-        use tokio::io::AsyncWriteExt as _;
-        let head = std::mem::take(&mut self.pending_head);
-        let written = if self.abort_on_exit {
-            crate::shutdown::race_exit(write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]))
-                .await
-                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
-        } else {
-            write_vectored_all(&mut self.conn.tcp, [&head, b"0\r\n\r\n", &[], &[]]).await
-        };
-        if let Err(e) = written {
-            return Err(self.conn.finish_after_write_err(e, self.abort_on_exit).await);
-        }
-        let flushed = if self.abort_on_exit {
-            crate::shutdown::race_exit(self.conn.tcp.flush())
-                .await
-                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
-        } else {
-            self.conn.tcp.flush().await
-        };
-        if let Err(e) = flushed {
-            return Err(self.conn.finish_after_write_err(e, self.abort_on_exit).await);
-        }
-        if self.abort_on_exit {
-            crate::shutdown::race_exit(self.conn.read_insert_response())
-                .await
-                .map_err(|()| crate::pipeline::bootstrap_exit_error())?
-                .map(|_| 0)
-        } else {
-            self.conn.read_insert_response().await.map(|_| 0)
+    async fn finish(self) -> Result<u64> {
+        let Self {
+            mode,
+            abort_on_exit,
+        } = self;
+        match mode {
+            ChRawMode::Inline {
+                conn,
+                pending_head,
+                ..
+            } => {
+                let Some(conn) = conn else {
+                    return Ok(0);
+                };
+                finish_raw_conn(conn, pending_head, abort_on_exit)
+                    .await
+                    .map(|()| 0)
+            }
+            ChRawMode::Buffered { tx, mut join, .. } => {
+                if abort_on_exit
+                    && crate::shutdown::race_exit(tx.send(ChLoaderMsg::Finish))
+                        .await
+                        .is_err()
+                {
+                    drop(tx);
+                    let _ = join
+                        .join_or_abort_on_exit(std::time::Duration::from_millis(1000))
+                        .await;
+                    return Err(crate::pipeline::bootstrap_exit_error());
+                } else if !abort_on_exit {
+                    let _ = tx.send(ChLoaderMsg::Finish).await;
+                }
+                drop(tx);
+                if abort_on_exit {
+                    match join
+                        .join_or_exit(std::time::Duration::from_millis(1000))
+                        .await
+                    {
+                        Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
+                        Ok(Some(Ok(r))) => r.map(|()| 0),
+                        Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
+                        Ok(None) => Err(Error::Transfer("clickhouse insert closed early".into())),
+                    }
+                } else {
+                    match join.join().await {
+                        Some(Ok(r)) => r.map(|()| 0),
+                        Some(Err(e)) => Err(Error::Transfer(format!("join: {e}"))),
+                        None => Err(Error::Transfer("clickhouse insert closed early".into())),
+                    }
+                }
+            }
         }
     }
 
     async fn abort(self, cause: Error) -> Error {
-        // Dropping `conn` without writing `0\r\n\r\n` terminates the chunked
-        // HTTP stream mid-body so ClickHouse discards uncommitted data.
-        drop(self.conn);
+        // Dropping `conn` / closing `tx` without `Finish` terminates any open
+        // chunked HTTP stream mid-body so ClickHouse discards uncommitted data.
+        match self.mode {
+            ChRawMode::Inline { conn, .. } => drop(conn),
+            ChRawMode::Buffered { tx, mut join, .. } => {
+                drop(tx);
+                let _ = join
+                    .join_or_abort(std::time::Duration::from_millis(1000))
+                    .await;
+            }
+        }
         cause
     }
 }
 
 /// Streaming `RowBinary` insert handle for CDC windows (`ChConn::open_owned_rb_streamer`).
 /// Plain HTTP uses `ChRawLoader` (`writev` directly from a caller-recycled slice);
-/// HTTPS/proxy/capped-body falls back to a chunked `reqwest` stream. Dropping or
-/// calling `abort()` without `finish()` terminates the stream mid-body so
-/// ClickHouse discards uncommitted data.
+/// HTTPS/proxy/capped-body falls back to a chunked `reqwest` stream. Both defer
+/// opening the ClickHouse INSERT connection until the first non-empty chunk
+/// arrives. Dropping or calling `abort()` without `finish()` terminates the
+/// stream mid-body so ClickHouse discards uncommitted data.
 pub(crate) enum ChOwnedRbStream {
     Raw(ChRawLoader),
     Http {
-        tx: futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
-        join: pipe::JoinOnce<Result<()>>,
+        ch: ChConn,
+        query: String,
+        settings: Vec<(String, String)>,
+        active: Option<(
+            futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
+            pipe::JoinOnce<Result<()>>,
+        )>,
     },
 }
 
@@ -3753,9 +4015,34 @@ impl ChOwnedRbStream {
         }
         match self {
             ChOwnedRbStream::Raw(r) => r.send_slice(buf).await,
-            ChOwnedRbStream::Http { tx, join } => {
+            ChOwnedRbStream::Http {
+                ch,
+                query,
+                settings,
+                active,
+            } => {
                 use futures::SinkExt as _;
-                if tx.send(Msg::Buf(bytes::Bytes::copy_from_slice(buf))).await.is_err() {
+                if active.is_none() {
+                    let (tx, rx) = futures::channel::mpsc::channel::<Msg<bytes::Bytes>>(2);
+                    let ch_c = ch.clone();
+                    let q = query.clone();
+                    let st_owned = settings.clone();
+                    let join = tokio::spawn(async move {
+                        let st_ref: Vec<(&str, &str)> = st_owned
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        let body = reqwest::Body::wrap_stream(FinishMarked::new(rx));
+                        ch_c.insert_stream_with(&q, body, &st_ref).await
+                    });
+                    *active = Some((tx, pipe::JoinOnce::new(join)));
+                }
+                let (tx, join) = active.as_mut().unwrap();
+                if tx
+                    .send(Msg::Buf(bytes::Bytes::copy_from_slice(buf)))
+                    .await
+                    .is_err()
+                {
                     return match join.join().await {
                         Some(Ok(Err(e))) => Err(e),
                         Some(Ok(Ok(()))) | None => Err(Error::Transfer(
@@ -3774,7 +4061,10 @@ impl ChOwnedRbStream {
     pub(crate) async fn finish(self) -> Result<()> {
         match self {
             ChOwnedRbStream::Raw(r) => r.finish().await.map(|_| ()),
-            ChOwnedRbStream::Http { mut tx, mut join } => {
+            ChOwnedRbStream::Http { active, .. } => {
+                let Some((mut tx, mut join)) = active else {
+                    return Ok(());
+                };
                 use futures::SinkExt as _;
                 let _ = tx.send(Msg::Finish).await;
                 drop(tx);
@@ -3791,32 +4081,31 @@ impl ChOwnedRbStream {
 
     pub(crate) fn abort(self) {
         match self {
-            ChOwnedRbStream::Raw(r) => drop(r.conn),
-            ChOwnedRbStream::Http { tx, join } => {
+            ChOwnedRbStream::Raw(r) => {
+                if let ChRawMode::Inline { conn, .. } = r.mode {
+                    drop(conn);
+                }
+            }
+            ChOwnedRbStream::Http { active, .. } => {
                 // Dropping `tx` without `Msg::Finish` causes `FinishMarked` to
                 // error the body stream so ClickHouse discards uncommitted data.
-                drop(tx);
-                drop(join);
+                drop(active);
             }
         }
     }
 }
 
 /// Reqwest-backed streaming HTTP insert (used for HTTPS, proxies, read_timeout,
-/// or `APITAP_CH_MAX_BODY` body splitting).
+/// or `APITAP_CH_MAX_BODY` body splitting). Defers opening the first HTTP
+/// INSERT until a non-empty chunk arrives and proactively finishes & closes an
+/// idle open INSERT into `staging_t` after `CH_INSERT_IDLE_SPLIT_SECS` (20s).
 pub(crate) struct ChHttpLoader {
-    tx: futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
+    tx: tokio::sync::mpsc::Sender<ChLoaderMsg>,
     /// Joined ONCE, by whichever reaches it first: `send`'s error path takes it
     /// to report the real failure, and the abort that follows must not poll it
     /// again (see `pipe::JoinOnce`).
     join: pipe::JoinOnce<Result<()>>,
-    /// Kept so the loader can open a SECOND request when a body cap is set.
-    ch: ChConn,
-    insert_sql: String,
     cap: u64,
-    sent: u64,
-    /// Bounded recycling ring for shipped chunk buffers (4 slots cover channel + hyper).
-    back_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     back_rx: std::sync::mpsc::Receiver<Vec<u8>>,
 }
 
@@ -3843,16 +4132,110 @@ impl ChLoader {
 
 impl ChHttpLoader {
     fn open_with_cap(ch: ChConn, insert_sql: String, cap: u64) -> Self {
-        let (tx, join) = Self::spawn_request(ch.clone(), insert_sql.clone());
-        let (back_tx, back_rx) = std::sync::mpsc::sync_channel(4);
-        Self {
-            tx,
-            join: pipe::JoinOnce::new(join),
+        Self::open_with_cap_and_idle(
             ch,
             insert_sql,
             cap,
-            sent: 0,
-            back_tx,
+            std::time::Duration::from_secs(CH_INSERT_IDLE_SPLIT_SECS),
+        )
+    }
+
+    fn open_with_cap_and_idle(
+        ch: ChConn,
+        insert_sql: String,
+        cap: u64,
+        idle_split: std::time::Duration,
+    ) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChLoaderMsg>(2);
+        let (back_tx, back_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let join = tokio::spawn(async move {
+            let mut active: Option<(
+                futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
+                pipe::JoinOnce<Result<()>>,
+                u64,
+            )> = None;
+            loop {
+                let msg = match active.as_ref() {
+                    Some(_) => match tokio::time::timeout(idle_split, rx.recv()).await {
+                        Ok(m) => m,
+                        Err(_) => {
+                            if let Some((req_tx, req_join, _)) = active.take() {
+                                Self::finish_req(req_tx, req_join).await?;
+                            }
+                            continue;
+                        }
+                    },
+                    None => rx.recv().await,
+                };
+                match msg {
+                    Some(ChLoaderMsg::Buf(buf)) => {
+                        if buf.is_empty() {
+                            let _ = back_tx.try_send(buf);
+                            continue;
+                        }
+                        let len = buf.len() as u64;
+                        if cap > 0 {
+                            if let Some((_, _, sent)) = active.as_ref() {
+                                if *sent > 0 && *sent + len > cap {
+                                    let (req_tx, req_join, _) = active.take().unwrap();
+                                    Self::finish_req(req_tx, req_join).await?;
+                                }
+                            }
+                        }
+                        if active.is_none() {
+                            let (req_tx, req_join) =
+                                Self::spawn_request(ch.clone(), insert_sql.clone());
+                            active = Some((req_tx, pipe::JoinOnce::new(req_join), 0));
+                        }
+                        let (req_tx, _, sent) = active.as_mut().unwrap();
+                        let chunk = bytes::Bytes::from_owner(ReclaimBuf {
+                            buf,
+                            back: back_tx.clone(),
+                        });
+                        use futures::SinkExt as _;
+                        let send_res = crate::shutdown::race_exit(req_tx.send(Msg::Buf(chunk)))
+                            .await
+                            .map_err(|()| crate::pipeline::bootstrap_exit_error());
+                        match send_res {
+                            Err(e) => {
+                                let (req_tx, mut req_join, _) = active.take().unwrap();
+                                drop(req_tx);
+                                let _ = req_join
+                                    .join_or_abort_on_exit(std::time::Duration::from_millis(1000))
+                                    .await;
+                                return Err(e);
+                            }
+                            Ok(Err(_)) => {
+                                let (_, mut req_join, _) = active.take().unwrap();
+                                return Err(Self::real_error(&mut req_join).await);
+                            }
+                            Ok(Ok(())) => {
+                                *sent += len;
+                            }
+                        }
+                    }
+                    Some(ChLoaderMsg::Finish) => {
+                        if let Some((req_tx, req_join, _)) = active.take() {
+                            Self::finish_req(req_tx, req_join).await?;
+                        }
+                        return Ok(());
+                    }
+                    None => {
+                        if let Some((req_tx, mut req_join, _)) = active.take() {
+                            drop(req_tx);
+                            let _ = req_join
+                                .join_or_abort(std::time::Duration::from_millis(1000))
+                                .await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        });
+        Self {
+            tx,
+            join: pipe::JoinOnce::new(join),
+            cap,
             back_rx,
         }
     }
@@ -3874,23 +4257,28 @@ impl ChHttpLoader {
         (tx, join)
     }
 
-    async fn roll(&mut self) -> Result<()> {
-        use futures::SinkExt;
-        let (tx, join) = Self::spawn_request(self.ch.clone(), self.insert_sql.clone());
-        let mut old_tx = std::mem::replace(&mut self.tx, tx);
-        let mut old_join = std::mem::replace(&mut self.join, pipe::JoinOnce::new(join));
-        if crate::shutdown::race_exit(old_tx.send(Msg::Finish)).await.is_err() {
-            drop(old_tx);
-            let _ = old_join.join_or_abort_on_exit(std::time::Duration::from_millis(1000)).await;
+    async fn finish_req(
+        mut req_tx: futures::channel::mpsc::Sender<Msg<bytes::Bytes>>,
+        mut req_join: pipe::JoinOnce<Result<()>>,
+    ) -> Result<()> {
+        use futures::SinkExt as _;
+        if crate::shutdown::race_exit(req_tx.send(Msg::Finish))
+            .await
+            .is_err()
+        {
+            drop(req_tx);
+            let _ = req_join
+                .join_or_abort_on_exit(std::time::Duration::from_millis(1000))
+                .await;
             return Err(crate::pipeline::bootstrap_exit_error());
         }
-        drop(old_tx);
-        match old_join.join_or_exit(std::time::Duration::from_millis(1000)).await {
+        drop(req_tx);
+        match req_join
+            .join_or_exit(std::time::Duration::from_millis(1000))
+            .await
+        {
             Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
-            Ok(Some(Ok(Ok(())))) => {
-                self.sent = 0;
-                Ok(())
-            }
+            Ok(Some(Ok(Ok(())))) => Ok(()),
             Ok(Some(Ok(Err(e)))) => Err(e),
             Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
             Ok(None) => Err(Error::Transfer(
@@ -3909,29 +4297,23 @@ impl ChHttpLoader {
     }
 
     async fn send(&mut self, buf: Vec<u8>) -> Result<()> {
-        use futures::SinkExt;
-        if self.cap > 0 {
-            if buf.len() as u64 > self.cap {
-                return Err(Error::InvalidInput(format!(
-                    "APITAP_CH_MAX_BODY is {} bytes but one pipeline buffer is {} \
-                     bytes, and a request can only end between whole rows. Pass \
-                     chunk_bytes={} (or smaller) to transfer() so each buffer fits \
-                     the cap.",
-                    self.cap,
-                    buf.len(),
-                    self.cap
-                )));
-            }
-            if self.sent > 0 && self.sent + buf.len() as u64 > self.cap {
-                self.roll().await?;
-            }
+        if buf.is_empty() {
+            return Ok(());
         }
-        self.sent += buf.len() as u64;
-        let chunk = bytes::Bytes::from_owner(ReclaimBuf {
-            buf,
-            back: self.back_tx.clone(),
-        });
-        let sent = crate::shutdown::race_exit(self.tx.send(Msg::Buf(chunk))).await.map_err(|()| crate::pipeline::bootstrap_exit_error())?;
+        if self.cap > 0 && buf.len() as u64 > self.cap {
+            return Err(Error::InvalidInput(format!(
+                "APITAP_CH_MAX_BODY is {} bytes but one pipeline buffer is {} \
+                 bytes, and a request can only end between whole rows. Pass \
+                 chunk_bytes={} (or smaller) to transfer() so each buffer fits \
+                 the cap.",
+                self.cap,
+                buf.len(),
+                self.cap
+            )));
+        }
+        let sent = crate::shutdown::race_exit(self.tx.send(ChLoaderMsg::Buf(buf)))
+            .await
+            .map_err(|()| crate::pipeline::bootstrap_exit_error())?;
         if sent.is_err() {
             return Err(Self::real_error(&mut self.join).await);
         }
@@ -3943,19 +4325,26 @@ impl ChHttpLoader {
     }
 
     async fn finish(self) -> Result<u64> {
-        use futures::SinkExt;
         let Self {
-            mut tx, mut join, ..
+            tx, mut join, ..
         } = self;
-        if crate::shutdown::race_exit(tx.send(Msg::Finish)).await.is_err() {
+        if crate::shutdown::race_exit(tx.send(ChLoaderMsg::Finish))
+            .await
+            .is_err()
+        {
             drop(tx);
-            let _ = join.join_or_abort_on_exit(std::time::Duration::from_millis(1000)).await;
+            let _ = join
+                .join_or_abort_on_exit(std::time::Duration::from_millis(1000))
+                .await;
             return Err(crate::pipeline::bootstrap_exit_error());
         }
         drop(tx);
-        match join.join_or_exit(std::time::Duration::from_millis(1000)).await {
+        match join
+            .join_or_exit(std::time::Duration::from_millis(1000))
+            .await
+        {
             Err(()) => Err(crate::pipeline::bootstrap_exit_error()),
-            Ok(Some(Ok(r))) => r.map(|_| 0),
+            Ok(Some(Ok(r))) => r.map(|()| 0),
             Ok(Some(Err(e))) => Err(Error::Transfer(format!("join: {e}"))),
             Ok(None) => Err(Error::Transfer("clickhouse insert closed early".into())),
         }
@@ -3964,7 +4353,9 @@ impl ChHttpLoader {
     async fn abort(self, cause: Error) -> Error {
         let Self { tx, mut join, .. } = self;
         drop(tx);
-        let _ = join.join_or_abort_on_exit(std::time::Duration::from_millis(1000)).await;
+        let _ = join
+            .join_or_abort(std::time::Duration::from_millis(1000))
+            .await;
         cause
     }
 }
@@ -3979,7 +4370,13 @@ impl Loader for ChLoader {
     }
 
     fn send_slice_capable(&self) -> bool {
-        matches!(self, ChLoader::Raw(_))
+        matches!(
+            self,
+            ChLoader::Raw(ChRawLoader {
+                mode: ChRawMode::Inline { .. },
+                ..
+            })
+        )
     }
 
     async fn send_slice(&mut self, buf: &[u8]) -> Result<()> {
@@ -5158,6 +5555,265 @@ mod state_mode_tests {
                 "ChHttpLoader::finish abort took {:?}",
                 t0.elapsed()
             );
+            srv.abort();
+        });
+    }
+
+    /// Minimal HTTP/1.1 chunked-insert mock server for B355 tests: counts TCP
+    /// connections and records each decoded chunked INSERT request body.
+    async fn spawn_chunked_insert_mock() -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c2 = connects.clone();
+        let b2 = bodies.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let bodies = b2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    // Read HTTP headers
+                    let hdr_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    // Decode HTTP/1.1 chunked body
+                    let mut cursor = hdr_end;
+                    let mut decoded = Vec::new();
+                    loop {
+                        let line_end = loop {
+                            if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                                break cursor + rel;
+                            }
+                            match sock.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let size_str = std::str::from_utf8(&buf[cursor..line_end])
+                            .unwrap_or("")
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let chunk_len = usize::from_str_radix(size_str, 16).unwrap_or(0);
+                        cursor = line_end + 2;
+                        if chunk_len == 0 {
+                            // Wait for trailing CRLF
+                            while buf.len() < cursor + 2 {
+                                match sock.read(&mut tmp).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            break;
+                        }
+                        while buf.len() < cursor + chunk_len + 2 {
+                            match sock.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        decoded.extend_from_slice(&buf[cursor..cursor + chunk_len]);
+                        cursor += chunk_len + 2;
+                    }
+                    bodies.lock().unwrap().push(decoded);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (port, connects, bodies, srv)
+    }
+
+    #[test]
+    fn b355_deferred_open_zero_rows_and_delayed_first_chunk_raw_and_http() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (port, connects, bodies, srv) = spawn_chunked_insert_mock().await;
+            let ch = ChConn::parse(&format!("clickhouse://127.0.0.1:{port}/testdb")).unwrap();
+            let target = RawHttpTarget {
+                connect_host: "127.0.0.1".into(),
+                port,
+                host_header: format!("127.0.0.1:{port}"),
+            };
+
+            // 1. 0-row finish opens ZERO INSERT connections for BOTH ChRawLoader and ChHttpLoader.
+            let raw_empty = ChRawLoader::open_with_idle_split(
+                &ch,
+                &target,
+                "INSERT INTO staging_t FORMAT RowBinary",
+                std::time::Duration::from_millis(60),
+            )
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(raw_empty.finish().await.unwrap(), 0);
+            assert_eq!(
+                connects.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "0-row ChRawLoader must not open any TCP connection"
+            );
+
+            let http_empty = ChHttpLoader::open_with_cap_and_idle(
+                ch.clone(),
+                "INSERT INTO staging_t FORMAT RowBinary".into(),
+                0,
+                std::time::Duration::from_millis(60),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(http_empty.finish().await.unwrap(), 0);
+            assert_eq!(
+                connects.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "0-row ChHttpLoader must not open any HTTP connection"
+            );
+
+            // 2. Delayed first chunk: ZERO connections before first send, 1 after.
+            let mut raw_delayed = ChRawLoader::open_with_idle_split(
+                &ch,
+                &target,
+                "INSERT INTO staging_t FORMAT RowBinary",
+                std::time::Duration::from_millis(200),
+            )
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+            raw_delayed.send(b"raw_first".to_vec()).await.unwrap();
+            assert_eq!(raw_delayed.finish().await.unwrap(), 0);
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let mut http_delayed = ChHttpLoader::open_with_cap_and_idle(
+                ch,
+                "INSERT INTO staging_t FORMAT RowBinary".into(),
+                0,
+                std::time::Duration::from_millis(200),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+            http_delayed.send(b"http_first".to_vec()).await.unwrap();
+            assert_eq!(http_delayed.finish().await.unwrap(), 0);
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert_eq!(
+                *bodies.lock().unwrap(),
+                vec![b"raw_first".to_vec(), b"http_first".to_vec()]
+            );
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn b355_proactive_mid_stream_idle_split_raw_and_http() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (port, connects, bodies, srv) = spawn_chunked_insert_mock().await;
+            let ch = ChConn::parse(&format!("clickhouse://127.0.0.1:{port}/testdb")).unwrap();
+            let target = RawHttpTarget {
+                connect_host: "127.0.0.1".into(),
+                port,
+                host_header: format!("127.0.0.1:{port}"),
+            };
+
+            // Verify production constant is 20s.
+            assert_eq!(CH_INSERT_IDLE_SPLIT_SECS, 20);
+
+            let wait_for_bodies = |expected_len: usize,
+                                   bodies: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>| {
+                let bodies = bodies.clone();
+                async move {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(800);
+                    while bodies.lock().unwrap().len() < expected_len
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }
+            };
+
+            // A. ChRawLoader proactive mid-stream idle split (3 slow-trickle chunks).
+            let mut raw = ChRawLoader::open_with_idle_split(
+                &ch,
+                &target,
+                "INSERT INTO staging_t FORMAT RowBinary",
+                std::time::Duration::from_millis(60),
+            )
+            .unwrap();
+            raw.send(b"raw_chunk_1".to_vec()).await.unwrap();
+            // Wait past the 60ms idle split WITHOUT calling send/finish: the writer
+            // task must PROACTIVELY commit chunk 1 before chunk 2 ever arrives.
+            wait_for_bodies(1, &bodies).await;
+            assert_eq!(
+                bodies.lock().unwrap().as_slice(),
+                &[b"raw_chunk_1".to_vec()],
+                "ChRawLoader must proactively finish chunk 1 during idle stall"
+            );
+            raw.send(b"raw_chunk_2".to_vec()).await.unwrap();
+            wait_for_bodies(2, &bodies).await;
+            assert_eq!(
+                bodies.lock().unwrap().as_slice(),
+                &[b"raw_chunk_1".to_vec(), b"raw_chunk_2".to_vec()],
+                "ChRawLoader must proactively finish chunk 2 during second idle stall"
+            );
+            raw.send(b"raw_chunk_3".to_vec()).await.unwrap();
+            assert_eq!(raw.finish().await.unwrap(), 0);
+            assert_eq!(
+                bodies.lock().unwrap().as_slice(),
+                &[
+                    b"raw_chunk_1".to_vec(),
+                    b"raw_chunk_2".to_vec(),
+                    b"raw_chunk_3".to_vec(),
+                ]
+            );
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+            // B. ChHttpLoader proactive mid-stream idle split.
+            bodies.lock().unwrap().clear();
+            let mut http = ChHttpLoader::open_with_cap_and_idle(
+                ch,
+                "INSERT INTO staging_t FORMAT RowBinary".into(),
+                0,
+                std::time::Duration::from_millis(60),
+            );
+            http.send(b"http_chunk_1".to_vec()).await.unwrap();
+            wait_for_bodies(1, &bodies).await;
+            assert_eq!(
+                bodies.lock().unwrap().as_slice(),
+                &[b"http_chunk_1".to_vec()],
+                "ChHttpLoader must proactively finish chunk 1 during idle stall"
+            );
+            http.send(b"http_chunk_2".to_vec()).await.unwrap();
+            assert_eq!(http.finish().await.unwrap(), 0);
+            assert_eq!(
+                bodies.lock().unwrap().as_slice(),
+                &[b"http_chunk_1".to_vec(), b"http_chunk_2".to_vec()]
+            );
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 5);
+
             srv.abort();
         });
     }
