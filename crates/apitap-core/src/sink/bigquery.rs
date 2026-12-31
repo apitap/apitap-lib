@@ -4372,16 +4372,26 @@ impl BqSink {
     /// `MAX(cursor)` of `table` as text, `None` when the table has no rows.
     /// `expr` renders the max in the SOURCE's own text style (see
     /// `cursor_max_expr`) so it compares soundly against state rows.
-    async fn max_cursor(&self, table: &str, expr: &str) -> Result<Option<String>> {
+    /// B357: Query `COUNT(*)` and `MAX(cursor)` in ONE query so `dest_state`
+    /// distinguishes an empty table (`count == 0`, full read) from a non-empty
+    /// table whose cursor column is NULL in every row (`count > 0 && max.is_none()`).
+    async fn count_and_max_cursor(&self, table: &str, expr: &str) -> Result<(u64, Option<String>)> {
         let rows = self
             .conn
-            .query(&format!("SELECT {expr} FROM {}", self.fq(table)))
+            .query(&format!(
+                "SELECT CAST(COUNT(*) AS STRING), {expr} FROM {}",
+                self.fq(table)
+            ))
             .await?;
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|r| r.into_iter().next())
-            .flatten())
+        let row = rows.into_iter().next().unwrap_or_default();
+        let count = row
+            .first()
+            .and_then(|c| c.as_deref())
+            .unwrap_or("0")
+            .parse::<u64>()
+            .map_err(|e| Error::Transfer(format!("dest count parse: {e}")))?;
+        let max_val = row.get(1).cloned().flatten();
+        Ok((count, max_val))
     }
 
     /// PG-style rendering of MAX(cursor): BigQuery's CAST puts 'T' in
@@ -5366,14 +5376,16 @@ impl crate::sink::Sink for BqSink {
         } else {
             (None, false)
         };
-        let data_wm = match self.max_cursor(&self.final_table, &max_expr).await {
-            Ok(v) => v,
-            Err(e) if mode == Mode::Append && is_bq_partition_filter_error(&e) => {
-                return Err(self.require_partition_filter_error(cursor));
-            }
-            Err(e) => return Err(e),
-        };
-        if data_wm.is_none() {
+        let (row_count, data_wm) =
+            match self.count_and_max_cursor(&self.final_table, &max_expr).await {
+                Ok(v) => v,
+                Err(e) if mode == Mode::Append && is_bq_partition_filter_error(&e) => {
+                    return Err(self.require_partition_filter_error(cursor));
+                }
+                Err(e) => return Err(e),
+            };
+        // An emptied table cannot carry a watermark — resync must work.
+        if row_count == 0 {
             return Ok(DestState {
                 exists: true,
                 watermark: None,
@@ -5386,6 +5398,15 @@ impl crate::sink::Sink for BqSink {
                  rows; run once with mode='replace' or clean `_apitap_state`",
                 self.final_table
             )));
+        }
+        // B357: Non-empty table, no own_state, no siblings, and NULL cursor in every row:
+        // refuse Append uniformly (matching Postgres, MySQL, Iceberg, ClickHouse) instead
+        // of returning watermark=None and re-copying the entire table on every cycle.
+        if data_wm.is_none() && own_state.is_none() && mode == Mode::Append {
+            return Err(crate::sink::postgres::null_cursor_refusal(
+                &self.final_table,
+                cursor,
+            ));
         }
         let watermark = match (own_state, data_wm) {
             (Some(s), Some(d)) => {
@@ -8765,7 +8786,7 @@ mod location_tests {
                                 &mut sock,
                                 "200 OK",
                                 "",
-                                r#"{"jobComplete":true,"jobReference":{"jobId":"j_max","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"100"}]}]}"#,
+                                r#"{"jobComplete":true,"jobReference":{"jobId":"j_max","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"1"},{"v":"100"}]}]}"#,
                             )
                             .await;
                         }
@@ -9200,6 +9221,222 @@ mod location_tests {
         );
     }
 
+    #[tokio::test]
+    async fn b357_bigquery_dest_state_all_null_cursor_four_cases_and_cursor_change() {
+        #[derive(Clone)]
+        struct B357State {
+            has_state_table: bool,
+            own_state_wm: Option<String>,
+            own_state_cursor: Option<String>,
+            siblings: bool,
+            row_count: u64,
+            max_by_cursor: std::collections::HashMap<String, Option<String>>,
+        }
+
+        let st = Arc::new(Mutex::new(B357State {
+            has_state_table: false,
+            own_state_wm: None,
+            own_state_cursor: None,
+            siblings: false,
+            row_count: 0,
+            max_by_cursor: std::collections::HashMap::from([
+                ("null_cur".into(), None),
+                ("id".into(), Some("42".into())),
+            ]),
+        }));
+        let query_count = Arc::new(AtomicUsize::new(0));
+        let st_srv = st.clone();
+        let qc_srv = query_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let st_c = st_srv.clone();
+                let qc_c = qc_srv.clone();
+                tokio::spawn(async move {
+                    let Some((req_line, body)) = read_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if req_line.starts_with("GET /projects/proj/datasets/ds/tables/orders ") {
+                        let meta = json!({
+                            "schema": {
+                                "fields": [
+                                    {"name": "id", "type": "INT64"},
+                                    {"name": "null_cur", "type": "INT64"},
+                                ]
+                            }
+                        });
+                        write_http_response(&mut sock, "200 OK", "", &meta.to_string()).await;
+                    } else if req_line.starts_with("GET /projects/proj/datasets/ds/tables/_apitap_state ") {
+                        let has = st_c.lock().unwrap().has_state_table;
+                        if has {
+                            write_http_response(&mut sock, "200 OK", "", r#"{"numRows":"1"}"#).await;
+                        } else {
+                            write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                        }
+                    } else if req_line.starts_with("POST /projects/proj/queries ") {
+                        qc_c.fetch_add(1, Ordering::SeqCst);
+                        let qv: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let sql = qv["query"].as_str().unwrap_or("");
+                        let snap = st_c.lock().unwrap().clone();
+                        if sql.contains("_apitap_state") {
+                            let present = if snap.own_state_wm.is_some() {
+                                json!("true")
+                            } else {
+                                Value::Null
+                            };
+                            let wm = snap.own_state_wm.map(Value::String).unwrap_or(Value::Null);
+                            let cur = snap.own_state_cursor.map(Value::String).unwrap_or(Value::Null);
+                            let mode = if present == "true" { json!("append") } else { Value::Null };
+                            let sib = json!(if snap.siblings { "true" } else { "false" });
+                            let resp = json!({
+                                "jobComplete": true,
+                                "jobReference": {"jobId": "j_state", "location": "US"},
+                                "totalRows": "1",
+                                "rows": [{"f": [{"v": present}, {"v": wm}, {"v": cur}, {"v": mode}, {"v": sib}]}]
+                            });
+                            write_http_response(&mut sock, "200 OK", "", &resp.to_string()).await;
+                        } else {
+                            assert!(
+                                sql.contains("COUNT(*)") && sql.contains("MAX("),
+                                "must query COUNT(*) and MAX(cursor) in ONE query: {sql}"
+                            );
+                            let max_v = if sql.contains("`null_cur`") {
+                                snap.max_by_cursor.get("null_cur").cloned().flatten()
+                            } else {
+                                snap.max_by_cursor.get("id").cloned().flatten()
+                            };
+                            let resp = json!({
+                                "jobComplete": true,
+                                "jobReference": {"jobId": "j_cm", "location": "US"},
+                                "totalRows": "1",
+                                "rows": [{"f": [
+                                    {"v": snap.row_count.to_string()},
+                                    {"v": max_v.map(Value::String).unwrap_or(Value::Null)},
+                                ]}]
+                            });
+                            write_http_response(&mut sock, "200 OK", "", &resp.to_string()).await;
+                        }
+                    } else {
+                        write_http_response(&mut sock, "404 Not Found", "", "{}").await;
+                    }
+                });
+            }
+        });
+
+        let mk_plan = |cursor: &str| TablePlan {
+            engine: "postgres",
+            cols: vec![
+                ColumnPlan {
+                    name: "id".into(),
+                    nullable: false,
+                    int_pk: true,
+                    native_ddl: Some("bigint".into()),
+                    udt: "int8".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+                ColumnPlan {
+                    name: "null_cur".into(),
+                    nullable: true,
+                    int_pk: false,
+                    native_ddl: Some("bigint".into()),
+                    udt: "int8".into(),
+                    precision: None,
+                    scale: None,
+                    base: None,
+                },
+            ],
+            cursor: Some(cursor.into()),
+            pk_cols: vec!["id".into()],
+            cursor_col: None,
+            pg_rel: None,
+        };
+
+        // Case 1: Empty table (row_count == 0, MAX == NULL) -> full read (watermark = None).
+        {
+            let mut sink = append_test_sink(base.clone());
+            let mut plan = mk_plan("null_cur");
+            let ds = sink
+                .dest_state(&mut plan, Mode::Append, "null_cur", "src1")
+                .await
+                .unwrap();
+            assert!(ds.exists && ds.watermark.is_none());
+            assert_eq!(query_count.load(Ordering::SeqCst), 1, "must use single COUNT(*)+MAX query");
+        }
+
+        // Case 2: Non-empty + own_state exists + MAX(cursor) == NULL -> MUST use own_state!
+        {
+            let mut g = st.lock().unwrap();
+            g.has_state_table = true;
+            g.own_state_wm = Some("77".into());
+            g.own_state_cursor = Some("null_cur".into());
+            g.siblings = false;
+            g.row_count = 5;
+            drop(g);
+            let mut sink = append_test_sink(base.clone());
+            let mut plan = mk_plan("null_cur");
+            let ds = sink
+                .dest_state(&mut plan, Mode::Append, "null_cur", "src1")
+                .await
+                .unwrap();
+            assert!(ds.exists);
+            assert_eq!(ds.watermark.as_deref(), Some("77"));
+        }
+
+        // Case 3: Non-empty + no own_state + sibling sources -> existing fan-in error!
+        {
+            let mut g = st.lock().unwrap();
+            g.has_state_table = true;
+            g.own_state_wm = None;
+            g.own_state_cursor = None;
+            g.siblings = true;
+            g.row_count = 5;
+            drop(g);
+            let mut sink = append_test_sink(base.clone());
+            let mut plan = mk_plan("null_cur");
+            let err = sink
+                .dest_state(&mut plan, Mode::Append, "null_cur", "src1")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("fan-in"), "got: {err}");
+        }
+
+        // Case 4: Non-empty + neither own_state nor siblings + MAX == NULL + Append -> null_cursor_refusal!
+        {
+            let mut g = st.lock().unwrap();
+            g.has_state_table = false;
+            g.own_state_wm = None;
+            g.siblings = false;
+            g.row_count = 5;
+            drop(g);
+            let mut sink = append_test_sink(base.clone());
+            let mut plan = mk_plan("null_cur");
+            let err = sink
+                .dest_state(&mut plan, Mode::Append, "null_cur", "src1")
+                .await
+                .unwrap_err();
+            let expected = crate::sink::postgres::null_cursor_refusal("orders", "null_cur").to_string();
+            assert_eq!(err.to_string(), expected);
+        }
+
+        // Case 5: Changing cursor column to non-NULL `id` after refusal succeeds cleanly.
+        {
+            let mut sink = append_test_sink(base);
+            let mut plan = mk_plan("id");
+            let ds = sink
+                .dest_state(&mut plan, Mode::Append, "id", "src1")
+                .await
+                .unwrap();
+            assert!(ds.exists);
+            assert_eq!(ds.watermark.as_deref(), Some("42"));
+        }
+
+        srv.abort();
+    }
+
 }
 
 #[cfg(test)]
@@ -9566,5 +9803,4 @@ mod col_rejection_tests {
             srv.abort();
         });
     }
-
 }

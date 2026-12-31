@@ -1195,6 +1195,46 @@ fn raw_scalar(body: &str) -> String {
     body.strip_suffix('\n').unwrap_or(body).to_string()
 }
 
+/// B357: Query `max(col)` in `TabSeparatedRaw` while unambiguously distinguishing
+/// SQL `NULL` (`"0"`) from a literal String `"\N"` (`"1\t\\N"`).
+fn max_cursor_sql(col: &str, table: &str, suffix: &str) -> String {
+    let c = ch_ident(col);
+    format!(
+        "SELECT if(isNull(max({c})), '0', concat('1\\t', toString(max({c})))) \
+         FROM {table}{suffix} FORMAT TabSeparatedRaw"
+    )
+}
+
+/// Parse the response of [`max_cursor_sql`]: `"0"` -> `None` (SQL NULL),
+/// `"1\t<val>"` -> `Some(<val>)` (preserving literal `"\N"` and spaces).
+fn parse_max_cursor_raw(body: &str) -> Result<Option<String>> {
+    let raw = raw_scalar(body);
+    if raw == "0" || raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(val) = raw.strip_prefix("1\t") {
+        return Ok(Some(val.to_string()));
+    }
+    Err(Error::Transfer(format!(
+        "clickhouse: max(cursor): unexpected response {:?}",
+        super::char_excerpt(&raw, 80)
+    )))
+}
+
+/// B357: Legacy ClickHouse `_apitap_state` cursor-lane rows written before
+/// `isNull(max(...))` stored literal `"\N"` when a `Nullable` cursor was NULL
+/// in every row. Treat such a row as absent (`None`) BEFORE `naming::cursor_watermark`
+/// checks `cursor_col`, so old `"\N"` rows neither win as text nor block switching
+/// to another cursor column.
+fn strip_legacy_null_ch_state_row(
+    row: Option<crate::naming::StateRow>,
+) -> Option<crate::naming::StateRow> {
+    match row {
+        Some(r) if !r.is_cdc() && r.watermark.as_deref() == Some("\\N") => None,
+        other => other,
+    }
+}
+
 /// One number from a ClickHouse answer. A body that is not a number is a
 /// damaged answer and fails the run; every count used to default to 0, and a
 /// 0 means "nothing staged", "no such table" or "no lease" (MASTER M-31).
@@ -2719,12 +2759,12 @@ impl crate::sink::Sink for ChSink {
         let state_wm = crate::naming::cursor_watermark(
             &self.final_bare,
             cursor,
-            state_row_of(
+            strip_legacy_null_ch_state_row(state_row_of(
                 &self
                     .ch
                     .exec(&state_read_sql(&self.final_bare, source_id))
                     .await?,
-            )?,
+            )?),
         )?;
         let n: u64 = self
             .ch
@@ -2741,18 +2781,12 @@ impl crate::sink::Sink for ChSink {
                 watermark: None,
             });
         }
-        let data_wm = {
-            Some(
-                self.ch
-                    .exec(&format!(
-                        "SELECT toString(max({})) FROM {} FORMAT TabSeparatedRaw",
-                        ch_ident(cursor),
-                        self.final_t
-                    ))
-                    .await
-                    .map(|b| raw_scalar(&b))?,
-            )
-        };
+        let data_wm = parse_max_cursor_raw(
+            &self
+                .ch
+                .exec(&max_cursor_sql(cursor, &self.final_t, ""))
+                .await?,
+        )?;
         // ClickHouse can't update the state row atomically with the ATTACH, so a
         // crash can leave the state one run behind. The effective watermark is the
         // GREATEST of state and data: a stale-low state row then merely re-reads a
@@ -2761,8 +2795,10 @@ impl crate::sink::Sink for ChSink {
             let n: u64 = self
                 .ch
                 .exec(&format!(
-                    "SELECT count() FROM `_apitap_state` FINAL WHERE dest_table = '{}'",
-                    ch_str(&self.final_bare)
+                    "SELECT count() FROM `_apitap_state` FINAL \
+                     WHERE dest_table = '{}' AND source_id != '{}'",
+                    ch_str(&self.final_bare),
+                    ch_str(source_id)
                 ))
                 .await?
                 .trim()
@@ -2772,6 +2808,14 @@ impl crate::sink::Sink for ChSink {
         } else {
             false
         };
+        // B357: Non-empty table, no own_state, no siblings, and NULL cursor in every row:
+        // refuse Append uniformly (matching Postgres, MySQL, Iceberg, BigQuery).
+        if mode == Mode::Append && state_wm.is_none() && !siblings && data_wm.is_none() {
+            return Err(crate::sink::postgres::null_cursor_refusal(
+                &self.final_bare,
+                cursor,
+            ));
+        }
         let watermark = crate::plan::resolve_watermark(
             state_wm,
             data_wm,
@@ -2928,17 +2972,15 @@ impl ChSink {
             None
         } else {
             match &self.cursor_col {
-                Some(c) => Some(
-                    crate::shutdown::race_exit(self.ch.exec(&format!(
-                        "SELECT toString(max({})) FROM {}{} FORMAT TabSeparatedRaw",
-                        ch_ident(c),
-                        self.staging_t,
-                        self.consistent_read()
+                Some(c) => parse_max_cursor_raw(
+                    &crate::shutdown::race_exit(self.ch.exec(&max_cursor_sql(
+                        c,
+                        &self.staging_t,
+                        self.consistent_read(),
                     )))
                     .await
-                    .map_err(|()| crate::pipeline::bootstrap_exit_error())?
-                    .map(|b| raw_scalar(&b))?,
-                ),
+                    .map_err(|()| crate::pipeline::bootstrap_exit_error())??,
+                )?,
                 None => None,
             }
         };
@@ -5815,6 +5857,200 @@ mod state_mode_tests {
             assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 5);
 
             srv.abort();
+        });
+    }
+
+    #[test]
+    fn b357_clickhouse_all_null_cursor_refusal_literal_bsn_and_legacy_state_row() {
+        use crate::sink::Sink as _;
+
+        // Pure parser checks: SQL NULL ("0") vs literal "\N" ("1\t\N") vs normal values.
+        assert_eq!(parse_max_cursor_raw("0\n").unwrap(), None);
+        assert_eq!(parse_max_cursor_raw("1\t\\N\n").unwrap(), Some("\\N".into()));
+        assert_eq!(parse_max_cursor_raw("1\t42\n").unwrap(), Some("42".into()));
+        assert_eq!(parse_max_cursor_raw("1\t x \n").unwrap(), Some(" x ".into()));
+
+        // Legacy "\N" cursor-lane row in `_apitap_state` is stripped BEFORE cursor_watermark
+        // checks cursor_col, while CDC rows and normal cursor rows are preserved.
+        let legacy_row = state_row_of("\\\\N\told_cur\tappend\n").unwrap();
+        assert_eq!(
+            legacy_row.as_ref().and_then(|r| r.watermark.as_deref()),
+            Some("\\N")
+        );
+        assert!(strip_legacy_null_ch_state_row(legacy_row).is_none());
+        let normal_row = state_row_of("123\told_cur\tappend\n").unwrap();
+        assert!(strip_legacy_null_ch_state_row(normal_row).is_some());
+        let cdc_row = state_row_of("\\\\N\t_lsn\tlog_based\n").unwrap();
+        assert!(strip_legacy_null_ch_state_row(cdc_row).is_some());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            #[derive(Clone)]
+            struct ChB357Mock {
+                state_body: String,
+                dest_count: u64,
+                max_by_col: std::collections::HashMap<String, String>,
+                sibling_count: u64,
+            }
+            let st = std::sync::Arc::new(std::sync::Mutex::new(ChB357Mock {
+                state_body: String::new(),
+                dest_count: 5,
+                max_by_col: std::collections::HashMap::from([
+                    ("null_cur".into(), "0\n".into()),
+                    ("lit_bsn".into(), "1\t\\N\n".into()),
+                    ("id".into(), "1\t99\n".into()),
+                ]),
+                sibling_count: 0,
+            }));
+            let st_srv = st.clone();
+            let (url, seen) = spawn_mock_ch(move |sql| {
+                let snap = st_srv.lock().unwrap().clone();
+                if sql.contains("FROM system.tables") && sql.contains("SELECT count()") {
+                    (200, "1\n".into())
+                } else if sql.contains("FROM system.columns") {
+                    (200, "id\tInt64\nnull_cur\tNullable(Int64)\nlit_bsn\tString\n".into())
+                } else if sql.contains("FROM system.tables") {
+                    (200, "\tid\tid\tMergeTree\tMergeTree ORDER BY id\n".into())
+                } else if sql.contains("SELECT watermark, cursor_col, mode FROM `_apitap_state`") {
+                    (200, snap.state_body)
+                } else if sql.contains("FROM `_apitap_state` FINAL") && sql.contains("SELECT count()") {
+                    (200, format!("{}\n", snap.sibling_count))
+                } else if sql.contains("isNull(max(") {
+                    if sql.contains("`null_cur`") {
+                        (200, snap.max_by_col["null_cur"].clone())
+                    } else if sql.contains("`lit_bsn`") {
+                        (200, snap.max_by_col["lit_bsn"].clone())
+                    } else {
+                        (200, snap.max_by_col["id"].clone())
+                    }
+                } else if sql.contains("SELECT count() FROM ") {
+                    (200, format!("{}\n", snap.dest_count))
+                } else {
+                    (200, String::new())
+                }
+            })
+            .await;
+
+            let mk_plan = |cursor: &str| crate::plan::TablePlan {
+                engine: "postgres",
+                cols: vec![
+                    crate::plan::ColumnPlan {
+                        name: "id".into(),
+                        nullable: false,
+                        int_pk: true,
+                        native_ddl: Some("bigint".into()),
+                        udt: "int8".into(),
+                        precision: None,
+                        scale: None,
+                        base: None,
+                    },
+                    crate::plan::ColumnPlan {
+                        name: "null_cur".into(),
+                        nullable: true,
+                        int_pk: false,
+                        native_ddl: Some("bigint".into()),
+                        udt: "int8".into(),
+                        precision: None,
+                        scale: None,
+                        base: None,
+                    },
+                    crate::plan::ColumnPlan {
+                        name: "lit_bsn".into(),
+                        nullable: false,
+                        int_pk: false,
+                        native_ddl: Some("text".into()),
+                        udt: "text".into(),
+                        precision: None,
+                        scale: None,
+                        base: None,
+                    },
+                ],
+                cursor: Some(cursor.into()),
+                pk_cols: vec!["id".into()],
+                cursor_col: None,
+                pg_rel: None,
+            };
+
+            // 1. Nullable all-NULL non-empty table -> null_cursor_refusal.
+            {
+                let mut s = make_test_sink(&url, ChDdl::default(), false);
+                let mut plan = mk_plan("null_cur");
+                let err = s
+                    .dest_state(&mut plan, crate::Mode::Append, "null_cur", "src1")
+                    .await
+                    .unwrap_err();
+                let expected =
+                    crate::sink::postgres::null_cursor_refusal("empty_tbl", "null_cur").to_string();
+                assert_eq!(err.to_string(), expected);
+            }
+
+            // 2. Literal String "\N" is preserved as Some("\\N"), NOT treated as NULL.
+            {
+                let mut s = make_test_sink(&url, ChDdl::default(), false);
+                let mut plan = mk_plan("lit_bsn");
+                let ds = s
+                    .dest_state(&mut plan, crate::Mode::Append, "lit_bsn", "src1")
+                    .await
+                    .unwrap();
+                assert_eq!(ds.watermark.as_deref(), Some("\\N"));
+            }
+
+            // 3. Legacy "\N" state row for `null_cur` in `_apitap_state`:
+            //    (a) on `null_cur` -> treated as absent -> null_cursor_refusal (does not win as text "\N").
+            //    (b) switching cursor to `id` -> succeeds cleanly without "the state row tracks cursor 'null_cur'"!
+            {
+                st.lock().unwrap().state_body = "\\\\N\tnull_cur\tappend\n".into();
+                let mut s_same = make_test_sink(&url, ChDdl::default(), false);
+                let mut plan_same = mk_plan("null_cur");
+                let err = s_same
+                    .dest_state(&mut plan_same, crate::Mode::Append, "null_cur", "src1")
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("NULL 'null_cur'"), "{err}");
+
+                let mut s_switch = make_test_sink(&url, ChDdl::default(), false);
+                let mut plan_switch = mk_plan("id");
+                let ds = s_switch
+                    .dest_state(&mut plan_switch, crate::Mode::Append, "id", "src1")
+                    .await
+                    .unwrap();
+                assert_eq!(ds.watermark.as_deref(), Some("99"));
+            }
+
+            // 4. Empty table still full-reads (watermark = None) even with legacy state row.
+            {
+                st.lock().unwrap().dest_count = 0;
+                let mut s = make_test_sink(&url, ChDdl::default(), false);
+                let mut plan = mk_plan("null_cur");
+                let ds = s
+                    .dest_state(&mut plan, crate::Mode::Append, "null_cur", "src1")
+                    .await
+                    .unwrap();
+                assert!(ds.exists && ds.watermark.is_none());
+            }
+
+            // 5. finalize() staged_wm: when staging's max(null_cur) is SQL NULL ("0"),
+            //    write_state MUST NOT insert into `_apitap_state`.
+            {
+                seen.lock().unwrap().clear();
+                let mut s = make_test_sink(&url, ChDdl::default(), false);
+                s.cursor_col = Some("null_cur".into());
+                s.source_id = Some("src1".into());
+                s.mode_str = "append";
+                s.finalize(5, crate::Mode::Append).await.unwrap();
+                let sqls = seen.lock().unwrap().clone();
+                assert!(
+                    sqls.iter().any(|q| q.contains("isNull(max(`null_cur`))")),
+                    "finalize must use isNull(max(...)): {sqls:?}"
+                );
+                assert!(
+                    !sqls.iter().any(|q| q.contains("INSERT INTO `_apitap_state`")),
+                    "all-NULL staged_wm must skip write_state: {sqls:?}"
+                );
+            }
         });
     }
 }
