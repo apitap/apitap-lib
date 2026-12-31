@@ -1950,10 +1950,30 @@ pub(crate) fn evict_warm_snapshot(url: &str) -> usize {
     n
 }
 
+/// Total wall-clock budget for closing all `shared_pools` (`PgPool`) and
+/// `warm_snap_pool` (`PgConnection`) entries owned by a finished `run_sloted`
+/// scope before dropping its runtime (B393). Prevents a still-borrowed
+/// `PgPool` connection or stalled network close from wedging a finished group
+/// and burning the SIGTERM shutdown budget.
+pub(crate) const SCOPE_PG_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Remove and cleanly close all `shared_pools` (`PgPool::close().await`) and
 /// `warm_snap_pool` (`PgConnection::close().await`) entries owned by `scope_id`
-/// inside that scope's live runtime (B393 pre-shutdown teardown).
+/// inside that scope's live runtime (B393 pre-shutdown teardown), bounded by
+/// [`SCOPE_PG_CLOSE_TIMEOUT`] total across all entries.
+#[allow(dead_code)]
 pub(crate) async fn close_scope(scope_id: u64) {
+    close_scope_with_timeout(scope_id, SCOPE_PG_CLOSE_TIMEOUT).await;
+}
+
+/// Implementation of [`close_scope`] with a single total timeout across all
+/// `PgPool` and `PgConnection` closes for `scope_id`.
+///
+/// Every entry for `scope_id` is removed synchronously from `shared_pools`,
+/// `shared_pools_last_used`, and `warm_snap_pool` BEFORE awaiting any close,
+/// so even if the timeout fires zero entries remain in the global maps and any
+/// remaining unclosed handles are dropped cleanly when the timed future drops.
+pub(crate) async fn close_scope_with_timeout(scope_id: u64, timeout: std::time::Duration) {
     use sqlx::Connection as _;
     let mut pools: Vec<PgPool> = Vec::new();
     if let Ok(mut g) = PgSource::shared_pools().lock() {
@@ -1984,12 +2004,18 @@ pub(crate) async fn close_scope(scope_id: u64) {
             }
         }
     }
-    for pool in pools {
-        pool.close().await;
+    if pools.is_empty() && snaps.is_empty() {
+        return;
     }
-    for conn in snaps {
-        let _ = conn.close().await;
-    }
+    let _ = tokio::time::timeout(timeout, async move {
+        for pool in pools {
+            pool.close().await;
+        }
+        for conn in snaps {
+            let _ = conn.close().await;
+        }
+    })
+    .await;
 }
 
 /// Synchronous fallback eviction for `scope_id` (used only if a group panicked

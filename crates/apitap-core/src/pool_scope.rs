@@ -76,15 +76,31 @@ impl Drop for RuntimePoolScopeGuard {
 /// Cleanly remove and close every pooled client and connection owned by
 /// `scope_id` inside that group's live Tokio runtime, BEFORE `drop(rt)`.
 ///
-/// Refuses to tear down [`GLOBAL_POOL_SCOPE`] (`0`).
+/// Async PostgreSQL pool/connection closes share a single 2-second total
+/// budget ([`crate::source::postgres::SCOPE_PG_CLOSE_TIMEOUT`]) so a
+/// still-borrowed connection or stalled network close can never wedge a
+/// finished slot group. Refuses to tear down [`GLOBAL_POOL_SCOPE`] (`0`).
 pub(crate) async fn close_runtime_pool_scope(scope_id: u64) {
+    close_runtime_pool_scope_with_timeout(
+        scope_id,
+        crate::source::postgres::SCOPE_PG_CLOSE_TIMEOUT,
+    )
+    .await;
+}
+
+/// Implementation of [`close_runtime_pool_scope`] with an explicit total
+/// timeout for async PostgreSQL pool/connection closes.
+pub(crate) async fn close_runtime_pool_scope_with_timeout(
+    scope_id: u64,
+    pg_close_timeout: std::time::Duration,
+) {
     if scope_id == GLOBAL_POOL_SCOPE {
         return;
     }
     crate::http::close_scope(scope_id);
     crate::wire::walsender::Walsender::evict_read_pooled_scope(scope_id);
-    crate::source::postgres::close_scope(scope_id).await;
     crate::sink::s3::evict_s3_fast_pool_scope(scope_id);
+    crate::source::postgres::close_scope_with_timeout(scope_id, pg_close_timeout).await;
     // Give hyper / sqlx background tasks one poll inside this live runtime to
     // observe cancellation and close sockets cleanly before `drop(rt)`.
     tokio::task::yield_now().await;
@@ -300,6 +316,13 @@ mod tests {
                                     }
                                     if hdr[0] == b'X' {
                                         return;
+                                    }
+                                    if hdr[0] == b'S' {
+                                        let rfq: &[u8] = &[b'Z', 0, 0, 0, 5, b'I'];
+                                        if sock.write_all(rfq).await.is_err() {
+                                            return;
+                                        }
+                                        continue;
                                     }
                                     // Queries containing `SELECT_WAIT` delay the
                                     // reply so `read_exact` deterministically
@@ -908,5 +931,134 @@ mod tests {
             err.contains("being shutdown") || err.contains("shutdown"),
             "expected Tokio runtime shutdown error, got: {err}"
         );
+    }
+
+    /// B393 timeout guard: when a scoped `PgPool` still has a borrowed
+    /// connection (`pool.close().await` would otherwise wait indefinitely),
+    /// `close_runtime_pool_scope_with_timeout(scope_id, 150ms)` MUST:
+    /// 1. Synchronously remove ALL pools for `scope_id` from `shared_pools`
+    ///    and evict `http::SHARED` + `walsender::read_idle_pool`.
+    /// 2. Return cleanly within `< 1s` (bounded by the single total timeout).
+    /// 3. Allow the simulated `run_sloted` group thread to deliver its outcome
+    ///    via `tx.send(res)` promptly without wedging shutdown.
+    #[test]
+    fn b393_close_scope_timeout_bounds_stalled_pg_pool_and_delivers_group_result() {
+        let (pg_port, stop_pg, pg_handle) = spawn_mock_pg_server();
+        let scope_id = next_runtime_pool_scope();
+        let pg_url = format!("postgres://u@127.0.0.1:{pg_port}/d?sslmode=disable");
+        let pg_url_second = format!(
+            "postgres://u@127.0.0.1:{pg_port}/b393_second_{scope_id}?sslmode=disable"
+        );
+
+        let (tx, rx) = mpsc::sync_channel::<std::result::Result<u64, String>>(1);
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _scope_guard = RuntimePoolScopeGuard::enter(scope_id);
+            let res: std::result::Result<u64, String> = rt.block_on(async {
+                // Populate HTTP, Walsender, and TWO PgPools in this scope:
+                // one with an actively borrowed connection (stalls `pool.close()`),
+                // and a second lazy pool to verify the single total timeout covers all.
+                let _http = crate::http::client_cached_for_test();
+                assert!(crate::http::has_cached_scope_for_test(scope_id));
+
+                let (ws, _) =
+                    crate::wire::walsender::Walsender::connect_read_pooled(&pg_url)
+                        .await
+                        .expect("connect mock walsender");
+                ws.return_read_pooled(&pg_url);
+                assert_eq!(
+                    crate::wire::walsender::Walsender::read_pooled_count_for_scope_for_test(scope_id),
+                    1
+                );
+
+                let pool_stalled = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .test_before_acquire(false)
+                    .connect(&pg_url)
+                    .await
+                    .expect("connect mock sqlx PgPool");
+                // Hold the sole connection so `pool_stalled.close().await` blocks forever.
+                let borrowed = pool_stalled
+                    .acquire()
+                    .await
+                    .expect("borrow connection from mock PgPool");
+                crate::source::postgres::insert_shared_pool_for_test(
+                    &pg_url,
+                    pool_stalled.clone(),
+                );
+
+                let pool_second = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_lazy(&pg_url_second)
+                    .unwrap();
+                crate::source::postgres::insert_shared_pool_for_test(
+                    &pg_url_second,
+                    pool_second,
+                );
+                assert_eq!(
+                    crate::source::postgres::shared_pool_count_for_scope_for_test(scope_id),
+                    2
+                );
+
+                let t0 = std::time::Instant::now();
+                close_runtime_pool_scope_with_timeout(
+                    scope_id,
+                    std::time::Duration::from_millis(150),
+                )
+                .await;
+                let close_elapsed = t0.elapsed();
+
+                assert!(
+                    close_elapsed >= std::time::Duration::from_millis(100),
+                    "expected close to wait for borrowed conn until timeout, took {close_elapsed:?}"
+                );
+                assert!(
+                    close_elapsed < std::time::Duration::from_secs(1),
+                    "close_runtime_pool_scope_with_timeout must bound stalled PgPool::close, took {close_elapsed:?}"
+                );
+                assert_eq!(
+                    crate::source::postgres::shared_pool_count_for_scope_for_test(scope_id),
+                    0,
+                    "all PgPools for scope_id must be removed synchronously even on timeout"
+                );
+                assert!(
+                    pool_stalled.is_closed(),
+                    "pool_stalled.close() must have been initiated before timeout"
+                );
+                assert!(
+                    !crate::http::has_cached_scope_for_test(scope_id),
+                    "http::SHARED entry must be evicted"
+                );
+                assert_eq!(
+                    crate::wire::walsender::Walsender::read_pooled_count_for_scope_for_test(scope_id),
+                    0,
+                    "walsender::read_idle_pool entry must be evicted"
+                );
+
+                drop(borrowed);
+                drop(pool_stalled);
+                Ok(42)
+            });
+            drop(_scope_guard);
+            drop(rt);
+            let _ = tx.send(res);
+        });
+
+        let delivered = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("group thread must deliver tx.send(res) promptly");
+        assert_eq!(delivered, Ok(42));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "full simulated group teardown + tx.send(res) must finish in < 1s, took {:?}",
+            started.elapsed()
+        );
+        handle.join().expect("group thread joined cleanly");
+        let _ = stop_pg.send(());
+        let _ = pg_handle.join();
     }
 }
