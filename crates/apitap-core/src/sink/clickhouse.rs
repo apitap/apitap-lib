@@ -1230,7 +1230,7 @@ fn strip_legacy_null_ch_state_row(
     row: Option<crate::naming::StateRow>,
 ) -> Option<crate::naming::StateRow> {
     match row {
-        Some(r) if !r.is_cdc() && r.watermark.as_deref() == Some("\\N") => None,
+        Some(r) if !r.is_cdc() && r.watermark() == Some("\\N") => None,
         other => other,
     }
 }

@@ -339,18 +339,24 @@ impl B399SentinelBackend for PoolSentinelBackend {
             .conn
             .as_mut()
             .ok_or_else(|| "no sentinel conn".to_string())?;
-        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut **conn)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::raw_sql("START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT")
-            .execute(&mut **conn)
-            .await
-            .map_err(|e| e.to_string())?;
-        let row = sqlx::raw_sql("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
-            .fetch_one(&mut **conn)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::Executor::execute(
+            &mut **conn,
+            sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::Executor::execute(
+            &mut **conn,
+            sqlx::raw_sql("START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let row = sqlx::Executor::fetch_one(
+            &mut **conn,
+            sqlx::raw_sql("SELECT CAST(CONNECTION_ID() AS UNSIGNED)"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         row.try_get::<u64, _>(0)
             .ok()
             .or_else(|| {
@@ -369,8 +375,7 @@ impl B399SentinelBackend for PoolSentinelBackend {
             .conn
             .as_mut()
             .ok_or_else(|| "no sentinel conn".to_string())?;
-        let rows = sqlx::raw_sql(sql)
-            .fetch_all(&mut **conn)
+        let rows = sqlx::Executor::fetch_all(&mut **conn, sqlx::raw_sql(sql))
             .await
             .map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(rows.len());
@@ -405,8 +410,7 @@ impl B399SentinelBackend for PoolSentinelBackend {
             .conn
             .as_mut()
             .ok_or_else(|| "no sentinel conn".to_string())?;
-        let rows = sqlx::raw_sql("SHOW WARNINGS")
-            .fetch_all(&mut **conn)
+        let rows = sqlx::Executor::fetch_all(&mut **conn, sqlx::raw_sql("SHOW WARNINGS"))
             .await
             .map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(rows.len());
@@ -420,7 +424,10 @@ impl B399SentinelBackend for PoolSentinelBackend {
 
     async fn finish_sentinel_tx(&mut self) {
         if let Some(conn) = self.conn.as_mut() {
-            if sqlx::raw_sql("ROLLBACK").execute(&mut **conn).await.is_ok() {
+            if sqlx::Executor::execute(&mut **conn, sqlx::raw_sql("ROLLBACK"))
+                .await
+                .is_ok()
+            {
                 // Cleanly rolled back: drop PoolConnection without close_on_drop
                 // so it returns to the pool for reuse.
                 let _ = self.conn.take();
