@@ -1164,7 +1164,7 @@ mod tests {
                                         if req_body.contains("CURRENT_TIMESTAMP") {
                                             r#"{"jobComplete":true,"jobReference":{"jobId":"j_now","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"2026-12-31T10:00:00.000000Z"}]}]}"#
                                         } else {
-                                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_state","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"1000"},{"v":null},{"v":"log_based"},{"v":"2026-12-31 10:00:00.000000+00"}]}]}"#
+                                            r#"{"jobComplete":true,"jobReference":{"jobId":"j_state","location":"US"},"totalRows":"1","rows":[{"f":[{"v":"1000"},{"v":"_lsn"},{"v":"log_based"},{"v":"2026-12-31 10:00:00.000000+00"}]}]}"#
                                         }
                                     } else if req_line.starts_with("POST /projects/proj/jobs") {
                                         r#"{"jobReference":{"jobId":"j_bq_cdc","location":"US"},"status":{"state":"DONE"}}"#
