@@ -395,9 +395,13 @@ pub(crate) async fn wait_for_mysql_bootstrap_visibility<B: MysqlB388ProbeBackend
     }
 
     let budget = if settings.semi_sync_timeout_ms <= B388_SEMI_SYNC_MAX_WAIT_TIMEOUT_MS {
+        // MySQL `ordered_commit` (binlog.cc) holds `LOCK_commit` during `AFTER_SYNC`, so a
+        // second already-flushed group-commit batch can queue behind `LOCK_commit` and start
+        // a fresh full `rpl_semi_sync_*_timeout` wait once the first batch finishes.
         std::time::Duration::from_millis(
             settings
                 .semi_sync_timeout_ms
+                .saturating_mul(2)
                 .saturating_add(B388_SEMI_SYNC_BUDGET_MARGIN_MS),
         )
     } else {
@@ -409,17 +413,25 @@ pub(crate) async fn wait_for_mysql_bootstrap_visibility<B: MysqlB388ProbeBackend
         if backend.is_cancelled() {
             return Err(backend.cancel_error());
         }
-        let wait_sessions = backend.query_wait_sessions().await?;
+        let mut wait_sessions = backend.query_wait_sessions().await?;
         if wait_sessions == 0 {
-            // Brief settle pause so ha_commit_low() finishes after semi-sync ACK.
+            // Brief settle pause so ha_commit_low() finishes after semi-sync ACK, then
+            // re-read once to catch a queued second group-commit batch entering AFTER_SYNC.
             b388_sleep_cancellable(backend, B388_POST_ZERO_SETTLE).await?;
-            return Ok(());
+            if backend.is_cancelled() {
+                return Err(backend.cancel_error());
+            }
+            wait_sessions = backend.query_wait_sessions().await?;
+            if wait_sessions == 0 {
+                return Ok(());
+            }
+            poll_interval = B388_SLEEP_SLICE;
         }
         let elapsed = backend.elapsed();
         if elapsed >= budget {
             if settings.semi_sync_timeout_ms <= B388_SEMI_SYNC_MAX_WAIT_TIMEOUT_MS {
-                // Any transaction already in AFTER_SYNC at master_position has
-                // either received ACK or timed out and committed locally.
+                // Any transaction already in AFTER_SYNC (or queued behind LOCK_commit) at
+                // master_position has either received ACK or timed out and committed locally.
                 return Ok(());
             }
             return Err(Error::Transfer(format!(
@@ -1127,17 +1139,36 @@ mod tests {
                 semi_sync_timeout_ms: 10_000,
                 sync_delay_us: 0,
             },
-            &[2, 1, 0],
+            &[2, 1, 0, 0],
             None,
         );
         wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
-        // 1000ms initial + 50ms poll1 + 100ms poll2 + 250ms post-zero settle = 1400ms.
-        assert_eq!(mock.polls(), 3);
+        // 1000ms initial + 50ms poll1 + 100ms poll2 + 250ms post-zero settle + confirm-zero poll = 1400ms.
+        assert_eq!(mock.polls(), 4);
         assert_eq!(mock.elapsed(), std::time::Duration::from_millis(1_400));
     }
 
     #[tokio::test]
-    async fn b388_semi_sync_on_10s_timeout_waits_full_12s_then_proceeds() {
+    async fn b388_semi_sync_on_two_consecutive_batches_rechecks_after_250ms() {
+        // First group clears (0), 250ms later a queued second group enters AFTER_SYNC (1),
+        // then clears (0) and confirms 0 after another 250ms settle.
+        let mock = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: true,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 0,
+            },
+            &[1, 0, 1, 0, 0],
+            None,
+        );
+        wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
+        assert_eq!(mock.polls(), 5);
+        // 1000ms initial + 50ms (1->0) + 250ms settle (re-read sees 1) + 50ms (1->0) + 250ms settle (re-read sees 0) = 1600ms.
+        assert_eq!(mock.elapsed(), std::time::Duration::from_millis(1_600));
+    }
+
+    #[tokio::test]
+    async fn b388_semi_sync_on_10s_timeout_waits_full_22s_then_proceeds() {
         let mock = MockB388Backend::new(
             mysource::MysqlB388Settings {
                 semi_sync_active: true,
@@ -1148,7 +1179,7 @@ mod tests {
             None,
         );
         wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
-        assert_eq!(mock.elapsed(), std::time::Duration::from_secs(12));
+        assert_eq!(mock.elapsed(), std::time::Duration::from_secs(22));
         assert!(mock.polls() > 1);
     }
 
