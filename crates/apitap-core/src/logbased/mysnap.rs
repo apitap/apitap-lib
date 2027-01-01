@@ -256,6 +256,242 @@ pub(crate) async fn capture_bootstrap_marker(
     })
 }
 
+const B399_SENTINEL_MAX_ATTEMPTS: usize = 8;
+const B399_SENTINEL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
+const B399_SENTINEL_MIN_SQL_BYTES: usize = 1024;
+
+static B399_SENTINEL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_b399_sentinel_nonce() -> String {
+    let seq = B399_SENTINEL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("b399_{pid}_{nanos}_{seq}_")
+}
+
+/// Build the padded `information_schema.INNODB_TRX` sentinel query.
+///
+/// The unique `nonce` sits at the front of the string literal so it is always
+/// preserved inside `trx_query`, while padding brings the total SQL length to
+/// at least `1024` bytes (`TRX_I_S_TRX_QUERY_MAX_LEN`) to close MySQL 8.0/8.4's
+/// `is_truncated = false` tail-fragmentation corner case.
+pub(crate) fn build_b399_sentinel_sql(nonce: &str) -> String {
+    const PREFIX: &str = "SELECT '";
+    const SUFFIX: &str = "' AS _sentinel, \
+        CAST(COALESCE(trx_mysql_thread_id, 0) AS UNSIGNED), \
+        CAST(COALESCE(trx_is_read_only, 0) AS SIGNED), \
+        trx_query \
+        FROM information_schema.INNODB_TRX";
+    let base_len = PREFIX.len() + nonce.len() + SUFFIX.len();
+    let pad_len = B399_SENTINEL_MIN_SQL_BYTES.saturating_sub(base_len);
+    let mut sql = String::with_capacity(base_len + pad_len);
+    sql.push_str(PREFIX);
+    sql.push_str(nonce);
+    for _ in 0..pad_len {
+        sql.push('x');
+    }
+    sql.push_str(SUFFIX);
+    sql
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct B399InnodbTrxRow {
+    pub thread_id: u64,
+    pub is_read_only: i64,
+    pub query: Option<String>,
+}
+
+/// Session backend for [`query_fresh_rw_trx_count_with`], enabling fast offline
+/// unit tests of stale-cache rejection, retry backoff, and truncation handling.
+#[async_trait::async_trait]
+pub(crate) trait B399SentinelBackend: Send {
+    async fn start_sentinel_tx(&mut self) -> std::result::Result<u64, String>;
+    async fn query_innodb_trx(
+        &mut self,
+        sql: &str,
+    ) -> std::result::Result<Vec<B399InnodbTrxRow>, String>;
+    async fn show_warnings(&mut self) -> std::result::Result<Vec<String>, String>;
+    async fn finish_sentinel_tx(&mut self);
+    async fn sleep(&mut self, dur: std::time::Duration);
+}
+
+struct PoolSentinelBackend {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::MySql>>,
+}
+
+impl Drop for PoolSentinelBackend {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            // Cancelled or failed without clean ROLLBACK: close instead of
+            // returning a connection with an open read-only transaction to the pool.
+            c.close_on_drop();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl B399SentinelBackend for PoolSentinelBackend {
+    async fn start_sentinel_tx(&mut self) -> std::result::Result<u64, String> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| "no sentinel conn".to_string())?;
+        sqlx::raw_sql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut **conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::raw_sql("START TRANSACTION READ ONLY, WITH CONSISTENT SNAPSHOT")
+            .execute(&mut **conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = sqlx::raw_sql("SELECT CAST(CONNECTION_ID() AS UNSIGNED)")
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        row.try_get::<u64, _>(0)
+            .ok()
+            .or_else(|| {
+                row.try_get::<i64, _>(0)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+            })
+            .ok_or_else(|| "decode CONNECTION_ID()".to_string())
+    }
+
+    async fn query_innodb_trx(
+        &mut self,
+        sql: &str,
+    ) -> std::result::Result<Vec<B399InnodbTrxRow>, String> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| "no sentinel conn".to_string())?;
+        let rows = sqlx::raw_sql(sql)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let thread_id = r
+                .try_get::<u64, _>(1)
+                .ok()
+                .or_else(|| {
+                    r.try_get::<i64, _>(1)
+                        .ok()
+                        .and_then(|v| u64::try_from(v).ok())
+                })
+                .ok_or_else(|| "decode trx_mysql_thread_id".to_string())?;
+            let is_read_only = r
+                .try_get::<i64, _>(2)
+                .ok()
+                .or_else(|| r.try_get::<i32, _>(2).ok().map(i64::from))
+                .or_else(|| r.try_get::<u64, _>(2).ok().map(|v| v as i64))
+                .ok_or_else(|| "decode trx_is_read_only".to_string())?;
+            let query = r.try_get::<Option<String>, _>(3).ok().flatten();
+            out.push(B399InnodbTrxRow {
+                thread_id,
+                is_read_only,
+                query,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn show_warnings(&mut self) -> std::result::Result<Vec<String>, String> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| "no sentinel conn".to_string())?;
+        let rows = sqlx::raw_sql("SHOW WARNINGS")
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if let Some(msg) = r.try_get::<Option<String>, _>(2).ok().flatten() {
+                out.push(msg);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn finish_sentinel_tx(&mut self) {
+        if let Some(conn) = self.conn.as_mut() {
+            if sqlx::raw_sql("ROLLBACK").execute(&mut **conn).await.is_ok() {
+                // Cleanly rolled back: drop PoolConnection without close_on_drop
+                // so it returns to the pool for reuse.
+                let _ = self.conn.take();
+            }
+        }
+    }
+
+    async fn sleep(&mut self, dur: std::time::Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
+/// Probe `information_schema.INNODB_TRX` with an active read-only consistent
+/// snapshot sentinel on the same session so InnoDB's `100ms` cache cannot serve
+/// a stale result (B399). Returns `None` if `INNODB_TRX` is inaccessible, the
+/// sentinel never appears within `B399_SENTINEL_MAX_ATTEMPTS`, or `SHOW WARNINGS`
+/// reports cache truncation — causing `mysnap` to fall back cleanly to normal
+/// binlog drain.
+pub(crate) async fn query_fresh_rw_trx_count_with<B: B399SentinelBackend + ?Sized>(
+    backend: &mut B,
+) -> Option<u64> {
+    let Ok(my_conn_id) = backend.start_sentinel_tx().await else {
+        backend.finish_sentinel_tx().await;
+        return None;
+    };
+    let mut result: Option<u64> = None;
+    for attempt in 0..B399_SENTINEL_MAX_ATTEMPTS {
+        let nonce = next_b399_sentinel_nonce();
+        let sql = build_b399_sentinel_sql(&nonce);
+        let Ok(rows) = backend.query_innodb_trx(&sql).await else {
+            break;
+        };
+        let mut sentinel_seen = false;
+        let mut rw_count: u64 = 0;
+        for row in &rows {
+            if row.thread_id == my_conn_id
+                && row.query.as_deref().is_some_and(|q| q.contains(&nonce))
+            {
+                sentinel_seen = true;
+            } else if row.is_read_only == 0 && row.thread_id != my_conn_id {
+                rw_count = rw_count.saturating_add(1);
+            }
+        }
+        if sentinel_seen {
+            let Ok(warnings) = backend.show_warnings().await else {
+                break;
+            };
+            let truncated = warnings
+                .iter()
+                .any(|msg| msg.to_ascii_lowercase().contains("truncated"));
+            if !truncated {
+                result = Some(rw_count);
+            }
+            break;
+        }
+        if attempt + 1 < B399_SENTINEL_MAX_ATTEMPTS {
+            backend.sleep(B399_SENTINEL_RETRY_DELAY).await;
+        }
+    }
+    backend.finish_sentinel_tx().await;
+    result
+}
+
+async fn query_fresh_rw_trx_count(pool: &MySqlPool) -> Option<u64> {
+    let Ok(conn) = pool.acquire().await else {
+        return None;
+    };
+    let mut backend = PoolSentinelBackend { conn: Some(conn) };
+    query_fresh_rw_trx_count_with(&mut backend).await
+}
+
 async fn quit_wires(wires: Vec<MyWire>) {
     for mut w in wires {
         w.quit().await;
@@ -436,15 +672,14 @@ pub(crate) async fn try_mysql_snapshot_catchup(
         (tid, io_wm, col_types)
     };
 
-    // Probe live table metadata (TABLE_ID, TABLE_ROWS, DATA_LENGTH, rw_trx, server id)
+    // Probe live table metadata (TABLE_ID, TABLE_ROWS, DATA_LENGTH, server id)
     // and live column schema concurrently on the control pool.
     let innodb_name = format!("{db}/{bare}");
-    let meta_fut = sqlx::query_as::<_, (i64, i64, i64, i64, String)>(
+    let meta_fut = sqlx::query_as::<_, (i64, i64, i64, String)>(
         "SELECT \
            CAST(COALESCE((SELECT TABLE_ID FROM information_schema.innodb_tables WHERE NAME = ? LIMIT 1), 0) AS SIGNED), \
            CAST(COALESCE(t.TABLE_ROWS, -1) AS SIGNED), \
            CAST(COALESCE(t.DATA_LENGTH, 0) AS SIGNED), \
-           CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
            CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR) \
          FROM (SELECT 1) AS d \
          LEFT JOIN information_schema.tables AS t \
@@ -469,7 +704,7 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     .fetch_all(pool);
 
     let (meta_res, cols_res) = tokio::join!(meta_fut, cols_fut);
-    let Ok((cur_tid, est_rows, data_len, rw_trx_0, pool_side)) = meta_res else {
+    let Ok((cur_tid, est_rows, data_len, pool_side)) = meta_res else {
         return Ok(None);
     };
     let Ok(col_rows) = cols_res else {
@@ -480,10 +715,16 @@ pub(crate) async fn try_mysql_snapshot_catchup(
         || (cur_tid as u64) != (stored_tid as u64)
         || est_rows < 0
         || (est_rows as u64) > MAX_SNAP_TABLE_ROWS
-        || rw_trx_0 != 0
         || backlog < (data_len.max(0) as u64).max(16 << 20)
         || col_rows.is_empty()
     {
+        return Ok(None);
+    }
+
+    let Some(rw_trx_0) = query_fresh_rw_trx_count(pool).await else {
+        return Ok(None);
+    };
+    if rw_trx_0 != 0 {
         return Ok(None);
     }
 
@@ -557,18 +798,16 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     let wire_url = crate::dialect::mysql::secure_url(src_url);
 
     // Pin 5 consistent InnoDB ReadViews between two quiescence + binlog position checks.
-    let (rw_a_res, pos_a_res) = tokio::join!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0",
-        )
-        .fetch_one(pool),
-        master_position(pool),
-    );
-    let Ok(rw_a) = rw_a_res else {
+    // Capture (file_a, pos_a) strictly FIRST, then verify fresh rw_a == 0 strictly
+    // AFTER master_position() completes (B399).
+    let (file_a, pos_a) = master_position(pool).await?;
+    if pack_pos(&file_a, pos_a) < live {
+        return Ok(None);
+    }
+    let Some(rw_a) = query_fresh_rw_trx_count(pool).await else {
         return Ok(None);
     };
-    let (file_a, pos_a) = pos_a_res?;
-    if rw_a != 0 || pack_pos(&file_a, pos_a) < live {
+    if rw_a != 0 {
         return Ok(None);
     }
 
@@ -603,13 +842,17 @@ pub(crate) async fn try_mysql_snapshot_catchup(
     // (file_b, pos_b) == (file_a, pos_a) && post_cols == my_col_names proves
     // zero RW transactions or ALTERs changed the table between schema read
     // and end_mark. If columns changed, leave the fast path cleanly.
-    let (post_res, pos_b_res, post_cols_res) = tokio::join!(
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT \
-               CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
-               CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
-                              FROM performance_schema.table_io_waits_summary_by_table \
-                              WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+    let Some(rw_b) = query_fresh_rw_trx_count(pool).await else {
+        return Ok(None);
+    };
+    if rw_b != 0 {
+        return Ok(None);
+    }
+    let (io_res, pos_b_res, post_cols_res) = tokio::join!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                           FROM performance_schema.table_io_waits_summary_by_table \
+                           WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
         )
         .bind(db)
         .bind(bare)
@@ -623,14 +866,22 @@ pub(crate) async fn try_mysql_snapshot_catchup(
         .bind(bare)
         .fetch_all(pool),
     );
-    let Ok((rw_b, io_stat_now_i64)) = post_res else {
+    let Ok(io_stat_now_i64) = io_res else {
         return Ok(None);
     };
     let (file_b, pos_b) = pos_b_res?;
     let Ok(post_cols) = post_cols_res else {
         return Ok(None);
     };
-    if !mysnap_post_quiescence_ok(rw_b, &file_a, pos_a, &file_b, pos_b, &my_col_names, &post_cols) {
+    if !mysnap_post_quiescence_ok(
+        i64::try_from(rw_b).unwrap_or(i64::MAX),
+        &file_a,
+        pos_a,
+        &file_b,
+        pos_b,
+        &my_col_names,
+        &post_cols,
+    ) {
         return Ok(None);
     }
 
@@ -1036,17 +1287,16 @@ async fn try_mysql_snapshot_catchup_ice(
     let (ice_lanes, spawn_lanes) = ice_snap_lanes_for_cores(cores);
 
     // Single concurrent Wave 1: run control-pool precheck, binlog status/logs, and
-    // InnoDB TABLE_ID/TABLE_ROWS/DATA_LENGTH/rw_trx IN PARALLEL with TCP/TLS+auth
+    // InnoDB TABLE_ID/TABLE_ROWS/DATA_LENGTH IN PARALLEL with TCP/TLS+auth
     // `MyWire::connect` for all `ice_lanes` sockets (NO transaction started yet on
     // `MyWire`, preserving the exact quiescence & ReadView consistency invariant).
     let innodb_name = format!("{db}/{bare}");
     let logs_fut = sqlx::query("SHOW BINARY LOGS").fetch_all(pool);
-    let meta_fut = sqlx::query_as::<_, (i64, i64, i64, i64, String)>(
+    let meta_fut = sqlx::query_as::<_, (i64, i64, i64, String)>(
         "SELECT \
            CAST(COALESCE((SELECT TABLE_ID FROM information_schema.innodb_tables WHERE NAME = ? LIMIT 1), 0) AS SIGNED), \
            CAST(COALESCE(t.TABLE_ROWS, -1) AS SIGNED), \
            CAST(COALESCE(t.DATA_LENGTH, 0) AS SIGNED), \
-           CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
            CAST(CONCAT(@@hostname, ':', @@port, ':', @@server_id) AS CHAR) \
          FROM (SELECT 1) AS d \
          LEFT JOIN information_schema.tables AS t \
@@ -1116,7 +1366,7 @@ async fn try_mysql_snapshot_catchup_ice(
         quit_wires(raw_conns).await;
         return Ok(None);
     }
-    let Ok((cur_tid, est_rows, data_len, rw_trx_0, pool_side)) = meta_res else {
+    let Ok((cur_tid, est_rows, data_len, pool_side)) = meta_res else {
         quit_wires(raw_conns).await;
         return Ok(None);
     };
@@ -1124,9 +1374,19 @@ async fn try_mysql_snapshot_catchup_ice(
         || (cur_tid as u64) != (stored_tid as u64)
         || est_rows < 0
         || (est_rows as u64) > MAX_SNAP_TABLE_ROWS
-        || rw_trx_0 != 0
         || backlog < (data_len.max(0) as u64).max(16 << 20)
     {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    }
+
+    // Verify fresh rw_trx == 0 strictly AFTER Wave 1's master_position()
+    // completed (B399), before opening tenure or pinning ReadViews.
+    let Some(rw_trx_0) = query_fresh_rw_trx_count(pool).await else {
+        quit_wires(raw_conns).await;
+        return Ok(None);
+    };
+    if rw_trx_0 != 0 {
         quit_wires(raw_conns).await;
         return Ok(None);
     }
@@ -1236,25 +1496,15 @@ async fn try_mysql_snapshot_catchup_ice(
         use futures::stream::{FuturesUnordered, StreamExt};
         use futures::FutureExt as _;
 
-        let post_fut = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT \
-               CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
-               CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
-                              FROM performance_schema.table_io_waits_summary_by_table \
-                              WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
-        )
-        .bind(db)
-        .bind(bare)
-        .fetch_one(pool);
-
         if n_lanes > 0 {
             // Spawn post-open quiescence & binlog-coordinate stability check right after
-            // pinning the 4 ReadViews and yield once so sqlx transmits both queries while
+            // pinning the 4 ReadViews and yield once so sqlx transmits queries while
             // we immediately prepare, execute, and stream rows into local memory.
             // We ALWAYS await and validate `rw_b == 0 && (file_b, pos_b) == (file_a, pos_a)`
             // BEFORE issuing the first S3 PUT or committing to Iceberg.
             type PostCheckJoin = tokio::task::JoinHandle<(
-                std::result::Result<(i64, i64), sqlx::Error>,
+                Option<u64>,
+                std::result::Result<i64, sqlx::Error>,
                 Result<(String, u32)>,
                 std::result::Result<Vec<String>, sqlx::Error>,
             )>;
@@ -1263,12 +1513,14 @@ async fn try_mysql_snapshot_catchup_ice(
             let bare_owned = bare.to_string();
             let expected_cols = my_col_names.clone();
             let mut post_check_opt: Option<PostCheckJoin> = Some(tokio::spawn(async move {
-                let pf = sqlx::query_as::<_, (i64, i64)>(
-                    "SELECT \
-                       CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
-                       CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
-                                      FROM performance_schema.table_io_waits_summary_by_table \
-                                      WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+                let rw_b = query_fresh_rw_trx_count(&pool_cl).await;
+                if rw_b != Some(0) {
+                    return (rw_b, Ok(0), Ok((String::new(), 0)), Ok(Vec::new()));
+                }
+                let io_fut = sqlx::query_scalar::<_, i64>(
+                    "SELECT CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                                   FROM performance_schema.table_io_waits_summary_by_table \
+                                   WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
                 )
                 .bind(&db_owned)
                 .bind(&bare_owned)
@@ -1280,7 +1532,9 @@ async fn try_mysql_snapshot_catchup_ice(
                 .bind(&db_owned)
                 .bind(&bare_owned)
                 .fetch_all(&pool_cl);
-                tokio::join!(pf, master_position(&pool_cl), cf)
+                let (io_res, pos_res, cols_res) =
+                    tokio::join!(io_fut, master_position(&pool_cl), cf);
+                (rw_b, io_res, pos_res, cols_res)
             }));
             tokio::task::yield_now().await;
 
@@ -1297,17 +1551,31 @@ async fn try_mysql_snapshot_catchup_ice(
                 let Some(jh) = opt.take() else {
                     return Ok(false);
                 };
-                let (post_res, pos_b_res, cols_res) = jh
+                let (rw_b_opt, io_res, pos_b_res, cols_res) = jh
                     .await
                     .map_err(|e| Error::Transfer(format!("mysnap post check join: {e}")))?;
-                let Ok((rw_b, io_now)) = post_res else {
+                let Some(rw_b) = rw_b_opt else {
+                    return Ok(false);
+                };
+                if rw_b != 0 {
+                    return Ok(false);
+                }
+                let Ok(io_now) = io_res else {
                     return Ok(false);
                 };
                 let (file_b, pos_b) = pos_b_res?;
                 let Ok(post_cols) = cols_res else {
                     return Ok(false);
                 };
-                if !mysnap_post_quiescence_ok(rw_b, file_a, pos_a, &file_b, pos_b, expected_cols, &post_cols) {
+                if !mysnap_post_quiescence_ok(
+                    i64::try_from(rw_b).unwrap_or(i64::MAX),
+                    file_a,
+                    pos_a,
+                    &file_b,
+                    pos_b,
+                    expected_cols,
+                    &post_cols,
+                ) {
                     return Ok(false);
                 }
                 *verified = Some(io_now);
@@ -1901,8 +2169,21 @@ async fn try_mysql_snapshot_catchup_ice(
             }
             verified_io_stat.unwrap_or(0)
         } else {
-            let (post_res, pos_b_res, post_cols_res) = tokio::join!(
-                post_fut,
+            let Some(rw_b) = query_fresh_rw_trx_count(pool).await else {
+                return Ok(None);
+            };
+            if rw_b != 0 {
+                return Ok(None);
+            }
+            let (io_res, pos_b_res, post_cols_res) = tokio::join!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                                   FROM performance_schema.table_io_waits_summary_by_table \
+                                   WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+                )
+                .bind(db)
+                .bind(bare)
+                .fetch_one(pool),
                 master_position(pool),
                 sqlx::query_scalar::<_, String>(
                     "SELECT CAST(COLUMN_NAME AS CHAR) FROM information_schema.columns \
@@ -1912,14 +2193,22 @@ async fn try_mysql_snapshot_catchup_ice(
                 .bind(bare)
                 .fetch_all(pool),
             );
-            let Ok((rw_b, io_stat_now_i64)) = post_res else {
+            let Ok(io_stat_now_i64) = io_res else {
                 return Ok(None);
             };
             let (file_b, pos_b) = pos_b_res?;
             let Ok(post_cols) = post_cols_res else {
                 return Ok(None);
             };
-            if !mysnap_post_quiescence_ok(rw_b, &file_a, pos_a, &file_b, pos_b, &my_col_names, &post_cols) {
+            if !mysnap_post_quiescence_ok(
+                i64::try_from(rw_b).unwrap_or(i64::MAX),
+                &file_a,
+                pos_a,
+                &file_b,
+                pos_b,
+                &my_col_names,
+                &post_cols,
+            ) {
                 return Ok(None);
             }
             io_stat_now_i64
@@ -1927,13 +2216,19 @@ async fn try_mysql_snapshot_catchup_ice(
     } else {
         // Post-open quiescence, coordinate stability, AND catalog column-order
         // stability proof.
-        let (post_res, pos_b_res, post_cols_res) = tokio::join!(
-            sqlx::query_as::<_, (i64, i64)>(
-                "SELECT \
-                   CAST((SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_is_read_only = 0) AS SIGNED), \
-                   CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
-                                  FROM performance_schema.table_io_waits_summary_by_table \
-                                  WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
+        let Some(rw_b) = query_fresh_rw_trx_count(pool).await else {
+            quit_wires(conns).await;
+            return Ok(None);
+        };
+        if rw_b != 0 {
+            quit_wires(conns).await;
+            return Ok(None);
+        }
+        let (io_res, pos_b_res, post_cols_res) = tokio::join!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT CAST(COALESCE((SELECT COUNT_INSERT + COUNT_UPDATE + COUNT_DELETE \
+                               FROM performance_schema.table_io_waits_summary_by_table \
+                               WHERE OBJECT_TYPE = 'TABLE' AND OBJECT_SCHEMA = ? AND OBJECT_NAME = ? LIMIT 1), 0) AS SIGNED)",
             )
             .bind(db)
             .bind(bare)
@@ -1947,7 +2242,7 @@ async fn try_mysql_snapshot_catchup_ice(
             .bind(bare)
             .fetch_all(pool),
         );
-        let Ok((rw_b, io_stat_now_i64)) = post_res else {
+        let Ok(io_stat_now_i64) = io_res else {
             quit_wires(conns).await;
             return Ok(None);
         };
@@ -1962,7 +2257,15 @@ async fn try_mysql_snapshot_catchup_ice(
             quit_wires(conns).await;
             return Ok(None);
         };
-        if !mysnap_post_quiescence_ok(rw_b, &file_a, pos_a, &file_b, pos_b, &my_col_names, &post_cols) {
+        if !mysnap_post_quiescence_ok(
+            i64::try_from(rw_b).unwrap_or(i64::MAX),
+            &file_a,
+            pos_a,
+            &file_b,
+            pos_b,
+            &my_col_names,
+            &post_cols,
+        ) {
             quit_wires(conns).await;
             return Ok(None);
         }
@@ -2319,5 +2622,207 @@ mod tests {
         assert_eq!(ice_snap_rollover_bytes(1.25), 3584 << 10);
         assert_eq!(ice_snap_rollover_bytes(2.0), 0);
         assert_eq!(ice_snap_rollover_bytes(4.0), 0);
+    }
+
+    enum MockSentinelResponse {
+        /// Return stale rows that do NOT echo the current attempt's SQL.
+        Raw(Vec<B399InnodbTrxRow>),
+        /// Echo the current attempt's SQL on `my_conn_id` alongside extra rows.
+        Fresh(Vec<B399InnodbTrxRow>),
+        /// Simulate query failure (e.g. Access denied).
+        Err(String),
+    }
+
+    struct MockSentinelBackend {
+        my_conn_id: u64,
+        responses: std::collections::VecDeque<MockSentinelResponse>,
+        warnings: Vec<String>,
+        seen_sqls: Vec<String>,
+        sleeps: Vec<std::time::Duration>,
+        finished: bool,
+    }
+
+    impl MockSentinelBackend {
+        fn new(
+            my_conn_id: u64,
+            responses: Vec<MockSentinelResponse>,
+            warnings: Vec<String>,
+        ) -> Self {
+            Self {
+                my_conn_id,
+                responses: responses.into_iter().collect(),
+                warnings,
+                seen_sqls: Vec::new(),
+                sleeps: Vec::new(),
+                finished: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl B399SentinelBackend for MockSentinelBackend {
+        async fn start_sentinel_tx(&mut self) -> std::result::Result<u64, String> {
+            Ok(self.my_conn_id)
+        }
+
+        async fn query_innodb_trx(
+            &mut self,
+            sql: &str,
+        ) -> std::result::Result<Vec<B399InnodbTrxRow>, String> {
+            self.seen_sqls.push(sql.to_string());
+            match self.responses.pop_front() {
+                Some(MockSentinelResponse::Raw(rows)) => Ok(rows),
+                Some(MockSentinelResponse::Fresh(mut extra)) => {
+                    extra.push(B399InnodbTrxRow {
+                        thread_id: self.my_conn_id,
+                        is_read_only: 1,
+                        query: Some(sql.to_string()),
+                    });
+                    Ok(extra)
+                }
+                Some(MockSentinelResponse::Err(msg)) => Err(msg),
+                None => Ok(Vec::new()),
+            }
+        }
+
+        async fn show_warnings(&mut self) -> std::result::Result<Vec<String>, String> {
+            Ok(self.warnings.clone())
+        }
+
+        async fn finish_sentinel_tx(&mut self) {
+            self.finished = true;
+        }
+
+        async fn sleep(&mut self, dur: std::time::Duration) {
+            self.sleeps.push(dur);
+        }
+    }
+
+    #[test]
+    fn b399_sentinel_sql_is_at_least_1024_bytes_and_contains_unique_nonce() {
+        let n1 = next_b399_sentinel_nonce();
+        let n2 = next_b399_sentinel_nonce();
+        assert_ne!(n1, n2);
+        assert!(n1.starts_with("b399_"));
+        let sql = build_b399_sentinel_sql(&n1);
+        assert!(
+            sql.len() >= 1024,
+            "sentinel query must be >= 1024 bytes, got {}",
+            sql.len()
+        );
+        assert!(sql.contains(&n1));
+        assert!(sql.contains("information_schema.INNODB_TRX"));
+    }
+
+    #[tokio::test]
+    async fn b399_sentinel_rejects_stale_cache_and_old_nonce_until_fresh_matches() {
+        let mut mock = MockSentinelBackend::new(
+            42,
+            vec![
+                // Attempt 1: empty cache (sentinel missing).
+                MockSentinelResponse::Raw(vec![]),
+                // Attempt 2: stale cache echoing an older nonce on the same connection id.
+                MockSentinelResponse::Raw(vec![B399InnodbTrxRow {
+                    thread_id: 42,
+                    is_read_only: 1,
+                    query: Some("SELECT 'b399_stale_old_nonce_xxxx'".to_string()),
+                }]),
+                // Attempt 3: fresh cache echoing the current attempt's nonce with 0 RW txs.
+                MockSentinelResponse::Fresh(vec![]),
+            ],
+            vec![],
+        );
+        let res = query_fresh_rw_trx_count_with(&mut mock).await;
+        assert_eq!(res, Some(0));
+        assert_eq!(mock.seen_sqls.len(), 3);
+        assert_ne!(mock.seen_sqls[0], mock.seen_sqls[1]);
+        assert_ne!(mock.seen_sqls[1], mock.seen_sqls[2]);
+        assert_eq!(mock.sleeps, vec![B399_SENTINEL_RETRY_DELAY; 2]);
+        assert!(mock.finished);
+    }
+
+    #[tokio::test]
+    async fn b399_sentinel_continuous_stale_cache_returns_none() {
+        let responses = (0..B399_SENTINEL_MAX_ATTEMPTS)
+            .map(|_| MockSentinelResponse::Raw(vec![]))
+            .collect();
+        let mut mock = MockSentinelBackend::new(77, responses, vec![]);
+        let res = query_fresh_rw_trx_count_with(&mut mock).await;
+        assert_eq!(res, None);
+        assert_eq!(mock.seen_sqls.len(), B399_SENTINEL_MAX_ATTEMPTS);
+        assert_eq!(
+            mock.sleeps.len(),
+            B399_SENTINEL_MAX_ATTEMPTS - 1
+        );
+        assert!(mock.finished);
+    }
+
+    #[tokio::test]
+    async fn b399_sentinel_mariadb_truncation_warning_returns_none() {
+        let mut mock = MockSentinelBackend::new(
+            88,
+            vec![MockSentinelResponse::Fresh(vec![])],
+            vec![
+                "InnoDB: The maximum size of the INNODB_TRX cache was reached; the results may be truncated"
+                    .to_string(),
+            ],
+        );
+        let res = query_fresh_rw_trx_count_with(&mut mock).await;
+        assert_eq!(res, None);
+        assert_eq!(mock.seen_sqls.len(), 1);
+        assert!(mock.sleeps.is_empty());
+        assert!(mock.finished);
+    }
+
+    #[tokio::test]
+    async fn b399_sentinel_fresh_counts_zero_and_two_rw_transactions() {
+        let mut mock_zero = MockSentinelBackend::new(
+            99,
+            vec![MockSentinelResponse::Fresh(vec![B399InnodbTrxRow {
+                thread_id: 100,
+                is_read_only: 1,
+                query: Some("SELECT 1".to_string()),
+            }])],
+            vec![],
+        );
+        assert_eq!(query_fresh_rw_trx_count_with(&mut mock_zero).await, Some(0));
+        assert!(mock_zero.finished);
+
+        let mut mock_two = MockSentinelBackend::new(
+            99,
+            vec![MockSentinelResponse::Fresh(vec![
+                B399InnodbTrxRow {
+                    thread_id: 101,
+                    is_read_only: 0,
+                    query: Some("UPDATE t SET v = 1".to_string()),
+                },
+                B399InnodbTrxRow {
+                    thread_id: 102,
+                    is_read_only: 1,
+                    query: Some("SELECT * FROM t".to_string()),
+                },
+                B399InnodbTrxRow {
+                    thread_id: 103,
+                    is_read_only: 0,
+                    query: None,
+                },
+            ])],
+            vec![],
+        );
+        assert_eq!(query_fresh_rw_trx_count_with(&mut mock_two).await, Some(2));
+        assert!(mock_two.finished);
+    }
+
+    #[tokio::test]
+    async fn b399_sentinel_access_denied_falls_back_without_retrying() {
+        let mut mock = MockSentinelBackend::new(
+            55,
+            vec![MockSentinelResponse::Err("Access denied".to_string())],
+            vec![],
+        );
+        assert_eq!(query_fresh_rw_trx_count_with(&mut mock).await, None);
+        assert_eq!(mock.seen_sqls.len(), 1);
+        assert!(mock.sleeps.is_empty());
+        assert!(mock.finished);
     }
 }
