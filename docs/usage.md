@@ -1294,12 +1294,20 @@ The destination table gains four columns:
   BigQuery table's `INSERT` and its own watermark row commit in one transaction —
   as of 0.56.0 the statement batcher can no longer split that pair across two.
 
-  One consequence worth knowing: the bootstrap baseline (`_apitap_op = 'B'`) is
-  stamped with the consistent point the snapshot was taken at, and the FIRST
-  window after a bootstrap starts at exactly that point — so a baseline row and
-  that window's first event can share a stamp. `__current` breaks the tie in
-  favour of the real change; if you read the raw log yourself, order by
-  `(_apitap_lsn, _apitap_seq, _apitap_op = 'B')`.
+  One consequence worth knowing: the FIRST window after a bootstrap starts at
+  exactly the position that the bootstrap baseline (`_apitap_op = 'B'`) is
+  stamped with — so a baseline row and that window's first event can share a
+  stamp. `__current` breaks the tie in favour of the real change. If you read
+  the raw log yourself, oldest first, put the baseline row before the change:
+  `ORDER BY _apitap_lsn, _apitap_seq, _apitap_op != 'B'`.
+
+  From Postgres, that position is the consistent point the snapshot was taken
+  at. From MySQL and MariaDB it is not: the binlog position is read first, and
+  the tables are copied after that. A change that arrives during the first copy
+  can already be in a baseline row, and then come again as an `I`, `U` or `D`
+  event. So at the start, the log can hold the same change twice, and a count of
+  `I` events can be too high for that time. `__current` is not affected: it uses
+  only the newest change of each key.
 - **Scope**: analytical destinations only — ClickHouse and BigQuery. Postgres,
   MySQL and Iceberg destinations refuse `changelog=True` loudly rather than
   quietly hand back a replica.
