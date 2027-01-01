@@ -110,6 +110,157 @@ pub(crate) async fn master_position(pool: &sqlx::MySqlPool) -> Result<(String, u
     ))
 }
 
+/// Semi-sync and group-commit settings queried from `SHOW GLOBAL VARIABLES` and
+/// `SHOW GLOBAL STATUS` without elevated server privileges for the B388
+/// post-coordinate bootstrap visibility wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MysqlB388Settings {
+    pub semi_sync_active: bool,
+    pub semi_sync_timeout_ms: u64,
+    pub sync_delay_us: u64,
+}
+
+const B388_DEFAULT_SEMI_SYNC_TIMEOUT_MS: u64 = 10_000;
+const B388_MAX_SYNC_DELAY_US: u64 = 1_000_000;
+
+fn parse_mysql_bool_on(val: &str) -> bool {
+    let s = val.trim();
+    s.eq_ignore_ascii_case("ON") || s == "1" || s.eq_ignore_ascii_case("TRUE")
+}
+
+fn lookup_kv_prefer<'a>(
+    rows: &'a [(String, String)],
+    primary: &str,
+    fallback: &str,
+) -> Option<&'a str> {
+    if let Some((_, v)) = rows.iter().find(|(k, _)| k.eq_ignore_ascii_case(primary)) {
+        return Some(v.as_str());
+    }
+    rows.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(fallback))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Parse semi-sync and group-commit settings from `SHOW GLOBAL VARIABLES` and
+/// `SHOW GLOBAL STATUS` `(Variable_name, Value)` rows. Prefers MySQL 8.0.26+
+/// `source_*` names over legacy/MariaDB `master_*` names.
+pub(crate) fn parse_b388_settings(
+    vars: &[(String, String)],
+    status: &[(String, String)],
+) -> MysqlB388Settings {
+    let enabled_on = lookup_kv_prefer(
+        vars,
+        "rpl_semi_sync_source_enabled",
+        "rpl_semi_sync_master_enabled",
+    )
+    .is_some_and(parse_mysql_bool_on);
+    let status_on = lookup_kv_prefer(
+        status,
+        "Rpl_semi_sync_source_status",
+        "Rpl_semi_sync_master_status",
+    )
+    .is_some_and(parse_mysql_bool_on);
+    let semi_sync_active = enabled_on && status_on;
+    let semi_sync_timeout_ms = lookup_kv_prefer(
+        vars,
+        "rpl_semi_sync_source_timeout",
+        "rpl_semi_sync_master_timeout",
+    )
+    .and_then(|v| v.trim().parse::<u64>().ok())
+    .unwrap_or(B388_DEFAULT_SEMI_SYNC_TIMEOUT_MS);
+    // MySQL `binlog_group_commit_sync_delay` is capped at 1s (0 on MariaDB,
+    // where this variable does not exist; MariaDB `binlog_commit_wait_usec`
+    // waits before binlog write and is intentionally excluded).
+    let sync_delay_us = vars
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("binlog_group_commit_sync_delay"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(B388_MAX_SYNC_DELAY_US);
+    MysqlB388Settings {
+        semi_sync_active,
+        semi_sync_timeout_ms,
+        sync_delay_us,
+    }
+}
+
+/// Parse `Rpl_semi_sync_*_wait_sessions` from `SHOW GLOBAL STATUS` rows,
+/// preferring `source_wait_sessions` over `master_wait_sessions`.
+pub(crate) fn parse_b388_wait_sessions(status: &[(String, String)]) -> u64 {
+    lookup_kv_prefer(
+        status,
+        "Rpl_semi_sync_source_wait_sessions",
+        "Rpl_semi_sync_master_wait_sessions",
+    )
+    .and_then(|v| v.trim().parse::<u64>().ok())
+    .unwrap_or(0)
+}
+
+async fn query_global_kv_rows(
+    pool: &sqlx::MySqlPool,
+    sql: &'static str,
+) -> Result<Vec<(String, String)>> {
+    use sqlx::Row;
+    let rows = sqlx::raw_sql(sql)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| Error::Transfer(format!("{sql}: {e}")))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Ok(name) = r.try_get::<String, _>(0) else {
+            continue;
+        };
+        let val = r
+            .try_get::<Option<String>, _>(1)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        out.push((name, val));
+    }
+    Ok(out)
+}
+
+/// Query semi-sync and group-commit settings without requiring elevated server
+/// privileges.
+pub(crate) async fn query_b388_settings(pool: &sqlx::MySqlPool) -> Result<MysqlB388Settings> {
+    let vars = query_global_kv_rows(
+        pool,
+        "SHOW GLOBAL VARIABLES WHERE Variable_name IN (\
+            'rpl_semi_sync_source_enabled',\
+            'rpl_semi_sync_master_enabled',\
+            'rpl_semi_sync_source_timeout',\
+            'rpl_semi_sync_master_timeout',\
+            'binlog_group_commit_sync_delay'\
+        )",
+    )
+    .await?;
+    let status = query_global_kv_rows(
+        pool,
+        "SHOW GLOBAL STATUS WHERE Variable_name IN (\
+            'Rpl_semi_sync_source_status',\
+            'Rpl_semi_sync_master_status',\
+            'Rpl_semi_sync_source_wait_sessions',\
+            'Rpl_semi_sync_master_wait_sessions'\
+        )",
+    )
+    .await?;
+    Ok(parse_b388_settings(&vars, &status))
+}
+
+/// Poll `Rpl_semi_sync_*_wait_sessions` without requiring elevated server
+/// privileges.
+pub(crate) async fn query_b388_wait_sessions(pool: &sqlx::MySqlPool) -> Result<u64> {
+    let status = query_global_kv_rows(
+        pool,
+        "SHOW GLOBAL STATUS WHERE Variable_name IN (\
+            'Rpl_semi_sync_source_wait_sessions',\
+            'Rpl_semi_sync_master_wait_sessions'\
+        )",
+    )
+    .await?;
+    Ok(parse_b388_wait_sessions(&status))
+}
+
 /// Is the binlog file our watermark points at still on the server?
 ///
 /// MySQL and MariaDB purge binlogs on their own schedule

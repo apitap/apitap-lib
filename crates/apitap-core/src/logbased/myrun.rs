@@ -291,6 +291,152 @@ fn with_tls_hint(e: Error, src_url: &str) -> Error {
     }
 }
 
+const B388_BASE_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const B388_MAX_SYNC_DELAY_US: u64 = 1_000_000;
+const B388_SEMI_SYNC_MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
+const B388_SEMI_SYNC_BUDGET_MARGIN_MS: u64 = 2_000;
+const B388_SEMI_SYNC_LONG_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const B388_POST_ZERO_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+const B388_SLEEP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+const B388_POLL_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Probe and clock abstraction for the B388 post-`master_position` bootstrap
+/// visibility wait so unit tests can drive every timing branch deterministically.
+#[async_trait::async_trait]
+pub(crate) trait MysqlB388ProbeBackend: Send + Sync {
+    async fn query_settings(&self) -> Result<mysource::MysqlB388Settings>;
+    async fn query_wait_sessions(&self) -> Result<u64>;
+    fn elapsed(&self) -> std::time::Duration;
+    fn is_cancelled(&self) -> bool;
+    fn cancel_error(&self) -> Error;
+    async fn sleep(&self, dur: std::time::Duration);
+}
+
+struct PoolB388Backend<'a> {
+    pool: &'a MySqlPool,
+    ctrl: &'a crate::pipeline::BootstrapCtrl,
+    pos_captured_at: std::time::Instant,
+}
+
+#[async_trait::async_trait]
+impl MysqlB388ProbeBackend for PoolB388Backend<'_> {
+    async fn query_settings(&self) -> Result<mysource::MysqlB388Settings> {
+        mysource::query_b388_settings(self.pool).await
+    }
+
+    async fn query_wait_sessions(&self) -> Result<u64> {
+        mysource::query_b388_wait_sessions(self.pool).await
+    }
+
+    fn elapsed(&self) -> std::time::Duration {
+        self.pos_captured_at.elapsed()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.ctrl.is_cancelled() || crate::shutdown::process_exit_requested()
+    }
+
+    fn cancel_error(&self) -> Error {
+        self.ctrl.cancel_error()
+    }
+
+    async fn sleep(&self, dur: std::time::Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
+async fn b388_sleep_cancellable<B: MysqlB388ProbeBackend + ?Sized>(
+    backend: &B,
+    mut remaining: std::time::Duration,
+) -> Result<()> {
+    while !remaining.is_zero() {
+        if backend.is_cancelled() {
+            return Err(backend.cancel_error());
+        }
+        let step = remaining.min(B388_SLEEP_SLICE);
+        backend.sleep(step).await;
+        remaining = remaining.saturating_sub(step);
+    }
+    if backend.is_cancelled() {
+        return Err(backend.cancel_error());
+    }
+    Ok(())
+}
+
+/// Wait after `master_position()` and before copying bootstrap rows so
+/// transactions already flushed to the binlog finish committing in InnoDB.
+///
+/// This narrows the B388 post-flush / pre-commit visibility window without
+/// requiring extra server privileges, rather than providing an unconditional
+/// mathematical guarantee.
+pub(crate) async fn wait_for_mysql_bootstrap_visibility<B: MysqlB388ProbeBackend + ?Sized>(
+    backend: &B,
+) -> Result<()> {
+    if backend.is_cancelled() {
+        return Err(backend.cancel_error());
+    }
+    let settings = backend.query_settings().await?;
+    let sync_delay_us = settings.sync_delay_us.min(B388_MAX_SYNC_DELAY_US);
+    let initial_delay = B388_BASE_INITIAL_DELAY + std::time::Duration::from_micros(sync_delay_us);
+    while let Some(rem) = initial_delay.checked_sub(backend.elapsed()) {
+        if rem.is_zero() {
+            break;
+        }
+        if backend.is_cancelled() {
+            return Err(backend.cancel_error());
+        }
+        backend.sleep(rem.min(B388_SLEEP_SLICE)).await;
+    }
+    if backend.is_cancelled() {
+        return Err(backend.cancel_error());
+    }
+    if !settings.semi_sync_active {
+        return Ok(());
+    }
+
+    let budget = if settings.semi_sync_timeout_ms <= B388_SEMI_SYNC_MAX_WAIT_TIMEOUT_MS {
+        std::time::Duration::from_millis(
+            settings
+                .semi_sync_timeout_ms
+                .saturating_add(B388_SEMI_SYNC_BUDGET_MARGIN_MS),
+        )
+    } else {
+        B388_SEMI_SYNC_LONG_BUDGET
+    };
+
+    let mut poll_interval = B388_SLEEP_SLICE;
+    loop {
+        if backend.is_cancelled() {
+            return Err(backend.cancel_error());
+        }
+        let wait_sessions = backend.query_wait_sessions().await?;
+        if wait_sessions == 0 {
+            // Brief settle pause so ha_commit_low() finishes after semi-sync ACK.
+            b388_sleep_cancellable(backend, B388_POST_ZERO_SETTLE).await?;
+            return Ok(());
+        }
+        let elapsed = backend.elapsed();
+        if elapsed >= budget {
+            if settings.semi_sync_timeout_ms <= B388_SEMI_SYNC_MAX_WAIT_TIMEOUT_MS {
+                // Any transaction already in AFTER_SYNC at master_position has
+                // either received ACK or timed out and committed locally.
+                return Ok(());
+            }
+            return Err(Error::Transfer(format!(
+                "log_based: mysql semi-sync replication still has {wait_sessions} waiting \
+                 session(s) after {}s (rpl_semi_sync timeout={}ms) following bootstrap \
+                 binlog coordinate capture; aborting before modifying destination so the \
+                 next run retries once replicas catch up",
+                budget.as_secs(),
+                settings.semi_sync_timeout_ms,
+            )));
+        }
+        let sleep_for = poll_interval.min(budget.saturating_sub(elapsed));
+        b388_sleep_cancellable(backend, sleep_for).await?;
+        poll_interval = (poll_interval * 2).min(B388_POLL_MAX_INTERVAL);
+    }
+}
+
 /// First run: read each member's ordered source column list BEFORE capturing
 /// the binlog coordinate, then full-load every member. Returns
 /// `(watermark, bootstrap_cols, per-table (rows, parallel))` — the caller
@@ -321,6 +467,7 @@ where
     let mut stable: Option<(
         u64,
         Vec<(Vec<String>, Vec<crate::wire::mybinlog::ColCharset>)>,
+        std::time::Instant,
     )> = None;
     for _ in 0..3 {
         if ctrl.is_cancelled() {
@@ -336,6 +483,7 @@ where
         }
         // BEFORE the load — see the module docs on why overlap beats a gap.
         let (file, pos) = master_position(pool).await?;
+        let pos_captured_at = std::time::Instant::now();
         let mut after_cols = Vec::with_capacity(ctxs.len());
         for c in ctxs {
             let (db, bare) = c.qualified.split_once('.').ok_or_else(|| {
@@ -345,17 +493,26 @@ where
             after_cols.push((sc.names, sc.charsets));
         }
         if before_cols == after_cols {
-            stable = Some((pack_pos(&file, pos), before_cols));
+            stable = Some((pack_pos(&file, pos), before_cols, pos_captured_at));
             break;
         }
     }
-    let (mark, bootstrap_cols) = stable.ok_or_else(|| {
+    let (mark, bootstrap_cols, pos_captured_at) = stable.ok_or_else(|| {
         Error::Transfer(
             "log_based: source table columns changed repeatedly while capturing bootstrap \
              binlog position — retry once DDL finishes"
                 .into(),
         )
     })?;
+
+    // Wait strictly AFTER the stable master_position() and strictly BEFORE any
+    // bootstrap SELECT copies rows.
+    let b388_backend = PoolB388Backend {
+        pool,
+        ctrl,
+        pos_captured_at,
+    };
+    wait_for_mysql_bootstrap_visibility(&b388_backend).await?;
 
     match crate::logbased::run::run_bounded_bootstrap(
         ctxs,
@@ -862,6 +1019,258 @@ mod tests {
             assert!(id >= 0x4000_0000, "stays out of the hand-assigned range");
             assert_ne!(id, 0, "0 gets disconnected at end-of-log");
         }
+    }
+
+    struct MockB388Backend {
+        settings: mysource::MysqlB388Settings,
+        wait_seq: std::sync::Mutex<std::collections::VecDeque<u64>>,
+        poll_calls: std::sync::atomic::AtomicUsize,
+        elapsed_us: std::sync::atomic::AtomicU64,
+        cancel_after_ms: Option<u64>,
+    }
+
+    impl MockB388Backend {
+        fn new(
+            settings: mysource::MysqlB388Settings,
+            wait_seq: &[u64],
+            cancel_after_ms: Option<u64>,
+        ) -> Self {
+            Self {
+                settings,
+                wait_seq: std::sync::Mutex::new(wait_seq.iter().copied().collect()),
+                poll_calls: std::sync::atomic::AtomicUsize::new(0),
+                elapsed_us: std::sync::atomic::AtomicU64::new(0),
+                cancel_after_ms,
+            }
+        }
+
+        fn polls(&self) -> usize {
+            self.poll_calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MysqlB388ProbeBackend for MockB388Backend {
+        async fn query_settings(&self) -> Result<mysource::MysqlB388Settings> {
+            Ok(self.settings.clone())
+        }
+
+        async fn query_wait_sessions(&self) -> Result<u64> {
+            self.poll_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut q = self.wait_seq.lock().unwrap();
+            if q.len() > 1 {
+                Ok(q.pop_front().unwrap())
+            } else {
+                Ok(q.front().copied().unwrap_or(0))
+            }
+        }
+
+        fn elapsed(&self) -> std::time::Duration {
+            std::time::Duration::from_micros(
+                self.elapsed_us.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancel_after_ms
+                .is_some_and(|ms| self.elapsed() >= std::time::Duration::from_millis(ms))
+        }
+
+        fn cancel_error(&self) -> Error {
+            Error::Transfer("bootstrap cancelled".into())
+        }
+
+        async fn sleep(&self, dur: std::time::Duration) {
+            self.elapsed_us
+                .fetch_add(dur.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn b388_semi_sync_off_zero_sync_delay_waits_1s() {
+        let mock = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: false,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 0,
+            },
+            &[],
+            None,
+        );
+        wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
+        assert_eq!(mock.elapsed(), std::time::Duration::from_secs(1));
+        assert_eq!(mock.polls(), 0);
+    }
+
+    #[tokio::test]
+    async fn b388_semi_sync_off_1s_sync_delay_waits_2s() {
+        let mock = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: false,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 1_000_000,
+            },
+            &[],
+            None,
+        );
+        wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
+        assert_eq!(mock.elapsed(), std::time::Duration::from_secs(2));
+        assert_eq!(mock.polls(), 0);
+    }
+
+    #[tokio::test]
+    async fn b388_semi_sync_on_polls_until_zero_then_settles_250ms() {
+        let mock = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: true,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 0,
+            },
+            &[2, 1, 0],
+            None,
+        );
+        wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
+        // 1000ms initial + 50ms poll1 + 100ms poll2 + 250ms post-zero settle = 1400ms.
+        assert_eq!(mock.polls(), 3);
+        assert_eq!(mock.elapsed(), std::time::Duration::from_millis(1_400));
+    }
+
+    #[tokio::test]
+    async fn b388_semi_sync_on_10s_timeout_waits_full_12s_then_proceeds() {
+        let mock = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: true,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 0,
+            },
+            &[2],
+            None,
+        );
+        wait_for_mysql_bootstrap_visibility(&mock).await.unwrap();
+        assert_eq!(mock.elapsed(), std::time::Duration::from_secs(12));
+        assert!(mock.polls() > 1);
+    }
+
+    #[tokio::test]
+    async fn b388_semi_sync_on_60s_timeout_fails_closed_at_30s() {
+        let mock = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: true,
+                semi_sync_timeout_ms: 60_000,
+                sync_delay_us: 0,
+            },
+            &[3],
+            None,
+        );
+        let err = wait_for_mysql_bootstrap_visibility(&mock)
+            .await
+            .expect_err("long semi-sync timeout with active waiters must fail closed");
+        let msg = err.to_string();
+        assert_eq!(mock.elapsed(), std::time::Duration::from_secs(30));
+        assert!(
+            !msg.to_ascii_uppercase().contains("PROCESS"),
+            "error must not mention PROCESS: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_uppercase().contains("GRANT"),
+            "error must not mention GRANT: {msg}"
+        );
+    }
+
+    #[test]
+    fn b388_parses_source_and_legacy_master_names() {
+        let kv = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+
+        // MySQL 8.0.26+ source_* names preferred over master_* names.
+        let s = mysource::parse_b388_settings(
+            &kv(&[
+                ("rpl_semi_sync_master_enabled", "OFF"),
+                ("rpl_semi_sync_source_enabled", "ON"),
+                ("rpl_semi_sync_master_timeout", "60000"),
+                ("rpl_semi_sync_source_timeout", "15000"),
+                ("binlog_group_commit_sync_delay", "2500000"),
+            ]),
+            &kv(&[
+                ("Rpl_semi_sync_master_status", "OFF"),
+                ("Rpl_semi_sync_source_status", "true"),
+            ]),
+        );
+        assert!(s.semi_sync_active);
+        assert_eq!(s.semi_sync_timeout_ms, 15_000);
+        assert_eq!(s.sync_delay_us, 1_000_000);
+
+        // Legacy MySQL / MariaDB master_* names and default 10s timeout when missing.
+        let legacy = mysource::parse_b388_settings(
+            &kv(&[("rpl_semi_sync_master_enabled", "1")]),
+            &kv(&[("Rpl_semi_sync_master_status", "ON")]),
+        );
+        assert!(legacy.semi_sync_active);
+        assert_eq!(legacy.semi_sync_timeout_ms, 10_000);
+        assert_eq!(legacy.sync_delay_us, 0);
+
+        // Enabled ON + status OFF => not active.
+        let inactive = mysource::parse_b388_settings(
+            &kv(&[("rpl_semi_sync_source_enabled", "ON")]),
+            &kv(&[("Rpl_semi_sync_source_status", "OFF")]),
+        );
+        assert!(!inactive.semi_sync_active);
+
+        // wait_sessions prefers source_wait_sessions over master_wait_sessions.
+        assert_eq!(
+            mysource::parse_b388_wait_sessions(&kv(&[
+                ("Rpl_semi_sync_master_wait_sessions", "9"),
+                ("Rpl_semi_sync_source_wait_sessions", "2"),
+            ])),
+            2
+        );
+        assert_eq!(
+            mysource::parse_b388_wait_sessions(&kv(&[(
+                "Rpl_semi_sync_master_wait_sessions",
+                "4",
+            )])),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn b388_graceful_stop_aborts_cleanly_during_initial_and_poll_wait() {
+        // Cancel during initial 1s pause.
+        let mock_initial = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: false,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 0,
+            },
+            &[],
+            Some(150),
+        );
+        let err = wait_for_mysql_bootstrap_visibility(&mock_initial)
+            .await
+            .expect_err("must abort on cancel during initial pause");
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(mock_initial.elapsed(), std::time::Duration::from_millis(150));
+
+        // Cancel during semi-sync wait_sessions polling.
+        let mock_poll = MockB388Backend::new(
+            mysource::MysqlB388Settings {
+                semi_sync_active: true,
+                semi_sync_timeout_ms: 10_000,
+                sync_delay_us: 0,
+            },
+            &[2],
+            Some(1_150),
+        );
+        let err = wait_for_mysql_bootstrap_visibility(&mock_poll)
+            .await
+            .expect_err("must abort on cancel during semi-sync polling");
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(mock_poll.elapsed(), std::time::Duration::from_millis(1_150));
     }
 }
 
