@@ -1682,7 +1682,7 @@ mod auto_cursor_tests {
 
     #[test]
     fn b351_delta_predicate_and_dialect_upper_literal_formatting() {
-        use super::{format_append_upper_literal, AppendMaxProbe, Delta};
+        use super::{append_upper_le_watermark, format_append_upper_literal, AppendMaxProbe, Delta};
 
         let pg_q = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let my_q = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"));

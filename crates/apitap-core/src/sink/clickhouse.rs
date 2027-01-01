@@ -5874,7 +5874,7 @@ mod state_mode_tests {
         // checks cursor_col, while CDC rows and normal cursor rows are preserved.
         let legacy_row = state_row_of("\\\\N\told_cur\tappend\n").unwrap();
         assert_eq!(
-            legacy_row.as_ref().and_then(|r| r.watermark.as_deref()),
+            legacy_row.as_ref().and_then(|r| r.watermark()),
             Some("\\N")
         );
         assert!(strip_legacy_null_ch_state_row(legacy_row).is_none());

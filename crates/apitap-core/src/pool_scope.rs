@@ -1237,7 +1237,7 @@ mod tests {
                         .read_state("orders", "src_a")
                         .await
                         .unwrap_or_else(|e| panic!("group A read_state round {round}: {e}"));
-                    assert_eq!(wm.map(|w| w.0), Some(1000));
+                    assert_eq!(wm.map(|w| w.get()), Some(1000));
                     let cols = dest
                         .user_columns("orders")
                         .await
@@ -1289,7 +1289,7 @@ mod tests {
                         .read_state("orders", sid)
                         .await
                         .unwrap_or_else(|e| panic!("group B read_state round {round}: {e}"));
-                    assert_eq!(wm.map(|w| w.0), Some(1000));
+                    assert_eq!(wm.map(|w| w.get()), Some(1000));
                     let cols = dest
                         .user_columns("orders")
                         .await
