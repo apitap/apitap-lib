@@ -301,6 +301,53 @@ enum TxState {
     OwnedTx,
 }
 
+/// B405: Decide how `run_binlog_worker` must handle an event's `log_pos` after
+/// the leading `TYPE_FDE` / `TYPE_HEARTBEAT*` / `TYPE_ROTATE` / `TYPE_TX_PAYLOAD`
+/// checks.
+///
+/// MariaDB 11.4+ (`binlog_legacy_event_pos=OFF`, the default) writes `log_pos = 0`
+/// on in-transaction events (`TABLE_MAP`, `ROWS`, `ANNOTATE_ROWS`). Skipping every
+/// `log_pos == 0` event silently dropped all rows while still advancing `end_mark`.
+/// Only `bl::skippable` events may be skipped at `log_pos == 0`; any other event
+/// with `log_pos == 0` aborts `my_parallel_dump` before ClickHouse is touched so
+/// sequential `drain_windows` (B214 `effective_event_pos`) drains the backlog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroLogPosAction {
+    Proceed,
+    Skip,
+    Abort,
+}
+
+#[inline]
+fn classify_log_pos_in_worker(event_type: u8, log_pos: u32) -> ZeroLogPosAction {
+    if log_pos != 0 {
+        ZeroLogPosAction::Proceed
+    } else if bl::skippable(event_type) {
+        ZeroLogPosAction::Skip
+    } else {
+        ZeroLogPosAction::Abort
+    }
+}
+
+/// B405 second guard: on MariaDB, allow `my_parallel_dump` only when
+/// `SHOW GLOBAL VARIABLES LIKE 'binlog_legacy_event_pos'` returns 0 rows (older
+/// MariaDB versions where the variable does not exist and every event carries its
+/// real `log_pos`) or explicitly reports `ON` / `1`. `OFF`, `0`, unexpected values,
+/// or any query error fall back cleanly to sequential `drain_windows`.
+fn mariadb_legacy_event_pos_allows_parallel(probe: Result<Vec<(String, String)>>) -> bool {
+    match probe {
+        Ok(rows) if rows.is_empty() => true,
+        Ok(rows) => rows
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("binlog_legacy_event_pos"))
+            .is_some_and(|(_, v)| {
+                let t = v.trim();
+                t.eq_ignore_ascii_case("ON") || t == "1"
+            }),
+        Err(_) => false,
+    }
+}
+
 /// B335: Allow `PARTIAL_UPDATE_ROWS_EVENT` (39) in a parallel worker only when
 /// skipping pre-cut events (the owning worker `j-1` validates its copy) or in
 /// `OwnedTx` for a non-MariaDB v2 post-header whose `table_id` is recorded as
@@ -598,8 +645,19 @@ async fn run_binlog_worker(
             _ => {}
         }
 
-        if h.log_pos == 0 {
-            continue;
+        match classify_log_pos_in_worker(h.event_type, h.log_pos) {
+            ZeroLogPosAction::Proceed => {}
+            ZeroLogPosAction::Skip => continue,
+            ZeroLogPosAction::Abort => {
+                if std::env::var("APITAP_DEBUG").is_ok() {
+                    eprintln!(
+                        "[log_based] my_parallel_dump: aborting to sequential drain (worker={worker_idx} event_type={} log_pos=0)",
+                        h.event_type,
+                    );
+                }
+                coll.set_abort();
+                return None;
+            }
         }
         let ev_end = h.log_pos as u64;
         let ev_start = ev_end.saturating_sub(h.event_size as u64);
@@ -980,6 +1038,23 @@ pub(crate) async fn try_parallel_mysql_catchup(
         return Ok(None);
     };
     let is_mariadb = crate::logbased::mysource::is_mariadb_version(&server_version);
+    if is_mariadb {
+        let legacy_ok = mariadb_legacy_event_pos_allows_parallel(
+            crate::logbased::mysource::query_global_kv_rows(
+                pool,
+                "SHOW GLOBAL VARIABLES LIKE 'binlog_legacy_event_pos'",
+            )
+            .await,
+        );
+        if !legacy_ok {
+            if std::env::var("APITAP_DEBUG").is_ok() {
+                eprintln!(
+                    "[log_based] my_parallel_dump: skipping fast path on MariaDB (binlog_legacy_event_pos is OFF or unreadable)"
+                );
+            }
+            return Ok(None);
+        }
+    }
     let collation_cache = if is_mariadb {
         let Some(cache) = collation_cache_or_fallback(
             crate::logbased::mysource::load_collation_cache(pool).await,
@@ -1971,5 +2046,132 @@ mod tests {
             .unwrap()
             .expect("Ok probe must yield Some(cache)");
         assert_eq!(ok_res.get(&2304).map(String::as_str), Some("utf8mb4"));
+    }
+
+    #[test]
+    fn b405_classify_log_pos_in_worker_aborts_non_skippable_zero_pos_and_preserves_nonzero() {
+        // Non-skippable events with log_pos == 0 MUST abort my_parallel_dump:
+        // TABLE_MAP (19), v1/v2 rows (23..=25, 30..=32), MariaDB compressed query/rows
+        // (165..=171), QUERY (2), XID (16), MariaDB GTID (162), PARTIAL_UPDATE_ROWS (39),
+        // INCIDENT (26), XA_PREPARE (38).
+        let abort_on_zero: &[u8] = &[
+            bl::TYPE_TABLE_MAP,
+            23,
+            24,
+            25,
+            30,
+            31,
+            32,
+            165,
+            166,
+            167,
+            168,
+            169,
+            170,
+            171,
+            bl::TYPE_QUERY,
+            bl::TYPE_XID,
+            162,
+            bl::TYPE_PARTIAL_UPDATE_ROWS,
+            26,
+            38,
+        ];
+        for &ev_type in abort_on_zero {
+            assert_eq!(
+                classify_log_pos_in_worker(ev_type, 0),
+                ZeroLogPosAction::Abort,
+                "event_type={ev_type} with log_pos=0 must abort parallel dump"
+            );
+        }
+
+        // Skippable MariaDB/MySQL informational/bookkeeping events with log_pos == 0 MUST skip:
+        // ANNOTATE_ROWS (160), BINLOG_CHECKPOINT (161), GTID_LIST (163), START_ENCRYPTION (164).
+        for &ev_type in &[160u8, 161, 163, 164] {
+            assert_eq!(
+                classify_log_pos_in_worker(ev_type, 0),
+                ZeroLogPosAction::Skip,
+                "skippable event_type={ev_type} with log_pos=0 must skip"
+            );
+        }
+
+        // Any non-zero log_pos MUST Proceed unchanged (normal MySQL & legacy MariaDB fast path).
+        for &ev_type in abort_on_zero.iter().chain(&[160u8, 161, 163, 164]) {
+            for pos in [4u32, 1024, u32::MAX] {
+                assert_eq!(
+                    classify_log_pos_in_worker(ev_type, pos),
+                    ZeroLogPosAction::Proceed,
+                    "event_type={ev_type} with log_pos={pos} must proceed"
+                );
+            }
+        }
+
+        // Simulated MariaDB 11.4 transaction (ANNOTATE_ROWS=0, TABLE_MAP=0, WRITE_ROWS_V1=0, XID=2048):
+        // aborts on TABLE_MAP=0 instead of silently skipping through to XID with events=0.
+        let mariadb_tx = [(160u8, 0u32), (bl::TYPE_TABLE_MAP, 0), (23, 0), (bl::TYPE_XID, 2048)];
+        let actions: Vec<ZeroLogPosAction> = mariadb_tx
+            .iter()
+            .map(|&(t, p)| classify_log_pos_in_worker(t, p))
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                ZeroLogPosAction::Skip,
+                ZeroLogPosAction::Abort,
+                ZeroLogPosAction::Abort,
+                ZeroLogPosAction::Proceed,
+            ]
+        );
+
+        // Simulated MySQL transaction (BEGIN=1000, TABLE_MAP=1060, WRITE_ROWS=1140, XID=1171):
+        // every event proceeds on the fast path.
+        let mysql_tx = [
+            (bl::TYPE_QUERY, 1000u32),
+            (bl::TYPE_TABLE_MAP, 1060),
+            (30, 1140),
+            (bl::TYPE_XID, 1171),
+        ];
+        assert!(mysql_tx
+            .iter()
+            .all(|&(t, p)| classify_log_pos_in_worker(t, p) == ZeroLogPosAction::Proceed));
+    }
+
+    #[test]
+    fn b405_mariadb_legacy_event_pos_preflight_decisions() {
+        // Older MariaDB (< 11.4): variable absent -> 0 rows -> safe to allow.
+        assert!(mariadb_legacy_event_pos_allows_parallel(Ok(vec![])));
+        // MariaDB 11.4+ with explicit ON / 1 -> safe to allow.
+        assert!(mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "binlog_legacy_event_pos".into(),
+            "ON".into(),
+        )])));
+        assert!(mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "BINLOG_LEGACY_EVENT_POS".into(),
+            " on ".into(),
+        )])));
+        assert!(mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "binlog_legacy_event_pos".into(),
+            "1".into(),
+        )])));
+        // MariaDB 11.4+ default OFF / 0 / empty / unexpected -> must fall back.
+        assert!(!mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "binlog_legacy_event_pos".into(),
+            "OFF".into(),
+        )])));
+        assert!(!mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "binlog_legacy_event_pos".into(),
+            "0".into(),
+        )])));
+        assert!(!mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "binlog_legacy_event_pos".into(),
+            "".into(),
+        )])));
+        assert!(!mariadb_legacy_event_pos_allows_parallel(Ok(vec![(
+            "other_var".into(),
+            "ON".into(),
+        )])));
+        // Any query / decode error -> fail closed to sequential drain.
+        assert!(!mariadb_legacy_event_pos_allows_parallel(Err(
+            crate::error::Error::Transfer("probe failed".into()),
+        )));
     }
 }

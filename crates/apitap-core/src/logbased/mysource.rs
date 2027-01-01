@@ -196,7 +196,7 @@ pub(crate) fn parse_b388_wait_sessions(status: &[(String, String)]) -> u64 {
     .unwrap_or(0)
 }
 
-async fn query_global_kv_rows(
+pub(crate) async fn query_global_kv_rows(
     pool: &sqlx::MySqlPool,
     sql: &'static str,
 ) -> Result<Vec<(String, String)>> {
