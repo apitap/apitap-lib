@@ -339,7 +339,7 @@ impl B399SentinelBackend for PoolSentinelBackend {
             .conn
             .as_mut()
             .ok_or_else(|| "no sentinel conn".to_string())?;
-        sqlx::raw_sql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut **conn)
             .await
             .map_err(|e| e.to_string())?;

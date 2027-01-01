@@ -206,14 +206,24 @@ async fn query_global_kv_rows(
         .await
         .map_err(|e| Error::Transfer(format!("{sql}: {e}")))?;
     let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let Ok(name) = r.try_get::<String, _>(0) else {
-            continue;
-        };
+    for (idx, r) in rows.into_iter().enumerate() {
+        let name = r
+            .try_get::<String, _>(0)
+            .or_else(|_| {
+                r.try_get::<Vec<u8>, _>(0)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .map_err(|e| Error::Transfer(format!("{sql}: decode row {idx} name: {e}")))?;
+        if name.trim().is_empty() {
+            return Err(Error::Transfer(format!("{sql}: empty variable name at row {idx}")));
+        }
         let val = r
             .try_get::<Option<String>, _>(1)
-            .ok()
-            .flatten()
+            .or_else(|_| {
+                r.try_get::<Option<Vec<u8>>, _>(1)
+                    .map(|opt| opt.map(|b| String::from_utf8_lossy(&b).into_owned()))
+            })
+            .map_err(|e| Error::Transfer(format!("{sql}: decode row {idx} value for '{name}': {e}")))?
             .unwrap_or_default();
         out.push((name, val));
     }
